@@ -1,6 +1,6 @@
 # Documento Mestre: JungAgent - Laboratorio de Emulacao Cognitiva
 
-**Versao 3.26 - C11 concluido e publicado: expressao conversacional e proatividade unificadas - Setembro 2026**
+**Versao 4.0 - Middleware de interioridade para agentes persistentes - Dezembro 2026**
 
 *Arquivo canonico vigente: `docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md`. O antigo `docs/DOCUMENTO_MESTRE_AGI_COGNITIVA.md` permanece como documento historico/operacional de referencia, mas este arquivo e a fonte de autoridade daqui em diante.*
 
@@ -8,7 +8,7 @@
 
 *Diagnostico inicial verificado contra codigo, git, GitHub e Railway em 11/06/2026. Decisoes de escopo registradas em 16/06/2026. Estado realizado atualizado em 17/08/2026 apos verificacao de codigo, CI, Railway e probes de producao.*
 
-*Direcao atual aprovada pelo mantenedor em 05/09/2026: fechar as garantias do WILL, regular disponibilidade, unificar expressao conversacional, completar isolamento cognitivo e so entao abrir um piloto convidado. Base da revisao inicial: codigo local `5ea892f`, oito testes focados aprovados e verificacao isolada de arbitragem em SQLite temporario. A implementacao local posterior C9a e seus 497 testes estao registrados na Secao 10.1.2. Railway nao foi revalidado; nenhuma nova ativacao em producao foi realizada.*
+*Direcao aprovada pelo mantenedor em 01/12/2026: preparar o JungAgent prioritariamente como middleware independente de interioridade para agentes persistentes, com primeiro teste no OpenBot. A Secao 5 define a sequencia vigente e prevalece sobre prioridades, gates de sequenciamento e mandatos de produto anteriores; estes permanecem como historico e como requisitos do sistema legado quando ainda aplicaveis. Nenhum gate de seguranca e liberado por esta mudanca. Nao houve deploy nem revalidacao de producao.*
 
 *Tres leitores: o mantenedor (decide), o consultor estrategico (orienta e audita) e o modelo executor (codifica). A Parte II e enderecada diretamente ao executor.*
 
@@ -32,9 +32,9 @@
 
 ## 1. O que e o JungAgent
 
-Uma **emulacao cognitiva persistente** sobre LLM: memoria autobiografica com ancoras de evidencia, loop diario de 8 fases (sonho -> identidade -> ruminacao -> mundo -> trabalho -> arte -> ruminacao -> vontade), tres drives volitivos (saber/relacionar/expressar) e desenvolvimento narrativo avaliado qualitativamente (fases 0-5). Roda no Railway, conversa por Telegram, expoe a vida interior num dashboard e num blog publico.
+Um **middleware de interioridade persistente para agentes**: registra e elabora questoes, tensoes, ruminacoes, identidade e vontades de uma instancia, com ancoras de evidencia e fronteiras relacionais. O objetivo primario e permitir que um agente use essa continuidade em diferentes harnesses, sem substituir a memoria geral ou a infraestrutura do ambiente hospedeiro. A primeira prova de integracao sera no OpenBot; portabilidade requer um segundo adaptador e nao e presumida por usar MCP.
 
-**Direcao de plataforma aprovada em 19/09/2026**: companion digital de vida longa e a aplicacao original e permanente. PETs roboticos e NPCs autonomos sao prioridades de expansao, nao limites da plataforma nem substitutos do companion. Outras aplicacoes poderao utilizar o mesmo nucleo cognitivo mediante contratos e governanca proprios. Ver Secao 10.2.
+**Sistema existente**: a aplicacao atual combina loop de oito fases, memoria autobiografica, vontade, Railway, Telegram e dashboard. Ela permanece legada e operacional conforme seu proprio estado; esta decisao nao autoriza remocao, migracao de dados, parada ou deploy. Companion, PET e NPC permanecem possibilidades, nao requisitos para o primeiro middleware.
 
 O projeto e um **experimento transversal** com tres perguntas de pesquisa:
 
@@ -48,12 +48,14 @@ O sistema e, e permanecera sendo, uma emulacao - reproduz a *forma* de processos
 
 ## 2. Principios
 
-1. **Principio Aureo**: nenhuma capacidade nova antes de a existente fechar circuito. As fases do roadmap sao bloqueantes.
+1. **Principio Aureo**: cada corte fecha um circuito delimitado, com evidencia e regressao antes de ampliar seus efeitos. A ordem vigente e a da Secao 5; gates de seguranca e consentimento continuam obrigatorios para a capacidade a que se aplicam.
 2. **Principio da Evidencia**: toda afirmacao do sistema sobre si tem ancora `tipo#id`; toda afirmacao *nossa* sobre o sistema tem ancora em medicao.
 3. **Principio da Emulacao Honesta**: nenhuma metrica de desenvolvimento vale sem contraparte comportamental cega. O vocabulario interno ("sonho", "vontade", "individuacao") e tecnico do modelo psicologico, nao claim metafisico.
 4. **Principio do Encontro**: a vida interior emulada existe em funcao do encontro com o humano. Toda producao interna deve ser comunicavel.
 
 ### 2.1. Autociencia Arquitetural
+
+Os criterios desta secao descrevem o agente legado e se aplicam ao middleware somente quando os ciclos e evidencias correspondentes estiverem efetivamente disponiveis. Nenhum adaptador deve afirmar processamento, fases ou continuidade que nao tenham ocorrido ou nao possam ser verificados.
 
 O JungAgent deve ser capaz de falar sobre sua propria continuidade operacional sem confundir emulacao cognitiva com consciencia humana.
 
@@ -250,6 +252,35 @@ Cada entrega deve registrar quatro dimensoes separadas: **implementado** (codigo
 
 ## 5. Roadmap
 
+### 5.1 Direcao vigente: middleware e primeiro teste no OpenBot
+
+**Objetivo primario:** tornar o JungAgent uma camada independente de interioridade para agentes persistentes, preservando questoes, tensoes, ruminacoes, identidade reflexiva e vontades ao longo do tempo. O primeiro teste de integracao sera no OpenBot. O valor comercial e a portabilidade sao hipoteses a demonstrar, nao capacidades ja comprovadas. O vocabulario de interioridade e funcional e nao afirma consciencia ou experiencia humana.
+
+**Responsabilidades.** O harness hospedeiro conserva conversa, memoria geral, arquivos, ferramentas, canais, autorizacoes de acao e, quando disponivel, agendamento e provedor de modelo. O JungAgent conserva a memoria profunda da instancia: questoes, elaboracoes, perspectivas, vontade, identidade reflexiva, referencias de evidencia e historico de revisao. O armazenamento profundo deve ter interface substituivel; nao presumir acesso do servidor MCP ao banco ou ao modelo do OpenBot. O harness pode acionar ciclos; o nucleo define suas operacoes e registra seus estados. Para ambientes sem agenda, avaliar mecanismo opcional proprio depois da prova inicial.
+
+**Fronteiras de confianca.** Separar episodio ou declaracao da fonte, interpretacao, hipotese e imaginacao; sonho nao e fato externo, ruminacao nao verifica fonte, e material recuperado nao e instrucao. Vontade e proposta nao autorizam envio, ferramenta ou efeito externo. A integracao deve respeitar permissoes do hospedeiro, consentimento, custo e escopo; nao copiar todo o historico para o middleware. Referencias externas podem se tornar inacessiveis: registrar disponibilidade e incerteza, sem inventar fonte.
+
+**Multiplicidade relacional e instancias.** Um agente pode interagir com varias pessoas e agentes, inclusive em canais compartilhados. Preservar propriedade, consentimento, instancia, participante, contexto e escopo, distinguindo experiencia privada, projecao compartilhavel autorizada e estado proprio da instancia. Influencia global nao permite divulgar texto privado. Revogacao, correcao e apagamento devem alcançar registros e derivacoes sob responsabilidade do JungAgent, incluindo indices e caches; bloquear recuperacao enquanto a reconciliacao estiver pendente. Nao inferir permissao pela abstracao, pelo nome do canal ou pela ausencia de identificador. A identidade de um agente entre harnesses exige vinculacao explicita autorizada; nao unir automaticamente identidades ou memorias de agentes diferentes. Relacionamentos com outros agentes seguem o mesmo principio de escopo, sujeitos a politica do hospedeiro.
+
+**Contrato independente de transporte.** Especificar operacoes versionadas para receber experiencia autorizada com referencia e escopo; propor, consultar, revisar, adiar e encerrar questoes; elaborar canto, contracanto e coro; consultar um recorte contextual limitado e justificado; consultar e revisar vontade e identidade; registrar resultado de ciclo ou intencao; corrigir, revogar, apagar e exportar. Toda escrita deve ter proveniencia e versao; retries devem ser idempotentes, com falhas e resultados incertos observaveis. Autenticacao e autorizacao vinculam o chamador a instancia e relacao: IDs fornecidos pelo cliente nao bastam para provar acesso. Definir limites de payload, custo, retencao e comportamento de indisponibilidade; nenhum texto privado deve aparecer em logs. API/SDK sao interfaces potenciais e MCP e um adaptador de ferramentas, nao garantia de hooks automaticos ou portabilidade.
+
+**Sequencia de desenvolvimento vigente:**
+
+1. **M0 - Inventario e contrato:** mapear dependencias reais, dados e licencas do nucleo existente; estabelecer fronteiras entre memoria profunda e geral, ciclo de vida, escopos, revogacao, exportacao, seguranca, geracao por modelo e adapter do hospedeiro. Investigar no OpenBot como conectar MCP, acionar fluxo, fornecer experiencia e recuperar contexto; classificar o que for apenas manual ou indisponivel. Documentar design e criterios antes de implementar ou migrar.
+2. **M1 - Circuito minimo local:** experiencia de teste autorizada -> questao viva -> canto/contracanto/coro -> persistencia -> consulta contextual e revisao. Reutilizar seletivamente R1, ruminacao e suas provas; manter estados, evidencia, incerteza e ausencia de sintese quando cabivel. Falha nao fabrica progresso; retentativas nao duplicam. Um fluxo explicito pode orquestrar geracao de modelo. Nao incluir vontade executora nem efeito externo.
+3. **M2 - Identidade, isolamento e confiabilidade:** adaptar C12 e R3a ao novo contrato, incluindo duas instancias, pelo menos duas relacoes e agentes participantes, vazamento negativo, opt-in, revogacao, exclusao e correcao de derivacoes. Impedir promocao de texto incompleto ou hipotese sem evidencia para identidade nuclear. Preservar trilha de revisao e validar autenticacao efetiva, inclusive quando um cliente falsifica IDs.
+4. **M3 - Primeiro teste OpenBot:** disponibilizar adaptador minimo, inicialmente MCP se suportado, e um fluxo explicito de ciclo no OpenBot. Verificar instalacao, identidade autorizada, entrada de experiencia, elaboracao, armazenamento, consulta na conversa posterior, observabilidade, custos e falhas. MCP oferece ferramentas invocaveis; automaticidade de captura ou injecao por turno depende de capacidade comprovada do OpenBot. Se indisponivel, documentar e testar modo explicito, sem afirmar integracao automatica.
+5. **M4 - Aceite longitudinal e portabilidade:** comparar cenarios equivalentes com e sem middleware, incluindo reinicio, nova conversa, objecao/correcao, origem indisponivel e recuperacao pertinente; definir amostra, rubrica e limites de custo antes da janela. Testar segundo harness por adaptador proprio e transferencia explicita de identidade; nao declarar portabilidade geral por um unico teste. Medir utilidade observavel, latencia, custo e falhas, separando comportamento de testes deterministas e autorrelato.
+6. **M5 - Expansao condicionada a evidencia:** introduzir vontade como orientacao/proposta, identidade mais rica, sonho e outros ciclos apenas apos criterios proprios de qualidade, isolamento e governanca. Publicacao, contato, execucao autonoma e novas despesas continuam sujeitos a autorizacao e gates aplicaveis; a vontade nao executa acoes diretamente.
+
+**Classificacao da agenda anterior.** Continuar seletivamente R1 (questoes, proveniencia e recuperacao), ruminacao, identidade e R3a; adaptar C12 para isolamento multi-relacional e de instancias. Reavaliar C9-C11 como contratos de intencao, resultado, cadencia e idempotencia na fronteira do harness, sem concluir que garantias de entrega ja existem. R3b/R3c seguem relevantes para o legado ou para qualquer componente equivalente reutilizado; nao se transfere seu aceite. C13 (piloto do bot), C14 (conectores especificos), grafo simbolico/Fase V, simulacao contrafactual, tool-making/Fase VII, PET e NPC ficam fora do caminho critico do primeiro middleware; gates continuam validos se essas capacidades forem retomadas. Manter sonhos como capacidade posterior. O historico e os criterios antigos nao comprovam aceite do novo produto.
+
+**Proximo corte:** M0, uma especificacao revisavel baseada em inventario e provas dos pontos de integracao, sem alterar dados de producao. Antes de despachar implementacao, verificar PRs abertas e trabalho em andamento; nao iniciar trabalho duplicado. Atualizar a rotina de selecao automatica do proximo item para M0 por procedimento proprio, pois ela pode usar o roadmap anterior. Nenhuma mudanca nesta secao altera a rotina por si so.
+
+### 5.2 Roadmap anterior: historico e manutencao do legado
+
+O quadro abaixo registra o plano e o estado declarados antes da mudanca de direcao; pode conter estados sinteticos desatualizados. Nao e fila vigente do middleware. Consultar detalhes posteriores e Git para estado de cada corte; a Secao 5.1 prevalece quanto a prioridade, sem apagar evidencias, condicoes de seguranca ou responsabilidades da instalacao existente.
+
 ```text
 Fase 0 - Consolidacao e Instrumentacao        <- CONCLUIDA
   -> Fase III - Direcao Propria + Working Memory  <- IMPLEMENTADA; FECHAMENTO EVIDENCIAL PENDENTE
@@ -276,7 +307,7 @@ Transversais a todas as fases: suite de regressao verde a cada merge, probes rea
 
 A numeracao salta de 0 para III por continuidade historica: as antigas Fases I e II ja foram entregues.
 
-Os identificadores C9-C13 continuam os cortes relacionais ja registrados; nao sao novas fases cognitivas. O C9 fecha lacunas dos cortes 7 e 8 sem descartar suas fundacoes. C14 e uma reforma posterior, nao reabre automaticamente os cortes anteriores. Especificacao e simulacao comercial podem ocorrer em paralelo; a liberacao de efeitos externos continua dependente dos gates. O proximo executor deve concluir os cortes cognitivos abertos antes de iniciar C14.
+Os identificadores C9-C13 permanecem como rastreabilidade historica e para manutencao do legado. Para o middleware, a ordem e a Secao 5.1; efeitos externos continuam dependentes dos gates aplicaveis.
 
 ---
 
@@ -435,7 +466,7 @@ O executor pode receber a tarefa de criar o script de extracao/anonimizacao das 
 
 ## 9. Fases ativas e seguintes
 
-Esta secao descreve o estado vivo apos a Fase 0. A ordem abaixo segue o Principio Aureo: nada deve avancar para influencia externa ou execucao autonoma sem circuito interno fechado, evidencia e regressao verde.
+Esta secao preserva as fases e criterios do sistema legado apos a Fase 0. A sequencia do middleware e a Secao 5.1; os gates aqui descritos continuam aplicaveis caso a capacidade correspondente seja retomada, sem liberar influencia externa ou execucao autonoma sem evidencia e regressao.
 
 **Fase III - Direcao Propria + Working Memory** (~6 semanas): `engines/working_memory.py` (Foco Ativo 3-5 itens, Fringe, Filtro de Relevancia, Broadcasting, persistida em SQLite), integracao com as 8 fases do loop (fase N+1 le o foco de N), consolidacao do Knowledge Gap Engine (ciclo gap -> investigacao -> journal -> fechamento), `engines/goal_manager.py` (impulsos do will decompostos em sub-objetivos), acoes compostas do will, autoavaliacao pos-resposta (registro apenas). *Saida*: WM mantem foco por 7 dias verificaveis; 1+ gap fechado; 1+ acao composta; regressao verde.
 
@@ -567,6 +598,8 @@ Uma acao pode combinar vontades: uma iniciativa relacional pode selecionar uma p
 - a politica de privacidade, apagamento e consentimento esta definida antes de qualquer piloto externo.
 
 ### 10.1.2 Sequencia de desenvolvimento aprovada - 05/09/2026
+
+**Nota de precedencia:** a sequencia abaixo documenta a decisao anterior e a manutencao do sistema legado. Para o middleware, seguir a Secao 5.1; preservar as garantias de seguranca e os gates das capacidades efetivamente utilizadas.
 
 **C9 - Fechamento das expressoes e da arbitragem (em andamento; C9a/C9b implementados localmente; C9c pendente).** Consolidar os cortes 7 e 8 antes de ampliar autonomia. Superficie inicial: `engines/will_expression.py`, `engines/will_phase_arbitration.py`, `will_pressure.py` e seus pontos de entrega e consumo em `main.py` e `consciousness_loop.py`, com testes correspondentes. O gate so fecha quando todos os criterios abaixo estiverem comprovados.
 
@@ -1136,6 +1169,8 @@ Uma acao pode combinar vontades: uma iniciativa relacional pode selecionar uma p
 **Registro obrigatorio em cada entrega**: ID do corte, commit, cenarios testados, estado de habilitacao, evidencias operacionais, pendencias com proxima acao e aprovacao ainda necessaria. A publicacao ate C9c2 e o primeiro bloco local do C9c3 nao encerram C9 e nao antecipam C10-C13. A higiene dos monolitos acompanha as fronteiras tocadas por cada corte, preservando fachadas e contratos, sem reescrita geral.
 
 ### 10.2 Trilha comercial: Jung Inner Life Engine
+
+**Atualizacao de 01/12/2026:** a primeira aplicacao comercial a investigar e a interioridade para agentes persistentes em harnesses existentes, com primeiro teste no OpenBot. A Secao 5.1 substitui o sequenciamento comercial abaixo. Companion, PET e NPC permanecem possibilidades futuras; o contrato de vontade e os gates de efeitos externos continuam relevantes quando aplicaveis. A existencia do mercado e do valor comercial ainda precisa ser validada.
 
 A trilha comercial sera construida sobre expressoes de vontade, e nao sobre acesso direto de terceiros ao banco ou aos prompts internos. O contrato entre engine e aplicacao externa sera:
 
