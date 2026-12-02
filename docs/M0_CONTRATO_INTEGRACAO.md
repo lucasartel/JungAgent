@@ -69,10 +69,14 @@ Estados e transicoes de `core/db/knowledge_questions.py` (*verificado*):
   `interpretation_limit`, `sense_question`.
 - `QUESTION_STATES`: `active`, `postponed`, `investigating`, `answered`,
   `reformulated`, `abandoned`, `blocked`.
-- Toda transicao e motivada (obrigatoria em `postponed`, `abandoned`,
-  `blocked`, `reformulated` e em reaberturas), versionada (CAS) e gravada em
-  `knowledge_gap_revisions`; idade ou recorrencia nunca alteram
-  `importance_score`.
+- Nem toda transicao exige motivo (*verificado* em
+  `core/db/knowledge_questions.py`): o motivo e obrigatorio apenas quando o
+  destino e `postponed`, `abandoned`, `blocked` ou `reformulated`
+  (`_REASON_ALWAYS`) ou quando a transicao reabre um estado encerrado
+  (`_REOPEN_FROM`: `answered`, `abandoned`, `blocked`, `reformulated`);
+  as demais transicoes nao exigem motivo. Todas as transicoes, com ou sem
+  motivo, sao versionadas (CAS) e gravadas em `knowledge_gap_revisions`;
+  idade ou recorrencia nunca alteram `importance_score`.
 - Sustentacao (anchors): `verified` mantem a questao; `missing` bloqueia;
   `unauthorized` bloqueia; `unverifiable` mantem `active` com `pending_review`
   (amostra revisavel, nunca consentimento).

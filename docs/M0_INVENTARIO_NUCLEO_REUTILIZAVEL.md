@@ -38,9 +38,10 @@ observado no codigo desta base.
 
 | Pacote | Papel atual | Licenca declarada (PyPI) | No nucleo reutilizavel |
 |---|---|---|---|
-| `openai` | chamadas de modelo (`llm_providers.py`) | Apache-2.0 | sim |
-| `anthropic` | fallback de modelo (`llm_providers.py`) | Apache-2.0 | sim |
-| `httpx` | HTTP de apoio | BSD-3-Clause | sim (apoio) |
+| `openai` | chamadas de modelo (`llm_providers.py`, `core/engine.py`, `core/embeddings.py`, `core/database.py`, `dream_engine.py`) | Apache-2.0 | sim |
+| `anthropic` | fallback de modelo (`llm_providers.py`, `core/engine.py`, `core/database.py`) | Apache-2.0 | sim |
+| `httpx` | HTTP de apoio (`consciousness_loop.py`, `engines/controlled_action.py`, `work/autonomy.py`, `work/briefs.py`) | BSD-3-Clause | sim (apoio) |
+| `requests` | envio de mensagens ao Telegram em funcao de integracao (`jung_rumination.py`, `_send_telegram_text_chunks`) | Apache-2.0 | nao (funcao de integracao) |
 | `mem0ai` | memoria semantica (`mem0_memory_adapter.py`) | Apache-2.0 | adaptador |
 | `qdrant-client` | vetores (`mem0_memory_adapter.py`) | Apache-2.0 | adaptador |
 | `rank-bm25` | busca hibrida legada (`bm25_search.py`) | Apache-2.0 | legado |
@@ -48,21 +49,33 @@ observado no codigo desta base.
 | `langchain`, `langchain-chroma`, `langchain-community` | pipeline legado de embeddings | MIT | legado |
 | `sentence-transformers` | embeddings legados | Apache-2.0 | legado |
 | `pydantic` | modelos de dados | MIT | sim |
-| `numpy`, `python-dotenv` | suporte | BSD-3-Clause | sim (apoio) |
+| `numpy` | suporte numerico | BSD-3-Clause | sim (apoio) |
+| `python-dotenv` | carregamento de configuracao (`core/config.py`) | BSD-3-Clause | sim (apoio) |
 | `fastapi`, `uvicorn`, `jinja2`, `python-multipart` | admin web (`main.py`, `admin_web/`) | MIT / BSD-3-Clause | nao (interface legada) |
 | `python-telegram-bot` | interface Telegram (`telegram_bot.py`) | **LGPL-3.0-only** | nao (interface legada) |
 | `bcrypt` | autenticacao do admin (`admin_web/auth*`) | Apache-2.0 | nao |
 | `stripe` | pagamentos (`payment_gateway.py`) | MIT (classificador) | nao |
-| `reportlab`, `PyPDF2` | geracao/leitura de PDF | BSD | nao |
+| `reportlab` | geracao de PDF | BSD | nao |
+| `PyPDF2` | leitura/paginacao de anexos PDF (`engines/work_scheduler.py`, `engines/work_task_manager.py`, `work/attachments.py`) | BSD (classificador) | nao (funcao de integracao) |
 
 **Achados:**
 
-1. *Verificado* por grep dos imports: os modulos do nucleo (`core/`, `engines/`,
-   `work/`, `jung_rumination.py`, `will_engine.py`, `dream_engine.py`,
-   `consciousness_loop.py`, `llm_providers.py`) importam de terceiros
-   diretamente apenas `openai`, `anthropic` e `httpx`. `mem0ai` e
+1. *Verificado* por varredura AST dos imports: os modulos do nucleo (`core/`,
+   `engines/`, `work/`, `jung_rumination.py`, `will_engine.py`,
+   `dream_engine.py`, `consciousness_loop.py`, `llm_providers.py`) importam
+   diretamente de terceiros `openai`, `anthropic` e `httpx` (camada de
+   modelo/HTTP), **alem de** `python-dotenv` (`core/config.py`, carregamento
+   de configuracao), `requests` (`jung_rumination.py`, apenas no import local
+   de `_send_telegram_text_chunks`, envio ao Telegram) e `PyPDF2` (imports
+   locais em `engines/work_scheduler.py`, `engines/work_task_manager.py` e
+   `work/attachments.py`, leitura/paginacao de anexos PDF). `mem0ai` e
    `qdrant-client` entram somente via `mem0_memory_adapter.py`, que o documento
    mestre ja define como armazenamento de interface substituivel.
+   Distincao de fronteira: `openai`, `anthropic`, `httpx` e `python-dotenv` sao
+   dependencias proprias do nucleo reutilizavel (modelo, HTTP de apoio e
+   configuracao); `requests` e `PyPDF2` aparecem somente em funcoes de
+   integracao (Telegram e anexos PDF) e devem ficar fora do nucleo ou atras de
+   interfaces substituiveis, junto com `mem0ai`/`qdrant-client`.
 2. *Verificado*: a unica licenca com copyleft na lista e `python-telegram-bot`
    (LGPL-3.0-only), usada apenas na camada de interface (`telegram_bot.py`).
    O nucleo reutilizavel nao deve importar a camada Telegram; redistribuicao
