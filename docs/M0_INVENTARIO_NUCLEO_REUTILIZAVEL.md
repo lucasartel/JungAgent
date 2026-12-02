@@ -146,7 +146,7 @@ Notas (*verificadas* nos docstrings citados):
 
 | Modulo | Papel | Reaproveitamento no middleware |
 |---|---|---|
-| `core/db/knowledge_questions.py` | registro, estados, transicoes motivadas e versionadas (CAS) das questoes R1 | ciclo de vida de questoes |
+| `core/db/knowledge_questions.py` | registro, estados e transicoes versionadas (CAS) das questoes R1; motivo apenas nos destinos de `_REASON_ALWAYS` ou em reabertura de estado encerrado (Secao 3.2 do contrato) | ciclo de vida de questoes |
 | `core/db/knowledge_question_anchors.py` | sustentacao `tipo#id` (`verified`/`missing`/`unauthorized`/`unverifiable`) | proveniencia e fronteiras de confianca |
 | `core/db/knowledge_question_selection.py` | selecao de questoes vivas para leitura/ruminacao (leitura pura, sem transicao de estado) | selecao de questoes |
 | `core/db/knowledge_question_links.py`, `knowledge_units.py`, `knowledge_unit_index.py` | vinculos versionados questao<->unidade | elaboracoes |
@@ -172,7 +172,7 @@ identidade reflexiva, referencias de evidencia e historico de revisao.
 
 | Conteudo | Destino | Base atual | Observacao |
 |---|---|---|---|
-| Questoes, estados e revisoes | profunda | `knowledge_gaps` `question_*`, `knowledge_gap_revisions` | ja versionadas e motivadas |
+| Questoes, estados e revisoes | profunda | `knowledge_gaps` `question_*`, `knowledge_gap_revisions` | ja versionadas (CAS); motivo so quando exigido pela Secao 3.2 do contrato |
 | Elaboracoes (canto/contracanto/coro, ruminacao, unidades) | profunda | `knowledge_units*`, `rumination_*`, `core/engine.py` | preserva incerteza e ausencia de sintese |
 | Identidade reflexiva | profunda | `agent_identity_*` | promocao exige evidencia (R3a) |
 | Vontade | profunda | `agent_will_*` | so orientacao/proposta (M5); nunca executa |
