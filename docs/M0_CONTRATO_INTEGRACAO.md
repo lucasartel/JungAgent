@@ -27,8 +27,11 @@ corte; `nao comprovado` = sem evidencia — tratado como indisponivel ate prova.
    cliente sao atributos, nunca prova de acesso.
 3. **Escrita com proveniencia e versao.** Toda escrita carrega `source_refs`
    (`tipo#id`, regex canonica `SOURCE_REF_RE` em `core/db/cognitive_provenance.py`),
-   `origin_class` e `expected_version`; transicoes sao motivadas e versionadas
-   (CAS), como ja ocorre em `core/db/knowledge_questions.py`.
+   `origin_class` e `expected_version`; transicoes sao sempre versionadas
+   (CAS) e motivadas apenas quando o codigo exige (destinos de
+   `_REASON_ALWAYS` ou reabertura de estado encerrado, Secao 3.2), como ja
+   ocorre em `core/db/knowledge_questions.py`. Exigir motivo em toda transicao
+   seria endurecimento futuro do contrato (proposta), nao comportamento atual.
 4. **Retries idempotentes.** Toda escrita aceita `idempotency_key`; replay
    devolve o resultado original sem regravar estado nem recriar revisao (padrao
    de dedup do R1a-4). Resultados incertos sao observaveis, nunca silenciados.
@@ -112,8 +115,8 @@ seus estados. Falha nao fabrica progresso.
 | `experience.intake` | instancia + relation + participante | proveniencia + `idempotency_key`; recusa sem ancora |
 | `question.propose` | instancia + relation/origem | dedup por pergunta+escopo; estado inicial `active` |
 | `question.query` | leitura por escopo C12 fail-closed | nunca devolve conteudo fora do escopo |
-| `question.revise` | instancia + relation | CAS + motivo; `answered` so reabre como `active`/`reformulated` |
-| `question.postpone` / `question.close` | idem | motivo obrigatorio; encerrados reabrem com motivo |
+| `question.revise` | instancia + relation | CAS sempre; motivo apenas nos destinos exigidos pela Secao 3.2 (`_REASON_ALWAYS` ou reabertura); `answered` so reabre como `active`/`reformulated` |
+| `question.postpone` / `question.close` | idem | motivo obrigatorio nos destinos `postponed`/`abandoned` (Secao 3.2); encerrados reabrem com motivo |
 | `elaboration.elaborate` | instancia (+ relation quando derivado de material privado) | canto/contracanto/coro com proveniencia por voz; sem fabricar sintese |
 | `context.retrieve` | escopo verificado | recorte limitado, rotulado e justificado |
 | `will.query` / `will.revise` | instancia | proposta apenas; sem efeito externo |
