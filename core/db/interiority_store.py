@@ -107,9 +107,13 @@ _SCHEMA_STATEMENT = (
 )
 
 _EVENTS_STATEMENT = (
+    # Eventos derivados da experiencia, com carimbo proprio de Relation
+    # (mesmo padrao de ``rumination_fragments``): o expurgo por Relation os
+    # alcanca direto (``core/db/erase.py``), sem inferencia.
     "CREATE TABLE IF NOT EXISTS interiority_experience_events ("
     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-    " experience_id INTEGER NOT NULL,"
+    " experience_id INTEGER NOT NULL REFERENCES interiority_experiences(id),"
+    " origin_relation_id TEXT,"
     " from_state TEXT,"
     " to_state TEXT NOT NULL,"
     " reason TEXT,"
@@ -136,10 +140,15 @@ _ELABORATIONS_STATEMENT = (
 )
 
 _VOICES_STATEMENT = (
+    # Vozes derivadas da elaboracao, com carimbo proprio de Relation (mesmo
+    # padrao de ``rumination_fragments``): expurgo direto por Relation
+    # (``core/db/erase.py``). ``voice_kind`` e classificador de enum (canto/
+    # contracanto/coro), audit-safe pelo padrao ``preserved_field``.
     "CREATE TABLE IF NOT EXISTS interiority_voices ("
     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-    " elaboration_id INTEGER NOT NULL,"
-    " voice TEXT NOT NULL,"
+    " elaboration_id INTEGER NOT NULL REFERENCES interiority_elaborations(id),"
+    " origin_relation_id TEXT,"
+    " voice_kind TEXT NOT NULL,"
     " content TEXT,"
     " status TEXT NOT NULL,"
     " error_detail TEXT,"
@@ -148,7 +157,7 @@ _VOICES_STATEMENT = (
     " provenance_json TEXT NOT NULL DEFAULT '{}',"
     " created_at DATETIME NOT NULL,"
     " updated_at DATETIME NOT NULL,"
-    " UNIQUE(elaboration_id, voice))"
+    " UNIQUE(elaboration_id, voice_kind))"
 )
 
 
@@ -197,6 +206,10 @@ def elaboration_item(row: Dict[str, Any]) -> Dict[str, Any]:
 
 def voice_item(row: Dict[str, Any]) -> Dict[str, Any]:
     item = dict(row)
+    # A coluna e ``voice_kind`` (classificador audit-safe); a API expoe
+    # ``voice``.
+    if "voice_kind" in item:
+        item["voice"] = item.pop("voice_kind")
     item["source_refs"] = normalize_source_refs(
         json.loads(item.pop("source_refs_json") or "[]")
     )
@@ -299,10 +312,11 @@ def create_experience(
                 cursor.execute(
                     """
                     INSERT INTO interiority_experience_events
-                        (experience_id, from_state, to_state, reason, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                        (experience_id, origin_relation_id, from_state, to_state,
+                         reason, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (experience_id, from_state, to_state, reason, now),
+                    (experience_id, origin_relation_id, from_state, to_state, reason, now),
                 )
             db.conn.commit()
         except sqlite3.Error:

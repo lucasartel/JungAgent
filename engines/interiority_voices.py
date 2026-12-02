@@ -247,4 +247,5 @@ def _record_voice(
         duration_ms=duration_ms,
         source_refs=list(refs),
         provenance=provenance,
+        origin_relation_id=relation_id,
     )

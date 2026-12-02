@@ -121,11 +121,13 @@ def record_voice(
     duration_ms: Optional[int],
     source_refs: Sequence[str],
     provenance: Dict[str, Any],
+    origin_relation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Grava (ou atualiza) uma voz. Retentativa atualiza a mesma linha.
 
-    ``UNIQUE(elaboration_id, voice)`` + ``ON CONFLICT DO UPDATE``: nenhuma
-    retentativa duplica registro de voz.
+    ``UNIQUE(elaboration_id, voice_kind)`` + ``ON CONFLICT DO UPDATE``: nenhuma
+    retentativa duplica registro de voz. O carimbo de Relation acompanha o da
+    elaboracao (expurgo direto, ``core/db/erase.py``).
     """
     if voice not in VOICE_ORDER:
         raise ValueError(f"voice_unknown:{voice}")
@@ -138,11 +140,11 @@ def record_voice(
         cursor.execute(
             """
             INSERT INTO interiority_voices
-                (elaboration_id, voice, content, status, error_detail,
-                 duration_ms, source_refs_json, provenance_json,
+                (elaboration_id, origin_relation_id, voice_kind, content, status,
+                 error_detail, duration_ms, source_refs_json, provenance_json,
                  created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(elaboration_id, voice) DO UPDATE SET
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(elaboration_id, voice_kind) DO UPDATE SET
                 content = excluded.content,
                 status = excluded.status,
                 error_detail = excluded.error_detail,
@@ -153,6 +155,7 @@ def record_voice(
             """,
             (
                 int(elaboration_id),
+                origin_relation_id,
                 voice,
                 content,
                 status,
@@ -174,7 +177,7 @@ def record_voice(
         )
         raise
     row = cursor.execute(
-        "SELECT * FROM interiority_voices WHERE elaboration_id = ? AND voice = ?",
+        "SELECT * FROM interiority_voices WHERE elaboration_id = ? AND voice_kind = ?",
         (int(elaboration_id), voice),
     ).fetchone()
     return voice_item(dict(row))
@@ -184,7 +187,8 @@ def voices_for(db: Any, elaboration_id: int) -> List[Dict[str, Any]]:
     ensure_schema(db)
     rows = db.conn.execute(
         "SELECT * FROM interiority_voices WHERE elaboration_id = ?"
-        " ORDER BY CASE voice WHEN 'canto' THEN 1 WHEN 'contracanto' THEN 2 ELSE 3 END",
+        " ORDER BY CASE voice_kind WHEN 'canto' THEN 1"
+        " WHEN 'contracanto' THEN 2 ELSE 3 END",
         (int(elaboration_id),),
     ).fetchall()
     return [voice_item(dict(row)) for row in rows]

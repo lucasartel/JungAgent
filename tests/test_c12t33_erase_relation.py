@@ -118,6 +118,11 @@ def _schema_db():
     from engines import will_decision_store
 
     will_decision_store.init_schema(db.conn)
+    # M1: tabelas do circuito de interioridade (produtores carimbados com a
+    # Relation; expurgo coberto por core/db/erase.py).
+    from core.db import interiority_store
+
+    interiority_store.ensure_schema(db)
     from jung_memory_consolidation import MemoryConsolidator
 
     MemoryConsolidator._progress_table(db.conn)
