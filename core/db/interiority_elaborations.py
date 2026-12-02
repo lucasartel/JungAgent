@@ -1,0 +1,293 @@
+"""Elaboracoes e vozes do circuito minimo de interioridade (M1).
+
+Persistencia de ``interiority_elaborations`` e ``interiority_voices`` (schema
+em `core/db/interiority_store.py`): as tres vozes do contrato M0 (Secao 3.3) —
+``canto`` (tese), ``contracanto`` (antitese) e ``coro`` (sintese) — sao
+registros distintos com proveniencia propria, duracao observavel e status
+proprio (``recorded``/``failed``/``absent``). Ausencia de sintese nunca e
+fabricada: o status derivado (`elaboration_status`) apenas descreve o que foi
+gravado.
+
+Retentativas nunca duplicam: ``UNIQUE(elaboration_id, voice)`` com
+``ON CONFLICT DO UPDATE`` na voz e ``UNIQUE(agent_instance, idempotency_key)``
+na elaboracao.
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence
+
+from core.db.cognitive_provenance import json_payload, normalize_source_refs
+from core.db.interiority_store import (
+    ELABORATION_COMPLETED,
+    ELABORATION_FAILED,
+    ELABORATION_PARTIAL,
+    ELABORATION_RUNNING,
+    VOICE_ABSENT,
+    VOICE_CANTO,
+    VOICE_CONTRACANTO,
+    VOICE_CORO,
+    VOICE_ORDER,
+    VOICE_RECORDED,
+    VOICE_STATUSES,
+    elaboration_item,
+    ensure_schema,
+    voice_item,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def elaboration_by_key(
+    db: Any, agent_instance: str, idempotency_key: str
+) -> Optional[Dict[str, Any]]:
+    ensure_schema(db)
+    row = db.conn.execute(
+        "SELECT * FROM interiority_elaborations"
+        " WHERE agent_instance = ? AND idempotency_key = ?",
+        (agent_instance, idempotency_key),
+    ).fetchone()
+    return elaboration_item(dict(row)) if row is not None else None
+
+
+def create_elaboration(
+    db: Any,
+    *,
+    agent_instance: str,
+    user_id: str,
+    origin_relation_id: Optional[str],
+    origin_class: str,
+    idempotency_key: str,
+    experience_id: Optional[int],
+    gap_id: Optional[int],
+    source_refs: Sequence[str],
+) -> Dict[str, Any]:
+    """Cria a elaboracao em estado ``running``; as vozes sao gravadas depois."""
+    ensure_schema(db)
+    now = _now_iso()
+    cursor = db.conn.cursor()
+    try:
+        cursor.execute(
+            """
+            INSERT INTO interiority_elaborations
+                (agent_instance, user_id, origin_relation_id, origin_class,
+                 idempotency_key, experience_id, gap_id, source_refs_json,
+                 status, warnings_json, version, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?)
+            """,
+            (
+                agent_instance,
+                user_id,
+                origin_relation_id,
+                origin_class,
+                idempotency_key,
+                experience_id,
+                gap_id,
+                json_payload(list(source_refs), []),
+                ELABORATION_RUNNING,
+                now,
+                now,
+            ),
+        )
+        elaboration_id = int(cursor.lastrowid)
+        db.conn.commit()
+    except sqlite3.Error:
+        db.conn.rollback()
+        logger.exception(
+            "interiority_elaborations: falha ao gravar elaboracao instance=%s",
+            agent_instance,
+        )
+        raise
+    row = cursor.execute(
+        "SELECT * FROM interiority_elaborations WHERE id = ?", (elaboration_id,)
+    ).fetchone()
+    return elaboration_item(dict(row))
+
+
+def record_voice(
+    db: Any,
+    elaboration_id: int,
+    voice: str,
+    *,
+    status: str,
+    content: Optional[str],
+    error_detail: Optional[str],
+    duration_ms: Optional[int],
+    source_refs: Sequence[str],
+    provenance: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Grava (ou atualiza) uma voz. Retentativa atualiza a mesma linha.
+
+    ``UNIQUE(elaboration_id, voice)`` + ``ON CONFLICT DO UPDATE``: nenhuma
+    retentativa duplica registro de voz.
+    """
+    if voice not in VOICE_ORDER:
+        raise ValueError(f"voice_unknown:{voice}")
+    if status not in VOICE_STATUSES:
+        raise ValueError(f"voice_status_unknown:{status}")
+    ensure_schema(db)
+    now = _now_iso()
+    cursor = db.conn.cursor()
+    try:
+        cursor.execute(
+            """
+            INSERT INTO interiority_voices
+                (elaboration_id, voice, content, status, error_detail,
+                 duration_ms, source_refs_json, provenance_json,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(elaboration_id, voice) DO UPDATE SET
+                content = excluded.content,
+                status = excluded.status,
+                error_detail = excluded.error_detail,
+                duration_ms = excluded.duration_ms,
+                source_refs_json = excluded.source_refs_json,
+                provenance_json = excluded.provenance_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(elaboration_id),
+                voice,
+                content,
+                status,
+                error_detail,
+                duration_ms,
+                json_payload(list(source_refs), []),
+                json_payload(provenance, {}),
+                now,
+                now,
+            ),
+        )
+        db.conn.commit()
+    except sqlite3.Error:
+        db.conn.rollback()
+        logger.exception(
+            "interiority_elaborations: falha ao gravar voz elaboration_id=%s voice=%s",
+            elaboration_id,
+            voice,
+        )
+        raise
+    row = cursor.execute(
+        "SELECT * FROM interiority_voices WHERE elaboration_id = ? AND voice = ?",
+        (int(elaboration_id), voice),
+    ).fetchone()
+    return voice_item(dict(row))
+
+
+def voices_for(db: Any, elaboration_id: int) -> List[Dict[str, Any]]:
+    ensure_schema(db)
+    rows = db.conn.execute(
+        "SELECT * FROM interiority_voices WHERE elaboration_id = ?"
+        " ORDER BY CASE voice WHEN 'canto' THEN 1 WHEN 'contracanto' THEN 2 ELSE 3 END",
+        (int(elaboration_id),),
+    ).fetchall()
+    return [voice_item(dict(row)) for row in rows]
+
+
+def elaboration_status(voices: Sequence[Dict[str, Any]]) -> tuple:
+    """Status e warnings derivados das vozes gravadas — nunca alem delas.
+
+    ``completed`` = as tres vozes gravadas; ``failed`` = canto ausente/falho
+    (sem base para contracanto e coro); ``partial`` = canto gravado com pelo
+    menos uma voz ausente/falha. Ausencia de sintese e sempre declarada em
+    ``warnings`` (``synthesis_absent``), nunca fabricada.
+    """
+    by_voice = {str(item.get("voice")): item for item in voices or ()}
+    warnings: List[str] = []
+    for voice in VOICE_ORDER:
+        item = by_voice.get(voice) or {}
+        status = str(item.get("status") or VOICE_ABSENT)
+        if status != VOICE_RECORDED:
+            warnings.append(f"{voice}_{status}")
+    canto_status = str((by_voice.get(VOICE_CANTO) or {}).get("status") or VOICE_ABSENT)
+    coro_status = str((by_voice.get(VOICE_CORO) or {}).get("status") or VOICE_ABSENT)
+    if coro_status != VOICE_RECORDED:
+        warnings.append("synthesis_absent")
+    if canto_status != VOICE_RECORDED:
+        return ELABORATION_FAILED, warnings
+    if warnings:
+        return ELABORATION_PARTIAL, warnings
+    return ELABORATION_COMPLETED, warnings
+
+
+def finalize_elaboration(
+    db: Any, elaboration_id: int, *, status: str, warnings: Sequence[str]
+) -> Dict[str, Any]:
+    """Fecha a elaboracao com o status derivado das vozes (CAS por versao)."""
+    ensure_schema(db)
+    now = _now_iso()
+    cursor = db.conn.cursor()
+    row = cursor.execute(
+        "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
+    ).fetchone()
+    if row is None:
+        raise ValueError("elaboration_not_found")
+    current = dict(row)
+    version = int(current.get("version") or 1) + 1
+    try:
+        cursor.execute(
+            """
+            UPDATE interiority_elaborations
+            SET status = ?, warnings_json = ?, version = ?, updated_at = ?
+            WHERE id = ? AND version = ?
+            """,
+            (
+                status,
+                json_payload(list(warnings), []),
+                version,
+                now,
+                int(elaboration_id),
+                version - 1,
+            ),
+        )
+        if cursor.rowcount != 1:
+            db.conn.rollback()
+            raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
+        db.conn.commit()
+    except sqlite3.Error:
+        db.conn.rollback()
+        logger.exception(
+            "interiority_elaborations: falha ao fechar elaboration_id=%s",
+            elaboration_id,
+        )
+        raise
+    refreshed = cursor.execute(
+        "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
+    ).fetchone()
+    return elaboration_item(dict(refreshed))
+
+
+def elaboration_result(db: Any, elaboration_id: int) -> Dict[str, Any]:
+    """Resultado completo e observavel de uma elaboracao (registro + vozes)."""
+    ensure_schema(db)
+    row = db.conn.execute(
+        "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
+    ).fetchone()
+    if row is None:
+        raise ValueError("elaboration_not_found")
+    item = elaboration_item(dict(row))
+    item["voices"] = voices_for(db, int(elaboration_id))
+    return item
+
+
+def list_elaborations_in_scope(
+    db: Any, visibility: str, params: Sequence[Any], limit: int
+) -> List[Dict[str, Any]]:
+    """Lista elaboracoes completas/parciais no escopo (formato de
+    ``question_read_scope``: ``params[0]`` e o ``agent_instance``)."""
+    ensure_schema(db)
+    rows = db.conn.execute(
+        f"""
+        SELECT * FROM interiority_elaborations
+        WHERE agent_instance = ? AND {visibility} AND status IN (?, ?)
+        ORDER BY id DESC LIMIT ?
+        """,
+        (*params, ELABORATION_COMPLETED, ELABORATION_PARTIAL, int(limit)),
+    ).fetchall()
+    return [elaboration_item(dict(row)) for row in rows]
