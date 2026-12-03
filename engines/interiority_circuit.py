@@ -27,10 +27,17 @@ revisao deste corte, nunca declarado por este codigo):
   `voice_generator(voice, payload) -> str | None` e cada voz registra duracao
   observavel.
 * **Idempotencia**: toda escrita exige `idempotency_key`; a chave pertence ao
-  pedido original — mudanca de dados (conteudo, `source_refs`, vinculos) com a
-  mesma chave e recusada (`idempotency_key_payload_mismatch`) e chamadas
-  concorrentes nunca duplicam. Replay devolve o resultado original sem
-  regravar; retentativa executa so as vozes nao gravadas, sem duplicar linhas.
+  pedido original — mudanca de dados (conteudo, `subject`, `source_refs`,
+  vinculos) com a mesma chave e recusada (`idempotency_key_payload_mismatch`)
+  e chamadas concorrentes nunca duplicam. Replay devolve o resultado original
+  sem regravar; retentativa executa so as vozes nao gravadas, sem duplicar
+  linhas.
+* **Politica de replay** (ancoras): a decisao registrada no primeiro pedido e
+  a decisao do replay — a recusa registrada e final (nunca gera vozes depois
+  dela, mesmo com a referencia depois valida) e nenhuma recusa e devolvida
+  sem estar registrada (referencia que deixa de ser valida nao transforma o
+  replay em recusa). Nova geracao exige veredito atual nao bloqueante; o
+  estado devolvido e sempre o registrado.
 * **Referencias verificadas antes do texto**: a elaboracao confere as ancoras
   antes de qualquer geracao e preserva os vereditos (`anchor_support`);
   ancora bloqueante recusa sem gerar nenhuma voz (`refused` com motivo
@@ -87,7 +94,7 @@ from engines.interiority_requests import (
     experience_envelope as _experience_envelope,
     load_experience as _load_experience,
     load_question as _load_question,
-    refused_outcome as _refused_outcome,
+    recorded_outcome as _recorded_outcome,
 )
 from engines.interiority_voices import VoiceGenerator, run_voice_flow
 
@@ -336,12 +343,25 @@ class InteriorityCircuit:
         ancora bloqueante (``missing``/``unauthorized``) recusa com motivo
         auditavel (``refused``) sem gerar nenhuma voz; ``unverifiable`` segue
         com ``pending_review`` (amostra revisavel, nunca consentimento).
+
+        O ``subject`` do pedido e normalizado, persistido na elaboracao e
+        vinculado a chave: retomada e replay exigem o mesmo assunto
+        (``idempotency_key_payload_mismatch``).
+
+        Politica de replay (ancoras): a decisao registrada no primeiro pedido
+        e a decisao do replay. Recusa registrada e final — o replay devolve a
+        recusa original e nunca gera vozes, mesmo com a referencia depois
+        valida; e nenhuma recusa e devolvida sem estar registrada — referencia
+        que deixa de ser valida nao transforma o replay em recusa. Retomada de
+        elaboracao nao finalizada so gera texto com veredito atual nao
+        bloqueante; em qualquer caso o estado devolvido e o registrado.
         """
         generator = voice_generator or self.voice_generator
         if generator is None:
             raise ValueError("voice_generator_required")
         key = _check_key(idempotency_key)
         refs = _check_refs(source_refs)
+        subject_text = str(subject or "").strip()
 
         instance, resolved_origin, resolved_relation, participant = (
             resolve_cognitive_origin(
@@ -383,7 +403,11 @@ class InteriorityCircuit:
         if existing is not None:
             _assert_same_scope(existing, resolved_relation, participant)
             _assert_same_payload(
-                existing, refs, experience_id=linked_experience, gap_id=linked_gap
+                existing,
+                refs,
+                experience_id=linked_experience,
+                gap_id=linked_gap,
+                subject=subject_text,
             )
             row = existing
             reused = True
@@ -416,6 +440,7 @@ class InteriorityCircuit:
                     status=ELABORATION_REFUSED if blocking else ELABORATION_RUNNING,
                     refusal_reason=refusal_reason,
                     warnings=["source_refs_blocking"] if blocking else [],
+                    subject=subject_text,
                 )
             except sqlite3.IntegrityError:
                 # Corrida de concorrencia com a mesma chave: o vencedor gravou
@@ -425,16 +450,30 @@ class InteriorityCircuit:
                     raise
                 _assert_same_scope(existing, resolved_relation, participant)
                 _assert_same_payload(
-                    existing, refs, experience_id=linked_experience, gap_id=linked_gap
+                    existing,
+                    refs,
+                    experience_id=linked_experience,
+                    gap_id=linked_gap,
+                    subject=subject_text,
                 )
                 row = existing
                 reused = True
 
-        if blocking:
-            # Ancora bloqueante nunca gera texto: a recusa registrada (ou o
-            # resultado original do replay) e devolvida com os vereditos.
-            outcome = _refused_outcome(
-                self.db, row, refusal_reason, reused=reused
+        if reused and (
+            str(row.get("status")) == ELABORATION_REFUSED or blocking
+        ):
+            # Politica de replay: a decisao registrada decide. Recusa gravada e
+            # final (nunca gera vozes depois dela) e nenhuma recusa e devolvida
+            # sem estar registrada — com veredito atual bloqueante, nada e
+            # gerado e o estado gravado e devolvido como esta.
+            outcome = _recorded_outcome(
+                self.db, row, row.get("refusal_reason"), reused=True
+            )
+        elif blocking:
+            # Ancora bloqueante em pedido novo nunca gera texto: a recusa e
+            # registrada e devolvida com os vereditos.
+            outcome = _recorded_outcome(
+                self.db, row, refusal_reason, reused=False
             )
         else:
             outcome = run_voice_flow(
@@ -448,7 +487,7 @@ class InteriorityCircuit:
                 origin_class=resolved_origin,
                 experience=experience,
                 question=question,
-                subject=str(subject or ""),
+                subject=subject_text,
                 reused=reused,
             )
         anchor_support = row.get("anchor_support") or {}
@@ -457,7 +496,7 @@ class InteriorityCircuit:
             "operation": "elaboration.elaborate",
             **outcome,
             "anchor_support": anchor_support,
-            "refusal_reason": refusal_reason or row.get("refusal_reason"),
+            "refusal_reason": row.get("refusal_reason"),
             "pending_review": bool(anchor_support.get("pending_review")),
         }
 

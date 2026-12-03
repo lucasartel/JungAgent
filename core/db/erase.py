@@ -477,8 +477,10 @@ _ERASE_FIELDS: Dict[str, list] = {
     ],
     # M1: warnings registram ausencia/falha de voz derivada do material da
     # Relation; as ancoras (vereditos preservados) e o motivo de recusa seguem
-    # o criterio acima.
+    # o criterio acima. O ``subject`` e o assunto do pedido original, vinculado
+    # a chave de idempotencia — tambem conteudo privado da Relation.
     "interiority_elaborations": [
+        "subject",
         "source_refs_json",
         "anchor_support_json",
         "refusal_reason",

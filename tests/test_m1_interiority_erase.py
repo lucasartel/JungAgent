@@ -78,6 +78,7 @@ def _circuit_rows(circuit, *, user, rel, conv, key):
         source_refs=[f"conversation#{conv}"],
         relation_id=rel,
         experience_id=exp["experience_id"],
+        subject=f"assunto privado de {user}",
     )
     return exp, elab
 
@@ -117,6 +118,8 @@ def test_revocation_erases_circuit_records_and_keeps_other_relations(tmp_path):
         (elab_a["elaboration_id"],),
     ).fetchone()
     assert elab_row["warnings_json"] == ""
+    # Assunto do pedido (vinculado a chave) tambem e conteudo privado.
+    assert elab_row["subject"] == ""
     # Vereditos de ancora e motivo de recusa tambem sao conteudo privado.
     assert elab_row["anchor_support_json"] == ""
     assert elab_row["refusal_reason"] is None
@@ -148,9 +151,10 @@ def test_revocation_erases_circuit_records_and_keeps_other_relations(tmp_path):
     assert row_b["content"] == "conteudo privado de bob"
     assert row_b["lifecycle_state"] == "admitted"
     elab_b_row = db.conn.execute(
-        "SELECT warnings_json FROM interiority_elaborations WHERE id = ?",
+        "SELECT warnings_json, subject FROM interiority_elaborations WHERE id = ?",
         (elab_b["elaboration_id"],),
     ).fetchone()
     assert elab_b_row["warnings_json"] == "[]"
+    assert elab_b_row["subject"] == "assunto privado de bob"
     voices_b = elabs.voices_for(db, elab_b["elaboration_id"])
     assert all(voice["content"] for voice in voices_b)

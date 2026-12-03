@@ -16,7 +16,9 @@ com proveniencia propria (Secao 3.3) e ausencia de sintese nunca e fabricada.
 
 * Idempotencia: ``UNIQUE(agent_instance, idempotency_key)`` em experiencias e
   elaboracoes; ``UNIQUE(elaboration_id, voice)`` em vozes — retentativa
-  atualiza a linha e nunca duplica.
+  atualiza a linha e nunca duplica. O ``subject`` do pedido original fica
+  gravado na elaboracao e vinculado a chave (mudanca com a mesma chave e
+  recusada, `engines/interiority_requests.assert_same_payload`).
 * Escopo fail-closed: colunas espelham ``knowledge_gaps`` (``user_id``,
   ``origin_class``, ``origin_relation_id``, ``agent_instance``) para que o
   escopo canonico (`core/db/knowledge_questions.question_read_scope`) valide
@@ -142,6 +144,7 @@ _ELABORATIONS_STATEMENT = (
     " idempotency_key TEXT NOT NULL,"
     " experience_id INTEGER,"
     " gap_id INTEGER,"
+    " subject TEXT NOT NULL DEFAULT '',"
     " source_refs_json TEXT NOT NULL DEFAULT '[]',"
     " anchor_support_json TEXT NOT NULL DEFAULT '{}',"
     " status TEXT NOT NULL,"
@@ -209,6 +212,13 @@ def ensure_schema(db: Any) -> None:
     if "refusal_reason" not in columns:
         cursor.execute(
             "ALTER TABLE interiority_elaborations ADD COLUMN refusal_reason TEXT"
+        )
+    # Migracao aditiva: elaboracoes criadas antes do assunto vinculado a
+    # chave ganham a coluna com o valor original vazio (pedido sem assunto).
+    if "subject" not in columns:
+        cursor.execute(
+            "ALTER TABLE interiority_elaborations"
+            " ADD COLUMN subject TEXT NOT NULL DEFAULT ''"
         )
     db.conn.commit()
 

@@ -11,6 +11,9 @@ Correcoes de revisao do circuito minimo de interioridade:
    falha de banco em cada voz nunca fabrica progresso.
 4. ``context.retrieve`` declara o truncamento mesmo quando uma unica
    categoria excede o limite.
+5. Politica de replay das ancoras: a decisao registrada decide — recusa
+   gravada e final (nunca gera vozes depois) e nenhuma recusa e devolvida sem
+   estar registrada; retomada so gera texto com veredito atual nao bloqueante.
 
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
@@ -355,3 +358,131 @@ def test_retrieve_context_truncates_honestly_within_single_category(tmp_path):
     )
     assert exact["truncated"] is False  # nada cortado: sem falso positivo
     assert len(exact["items"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# 5. Politica de replay: a decisao registrada decide (vereditos que mudam)
+# ---------------------------------------------------------------------------
+
+
+def test_replay_never_generates_from_recorded_refusal(tmp_path):
+    """Refusa gravada e final: referencia que passa a existir nao gera vozes."""
+    db = _db(tmp_path)
+    rel = _register(db)
+    gen = _generator()
+    circuit = InteriorityCircuit(db, voice_generator=gen)
+
+    result = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-1",
+        source_refs=["conversation#99999"],
+        relation_id=rel,
+    )
+    assert result["status"] == "refused"
+
+    # Mudanca de veredito: a referencia deixa de faltar e o veredito atual
+    # deixa de bloquear — a decisao registrada, no entanto, continua valendo.
+    db.conn.execute(
+        "INSERT INTO conversations"
+        " (id, user_id, user_name, user_input, ai_response, relation_id,"
+        "  agent_instance)"
+        " VALUES (99999, 'alice', 'alice', 'recuperada', 'recuperada', ?, ?)",
+        (rel, _INSTANCE),
+    )
+    db.conn.commit()
+
+    replay = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-1",
+        source_refs=["conversation#99999"],
+        relation_id=rel,
+    )
+    assert replay["reused"] is True
+    assert replay["status"] == "refused"  # recusa gravada e final
+    assert replay["refusal_reason"] == result["refusal_reason"]
+    assert replay["anchor_support"]["refs"]["conversation#99999"] == "missing"
+    assert gen.calls == []  # nunca gera vozes a partir de uma recusa anterior
+    assert replay["voices"] == []
+    voices = db.conn.execute("SELECT COUNT(*) FROM interiority_voices").fetchone()
+    assert voices[0] == 0
+
+
+def test_replay_keeps_recorded_decision_when_anchor_becomes_invalid(tmp_path):
+    """Referencia que deixa de ser valida nao transforma o replay em recusa."""
+    db = _db(tmp_path)
+    rel = _register(db)
+    conv = _conversation(db, rel)
+    gen = _generator()
+    circuit = InteriorityCircuit(db, voice_generator=gen)
+
+    first = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-1",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    ref = f"conversation#{conv}"
+    assert first["status"] == "completed"
+    assert first["anchor_support"]["refs"][ref] == "verified"
+
+    # Mudanca de veredito: a referencia deixa de existir e o veredito atual
+    # passa a bloquear.
+    db.conn.execute("DELETE FROM conversations WHERE id = ?", (conv,))
+    db.conn.commit()
+
+    replay = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-1",
+        source_refs=[ref],
+        relation_id=rel,
+    )
+    # Estado contraditorio nunca: o replay devolve o registrado — sem recusa
+    # que nao esta registrada e com os vereditos originais preservados.
+    assert replay["reused"] is True
+    assert replay["status"] == "completed"
+    assert replay["refusal_reason"] is None
+    assert replay["anchor_support"]["refs"][ref] == "verified"
+    assert replay["version"] == first["version"]  # replay nao regrava
+    assert gen.calls == ["canto", "contracanto", "coro"]  # nada regenerado
+    by_voice = {v["voice"]: v for v in replay["voices"]}
+    assert all(item["status"] == "recorded" for item in by_voice.values())
+
+
+def test_replay_does_not_resume_generation_when_anchor_becomes_invalid(
+    tmp_path, monkeypatch
+):
+    """Retomada exige veredito atual nao bloqueante; sem ele, nada e gerado."""
+    db = _db(tmp_path)
+    rel = _register(db)
+    conv = _conversation(db, rel)
+    gen = _generator()
+    circuit = InteriorityCircuit(db, voice_generator=gen)
+    _flaky_record_voice(monkeypatch, "contracanto")
+
+    first = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-1",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    assert first["status"] == "partial"  # contracanto ficou sem persistencia
+
+    db.conn.execute("DELETE FROM conversations WHERE id = ?", (conv,))
+    db.conn.commit()
+
+    calls_before = list(gen.calls)
+    replay = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-1",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    # Veredito atual bloqueante: nenhuma voz e gerada e o estado devolvido e
+    # o registrado, sem recusa inventada e sem progresso fabricado.
+    assert gen.calls == calls_before
+    assert replay["reused"] is True
+    assert replay["retried"] is False
+    assert replay["status"] == "partial"
+    assert replay["refusal_reason"] is None
+    by_voice = {v["voice"]: v for v in replay["voices"]}
+    assert by_voice["contracanto"]["status"] == "failed"

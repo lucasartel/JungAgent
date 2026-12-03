@@ -4,8 +4,8 @@ Regras de entrada e envelopes de contrato usados por
 `engines/interiority_circuit.py` (mantido enxuto pela regra 3 do AGENTS.md):
 
 * **Chave de idempotencia**: obrigatoria, limitada e **vinculada ao pedido
-  original** — mudanca de dados (conteudo, ``source_refs``, vinculos de
-  experiencia/questao) com a mesma chave e recusada
+  original** — mudanca de dados (conteudo, ``subject``, ``source_refs``,
+  vinculos de experiencia/questao) com a mesma chave e recusada
   (``idempotency_key_payload_mismatch``); escopo proprio tambem e conferido
   (``idempotency_key_scope_mismatch``).
 * **Referencias**: normalizadas pelos prefixos canonicos; sem ancora valida
@@ -43,7 +43,7 @@ __all__ = [
     "experience_envelope",
     "load_experience",
     "load_question",
-    "refused_outcome",
+    "recorded_outcome",
 ]
 
 
@@ -79,9 +79,9 @@ def assert_same_payload(row: Dict[str, Any], refs: List[str], **fields: Any) -> 
     """A chave de idempotencia pertence ao pedido original.
 
     O replay so aceita o mesmo pedido: qualquer mudanca de dados
-    (conteudo, ``source_refs``, vinculos de experiencia/questao) com a
-    mesma chave e recusada — o registro original nunca e sobrescrito nem
-    duplicado.
+    (conteudo, ``subject``, ``source_refs``, vinculos de experiencia/questao)
+    com a mesma chave e recusada — o registro original nunca e sobrescrito
+    nem duplicado.
     """
     if sorted(row.get("source_refs") or []) != sorted(refs):
         raise ValueError("idempotency_key_payload_mismatch")
@@ -137,10 +137,16 @@ def experience_envelope(db: Any, row: Dict[str, Any], *, reused: bool) -> Dict[s
     }
 
 
-def refused_outcome(
+def recorded_outcome(
     db: Any, row: Dict[str, Any], refusal_reason: Optional[str], *, reused: bool
 ) -> Dict[str, Any]:
-    """Envelope da recusa sem geracao: nada alem do gravado e declarado."""
+    """Envelope do resultado ja gravado, sem geracao: nada alem do gravado.
+
+    Usado pela recusa registrada (ancora bloqueante) e pelo replay que decide
+    pelo registrado — inclusive quando o replay recusa gerar (recusa gravada e
+    final) ou quando as referencias mudaram de veredito: o estado devolvido e
+    sempre o registrado, nunca uma recusa sem registro.
+    """
     voices = voices_for(db, int(row["id"]))
     coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})
     return {

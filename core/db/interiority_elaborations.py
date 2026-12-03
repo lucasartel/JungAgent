@@ -10,7 +10,8 @@ gravado.
 
 Retentativas nunca duplicam: ``UNIQUE(elaboration_id, voice)`` com
 ``ON CONFLICT DO UPDATE`` na voz e ``UNIQUE(agent_instance, idempotency_key)``
-na elaboracao.
+na elaboracao. Voz concluida (``recorded``) e imutavel: primeiro gravador
+vence e processamento concorrente nunca sobrescreve o texto persistido.
 """
 from __future__ import annotations
 
@@ -75,13 +76,15 @@ def create_elaboration(
     status: str = ELABORATION_RUNNING,
     refusal_reason: Optional[str] = None,
     warnings: Optional[Sequence[str]] = None,
+    subject: str = "",
 ) -> Dict[str, Any]:
     """Cria a elaboracao; as vozes sao gravadas depois.
 
     ``anchor_support`` preserva os vereditos de sustentacao verificados antes
     de qualquer geracao de texto. ``status='refused'`` registra a recusa de
     ancora bloqueante (mesmo criterio de ``experience.refused``): nada e
-    gerado e ``refusal_reason`` traz o motivo auditavel.
+    gerado e ``refusal_reason`` traz o motivo auditavel. ``subject`` guarda o
+    assunto do pedido original, vinculado a chave de idempotencia.
     """
     if status not in ELABORATION_STATUSES:
         raise ValueError(f"elaboration_status_unknown:{status}")
@@ -93,10 +96,10 @@ def create_elaboration(
             """
             INSERT INTO interiority_elaborations
                 (agent_instance, user_id, origin_relation_id, origin_class,
-                 idempotency_key, experience_id, gap_id, source_refs_json,
-                 anchor_support_json, status, refusal_reason, warnings_json,
-                 version, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                 idempotency_key, experience_id, gap_id, subject,
+                 source_refs_json, anchor_support_json, status, refusal_reason,
+                 warnings_json, version, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 agent_instance,
@@ -106,6 +109,7 @@ def create_elaboration(
                 idempotency_key,
                 experience_id,
                 gap_id,
+                str(subject or ""),
                 json_payload(list(source_refs), []),
                 json_payload(anchor_support, {}),
                 status,
@@ -143,10 +147,15 @@ def record_voice(
     provenance: Dict[str, Any],
     origin_relation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Grava (ou atualiza) uma voz. Retentativa atualiza a mesma linha.
+    """Grava (ou atualiza) uma voz; nunca sobrescreve uma voz concluida.
 
     ``UNIQUE(elaboration_id, voice_kind)`` + ``ON CONFLICT DO UPDATE``: nenhuma
-    retentativa duplica registro de voz. O carimbo de Relation acompanha o da
+    retentativa duplica registro de voz. O ``DO UPDATE`` so alcanca linhas nao
+    concluidas (``failed``/``absent``): uma voz ``recorded`` e do primeiro
+    gravador e nunca e sobrescrita por chamada concorrente ou posterior. O
+    retorno e a linha vigente apos a gravacao — quando a escrita foi
+    bloqueada por uma voz ja concluida, devolve a linha gravada, que e a base
+    honesta para a voz seguinte. O carimbo de Relation acompanha o da
     elaboracao (expurgo direto, ``core/db/erase.py``).
     """
     if voice not in VOICE_ORDER:
@@ -172,6 +181,7 @@ def record_voice(
                 source_refs_json = excluded.source_refs_json,
                 provenance_json = excluded.provenance_json,
                 updated_at = excluded.updated_at
+            WHERE interiority_voices.status <> 'recorded'
             """,
             (
                 int(elaboration_id),
