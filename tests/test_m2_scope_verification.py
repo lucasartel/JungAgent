@@ -10,10 +10,11 @@ nunca e consentimento.
 Prova tambem que a resposta externa e UNIFORME, sem oraculo de existencia de
 Relation alheia: ID inexistente, ID de outro participante e ID de outra
 instancia respondem exatamente a mesma sentinela em toda operacao de escrita
-(`relation_scope_required_for_production`) e devolvem o mesmo envelope fechado
-na leitura. E que `question.revise` exige Relation resolvida e elegivel:
-participante sem Relation nao altera a questao global sem Relation, e a
-recusa nao escreve nada.
+(`relation_scope_required_for_production`) — intake, propose, revise e
+elaborate — sem gravar nada e sem chamar o gerador de vozes, e devolvem o
+mesmo envelope fechado na leitura. E que `question.revise` exige Relation
+resolvida e elegivel: participante sem Relation nao altera a questao global
+sem Relation, e a recusa nao escreve nada.
 
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
@@ -85,6 +86,17 @@ def _generator(voice, payload):
     return f"voz {voice} gerada no escopo verificado"
 
 
+class _RecordingGenerator:
+    """Gerador de vozes que registra chamadas (prova de que nada foi gerado)."""
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    def __call__(self, voice, payload):
+        self.calls.append(str(voice))
+        return f"voz {voice} gerada no escopo verificado"
+
+
 @pytest.fixture()
 def scenario(tmp_path):
     """Duas instancias no mesmo banco: alice participa das duas, carol so da A."""
@@ -95,8 +107,9 @@ def scenario(tmp_path):
     conv_a = _conversation(db, rel_a, instance=_INSTANCE_A, user="alice")
     conv_b = _conversation(db, rel_b, instance=_INSTANCE_B, user="alice")
     conv_carol = _conversation(db, rel_carol, instance=_INSTANCE_A, user="carol")
-    circuit_a = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_A)
-    circuit_b = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_B)
+    recorder = _RecordingGenerator()
+    circuit_a = InteriorityCircuit(db, recorder, agent_instance=_INSTANCE_A)
+    circuit_b = InteriorityCircuit(db, recorder, agent_instance=_INSTANCE_B)
 
     # Material real em cada escopo: o que um claim falsificado tenta alcancar.
     circuit_a.intake_experience(
@@ -129,6 +142,7 @@ def scenario(tmp_path):
         "conv_carol": conv_carol,
         "circuit_a": circuit_a,
         "circuit_b": circuit_b,
+        "generator": recorder,
     }
 
 
@@ -239,6 +253,13 @@ def test_relation_claim_responses_uniform_without_existence_oracle(scenario):
                 participant_user_id="alice",
                 relation_id=claim_id,
             ),
+            lambda claim_id: circuit_a.elaborate(
+                participant_user_id="alice",
+                idempotency_key=f"elab-uniforme-{label}",
+                source_refs=[f"conversation#{scenario['conv_a']}"],
+                relation_id=claim_id,
+                subject=f"assunto com claim {label}",
+            ),
         ):
             with pytest.raises(ValueError) as excinfo:
                 operation(claim)
@@ -248,8 +269,9 @@ def test_relation_claim_responses_uniform_without_existence_oracle(scenario):
             participant_user_id="alice", relation_id=claim
         )
 
-    # Toda escrita responde a MESMA sentinela canonica, em toda operacao.
-    assert all(msgs == [_SCOPE_REQUIRED] * 3 for msgs in write_refusals.values())
+    # Toda escrita (intake, propose, revise, elaborate) responde a MESMA
+    # sentinela canonica, em toda operacao.
+    assert all(msgs == [_SCOPE_REQUIRED] * 4 for msgs in write_refusals.values())
     assert len({tuple(msgs) for msgs in write_refusals.values()}) == 1
     # Toda leitura devolve o MESMO envelope fechado (byte a byte).
     assert len({json.dumps(env, sort_keys=True) for env in read_envelopes.values()}) == 1
@@ -258,6 +280,8 @@ def test_relation_claim_responses_uniform_without_existence_oracle(scenario):
         assert env["reason"] == _SCOPE_REQUIRED
 
     _assert_nothing_written(db, before)
+    # Nada gravado e nenhuma voz gerada: o gerador nunca e alcancado.
+    assert scenario["generator"].calls == []
     dump = json.dumps(read_envelopes, ensure_ascii=False)
     assert MARK_A not in dump and MARK_B not in dump and MARK_CAROL not in dump
 

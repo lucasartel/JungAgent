@@ -1,28 +1,37 @@
-"""Autenticacao efetiva de escopo do circuito de interioridade (M2).
+"""Verificacao de escopo do circuito de interioridade (M2).
 
 Corte M2 da Secao 5.1 do documento mestre: isolamento de instancias e
 relacoes no circuito M1, com IDs fornecidos pelo cliente tratados como
-**atributos, nunca prova de acesso** (contrato M0, principio 2). A
-autorizacao efetiva vem de duas fontes verificaveis, ambas server-side:
+**atributos, nunca prova de acesso** (contrato M0, principio 2). O que se
+confere aqui e a CONSISTENCIA do cadastro sob a instancia vinculada — nunca
+a identidade do participante: `participant_user_id` e alegacao do chamador,
+e a autenticacao/autorizacao do principal continua sendo responsabilidade do
+adaptador do hospedeiro. Cadastro de Relation nao e autenticacao de
+identidade. As duas conferencias, ambas server-side:
 
-* **Instancia autenticada** = a instancia do proprio agente em execucao
+* **Instancia vinculada** = a instancia do proprio agente em execucao
   (cadeia canonica `cognitive_agent_instance` / `engines.will_scope.resolve_instance`),
   ou a instancia com que o `InteriorityCircuit` foi construido. Um
   `agent_instance` de cliente que contradiz essa instancia e recusado
   (`agent_instance_authentication_mismatch`); um claim nunca amplia o
   tenancy lido nem escrito.
-* **Relation verificada** = a linha de cadastro em `agent_relations` que
+* **Relation conferida** = a linha de cadastro em `agent_relations` que
   liga (participante, instancia, Relation). Um `relation_id` de cliente so
-  resolve escopo quando essa linha existe E a posse (participante,
-  instancia) e provada pelo resolvedor canonico (`resolve_relation_id`).
-  Resposta externa UNIFORME, sem oraculo de existencia: ID inexistente, ID de
-  outro participante e ID de outra instancia recusam todos com a sentinela
-  canonica `relation_scope_required_for_production`; posse nao verificavel
+  resolve escopo quando essa linha existe E o resolvedor canonico
+  (`resolve_relation_id`) confirma que ela corresponde ao par (participante,
+  instancia) ALEGADO sob a instancia vinculada — verificacao de consistencia
+  de cadastro, nao autenticacao de identidade. Resposta externa UNIFORME, sem
+  oraculo de existencia: ID inexistente, ID de outro participante e ID de
+  outra instancia recusam todos com a sentinela canonica
+  `relation_scope_required_for_production`; os mismatches internos
+  (`relation_participant_mismatch` / `relation_agent_instance_mismatch`) sao
+  normalizados para essa sentinela, nunca expostos. Conferencia impossivel
   (leitor ou resolvedor ausente) recusa
   (`consent_gate_unavailable_for_relation_scope`), nunca consentimento.
 
-Participante sem identidade nao lido nem produz. Neste modulo nada e gravado:
-as operacoes apenas resolvem e verificam escopo; a persistencia continua em
+Participante sem alegacao nao lido nem produz — e a alegacao, sozinha, nao
+autentica ninguem. Neste modulo nada e gravado: as operacoes apenas resolvem
+e verificam escopo; a persistencia continua em
 `core/db/interiority_store.py` e `core/db/interiority_elaborations.py`.
 
 Fora do escopo: politica de seguranca, transporte/autenticacao de rede do
@@ -97,15 +106,19 @@ def authenticated_instance(
 def verify_relation_claim(
     db: Any, *, participant_user_id: str, instance: str, relation_id: Optional[str] = None
 ) -> Optional[str]:
-    """Confere que o `relation_id` alegado e uma Relation **possuida**.
+    """Confere que o `relation_id` alegado e **consistente com o cadastro**.
 
-    Verificacao efetiva (M2): o claim so resolve quando as duas ferramentas
-    de verificacao existem — o leitor de cadastro (`get_agent_relation`) e o
-    resolvedor canonico de posse (`resolve_relation_id`) — e o resolvedor
-    confirma que a linha pertence ao par (participante, instancia)
-    autenticado. Sem as ferramentas a posse nao pode ser provada e o claim e
-    recusado (`consent_gate_unavailable_for_relation_scope`): nao verificavel
-    nunca e tratado como consentimento (contrato M0, principio 5).
+    Verificacao de consistencia (M2): o claim so resolve quando as duas
+    ferramentas de verificacao existem — o leitor de cadastro
+    (`get_agent_relation`) e o resolvedor canonico (`resolve_relation_id`) —
+    e o resolvedor confirma que a linha corresponde ao par (participante,
+    instancia) ALEGADO sob a instancia vinculada. Isso e consistencia de
+    cadastro, nao autenticacao de identidade: `participant_user_id` e
+    alegacao do chamador e a autenticacao/autorizacao do principal continua
+    com o adaptador do hospedeiro. Sem as ferramentas a consistencia nao pode
+    ser conferida e o claim e recusado
+    (`consent_gate_unavailable_for_relation_scope`): nao verificavel nunca e
+    tratado como consentimento (contrato M0, principio 5).
 
     Resposta externa UNIFORME, sem oraculo de existencia: claim sem cadastro,
     claim de outro participante e claim de outra instancia recusam todos com
@@ -164,12 +177,14 @@ def resolve_verified_origin(
 
     Ordem fail-closed (M2):
 
-    1. identidade do participante obrigatoria — sem participante nao ha
-       escopo (``relation_scope_required_for_production``);
-    2. instancia autenticada (claim que contradiz e recusado);
-    3. claim de Relation so vale com posse VERIFICADA (cadastro existente +
-       participante/instancia conferidos pelo resolvedor canonico); qualquer
-       falha de posse responde a sentinela canonica uniforme;
+    1. alegacao de participante obrigatoria — sem `participant_user_id` nao
+       ha escopo (``relation_scope_required_for_production``); a alegacao
+       identifica o escopo, nao autentica o principal (isso e do adaptador);
+    2. instancia vinculada (claim que contradiz e recusado);
+    3. claim de Relation so vale com consistencia VERIFICADA do cadastro
+       (linha existente + correspondencia ao par alegado sob a instancia
+       vinculada, conferida pelo resolvedor canonico); qualquer falha de
+       conferencia responde a sentinela canonica uniforme;
     4. o restante segue `resolve_cognitive_origin` (proveniencia sem tratar
        Relation ausente como consentimento global), com mismatch de posse
        remapeado para a mesma sentinela uniforme.
