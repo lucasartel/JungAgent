@@ -307,7 +307,11 @@ class InteriorityCircuit:
         Destinos de `_REASON_ALWAYS` ou reabertura de estado encerrado exigem
         motivo (Secao 3.2 do contrato M0); as demais transicoes nao exigem.
         Autenticacao efetiva (M2): o escopo e verificado antes da transicao —
-        claims falsificados de instancia/Relation sao recusados.
+        claims falsificados de instancia/Relation sao recusados. Fail-closed
+        M1 (mesmo gate da ``propose_question``): Relation elegivel resolvida e
+        obrigatoria — participante sem Relation nao altera questao alguma
+        (nem a global sem Relation), e a recusa nao escreve nada
+        (`relation_scope_required_for_production`).
         """
         instance, _resolved_origin, resolved_relation, _participant = (
             _resolve_verified_origin(
@@ -318,6 +322,12 @@ class InteriorityCircuit:
                 bound_instance=self._instance,
             )
         )
+        if not resolved_relation:
+            # M1: revisao de questao viva exige Relation elegivel; a questao
+            # global sem Relation nunca e alterada por participante sem
+            # Relation resolvida.
+            raise ValueError(SCOPE_REQUIRED)
+        require_eligible_relation(self.db, str(resolved_relation))
         result = transition_question_state(
             self.db,
             int(gap_id),

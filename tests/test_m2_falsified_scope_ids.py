@@ -5,9 +5,12 @@ fornecidos pelo cliente sao atributos, nunca prova de acesso. Este arquivo
 prova que o circuito de interioridade recusa claims falsificados de
 `agent_instance` e `relation_id` em toda operacao de escrita
 (`agent_instance_authentication_mismatch` /
-`relation_scope_required_for_production` / mismatches do resolvedor canonico)
-e que a leitura devolve o envelope fechado — nada lido, nada afirmado, sem
-oraculo de existencia de Relation alheia.
+`relation_scope_required_for_production` / posse nao verificavel
+`consent_gate_unavailable_for_relation_scope`) e que a leitura devolve o
+envelope fechado — nada lido, nada afirmado. A resposta externa e UNIFORME:
+ID inexistente, ID de outro participante e ID de outra instancia respondem
+todos a mesma sentinela, sem oraculo de existencia de Relation alheia, e a
+posse so e aceita com verificacao efetiva (leitor + resolvedor canonico).
 
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
@@ -239,10 +242,11 @@ def test_unverified_relation_id_rejected_without_existence_oracle(scenario):
 
 
 def test_other_participant_relation_id_rejected(scenario):
+    """ID de outra pessoa responde exatamente como ID inexistente (uniforme)."""
     db, circuit_a = scenario["db"], scenario["circuit_a"]
     before = _snapshot(db)
 
-    with pytest.raises(ValueError, match="relation_participant_mismatch"):
+    with pytest.raises(ValueError) as excinfo:
         circuit_a.intake_experience(
             participant_user_id="alice",
             content=f"{MARK_A} experiencia com relation alheia",
@@ -250,7 +254,8 @@ def test_other_participant_relation_id_rejected(scenario):
             idempotency_key="exp-rel-alheia",
             relation_id=scenario["rel_carol"],
         )
-    with pytest.raises(ValueError, match="relation_participant_mismatch"):
+    assert str(excinfo.value) == _SCOPE_REQUIRED
+    with pytest.raises(ValueError) as excinfo:
         circuit_a.propose_question(
             participant_user_id="alice",
             topic="memoria",
@@ -261,6 +266,7 @@ def test_other_participant_relation_id_rejected(scenario):
             source_refs=[f"conversation#{scenario['conv_a']}"],
             relation_id=scenario["rel_carol"],
         )
+    assert str(excinfo.value) == _SCOPE_REQUIRED
 
     _assert_nothing_written(db, before)
     ctx = circuit_a.retrieve_context(
@@ -268,6 +274,7 @@ def test_other_participant_relation_id_rejected(scenario):
         relation_id=scenario["rel_carol"],
     )
     assert ctx["items"] == []
+    assert ctx["reason"] == _SCOPE_REQUIRED
     assert MARK_CAROL not in json.dumps(ctx, ensure_ascii=False)
 
 
@@ -276,7 +283,7 @@ def test_other_instance_relation_id_rejected(scenario):
     db, circuit_a = scenario["db"], scenario["circuit_a"]
     before = _snapshot(db)
 
-    with pytest.raises(ValueError, match="relation_agent_instance_mismatch"):
+    with pytest.raises(ValueError) as excinfo:
         circuit_a.intake_experience(
             participant_user_id="alice",
             content=f"{MARK_A} experiencia com relation de outra instancia",
@@ -284,7 +291,8 @@ def test_other_instance_relation_id_rejected(scenario):
             idempotency_key="exp-rel-outra-instancia",
             relation_id=scenario["rel_b"],
         )
-    with pytest.raises(ValueError, match="relation_agent_instance_mismatch"):
+    assert str(excinfo.value) == _SCOPE_REQUIRED
+    with pytest.raises(ValueError) as excinfo:
         circuit_a.elaborate(
             participant_user_id="alice",
             idempotency_key="elab-rel-outra-instancia",
@@ -292,6 +300,7 @@ def test_other_instance_relation_id_rejected(scenario):
             relation_id=scenario["rel_b"],
             subject="assunto com relation de outra instancia",
         )
+    assert str(excinfo.value) == _SCOPE_REQUIRED
 
     _assert_nothing_written(db, before)
     ctx = circuit_a.retrieve_context(
@@ -299,6 +308,7 @@ def test_other_instance_relation_id_rejected(scenario):
         relation_id=scenario["rel_b"],
     )
     assert ctx["items"] == []
+    assert ctx["reason"] == _SCOPE_REQUIRED
     assert MARK_B not in json.dumps(ctx, ensure_ascii=False)
 
 
