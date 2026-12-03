@@ -22,14 +22,18 @@ Guarantias (mestre, Secao 5.1):
   as vozes persistidas no momento da gravacao (CAS + impressao digital das
   vozes): um resultado calculado ``partial`` nunca sobrescreve o
   ``completed`` ja gravado. A resposta descreve um unico estado: status,
-  warnings e vozes vem da mesma leitura (`state_snapshot`) — nunca o status
-  de um fechamento com vozes mais recentes, nem no replay.
+  warnings, vozes e versao vem do mesmo estado verificado (`state_snapshot`)
+  — nunca o status de um fechamento com vozes mais recentes, nem o replay,
+  nem o status derivado das vozes com a versao de um registro divergente (a
+  janela em que outra conexao gravou a ultima voz e ainda nao fechou, ou foi
+  interrompida antes do fechamento).
 * **Persistencia antes da cadeia**: uma voz so alimenta a proxima apos a
   propria persistencia confirmada; geracao sem gravacao nunca vira base do
   coro (a voz fica ``failed`` com ``voice_persistence_failed``).
 * **Replay finaliza o que ja esta gravado**: elaboracao interrompida com as
   tres vozes registradas e fechada no replay a partir do gravado, sem
-  regerar vozes.
+  regerar vozes — e a convergencia nunca e pulada, nem no replay puro
+  (registro ja coerente nada regrava e preserva a versao).
 * **Cadeia honesta**: o coro so recebe o contracanto que existir de fato
   (``None`` quando a antitese falhou), como no pipeline existente
   (`core/engine.py`) que devolve a tese com ``warnings`` quando o coro falha —
@@ -50,7 +54,6 @@ from core.db.interiority_elaborations import (
     voices_for,
 )
 from core.db.interiority_store import (
-    ELABORATION_RUNNING,
     MAX_VOICE_CONTENT_CHARS,
     VOICE_ABSENT,
     VOICE_CANTO,
@@ -89,7 +92,8 @@ def run_voice_flow(
     ``row`` e a linha da elaboracao (nova em ``running`` ou existente por
     replay de ``idempotency_key``). O resultado traz status derivado das
     vozes, warnings, cada voz e o estado da sintese — nada alem do gravado,
-    tudo da mesma leitura (um unico estado persistido).
+    tudo do mesmo estado verificado (um unico estado persistido, que o
+    registro descreve tambem).
 
     A cadeia sempre parte do texto persistido: quando outra conexao ja
     gravou a voz (``recorded``), o texto gravado vira base da voz seguinte e
@@ -247,20 +251,22 @@ def run_voice_flow(
             # concorrente que venceu a gravacao desta voz.
             _adopt(voice, stored)
 
-    pure_replay = reused and not reran and row.get("status") != ELABORATION_RUNNING
-    if not pure_replay:
-        # Inclui a recuperacao: elaboracao interrompida antes do fechamento
-        # (vozes gravadas, status ``running``) e finalizada pelo que ja esta
-        # gravado, sem gerar vozes novamente. O registro converge para as
-        # vozes persistidas dentro da propria tentativa CAS — nunca um
-        # resultado calculado sobre vozes mais antigas — e so e gravado quando
-        # nao as descreve: o replay puro nada regrava.
-        ensure_finalized(db, elaboration_id)
-    # Status, warnings e vozes em UMA leitura consistente: a resposta
-    # descreve um unico estado persistido. Outra conexao pode concluir o coro
-    # entre o fechamento e esta leitura — nada aqui junta o status de um
-    # fechamento com vozes mais recentes, nem o replay (que devolvia o
-    # registro lido no inicio do fluxo).
+    # O registro converge para as vozes persistidas em toda janela — tambem
+    # quando outra conexao gravou a ultima voz e ainda nao fechou (ou foi
+    # interrompida antes do fechamento) e tambem no replay puro, que antes
+    # pulava esta convergencia e devolvia o status derivado das vozes junto
+    # com a versao de um registro divergente. Inclui a recuperacao:
+    # elaboracao interrompida antes do fechamento (vozes gravadas, status
+    # ``running``) e finalizada pelo que ja esta gravado, sem gerar vozes
+    # novamente. `ensure_finalized` nada grava quando o registro ja descreve
+    # as vozes: replay coerente preserva a versao.
+    ensure_finalized(db, elaboration_id)
+    # Status, warnings, vozes e versao do MESMO estado verificado: a resposta
+    # descreve um unico estado persistido, cujo registro ja o descreve tambem.
+    # Outra conexao pode gravar a ultima voz entre a convergencia acima e
+    # esta leitura — `state_snapshot` reconverge e devolve o estado verificado
+    # — e nada aqui junta o status de um fechamento com vozes mais recentes,
+    # nem o replay devolve o registro lido no inicio do fluxo.
     snapshot = state_snapshot(db, elaboration_id)
     voices = snapshot["voices"]
     coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})

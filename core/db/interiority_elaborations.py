@@ -16,10 +16,13 @@ fechamento (`finalize_elaboration`) deriva o status das vozes persistidas
 dentro da propria tentativa CAS: nunca grava resultado calculado sobre vozes
 mais antigas que as gravadas.
 
-A resposta usa `state_snapshot`: status, warnings e vozes vem da mesma
-leitura (uma unica consulta), de um unico estado — nunca o status de um
-fechamento com vozes de outra leitura, nem no replay. `ensure_finalized`
-so fecha quando o registro nao descreve as vozes persistidas.
+A resposta usa `state_snapshot`: status, warnings, vozes e versao vem do
+mesmo estado verificado — nunca o status de um fechamento com vozes de outra
+leitura, nem no replay. `ensure_finalized` converge o registro para as vozes
+persistidas em toda janela — inclusive a janela em que a ultima voz foi
+gravada e o fechamento ainda nao aconteceu (ou o gravador foi interrompido
+antes dele) — e nada grava quando o registro ja as descreve: replay coerente
+preserva a versao.
 """
 from __future__ import annotations
 
@@ -422,16 +425,20 @@ def _snapshot(row: Dict[str, Any], voices: Sequence[Dict[str, Any]]) -> Dict[str
 
 
 def state_snapshot(db: Any, elaboration_id: int) -> Dict[str, Any]:
-    """Status, warnings e vozes da mesma leitura — um unico estado.
+    """Status, warnings, vozes e versao do MESMO estado — sempre coerente.
 
     A resposta nunca mistura o status de um fechamento com vozes de outra
     leitura: outra conexao pode concluir o coro entre o fechamento e a
     resposta, e o replay nunca devolve um status antigo com vozes mais
-    recentes (o ``row`` lido no inicio do fluxo nao entra aqui).
+    recentes (o ``row`` lido no inicio do fluxo nao entra aqui). Tampouco
+    devolve o status derivado das vozes com a versao de um registro
+    divergente: na janela em que outra conexao gravou a ultima voz e ainda
+    nao fechou (ou foi interrompida antes do fechamento), o registro converge
+    para o gravado antes de a resposta ser montada e a resposta sai do
+    proprio estado verificado — registro e vozes que se descrevem. Replay
+    coerente nada regrava e preserva a versao.
     """
-    row, voices = _read_state(db, elaboration_id)
-    if row is None:
-        raise ValueError("elaboration_not_found")
+    row, voices = ensure_finalized(db, int(elaboration_id))
     return _snapshot(row, voices)
 
 
@@ -440,15 +447,19 @@ def ensure_finalized(
     elaboration_id: int,
     *,
     attempts: int = _MAX_FINALIZE_ATTEMPTS,
-) -> None:
-    """Fecha pelo gravado quando o registro nao descreve as vozes persistidas.
+) -> tuple:
+    """Converge registro e vozes e devolve o estado (registro, vozes) verificado.
 
     Cobertura do fechamento (CAS de `finalize_elaboration`) e da recuperacao:
     elaboracao interrompida com as vozes gravadas, retentativa que mudou o
-    estado e vozes concluidas por outra conexao depois do fechamento. Quando
-    o registro ja descreve as vozes — replay de estado coerente — nada e
-    gravado e a ``version`` e preservada. Se outra conexao mudar as vozes
-    durante a gravacao, a proxima tentativa recalcula pelo estado vigente.
+    estado, vozes concluidas por outra conexao depois do fechamento e a
+    janela em que a ultima voz foi gravada e o fechamento ainda nao aconteceu
+    (ou o gravador foi interrompido antes dele). Quando o registro ja
+    descreve as vozes — replay de estado coerente — nada e gravado e a
+    ``version`` e preservada. O estado devolvido e exatamente o verificado:
+    nunca uma leitura posterior a verificacao. Se outra conexao mudar as
+    vozes durante a gravacao, a proxima tentativa recalcula pelo estado
+    vigente; esgotadas as tentativas, o conflito de versao e declarado.
     """
     ensure_schema(db)
     for _ in range(max(1, int(attempts))):
@@ -460,8 +471,9 @@ def ensure_finalized(
             str(row.get("status")),
             list(row.get("warnings") or ()),
         ):
-            return
+            return row, voices
         finalize_elaboration(db, int(elaboration_id))
+    raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
 
 
 def elaboration_result(db: Any, elaboration_id: int) -> Dict[str, Any]:
