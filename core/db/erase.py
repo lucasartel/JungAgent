@@ -462,6 +462,42 @@ _ERASE_FIELDS: Dict[str, list] = {
         "confidence",
         "context",
     ],
+    # M1 (circuito minimo de interioridade): experiencias autorizadas e
+    # elaboracoes carimbadas com a Relation. Ancoras/proveniencia tambem sao
+    # conteudo privado da Relation (mesmo criterio de ``knowledge_gaps``) e o
+    # estado de ciclo de vida segue o precedente de ``question_state``;
+    # ``pending_review`` e marca de revisao derivada do material privado.
+    "interiority_experiences": [
+        "content",
+        "source_refs_json",
+        "anchor_support_json",
+        "lifecycle_state",
+        "refusal_reason",
+        "pending_review",
+    ],
+    # M1: warnings registram ausencia/falha de voz derivada do material da
+    # Relation; as ancoras (vereditos preservados) e o motivo de recusa seguem
+    # o criterio acima. O ``subject`` e o assunto do pedido original, vinculado
+    # a chave de idempotencia — tambem conteudo privado da Relation.
+    "interiority_elaborations": [
+        "subject",
+        "source_refs_json",
+        "anchor_support_json",
+        "refusal_reason",
+        "warnings_json",
+    ],
+    # M1: derivados do circuito com carimbo proprio de Relation (mesmo
+    # padrao de ``rumination_fragments``). Estado de ciclo de vida, motivo e
+    # texto/duracao das vozes sao conteudo; ``voice_kind`` (canto/
+    # contracanto/coro) e classificador de enum audit-safe.
+    "interiority_experience_events": ["from_state", "to_state", "reason"],
+    "interiority_voices": [
+        "content",
+        "error_detail",
+        "duration_ms",
+        "source_refs_json",
+        "provenance_json",
+    ],
 }
 
 
