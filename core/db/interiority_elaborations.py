@@ -15,6 +15,11 @@ vence e processamento concorrente nunca sobrescreve o texto persistido. O
 fechamento (`finalize_elaboration`) deriva o status das vozes persistidas
 dentro da propria tentativa CAS: nunca grava resultado calculado sobre vozes
 mais antigas que as gravadas.
+
+A resposta usa `state_snapshot`: status, warnings e vozes vem da mesma
+leitura (uma unica consulta), de um unico estado — nunca o status de um
+fechamento com vozes de outra leitura, nem no replay. `ensure_finalized`
+so fecha quando o registro nao descreve as vozes persistidas.
 """
 from __future__ import annotations
 
@@ -28,6 +33,7 @@ from core.db.interiority_store import (
     ELABORATION_COMPLETED,
     ELABORATION_FAILED,
     ELABORATION_PARTIAL,
+    ELABORATION_REFUSED,
     ELABORATION_RUNNING,
     ELABORATION_STATUSES,
     VOICE_ABSENT,
@@ -337,6 +343,125 @@ def finalize_elaboration(
         ).fetchone()
         return elaboration_item(dict(refreshed))
     raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
+
+
+_STATE_READ = (
+    # Registro e vozes em UMA instrucao: uma so consulta e um so snapshot do
+    # banco. Duas consultas separadas atravessam a gravacao de outra conexao
+    # (o coro concluido entre elas) e misturam dois estados na resposta.
+    "SELECT e.*,"
+    " v.id AS v_id, v.origin_relation_id AS v_origin_relation_id,"
+    " v.voice_kind AS v_voice_kind, v.content AS v_content,"
+    " v.status AS v_status, v.error_detail AS v_error_detail,"
+    " v.duration_ms AS v_duration_ms,"
+    " v.source_refs_json AS v_source_refs_json,"
+    " v.provenance_json AS v_provenance_json,"
+    " v.created_at AS v_created_at, v.updated_at AS v_updated_at"
+    " FROM interiority_elaborations e"
+    " LEFT JOIN interiority_voices v ON v.elaboration_id = e.id"
+    " WHERE e.id = ?"
+    " ORDER BY CASE v.voice_kind WHEN 'canto' THEN 1"
+    " WHEN 'contracanto' THEN 2 ELSE 3 END"
+)
+
+
+def _read_state(db: Any, elaboration_id: int) -> tuple:
+    """Registro e vozes do mesmo estado (uma unica consulta)."""
+    ensure_schema(db)
+    rows = db.conn.execute(_STATE_READ, (int(elaboration_id),)).fetchall()
+    if not rows:
+        return None, []
+    first = dict(rows[0])
+    item = {key: value for key, value in first.items() if not key.startswith("v_")}
+    voices: List[Dict[str, Any]] = []
+    for row in rows:
+        data = dict(row)
+        if data.get("v_id") is None:
+            continue
+        voices.append(
+            voice_item(
+                {
+                    "id": data["v_id"],
+                    "elaboration_id": int(elaboration_id),
+                    "origin_relation_id": data["v_origin_relation_id"],
+                    "voice_kind": data["v_voice_kind"],
+                    "content": data["v_content"],
+                    "status": data["v_status"],
+                    "error_detail": data["v_error_detail"],
+                    "duration_ms": data["v_duration_ms"],
+                    "source_refs_json": data["v_source_refs_json"],
+                    "provenance_json": data["v_provenance_json"],
+                    "created_at": data["v_created_at"],
+                    "updated_at": data["v_updated_at"],
+                }
+            )
+        )
+    return elaboration_item(item), voices
+
+
+def _response_status(row: Dict[str, Any], voices: Sequence[Dict[str, Any]]) -> tuple:
+    """Status e warnings que descrevem exatamente as vozes devolvidas.
+
+    A recusa registrada e decisao (nunca derivada de vozes, que nao ha);
+    para o resto o status deriva da mesma leitura de vozes da resposta —
+    nunca o status de um fechamento anterior com vozes mais recentes.
+    """
+    if str(row.get("status")) == ELABORATION_REFUSED:
+        return str(row.get("status")), list(row.get("warnings") or ())
+    return elaboration_status(voices)
+
+
+def _snapshot(row: Dict[str, Any], voices: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    status, warnings = _response_status(row, voices)
+    return {
+        "status": status,
+        "warnings": list(warnings),
+        "voices": list(voices),
+        "version": row.get("version"),
+    }
+
+
+def state_snapshot(db: Any, elaboration_id: int) -> Dict[str, Any]:
+    """Status, warnings e vozes da mesma leitura — um unico estado.
+
+    A resposta nunca mistura o status de um fechamento com vozes de outra
+    leitura: outra conexao pode concluir o coro entre o fechamento e a
+    resposta, e o replay nunca devolve um status antigo com vozes mais
+    recentes (o ``row`` lido no inicio do fluxo nao entra aqui).
+    """
+    row, voices = _read_state(db, elaboration_id)
+    if row is None:
+        raise ValueError("elaboration_not_found")
+    return _snapshot(row, voices)
+
+
+def ensure_finalized(
+    db: Any,
+    elaboration_id: int,
+    *,
+    attempts: int = _MAX_FINALIZE_ATTEMPTS,
+) -> None:
+    """Fecha pelo gravado quando o registro nao descreve as vozes persistidas.
+
+    Cobertura do fechamento (CAS de `finalize_elaboration`) e da recuperacao:
+    elaboracao interrompida com as vozes gravadas, retentativa que mudou o
+    estado e vozes concluidas por outra conexao depois do fechamento. Quando
+    o registro ja descreve as vozes — replay de estado coerente — nada e
+    gravado e a ``version`` e preservada. Se outra conexao mudar as vozes
+    durante a gravacao, a proxima tentativa recalcula pelo estado vigente.
+    """
+    ensure_schema(db)
+    for _ in range(max(1, int(attempts))):
+        row, voices = _read_state(db, int(elaboration_id))
+        if row is None:
+            raise ValueError("elaboration_not_found")
+        status, warnings = _response_status(row, voices)
+        if (status, list(warnings)) == (
+            str(row.get("status")),
+            list(row.get("warnings") or ()),
+        ):
+            return
+        finalize_elaboration(db, int(elaboration_id))
 
 
 def elaboration_result(db: Any, elaboration_id: int) -> Dict[str, Any]:

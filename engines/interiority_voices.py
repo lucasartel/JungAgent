@@ -21,7 +21,9 @@ Guarantias (mestre, Secao 5.1):
   outra conexao), nunca do texto gerado e nao gravado. O fechamento reflete
   as vozes persistidas no momento da gravacao (CAS + impressao digital das
   vozes): um resultado calculado ``partial`` nunca sobrescreve o
-  ``completed`` ja gravado.
+  ``completed`` ja gravado. A resposta descreve um unico estado: status,
+  warnings e vozes vem da mesma leitura (`state_snapshot`) — nunca o status
+  de um fechamento com vozes mais recentes, nem no replay.
 * **Persistencia antes da cadeia**: uma voz so alimenta a proxima apos a
   propria persistencia confirmada; geracao sem gravacao nunca vira base do
   coro (a voz fica ``failed`` com ``voice_persistence_failed``).
@@ -42,8 +44,9 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 from core.db.cognitive_provenance import cognitive_provenance
 from core.db.interiority_elaborations import (
-    finalize_elaboration,
+    ensure_finalized,
     record_voice,
+    state_snapshot,
     voices_for,
 )
 from core.db.interiority_store import (
@@ -85,7 +88,8 @@ def run_voice_flow(
 
     ``row`` e a linha da elaboracao (nova em ``running`` ou existente por
     replay de ``idempotency_key``). O resultado traz status derivado das
-    vozes, warnings, cada voz e o estado da sintese — nada alem do gravado.
+    vozes, warnings, cada voz e o estado da sintese — nada alem do gravado,
+    tudo da mesma leitura (um unico estado persistido).
 
     A cadeia sempre parte do texto persistido: quando outra conexao ja
     gravou a voz (``recorded``), o texto gravado vira base da voz seguinte e
@@ -243,27 +247,29 @@ def run_voice_flow(
             # concorrente que venceu a gravacao desta voz.
             _adopt(voice, stored)
 
-    if reused and not reran and row.get("status") != ELABORATION_RUNNING:
-        # Replay puro: nenhuma voz reexecutada, nada regravado.
-        final = row
-    else:
+    pure_replay = reused and not reran and row.get("status") != ELABORATION_RUNNING
+    if not pure_replay:
         # Inclui a recuperacao: elaboracao interrompida antes do fechamento
         # (vozes gravadas, status ``running``) e finalizada pelo que ja esta
-        # gravado, sem gerar vozes novamente. O fechamento deriva o status das
-        # vozes persistidas dentro da propria tentativa CAS — nunca de uma
-        # leitura anterior desta conexao, que uma gravacao concorrente pode
-        # ter deixado para tras.
-        final = finalize_elaboration(db, elaboration_id)
-    # Vozes relidas apos o fechamento: a resposta descreve o mesmo estado
-    # persistido que foi fechado, nunca uma fotografia anterior.
-    voices = voices_for(db, elaboration_id)
+        # gravado, sem gerar vozes novamente. O registro converge para as
+        # vozes persistidas dentro da propria tentativa CAS — nunca um
+        # resultado calculado sobre vozes mais antigas — e so e gravado quando
+        # nao as descreve: o replay puro nada regrava.
+        ensure_finalized(db, elaboration_id)
+    # Status, warnings e vozes em UMA leitura consistente: a resposta
+    # descreve um unico estado persistido. Outra conexao pode concluir o coro
+    # entre o fechamento e esta leitura — nada aqui junta o status de um
+    # fechamento com vozes mais recentes, nem o replay (que devolvia o
+    # registro lido no inicio do fluxo).
+    snapshot = state_snapshot(db, elaboration_id)
+    voices = snapshot["voices"]
     coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})
     return {
         "reused": reused,
         "retried": reused and reran,
         "elaboration_id": elaboration_id,
-        "status": final.get("status"),
-        "warnings": final.get("warnings"),
+        "status": snapshot["status"],
+        "warnings": snapshot["warnings"],
         "voices": [
             {
                 "voice": item["voice"],
@@ -279,7 +285,7 @@ def run_voice_flow(
             "present": coro.get("status") == VOICE_RECORDED,
             "reason": coro.get("error_detail"),
         },
-        "version": final.get("version"),
+        "version": snapshot["version"],
     }
 
 
