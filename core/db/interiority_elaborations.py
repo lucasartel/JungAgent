@@ -19,15 +19,15 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
-from core.db.cognitive_provenance import json_payload, normalize_source_refs
+from core.db.cognitive_provenance import json_payload
 from core.db.interiority_store import (
     ELABORATION_COMPLETED,
     ELABORATION_FAILED,
     ELABORATION_PARTIAL,
     ELABORATION_RUNNING,
+    ELABORATION_STATUSES,
     VOICE_ABSENT,
     VOICE_CANTO,
-    VOICE_CONTRACANTO,
     VOICE_CORO,
     VOICE_ORDER,
     VOICE_RECORDED,
@@ -38,6 +38,10 @@ from core.db.interiority_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Tentativas de fechamento CAS antes de declarar conflito de versao
+# (mesmo padrao de ``knowledge_questions._MAX_TRANSITION_ATTEMPTS``).
+_MAX_FINALIZE_ATTEMPTS = 3
 
 
 def _now_iso() -> str:
@@ -67,8 +71,20 @@ def create_elaboration(
     experience_id: Optional[int],
     gap_id: Optional[int],
     source_refs: Sequence[str],
+    anchor_support: Optional[Dict[str, Any]] = None,
+    status: str = ELABORATION_RUNNING,
+    refusal_reason: Optional[str] = None,
+    warnings: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Cria a elaboracao em estado ``running``; as vozes sao gravadas depois."""
+    """Cria a elaboracao; as vozes sao gravadas depois.
+
+    ``anchor_support`` preserva os vereditos de sustentacao verificados antes
+    de qualquer geracao de texto. ``status='refused'`` registra a recusa de
+    ancora bloqueante (mesmo criterio de ``experience.refused``): nada e
+    gerado e ``refusal_reason`` traz o motivo auditavel.
+    """
+    if status not in ELABORATION_STATUSES:
+        raise ValueError(f"elaboration_status_unknown:{status}")
     ensure_schema(db)
     now = _now_iso()
     cursor = db.conn.cursor()
@@ -78,8 +94,9 @@ def create_elaboration(
             INSERT INTO interiority_elaborations
                 (agent_instance, user_id, origin_relation_id, origin_class,
                  idempotency_key, experience_id, gap_id, source_refs_json,
-                 status, warnings_json, version, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?)
+                 anchor_support_json, status, refusal_reason, warnings_json,
+                 version, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 agent_instance,
@@ -90,7 +107,10 @@ def create_elaboration(
                 experience_id,
                 gap_id,
                 json_payload(list(source_refs), []),
-                ELABORATION_RUNNING,
+                json_payload(anchor_support, {}),
+                status,
+                refusal_reason,
+                json_payload(list(warnings or ()), []),
                 now,
                 now,
             ),
@@ -221,50 +241,65 @@ def elaboration_status(voices: Sequence[Dict[str, Any]]) -> tuple:
 
 
 def finalize_elaboration(
-    db: Any, elaboration_id: int, *, status: str, warnings: Sequence[str]
+    db: Any,
+    elaboration_id: int,
+    *,
+    status: str,
+    warnings: Sequence[str],
+    attempts: int = _MAX_FINALIZE_ATTEMPTS,
 ) -> Dict[str, Any]:
-    """Fecha a elaboracao com o status derivado das vozes (CAS por versao)."""
+    """Fecha a elaboracao com o status derivado das vozes (CAS por versao).
+
+    Concorrencia com a mesma chave nunca perde o fechamento: conflito de
+    versao rele a linha e tenta de novo (mesmo padrao de
+    ``knowledge_questions._MAX_TRANSITION_ATTEMPTS``); so apos esgotar as
+    tentativas o conflito e declarado.
+    """
+    if status not in ELABORATION_STATUSES:
+        raise ValueError(f"elaboration_status_unknown:{status}")
     ensure_schema(db)
-    now = _now_iso()
     cursor = db.conn.cursor()
-    row = cursor.execute(
-        "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
-    ).fetchone()
-    if row is None:
-        raise ValueError("elaboration_not_found")
-    current = dict(row)
-    version = int(current.get("version") or 1) + 1
-    try:
-        cursor.execute(
-            """
-            UPDATE interiority_elaborations
-            SET status = ?, warnings_json = ?, version = ?, updated_at = ?
-            WHERE id = ? AND version = ?
-            """,
-            (
-                status,
-                json_payload(list(warnings), []),
-                version,
-                now,
-                int(elaboration_id),
-                version - 1,
-            ),
-        )
-        if cursor.rowcount != 1:
+    for _ in range(max(1, int(attempts))):
+        now = _now_iso()
+        row = cursor.execute(
+            "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
+        ).fetchone()
+        if row is None:
+            raise ValueError("elaboration_not_found")
+        current = dict(row)
+        version = int(current.get("version") or 1) + 1
+        try:
+            cursor.execute(
+                """
+                UPDATE interiority_elaborations
+                SET status = ?, warnings_json = ?, version = ?, updated_at = ?
+                WHERE id = ? AND version = ?
+                """,
+                (
+                    status,
+                    json_payload(list(warnings), []),
+                    version,
+                    now,
+                    int(elaboration_id),
+                    version - 1,
+                ),
+            )
+            if cursor.rowcount != 1:
+                db.conn.rollback()
+                continue
+            db.conn.commit()
+        except sqlite3.Error:
             db.conn.rollback()
-            raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
-        db.conn.commit()
-    except sqlite3.Error:
-        db.conn.rollback()
-        logger.exception(
-            "interiority_elaborations: falha ao fechar elaboration_id=%s",
-            elaboration_id,
-        )
-        raise
-    refreshed = cursor.execute(
-        "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
-    ).fetchone()
-    return elaboration_item(dict(refreshed))
+            logger.exception(
+                "interiority_elaborations: falha ao fechar elaboration_id=%s",
+                elaboration_id,
+            )
+            raise
+        refreshed = cursor.execute(
+            "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
+        ).fetchone()
+        return elaboration_item(dict(refreshed))
+    raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
 
 
 def elaboration_result(db: Any, elaboration_id: int) -> Dict[str, Any]:

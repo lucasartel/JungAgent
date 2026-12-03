@@ -117,6 +117,9 @@ def test_revocation_erases_circuit_records_and_keeps_other_relations(tmp_path):
         (elab_a["elaboration_id"],),
     ).fetchone()
     assert elab_row["warnings_json"] == ""
+    # Vereditos de ancora e motivo de recusa tambem sao conteudo privado.
+    assert elab_row["anchor_support_json"] == ""
+    assert elab_row["refusal_reason"] is None
     voices = elabs.voices_for(db, elab_a["elaboration_id"])
     assert voices
     for voice in voices:

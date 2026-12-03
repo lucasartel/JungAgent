@@ -15,6 +15,12 @@ Guarantias (mestre, Secao 5.1):
 * **Retentativa nunca duplica**: vozes ja gravadas sao reaproveitadas; as
   restantes reexecutam e atualizam a propria linha
   (``UNIQUE(elaboration_id, voice)``).
+* **Persistencia antes da cadeia**: uma voz so alimenta a proxima apos a
+  propria persistencia confirmada; geracao sem gravacao nunca vira base do
+  coro (a voz fica ``failed`` com ``voice_persistence_failed``).
+* **Replay finaliza o que ja esta gravado**: elaboracao interrompida com as
+  tres vozes registradas e fechada no replay a partir do gravado, sem
+  regerar vozes.
 * **Cadeia honesta**: o coro so recebe o contracanto que existir de fato
   (``None`` quando a antitese falhou), como no pipeline existente
   (`core/engine.py`) que devolve a tese com ``warnings`` quando o coro falha —
@@ -25,7 +31,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from core.db.cognitive_provenance import cognitive_provenance
 from core.db.interiority_elaborations import (
@@ -35,6 +41,7 @@ from core.db.interiority_elaborations import (
     voices_for,
 )
 from core.db.interiority_store import (
+    ELABORATION_RUNNING,
     MAX_VOICE_CONTENT_CHARS,
     VOICE_ABSENT,
     VOICE_CANTO,
@@ -89,7 +96,7 @@ def run_voice_flow(
         if texts.get(VOICE_CANTO) is None and voice != VOICE_CANTO:
             # Sem base (canto falho/ausente): nada e gerado — ausencia
             # registrada, nunca fabricada.
-            _record_voice(
+            _try_record_voice(
                 db,
                 elaboration_id,
                 voice,
@@ -121,45 +128,9 @@ def run_voice_flow(
         start = time.perf_counter()
         try:
             raw = generator(voice, payload)
-            duration_ms = int((time.perf_counter() - start) * 1000)
             text = str(raw or "").strip()
-            if not text:
-                # Ausencia legitima (para o coro: ausencia de sintese).
-                _record_voice(
-                    db,
-                    elaboration_id,
-                    voice,
-                    status=VOICE_ABSENT,
-                    content=None,
-                    error_detail=(
-                        "no_synthesis" if voice == VOICE_CORO else "empty_generation"
-                    ),
-                    duration_ms=duration_ms,
-                    refs=refs,
-                    participant=participant,
-                    relation_id=relation_id,
-                    origin_class=origin_class,
-                    generated=False,
-                )
-                continue
             if len(text) > MAX_VOICE_CONTENT_CHARS:
                 raise ValueError("voice_content_too_long")
-            if voice in texts:
-                texts[voice] = text
-            _record_voice(
-                db,
-                elaboration_id,
-                voice,
-                status=VOICE_RECORDED,
-                content=text,
-                error_detail=None,
-                duration_ms=duration_ms,
-                refs=refs,
-                participant=participant,
-                relation_id=relation_id,
-                origin_class=origin_class,
-                generated=True,
-            )
         except Exception as exc:  # noqa: BLE001 — falha vira registro observavel
             duration_ms = int((time.perf_counter() - start) * 1000)
             logger.warning(
@@ -168,7 +139,7 @@ def run_voice_flow(
                 voice,
                 type(exc).__name__,
             )
-            _record_voice(
+            _try_record_voice(
                 db,
                 elaboration_id,
                 voice,
@@ -182,13 +153,71 @@ def run_voice_flow(
                 origin_class=origin_class,
                 generated=False,
             )
+            continue
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        if not text:
+            # Ausencia legitima (para o coro: ausencia de sintese).
+            _try_record_voice(
+                db,
+                elaboration_id,
+                voice,
+                status=VOICE_ABSENT,
+                content=None,
+                error_detail=(
+                    "no_synthesis" if voice == VOICE_CORO else "empty_generation"
+                ),
+                duration_ms=duration_ms,
+                refs=refs,
+                participant=participant,
+                relation_id=relation_id,
+                origin_class=origin_class,
+                generated=False,
+            )
+            continue
+        persisted = _try_record_voice(
+            db,
+            elaboration_id,
+            voice,
+            status=VOICE_RECORDED,
+            content=text,
+            error_detail=None,
+            duration_ms=duration_ms,
+            refs=refs,
+            participant=participant,
+            relation_id=relation_id,
+            origin_class=origin_class,
+            generated=True,
+        )
+        if persisted:
+            # A voz so alimenta a proxima apos a persistencia confirmada:
+            # texto nao gravado nunca vira base de canto/contracanto/coro.
+            if voice in texts:
+                texts[voice] = text
+        else:
+            _try_record_voice(
+                db,
+                elaboration_id,
+                voice,
+                status=VOICE_FAILED,
+                content=None,
+                error_detail="voice_persistence_failed",
+                duration_ms=duration_ms,
+                refs=refs,
+                participant=participant,
+                relation_id=relation_id,
+                origin_class=origin_class,
+                generated=False,
+            )
 
     voices = voices_for(db, elaboration_id)
-    if reused and not reran:
+    status, warnings = elaboration_status(voices)
+    if reused and not reran and row.get("status") != ELABORATION_RUNNING:
         # Replay puro: nenhuma voz reexecutada, nada regravado.
         final = row
     else:
-        status, warnings = elaboration_status(voices)
+        # Inclui a recuperacao: elaboracao interrompida antes do fechamento
+        # (vozes gravadas, status ``running``) e finalizada pelo que ja esta
+        # gravado, sem gerar vozes novamente.
         final = finalize_elaboration(db, elaboration_id, status=status, warnings=warnings)
     coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})
     return {
@@ -249,3 +278,22 @@ def _record_voice(
         provenance=provenance,
         origin_relation_id=relation_id,
     )
+
+
+def _try_record_voice(*args: Any, **kwargs: Any) -> bool:
+    """Grava a voz e devolve se a persistencia foi confirmada.
+
+    Falha de banco nunca vira progresso nem interrompe a orquestracao: a
+    ausencia de gravacao e observavel (``False``) e o chamador decide o
+    registro honesto (``voice_persistence_failed``).
+    """
+    try:
+        _record_voice(*args, **kwargs)
+        return True
+    except Exception:  # noqa: BLE001 — persistencia falhou sem fabricar nada
+        logger.warning(
+            "interiority_voices: persistencia falhou elaboration_id=%s voice=%s",
+            kwargs.get("elaboration_id", args[1] if len(args) > 1 else None),
+            kwargs.get("voice", args[2] if len(args) > 2 else None),
+        )
+        return False

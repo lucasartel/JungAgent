@@ -26,12 +26,18 @@ revisao deste corte, nunca declarado por este codigo):
   chama LLM implicitamente; o chamador injeta
   `voice_generator(voice, payload) -> str | None` e cada voz registra duracao
   observavel.
-* **Idempotencia**: toda escrita exige `idempotency_key`; replay devolve o
-  resultado original sem regravar; retentativa executa so as vozes nao
-  gravadas, sem duplicar linhas.
+* **Idempotencia**: toda escrita exige `idempotency_key`; a chave pertence ao
+  pedido original — mudanca de dados (conteudo, `source_refs`, vinculos) com a
+  mesma chave e recusada (`idempotency_key_payload_mismatch`) e chamadas
+  concorrentes nunca duplicam. Replay devolve o resultado original sem
+  regravar; retentativa executa so as vozes nao gravadas, sem duplicar linhas.
+* **Referencias verificadas antes do texto**: a elaboracao confere as ancoras
+  antes de qualquer geracao e preserva os vereditos (`anchor_support`);
+  ancora bloqueante recusa sem gerar nenhuma voz (`refused` com motivo
+  auditavel), `unverifiable` segue com `pending_review`.
 * **Falha nao fabrica progresso**: voz que falha fica ``failed``, voz sem
   conteudo fica ``absent`` e a ausencia de sintese e declarada
-  (``synthesis_absent``).
+  (``synthesis_absent``); geracao nao persistida nunca alimenta a proxima voz.
 * **Fail-closed**: sem Relation elegivel resolvida nao ha leitura nem escrita
   (`relation_scope_required_for_production`); IDs do cliente nunca provam
   escopo.
@@ -42,12 +48,10 @@ politica de seguranca, adaptador do hospedeiro e qualquer acao em producao.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+import sqlite3
+from typing import Any, Dict, Optional
 
-from core.db.cognitive_provenance import (
-    normalize_source_refs,
-    resolve_cognitive_origin,
-)
+from core.db.cognitive_provenance import resolve_cognitive_origin
 from core.db.interiority_elaborations import (
     elaboration_by_key,
     create_elaboration,
@@ -55,16 +59,14 @@ from core.db.interiority_elaborations import (
 from core.db.interiority_store import (
     CONTRACT_VERSION,
     DEFAULT_CONTEXT_LIMIT,
+    ELABORATION_REFUSED,
+    ELABORATION_RUNNING,
     EXPERIENCE_ADMITTED,
     MAX_EXPERIENCE_CONTENT_CHARS,
-    MAX_IDEMPOTENCY_KEY_CHARS,
-    MAX_SOURCE_REFS,
     SCOPE_REQUIRED,
     create_experience,
     ensure_schema,
-    experience_by_id,
     experience_by_key,
-    experience_events,
 )
 from core.db.knowledge_question_anchors import (
     BLOCKING_VERDICTS,
@@ -77,30 +79,21 @@ from core.db.knowledge_questions import (
 )
 from core.db.relations import require_eligible_relation
 from engines.interiority_context import retrieve_context as _retrieve_context
+from engines.interiority_requests import (
+    assert_same_payload as _assert_same_payload,
+    assert_same_scope as _assert_same_scope,
+    check_idempotency_key as _check_key,
+    check_source_refs as _check_refs,
+    experience_envelope as _experience_envelope,
+    load_experience as _load_experience,
+    load_question as _load_question,
+    refused_outcome as _refused_outcome,
+)
 from engines.interiority_voices import VoiceGenerator, run_voice_flow
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["CONTRACT_VERSION", "SCOPE_REQUIRED", "InteriorityCircuit"]
-
-
-def _check_key(idempotency_key: Any) -> str:
-    key = str(idempotency_key or "").strip()
-    if not key:
-        raise ValueError("idempotency_key_required")
-    if len(key) > MAX_IDEMPOTENCY_KEY_CHARS:
-        raise ValueError("idempotency_key_too_long")
-    return key
-
-
-def _check_refs(source_refs: Any) -> List[str]:
-    refs = normalize_source_refs(source_refs)
-    if not refs:
-        # A ancora sustenta o material: sem ela nao ha registro.
-        raise ValueError("source_refs_required")
-    if len(refs) > MAX_SOURCE_REFS:
-        raise ValueError("source_refs_too_many")
-    return refs
 
 
 class InteriorityCircuit:
@@ -164,8 +157,9 @@ class InteriorityCircuit:
 
         existing = experience_by_key(self.db, instance, key)
         if existing is not None:
-            self._assert_same_scope(existing, resolved_relation, participant)
-            return self._experience_envelope(existing, reused=True)
+            _assert_same_scope(existing, resolved_relation, participant)
+            _assert_same_payload(existing, refs, content=text)
+            return _experience_envelope(self.db, existing, reused=True)
 
         support = verify_anchor_support(
             self.db, refs, agent_instance=instance, relation_id=resolved_relation
@@ -174,45 +168,31 @@ class InteriorityCircuit:
             ref for ref, verdict in support["refs"].items() if verdict in BLOCKING_VERDICTS
         ]
         refused = bool(blocking)
-        row = create_experience(
-            self.db,
-            agent_instance=instance,
-            user_id=participant,
-            origin_relation_id=resolved_relation,
-            origin_class=resolved_origin,
-            idempotency_key=key,
-            content=text,
-            source_refs=refs,
-            anchor_support=support,
-            lifecycle_state="refused" if refused else EXPERIENCE_ADMITTED,
-            refusal_reason=support_reason(support["refs"]) if refused else None,
-            pending_review=bool(support.get("pending_review")),
-        )
-        return self._experience_envelope(row, reused=False)
-
-    def _experience_envelope(self, row: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
-        return {
-            "contract_version": CONTRACT_VERSION,
-            "operation": "experience.intake",
-            "reused": reused,
-            "experience_id": row["id"],
-            "lifecycle_state": row["lifecycle_state"],
-            "refusal_reason": row.get("refusal_reason"),
-            "pending_review": row.get("pending_review"),
-            "source_refs": row.get("source_refs"),
-            "anchor_support": row.get("anchor_support"),
-            "lifecycle_events": experience_events(self.db, int(row["id"])),
-            "version": row.get("version"),
-        }
-
-    @staticmethod
-    def _assert_same_scope(
-        row: Dict[str, Any], relation_id: Optional[str], participant: str
-    ) -> None:
-        if str(row.get("origin_relation_id") or "") != str(relation_id or ""):
-            raise ValueError("idempotency_key_scope_mismatch")
-        if str(row.get("user_id") or "") != str(participant or ""):
-            raise ValueError("idempotency_key_scope_mismatch")
+        try:
+            row = create_experience(
+                self.db,
+                agent_instance=instance,
+                user_id=participant,
+                origin_relation_id=resolved_relation,
+                origin_class=resolved_origin,
+                idempotency_key=key,
+                content=text,
+                source_refs=refs,
+                anchor_support=support,
+                lifecycle_state="refused" if refused else EXPERIENCE_ADMITTED,
+                refusal_reason=support_reason(support["refs"]) if refused else None,
+                pending_review=bool(support.get("pending_review")),
+            )
+        except sqlite3.IntegrityError:
+            # Corrida de concorrencia com a mesma chave: o vencedor gravou
+            # primeiro e o replay devolve o resultado original, sem duplicar.
+            existing = experience_by_key(self.db, instance, key)
+            if existing is None:
+                raise
+            _assert_same_scope(existing, resolved_relation, participant)
+            _assert_same_payload(existing, refs, content=text)
+            return _experience_envelope(self.db, existing, reused=True)
+        return _experience_envelope(self.db, row, reused=False)
 
     # ------------------------------------------------------------------
     # question.propose / question.revise (reuso direto do R1)
@@ -239,10 +219,31 @@ class InteriorityCircuit:
 
         Replay/recorrencia devolve ``reused=True`` sem regravar estado nem
         recriar revisao (contrato de `core/db/knowledge_questions`).
+
+        Fail-closed M1 (mesmo gate da ``intake_experience``): Relation
+        elegivel resolvida e obrigatoria — origem global explicita ou
+        participante sem Relation nao registra nada
+        (`relation_scope_required_for_production`); IDs do cliente nunca
+        provam escopo.
         """
+        instance, resolved_origin, resolved_relation, participant = (
+            resolve_cognitive_origin(
+                self.db,
+                participant_user_id=participant_user_id,
+                relation_id=relation_id,
+                origin_class=origin_class,
+                agent_instance=agent_instance,
+            )
+        )
+        if not resolved_relation:
+            # M1: questao viva do circuito exige Relation elegivel; origem
+            # global explicita (ou participante sem Relation) e recusada.
+            raise ValueError(SCOPE_REQUIRED)
+        require_eligible_relation(self.db, str(resolved_relation))
+
         result = register_candidate_question(
             self.db,
-            user_id=participant_user_id,
+            user_id=participant,
             topic=topic,
             the_gap=the_gap,
             question_kind=question_kind,
@@ -250,9 +251,9 @@ class InteriorityCircuit:
             relevance_justification=relevance_justification,
             source_refs=source_refs,
             importance=importance,
-            relation_id=relation_id,
-            origin_class=origin_class,
-            agent_instance=agent_instance,
+            relation_id=resolved_relation,
+            origin_class=resolved_origin,
+            agent_instance=instance,
             interpretation=interpretation,
             public_question=public_question,
         )
@@ -329,6 +330,12 @@ class InteriorityCircuit:
         elaboracao fecha ``failed``. Falha do coro (ou retorno vazio) nunca
         fabrica sintese: ``synthesis_absent`` e declarado. Retentativa com a
         mesma `idempotency_key` executa apenas vozes nao gravadas.
+
+        As referencias sao verificadas **antes de qualquer geracao de texto**
+        e os vereditos ficam preservados na elaboracao (``anchor_support``):
+        ancora bloqueante (``missing``/``unauthorized``) recusa com motivo
+        auditavel (``refused``) sem gerar nenhuma voz; ``unverifiable`` segue
+        com ``pending_review`` (amostra revisavel, nunca consentimento).
         """
         generator = voice_generator or self.voice_generator
         if generator is None:
@@ -348,10 +355,13 @@ class InteriorityCircuit:
             raise ValueError(SCOPE_REQUIRED)
         require_eligible_relation(self.db, str(resolved_relation))
 
+        linked_experience = int(experience_id) if experience_id is not None else None
+        linked_gap = int(gap_id) if gap_id is not None else None
+
         experience = None
-        if experience_id is not None:
-            experience = self._load_experience(
-                int(experience_id), instance, resolved_relation
+        if linked_experience is not None:
+            experience = _load_experience(
+                self.db, linked_experience, instance, resolved_relation
             )
             if experience["lifecycle_state"] != EXPERIENCE_ADMITTED:
                 raise ValueError("experience_not_admitted")
@@ -360,77 +370,96 @@ class InteriorityCircuit:
             )
 
         question = None
-        if gap_id is not None:
-            question = self._load_question(int(gap_id), instance, resolved_relation)
-            gap_ref = f"knowledge_gap#{int(gap_id)}"
+        if linked_gap is not None:
+            question = _load_question(
+                self.db, linked_gap, instance, resolved_relation
+            )
+            gap_ref = f"knowledge_gap#{linked_gap}"
             if gap_ref not in refs:
                 refs = refs + [gap_ref]
 
         existing = elaboration_by_key(self.db, instance, key)
+        reused = False
         if existing is not None:
-            self._assert_same_scope(existing, resolved_relation, participant)
+            _assert_same_scope(existing, resolved_relation, participant)
+            _assert_same_payload(
+                existing, refs, experience_id=linked_experience, gap_id=linked_gap
+            )
             row = existing
             reused = True
         else:
-            row = create_elaboration(
-                self.db,
-                agent_instance=instance,
-                user_id=participant,
-                origin_relation_id=resolved_relation,
-                origin_class=resolved_origin,
-                idempotency_key=key,
-                experience_id=int(experience_id) if experience_id is not None else None,
-                gap_id=int(gap_id) if gap_id is not None else None,
-                source_refs=refs,
-            )
-            reused = False
+            row = None
 
-        outcome = run_voice_flow(
-            self.db,
-            row=row,
-            refs=refs,
-            generator=generator,
-            participant=participant,
-            instance=instance,
-            relation_id=resolved_relation,
-            origin_class=resolved_origin,
-            experience=experience,
-            question=question,
-            subject=str(subject or ""),
-            reused=reused,
+        # Verificacao das referencias antes de qualquer geracao de texto;
+        # os vereditos (inclusive o motivo de recusa) ficam preservados.
+        support = verify_anchor_support(
+            self.db, refs, agent_instance=instance, relation_id=resolved_relation
         )
+        blocking = [
+            ref for ref, verdict in support["refs"].items() if verdict in BLOCKING_VERDICTS
+        ]
+        refusal_reason = support_reason(support["refs"]) if blocking else None
+
+        if row is None:
+            try:
+                row = create_elaboration(
+                    self.db,
+                    agent_instance=instance,
+                    user_id=participant,
+                    origin_relation_id=resolved_relation,
+                    origin_class=resolved_origin,
+                    idempotency_key=key,
+                    experience_id=linked_experience,
+                    gap_id=linked_gap,
+                    source_refs=refs,
+                    anchor_support={**support, "reason": refusal_reason},
+                    status=ELABORATION_REFUSED if blocking else ELABORATION_RUNNING,
+                    refusal_reason=refusal_reason,
+                    warnings=["source_refs_blocking"] if blocking else [],
+                )
+            except sqlite3.IntegrityError:
+                # Corrida de concorrencia com a mesma chave: o vencedor gravou
+                # primeiro e o replay devolve o resultado original, sem duplicar.
+                existing = elaboration_by_key(self.db, instance, key)
+                if existing is None:
+                    raise
+                _assert_same_scope(existing, resolved_relation, participant)
+                _assert_same_payload(
+                    existing, refs, experience_id=linked_experience, gap_id=linked_gap
+                )
+                row = existing
+                reused = True
+
+        if blocking:
+            # Ancora bloqueante nunca gera texto: a recusa registrada (ou o
+            # resultado original do replay) e devolvida com os vereditos.
+            outcome = _refused_outcome(
+                self.db, row, refusal_reason, reused=reused
+            )
+        else:
+            outcome = run_voice_flow(
+                self.db,
+                row=row,
+                refs=refs,
+                generator=generator,
+                participant=participant,
+                instance=instance,
+                relation_id=resolved_relation,
+                origin_class=resolved_origin,
+                experience=experience,
+                question=question,
+                subject=str(subject or ""),
+                reused=reused,
+            )
+        anchor_support = row.get("anchor_support") or {}
         return {
             "contract_version": CONTRACT_VERSION,
             "operation": "elaboration.elaborate",
             **outcome,
+            "anchor_support": anchor_support,
+            "refusal_reason": refusal_reason or row.get("refusal_reason"),
+            "pending_review": bool(anchor_support.get("pending_review")),
         }
-
-    def _load_experience(
-        self, experience_id: int, instance: str, relation_id: str
-    ) -> Dict[str, Any]:
-        data = experience_by_id(self.db, int(experience_id))
-        if data is None:
-            raise ValueError("experience_not_found")
-        if str(data.get("agent_instance") or "") != str(instance):
-            raise ValueError("experience_out_of_scope")
-        if str(data.get("origin_relation_id") or "") != str(relation_id or ""):
-            raise ValueError("experience_out_of_scope")
-        return data
-
-    def _load_question(self, gap_id: int, instance: str, relation_id: str) -> Dict[str, Any]:
-        row = self.db.conn.execute(
-            "SELECT * FROM knowledge_gaps WHERE id = ?", (int(gap_id),)
-        ).fetchone()
-        if row is None:
-            raise ValueError("question_not_found")
-        data = dict(row)
-        if data.get("question_kind") is None:
-            raise ValueError("question_not_registered")
-        if str(data.get("agent_instance") or "") != str(instance):
-            raise ValueError("question_out_of_scope")
-        if str(data.get("origin_relation_id") or "") != str(relation_id or ""):
-            raise ValueError("question_out_of_scope")
-        return data
 
     # ------------------------------------------------------------------
     # context.retrieve

@@ -476,9 +476,12 @@ _ERASE_FIELDS: Dict[str, list] = {
         "pending_review",
     ],
     # M1: warnings registram ausencia/falha de voz derivada do material da
-    # Relation; as ancoras seguem o criterio acima.
+    # Relation; as ancoras (vereditos preservados) e o motivo de recusa seguem
+    # o criterio acima.
     "interiority_elaborations": [
         "source_refs_json",
+        "anchor_support_json",
+        "refusal_reason",
         "warnings_json",
     ],
     # M1: derivados do circuito com carimbo proprio de Relation (mesmo

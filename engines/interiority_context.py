@@ -65,11 +65,15 @@ def retrieve_context(
         }
 
     items: List[Dict[str, Any]] = []
+    # Um item extra por categoria: se qualquer categoria tem mais linhas do
+    # que o recorte, isso aparece no total e `truncated` nunca indica falsamente
+    # que nao houve corte.
+    fetch = max_items + 1
     questions = search_knowledge_questions(
         db,
         participant_user_id,
         str(focus or "").strip() or None,
-        limit=max_items,
+        limit=fetch,
         relation_id=scope.get("relation"),
         agent_instance=scope.get("instance"),
         states=DEFAULT_RETRIEVAL_STATES,
@@ -93,7 +97,7 @@ def retrieve_context(
             }
         )
     for experience in list_experiences_in_scope(
-        db, scope["visibility"], scope["params"], max_items
+        db, scope["visibility"], scope["params"], fetch
     ):
         items.append(
             {
@@ -113,7 +117,7 @@ def retrieve_context(
             }
         )
     for elaboration in list_elaborations_in_scope(
-        db, scope["visibility"], scope["params"], max_items
+        db, scope["visibility"], scope["params"], fetch
     ):
         voices = voices_for(db, int(elaboration["id"]))
         coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})
@@ -140,6 +144,8 @@ def retrieve_context(
             }
         )
 
+    # Calculado sobre o total buscado (antes do recorte): qualquer item alem
+    # de `max_items` — mesmo vindo de uma unica categoria — declara o corte.
     truncated = len(items) > max_items
     out_of_scope = {
         table: count_out_of_personal_scope(

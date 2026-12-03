@@ -81,10 +81,22 @@ VOICE_ABSENT = "absent"
 VOICE_STATUSES = frozenset({VOICE_RECORDED, VOICE_FAILED, VOICE_ABSENT})
 
 # Status da elaboracao derivado das vozes (nunca afirmado alem do gravado).
+# ``refused`` e a recusa registrada antes de qualquer geracao (mesmo criterio
+# de ``experience.refused``): ancora bloqueante nunca sustenta texto.
 ELABORATION_RUNNING = "running"
 ELABORATION_COMPLETED = "completed"
 ELABORATION_PARTIAL = "partial"
 ELABORATION_FAILED = "failed"
+ELABORATION_REFUSED = "refused"
+ELABORATION_STATUSES = frozenset(
+    {
+        ELABORATION_RUNNING,
+        ELABORATION_COMPLETED,
+        ELABORATION_PARTIAL,
+        ELABORATION_FAILED,
+        ELABORATION_REFUSED,
+    }
+)
 
 _SCHEMA_STATEMENT = (
     "CREATE TABLE IF NOT EXISTS interiority_experiences ("
@@ -131,7 +143,9 @@ _ELABORATIONS_STATEMENT = (
     " experience_id INTEGER,"
     " gap_id INTEGER,"
     " source_refs_json TEXT NOT NULL DEFAULT '[]',"
+    " anchor_support_json TEXT NOT NULL DEFAULT '{}',"
     " status TEXT NOT NULL,"
+    " refusal_reason TEXT,"
     " warnings_json TEXT NOT NULL DEFAULT '[]',"
     " version INTEGER NOT NULL DEFAULT 1,"
     " created_at DATETIME NOT NULL,"
@@ -182,6 +196,20 @@ def ensure_schema(db: Any) -> None:
         "CREATE INDEX IF NOT EXISTS idx_interiority_elaborations_scope ON "
         "interiority_elaborations(agent_instance, origin_relation_id, status)"
     )
+    # Migracao aditiva: bancos criados antes dos vereditos de ancora na
+    # elaboracao ganham as colunas sem recriar tabela.
+    columns = {
+        row[1] for row in cursor.execute("PRAGMA table_info(interiority_elaborations)")
+    }
+    if "anchor_support_json" not in columns:
+        cursor.execute(
+            "ALTER TABLE interiority_elaborations"
+            " ADD COLUMN anchor_support_json TEXT NOT NULL DEFAULT '{}'"
+        )
+    if "refusal_reason" not in columns:
+        cursor.execute(
+            "ALTER TABLE interiority_elaborations ADD COLUMN refusal_reason TEXT"
+        )
     db.conn.commit()
 
 
@@ -200,6 +228,7 @@ def elaboration_item(row: Dict[str, Any]) -> Dict[str, Any]:
     item["source_refs"] = normalize_source_refs(
         json.loads(item.pop("source_refs_json") or "[]")
     )
+    item["anchor_support"] = json.loads(item.pop("anchor_support_json") or "{}")
     item["warnings"] = json.loads(item.pop("warnings_json") or "[]")
     return item
 
