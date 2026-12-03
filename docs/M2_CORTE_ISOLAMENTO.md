@@ -19,24 +19,37 @@ existentes sao preservadas.
 | Opt-in (consentimento pendente) | Relation sem `consent_status='granted'` nao produz nem le (`relation_not_eligible:*`), nada e gravado | idem |
 | Revogacao | Revogar consentimento/status fecha leitura e escrita (fail-closed) sem travar a Relation vizinha da outra instancia | idem |
 | Exclusao das derivacoes envolvidas | `core/db/erase.py` redige experiencias, eventos, elaboracoes e vozes da Relation alvo campo a campo (`verify_relation_erase` limpo) preservando a outra Relation e a outra instancia | idem |
-| Autenticacao efetiva; IDs falsificados recusados | `engines/interiority_scope.py`: instancia autenticada (vinculo server-side do `InteriorityCircuit` ou cadeia canonica do agente) e Relation so resolve com cadastro verificado | `tests/test_m2_falsified_scope_ids.py` |
+| Verificacao de escopo; IDs falsificados recusados | `engines/interiority_scope.py`: instancia vinculada server-side (construcao do `InteriorityCircuit` ou cadeia canonica do agente) e Relation so resolve com consistencia de cadastro conferida sob essa instancia — `participant_user_id` segue sendo alegacao do chamador; autenticacao/autorizacao do principal e do adaptador | `tests/test_m2_falsified_scope_ids.py` |
 
-## Mecanismo (autenticacao efetiva)
+## Mecanismo (verificacao de escopo)
+
+O que se verifica e a **consistencia do cadastro** (par alegado contra a
+linha de `agent_relations`, sob a instancia vinculada) — nao a identidade do
+participante: `participant_user_id` e alegacao do chamador, e a
+autenticacao/autorizacao do principal continua dependente do adaptador do
+hospedeiro (item 4 abaixo). Cadastro de Relation nao e autenticacao de
+identidade.
 
 `engines/interiority_scope.py` resolve o escopo de todo pedido em ordem
 fail-closed:
 
-1. participante sem identidade nao le nem produz
+1. participante sem alegacao nao le nem produz
    (`relation_scope_required_for_production`);
-2. `agent_instance` de cliente que contradiz a instancia autenticada e
+2. `agent_instance` de cliente que contradiz a instancia vinculada e
    recusado (`agent_instance_authentication_mismatch`) — claim nunca amplia
    o tenancy;
 3. `relation_id` de cliente so resolve com linha existente em
-   `agent_relations`; claim sem cadastro recusa com a sentinela canonica
-   (identica a ausencia de Relation — sem oraculo de existencia de Relation
-   alheia); linha de outro participante/instancia recusa pelo resolvedor
-   canonico (`relation_participant_mismatch` /
-   `relation_agent_instance_mismatch`);
+   `agent_relations` cuja consistencia com o par alegado (participante,
+   instancia) sob a instancia vinculada e conferida pelo resolvedor
+   canonico (`resolve_relation_id`); sem resolvedor, a conferencia e
+   impossivel e o claim e recusado
+   (`consent_gate_unavailable_for_relation_scope`). Toda recusa de Relation —
+   sem cadastro, de outro participante ou de outra instancia — responde a
+   MESMA sentinela canonica (`relation_scope_required_for_production`,
+   identica a ausencia de Relation): sem oraculo de existencia. Os mismatches
+   internos (`relation_participant_mismatch` /
+   `relation_agent_instance_mismatch`) sao normalizados para essa sentinela,
+   nunca expostos;
 4. o restante segue `resolve_cognitive_origin` e o gate de elegibilidade
    (`require_eligible_relation`), inalterados.
 
