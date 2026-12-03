@@ -31,7 +31,6 @@ import logging
 import sqlite3
 from typing import Any, Dict, Optional
 
-from core.db.cognitive_provenance import resolve_cognitive_origin
 from core.db.interiority_elaborations import (
     create_elaboration,
     elaboration_by_key,
@@ -57,6 +56,7 @@ from engines.interiority_requests import (
     load_question as _load_question,
     recorded_outcome as _recorded_outcome,
 )
+from engines.interiority_scope import resolve_verified_origin as _resolve_verified_origin
 from engines.interiority_voices import VoiceGenerator, run_voice_flow
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,7 @@ def run_elaboration(
     source_refs: Any,
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
+    bound_instance: Optional[str] = None,
     experience_id: Optional[int] = None,
     gap_id: Optional[int] = None,
     subject: str = "",
@@ -106,11 +107,12 @@ def run_elaboration(
     subject_text = str(subject or "").strip()
 
     instance, resolved_origin, resolved_relation, participant = (
-        resolve_cognitive_origin(
+        _resolve_verified_origin(
             db,
             participant_user_id=participant_user_id,
             relation_id=relation_id,
             agent_instance=agent_instance,
+            bound_instance=bound_instance,
         )
     )
     if not resolved_relation:

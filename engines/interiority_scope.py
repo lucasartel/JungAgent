@@ -1,0 +1,152 @@
+"""Autenticacao efetiva de escopo do circuito de interioridade (M2).
+
+Corte M2 da Secao 5.1 do documento mestre: isolamento de instancias e
+relacoes no circuito M1, com IDs fornecidos pelo cliente tratados como
+**atributos, nunca prova de acesso** (contrato M0, principio 2). A
+autorizacao efetiva vem de duas fontes verificaveis, ambas server-side:
+
+* **Instancia autenticada** = a instancia do proprio agente em execucao
+  (cadeia canonica `cognitive_agent_instance` / `engines.will_scope.resolve_instance`),
+  ou a instancia com que o `InteriorityCircuit` foi construido. Um
+  `agent_instance` de cliente que contradiz essa instancia e recusado
+  (`agent_instance_authentication_mismatch`); um claim nunca amplia o
+  tenancy lido nem escrito.
+* **Relation verificada** = a linha de cadastro em `agent_relations` que
+  liga (participante, instancia, Relation). Um `relation_id` de cliente so
+  resolve escopo quando essa linha existe e o cadastro confirma a posse —
+  ID inexistente ou nao verificavel nunca resolve Relation
+  (`relation_scope_required_for_production`, falha fechada sem oraculo de
+  existencia); linha de outro participante ou de outra instancia e recusada
+  pelo resolvedor canonico (`relation_participant_mismatch` /
+  `relation_agent_instance_mismatch`).
+
+Participante sem identidade nao lido nem produz. Neste modulo nada e gravado:
+as operacoes apenas resolvem e verificam escopo; a persistencia continua em
+`core/db/interiority_store.py` e `core/db/interiority_elaborations.py`.
+
+Fora do escopo: politica de seguranca, transporte/autenticacao de rede do
+hospedeiro (camada propria do adaptador) e qualquer acao em producao.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional, Tuple
+
+from core.db.cognitive_provenance import (
+    cognitive_agent_instance,
+    resolve_cognitive_origin,
+)
+from core.db.interiority_store import SCOPE_REQUIRED
+
+logger = logging.getLogger(__name__)
+
+# Claim de instancia que contradiz a instancia autenticada: recusa seca, sem
+# ampliar o tenancy nem revelar dados de outra instancia.
+INSTANCE_AUTH_MISMATCH = "agent_instance_authentication_mismatch"
+
+__all__ = [
+    "INSTANCE_AUTH_MISMATCH",
+    "SCOPE_REQUIRED",
+    "authenticated_instance",
+    "bind_instance",
+    "resolve_verified_origin",
+    "verify_relation_claim",
+]
+
+
+def bind_instance(db: Any, explicit: Optional[str] = None) -> str:
+    """Fixa a instancia autenticada de um componente server-side (M2).
+
+    O argumento e um vinculo de servidor (o adaptador do hospedeiro escolhe a
+    instancia da operacao), nunca um claim de cliente: sem ele vale a cadeia
+    canonica do proprio agente em execucao.
+    """
+    return str(explicit or "").strip() or cognitive_agent_instance(db, None)
+
+
+def authenticated_instance(
+    db: Any, *, claimed: Optional[str] = None, bound: Optional[str] = None
+) -> str:
+    """Instancia autenticada do pedido; o claim do cliente nunca a substitui.
+
+    ``bound`` e a instancia com que o chamador server-side (ex.:
+    `InteriorityCircuit`) foi construido; sem ela vale a cadeia canonica do
+    proprio agente em execucao. Um claim igual e aceito (o cliente pode
+    ecoar a instancia); um claim diferente e recusado.
+    """
+    base = str(bound or "").strip() or cognitive_agent_instance(db, None)
+    claim = str(claimed or "").strip()
+    if claim and claim != base:
+        logger.warning(
+            "interiority_scope: claim de instancia recusado claim=%s autenticada=%s",
+            claim,
+            base,
+        )
+        raise ValueError(INSTANCE_AUTH_MISMATCH)
+    return base
+
+
+def verify_relation_claim(
+    db: Any, *, participant_user_id: str, instance: str, relation_id: Optional[str] = None
+) -> Optional[str]:
+    """Confere que o `relation_id` alegado corresponde a um cadastro real.
+
+    So devolve o id quando a linha de `agent_relations` existe (a posse —
+    participante e instancia — e conferida pelo resolvedor canonico em
+    `resolve_cognitive_origin`, que recusa mismatch). Claim sem cadastro e
+    recusado com a sentinela canonica de falha fechada, identica a ausencia
+    de Relation: ID de cliente nunca prova escopo e a resposta nunca vira
+    oraculo de existencia de Relation alheia.
+    """
+    claim = str(relation_id or "").strip() or None
+    if claim is None:
+        return None
+    reader = getattr(db, "get_agent_relation", None)
+    if not callable(reader):
+        # Elegibilidade/cadastro nao verificavel nunca e tratado como
+        # consentimento (contrato M0, principio 5).
+        raise ValueError("consent_gate_unavailable_for_relation_scope")
+    if reader(claim) is None:
+        logger.warning(
+            "interiority_scope: relation_id sem cadastro recusado user=%s",
+            participant_user_id,
+        )
+        raise ValueError(SCOPE_REQUIRED)
+    return claim
+
+
+def resolve_verified_origin(
+    db: Any,
+    *,
+    participant_user_id: str,
+    relation_id: Optional[str] = None,
+    origin_class: Optional[str] = None,
+    agent_instance: Optional[str] = None,
+    bound_instance: Optional[str] = None,
+) -> Tuple[str, str, Optional[str], str]:
+    """Resolve (instancia, origem, Relation, participante) com escopo verificado.
+
+    Ordem fail-closed (M2):
+
+    1. identidade do participante obrigatoria — sem participante nao ha
+       escopo (``relation_scope_required_for_production``);
+    2. instancia autenticada (claim que contradiz e recusado);
+    3. claim de Relation so vale com cadastro existente; posse e instancia
+       sao conferidas pelo resolvedor canonico (mismatch recusado);
+    4. o restante segue `resolve_cognitive_origin` (proveniencia sem tratar
+       Relation ausente como consentimento global).
+    """
+    participant = str(participant_user_id or "").strip()
+    if not participant:
+        raise ValueError(SCOPE_REQUIRED)
+    instance = authenticated_instance(db, claimed=agent_instance, bound=bound_instance)
+    verified_claim = verify_relation_claim(
+        db, participant_user_id=participant, instance=instance, relation_id=relation_id
+    )
+    return resolve_cognitive_origin(
+        db,
+        participant_user_id=participant,
+        relation_id=verified_claim,
+        origin_class=origin_class,
+        agent_instance=instance,
+    )

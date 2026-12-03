@@ -8,6 +8,10 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
 * **Fail-closed**: sem Relation elegivel resolvida nada e lido
   (`relation_scope_required_for_production`); o escopo vem do leitor canonico
   `question_read_scope`, sem fallback global.
+* **Autenticacao efetiva (M2)**: instancia autenticada (vinculo server-side ou
+  cadeia canonica do agente) e Relation com cadastro verificado; claims
+  falsificados devolvem o envelope fechado, sem leitura nem oraculo
+  (`engines/interiority_scope.py`).
 * **Nunca afirma ausencia fora do escopo**: a contagem de linhas do
   participante em outras Relations vem em ``out_of_personal_scope`` (padrao
   `core/db/legacy_exports.count_out_of_personal_scope`), com nota explicita.
@@ -16,6 +20,7 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List
 
 from core.db.interiority_elaborations import list_elaborations_in_scope, voices_for
@@ -33,6 +38,22 @@ from core.db.knowledge_questions import (
     search_knowledge_questions,
 )
 from core.db.legacy_exports import count_out_of_personal_scope
+from engines.interiority_scope import resolve_verified_origin as _resolve_verified_origin
+
+logger = logging.getLogger(__name__)
+
+
+def _refused(max_items: int, reason: str = SCOPE_REQUIRED) -> Dict[str, Any]:
+    """Envelope fechado de leitura: nada lido, nada afirmado (M2)."""
+    return {
+        "limit": max_items,
+        "items": [],
+        "truncated": False,
+        "reason": reason,
+        "scope": None,
+        "out_of_personal_scope": {},
+        "note": "sem escopo verificado; nada foi lido nem afirmado",
+    }
 
 
 def retrieve_context(
@@ -43,26 +64,40 @@ def retrieve_context(
     limit: int = DEFAULT_CONTEXT_LIMIT,
     relation_id: Any = None,
     agent_instance: Any = None,
+    bound_instance: Any = None,
 ) -> Dict[str, Any]:
-    """Monta o recorte contextual do escopo (sem envelope de contrato)."""
+    """Monta o recorte contextual do escopo (sem envelope de contrato).
+
+    Autenticacao efetiva (M2): a instancia vem do vinculo server-side (ou da
+    cadeia canonica do agente) e a Relation so resolve com cadastro
+    verificado. Claims falsificados de `agent_instance`/`relation_id` caem no
+    envelope fechado — leitura nenhuma, sem oraculo de existencia.
+    """
     max_items = max(1, min(int(limit), MAX_CONTEXT_ITEMS))
+    try:
+        instance, _origin, resolved_relation, _participant = _resolve_verified_origin(
+            db,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+            bound_instance=bound_instance,
+        )
+    except ValueError as exc:
+        logger.warning(
+            "interiority_context: escopo recusado user=%s motivo=%s",
+            participant_user_id,
+            exc,
+        )
+        return _refused(max_items)
     scope = question_read_scope(
         db,
         participant_user_id,
-        relation_id=relation_id,
-        agent_instance=agent_instance,
+        relation_id=resolved_relation,
+        agent_instance=instance,
     )
     if scope is None or not scope.get("relation"):
         # Fail-closed: sem Relation elegivel resolvida nao ha leitura.
-        return {
-            "limit": max_items,
-            "items": [],
-            "truncated": False,
-            "reason": SCOPE_REQUIRED,
-            "scope": None,
-            "out_of_personal_scope": {},
-            "note": "sem escopo verificado; nada foi lido nem afirmado",
-        }
+        return _refused(max_items)
 
     items: List[Dict[str, Any]] = []
     # Um item extra por categoria: se qualquer categoria tem mais linhas do
