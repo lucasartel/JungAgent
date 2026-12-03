@@ -8,10 +8,9 @@ proprio (``recorded``/``failed``/``absent``). Ausencia de sintese nunca e
 fabricada: o status derivado (`elaboration_status`) apenas descreve o que foi
 gravado.
 
-Retentativas nunca duplicam: ``UNIQUE(elaboration_id, voice)`` com
-``ON CONFLICT DO UPDATE`` na voz e ``UNIQUE(agent_instance, idempotency_key)``
-na elaboracao. Voz concluida (``recorded``) e imutavel: primeiro gravador
-vence e processamento concorrente nunca sobrescreve o texto persistido. O
+Retentativas nunca duplicam e a voz concluida (``recorded``) e imutavel
+(detalhes em `core/db/interiority_records.py`, de onde `create_elaboration`
+e `record_voice` sao reexportados — os chamadores nao mudam). O
 fechamento (`finalize_elaboration`) deriva o status das vozes persistidas
 dentro da propria tentativa CAS: nunca grava resultado calculado sobre vozes
 mais antigas que as gravadas.
@@ -22,29 +21,34 @@ leitura, nem no replay. `ensure_finalized` converge o registro para as vozes
 persistidas em toda janela — inclusive a janela em que a ultima voz foi
 gravada e o fechamento ainda nao aconteceu (ou o gravador foi interrompido
 antes dele) — e nada grava quando o registro ja as descreve: replay coerente
-preserva a versao.
+preserva a versao. Apos cada chamada ao fechamento — inclusive a ultima — o
+estado e relido e re-verificado: a gravacao que concluiu e sucesso, nunca
+`elaboration_cas_conflict`, que so descreve o estado relido divergente.
 """
 from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload
+# Reexport: gravacao extraida para `interiority_records` (limite de 500
+# linhas) sem mudar os chamadores. `_now_iso` segue em uso aqui.
+from core.db.interiority_records import (  # noqa: F401
+    _now_iso,
+    create_elaboration,
+    record_voice,
+)
 from core.db.interiority_store import (
     ELABORATION_COMPLETED,
     ELABORATION_FAILED,
     ELABORATION_PARTIAL,
     ELABORATION_REFUSED,
-    ELABORATION_RUNNING,
-    ELABORATION_STATUSES,
     VOICE_ABSENT,
     VOICE_CANTO,
     VOICE_CORO,
     VOICE_ORDER,
     VOICE_RECORDED,
-    VOICE_STATUSES,
     elaboration_item,
     ensure_schema,
     voice_item,
@@ -57,10 +61,6 @@ logger = logging.getLogger(__name__)
 _MAX_FINALIZE_ATTEMPTS = 3
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def elaboration_by_key(
     db: Any, agent_instance: str, idempotency_key: str
 ) -> Optional[Dict[str, Any]]:
@@ -71,158 +71,6 @@ def elaboration_by_key(
         (agent_instance, idempotency_key),
     ).fetchone()
     return elaboration_item(dict(row)) if row is not None else None
-
-
-def create_elaboration(
-    db: Any,
-    *,
-    agent_instance: str,
-    user_id: str,
-    origin_relation_id: Optional[str],
-    origin_class: str,
-    idempotency_key: str,
-    experience_id: Optional[int],
-    gap_id: Optional[int],
-    source_refs: Sequence[str],
-    anchor_support: Optional[Dict[str, Any]] = None,
-    status: str = ELABORATION_RUNNING,
-    refusal_reason: Optional[str] = None,
-    warnings: Optional[Sequence[str]] = None,
-    subject: str = "",
-) -> Dict[str, Any]:
-    """Cria a elaboracao; as vozes sao gravadas depois.
-
-    ``anchor_support`` preserva os vereditos de sustentacao verificados antes
-    de qualquer geracao de texto. ``status='refused'`` registra a recusa de
-    ancora bloqueante (mesmo criterio de ``experience.refused``): nada e
-    gerado e ``refusal_reason`` traz o motivo auditavel. ``subject`` guarda o
-    assunto do pedido original, vinculado a chave de idempotencia.
-    """
-    if status not in ELABORATION_STATUSES:
-        raise ValueError(f"elaboration_status_unknown:{status}")
-    ensure_schema(db)
-    now = _now_iso()
-    cursor = db.conn.cursor()
-    try:
-        cursor.execute(
-            """
-            INSERT INTO interiority_elaborations
-                (agent_instance, user_id, origin_relation_id, origin_class,
-                 idempotency_key, experience_id, gap_id, subject,
-                 source_refs_json, anchor_support_json, status, refusal_reason,
-                 warnings_json, version, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-            """,
-            (
-                agent_instance,
-                user_id,
-                origin_relation_id,
-                origin_class,
-                idempotency_key,
-                experience_id,
-                gap_id,
-                str(subject or ""),
-                json_payload(list(source_refs), []),
-                json_payload(anchor_support, {}),
-                status,
-                refusal_reason,
-                json_payload(list(warnings or ()), []),
-                now,
-                now,
-            ),
-        )
-        elaboration_id = int(cursor.lastrowid)
-        db.conn.commit()
-    except sqlite3.Error:
-        db.conn.rollback()
-        logger.exception(
-            "interiority_elaborations: falha ao gravar elaboracao instance=%s",
-            agent_instance,
-        )
-        raise
-    row = cursor.execute(
-        "SELECT * FROM interiority_elaborations WHERE id = ?", (elaboration_id,)
-    ).fetchone()
-    return elaboration_item(dict(row))
-
-
-def record_voice(
-    db: Any,
-    elaboration_id: int,
-    voice: str,
-    *,
-    status: str,
-    content: Optional[str],
-    error_detail: Optional[str],
-    duration_ms: Optional[int],
-    source_refs: Sequence[str],
-    provenance: Dict[str, Any],
-    origin_relation_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Grava (ou atualiza) uma voz; nunca sobrescreve uma voz concluida.
-
-    ``UNIQUE(elaboration_id, voice_kind)`` + ``ON CONFLICT DO UPDATE``: nenhuma
-    retentativa duplica registro de voz. O ``DO UPDATE`` so alcanca linhas nao
-    concluidas (``failed``/``absent``): uma voz ``recorded`` e do primeiro
-    gravador e nunca e sobrescrita por chamada concorrente ou posterior. O
-    retorno e a linha vigente apos a gravacao — quando a escrita foi
-    bloqueada por uma voz ja concluida, devolve a linha gravada, que e a base
-    honesta para a voz seguinte. O carimbo de Relation acompanha o da
-    elaboracao (expurgo direto, ``core/db/erase.py``).
-    """
-    if voice not in VOICE_ORDER:
-        raise ValueError(f"voice_unknown:{voice}")
-    if status not in VOICE_STATUSES:
-        raise ValueError(f"voice_status_unknown:{status}")
-    ensure_schema(db)
-    now = _now_iso()
-    cursor = db.conn.cursor()
-    try:
-        cursor.execute(
-            """
-            INSERT INTO interiority_voices
-                (elaboration_id, origin_relation_id, voice_kind, content, status,
-                 error_detail, duration_ms, source_refs_json, provenance_json,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(elaboration_id, voice_kind) DO UPDATE SET
-                content = excluded.content,
-                status = excluded.status,
-                error_detail = excluded.error_detail,
-                duration_ms = excluded.duration_ms,
-                source_refs_json = excluded.source_refs_json,
-                provenance_json = excluded.provenance_json,
-                updated_at = excluded.updated_at
-            WHERE interiority_voices.status <> 'recorded'
-            """,
-            (
-                int(elaboration_id),
-                origin_relation_id,
-                voice,
-                content,
-                status,
-                error_detail,
-                duration_ms,
-                json_payload(list(source_refs), []),
-                json_payload(provenance, {}),
-                now,
-                now,
-            ),
-        )
-        db.conn.commit()
-    except sqlite3.Error:
-        db.conn.rollback()
-        logger.exception(
-            "interiority_elaborations: falha ao gravar voz elaboration_id=%s voice=%s",
-            elaboration_id,
-            voice,
-        )
-        raise
-    row = cursor.execute(
-        "SELECT * FROM interiority_voices WHERE elaboration_id = ? AND voice_kind = ?",
-        (int(elaboration_id), voice),
-    ).fetchone()
-    return voice_item(dict(row))
 
 
 def voices_for(db: Any, elaboration_id: int) -> List[Dict[str, Any]]:
@@ -442,6 +290,20 @@ def state_snapshot(db: Any, elaboration_id: int) -> Dict[str, Any]:
     return _snapshot(row, voices)
 
 
+def _verified_state(db: Any, elaboration_id: int) -> Optional[tuple]:
+    """(registro, vozes) quando o registro ja descreve as vozes; senao ``None``."""
+    row, voices = _read_state(db, int(elaboration_id))
+    if row is None:
+        raise ValueError("elaboration_not_found")
+    status, warnings = _response_status(row, voices)
+    if (status, list(warnings)) == (
+        str(row.get("status")),
+        list(row.get("warnings") or ()),
+    ):
+        return row, voices
+    return None
+
+
 def ensure_finalized(
     db: Any,
     elaboration_id: int,
@@ -457,22 +319,31 @@ def ensure_finalized(
     (ou o gravador foi interrompido antes dele). Quando o registro ja
     descreve as vozes — replay de estado coerente — nada e gravado e a
     ``version`` e preservada. O estado devolvido e exatamente o verificado:
-    nunca uma leitura posterior a verificacao. Se outra conexao mudar as
-    vozes durante a gravacao, a proxima tentativa recalcula pelo estado
-    vigente; esgotadas as tentativas, o conflito de versao e declarado.
+    nunca uma leitura posterior a verificacao. Apos **cada** chamada a
+    `finalize_elaboration` — inclusive a ultima — o estado e relido e
+    re-verificado: o fechamento que concluiu a gravacao e sucesso, nunca
+    `elaboration_cas_conflict` (nem quando nao resta tentativa). Se outra
+    conexao mudar as vozes durante a gravacao, a proxima tentativa recalcula
+    pelo estado vigente; esgotadas as tentativas, o conflito de versao so e
+    declarado quando o estado relido continua divergente.
     """
     ensure_schema(db)
     for _ in range(max(1, int(attempts))):
-        row, voices = _read_state(db, int(elaboration_id))
-        if row is None:
-            raise ValueError("elaboration_not_found")
-        status, warnings = _response_status(row, voices)
-        if (status, list(warnings)) == (
-            str(row.get("status")),
-            list(row.get("warnings") or ()),
-        ):
-            return row, voices
-        finalize_elaboration(db, int(elaboration_id))
+        verified = _verified_state(db, int(elaboration_id))
+        if verified is not None:
+            return verified
+        try:
+            finalize_elaboration(db, int(elaboration_id))
+        except ValueError as exc:
+            # O conflito do CAS do fechamento nao decide nada aqui: outra
+            # conexao pode ter convergido o registro. So o estado relido decide.
+            if not str(exc).startswith("elaboration_cas_conflict"):
+                raise
+        # Releia e verifique apos a tentativa — apos a ultima tambem: nunca se
+        # declara conflito sobre uma gravacao que concluiu.
+        verified = _verified_state(db, int(elaboration_id))
+        if verified is not None:
+            return verified
     raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
 
 
