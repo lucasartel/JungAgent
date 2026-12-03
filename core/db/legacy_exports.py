@@ -178,6 +178,12 @@ def count_out_of_personal_scope(
     Usada para que nenhuma resposta afirme ausência de dados que existem em
     outra Relation (revisão P1 do C12c2: o diagnóstico respondia "Não há
     tensões" com 4.156 tensões vinculadas).
+
+    A dimensão de instância é efetiva (M2): quando ``agent_instance`` é
+    informado e a tabela tem a coluna, a contagem fica na instância — a mesma
+    pessoa em outra instância nunca é contada aqui (isolamento entre
+    instâncias com o mesmo participante, inclusive em agregados). Sem o
+    parâmetro o comportamento anterior é preservado.
     """
     cursor = conn.cursor()
     cursor.execute(f"PRAGMA table_info({table})")
@@ -189,6 +195,12 @@ def count_out_of_personal_scope(
     if relation_id:
         conditions.append(f"{relation_column} != ?")
         params.append(str(relation_id))
+    instance = str(agent_instance or "").strip()
+    if instance and "agent_instance" in cols:
+        # Linhas legadas sem carimbo de instancia continuam contadas (mesmo
+        # padrão da quarentena legada): a honestidade do "não há" nunca piora.
+        conditions.append("(agent_instance = ? OR agent_instance IS NULL)")
+        params.append(instance)
     cursor.execute(f"SELECT COUNT(*) FROM {table} WHERE " + " AND ".join(conditions), params)
     row = cursor.fetchone()
     return int(row[0]) if row else 0

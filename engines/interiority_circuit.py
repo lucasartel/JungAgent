@@ -48,6 +48,10 @@ revisao deste corte, nunca declarado por este codigo):
 * **Fail-closed**: sem Relation elegivel resolvida nao ha leitura nem escrita
   (`relation_scope_required_for_production`); IDs do cliente nunca provam
   escopo.
+* **Autenticacao efetiva (M2)**: a instancia e a do proprio agente em
+  execucao (ou a da construcao do circuito) e a Relation so resolve com
+  cadastro verificado — claims de `agent_instance`/`relation_id` falsificados
+  sao recusados (`engines/interiority_scope.py`).
 
 Fora do escopo deste corte: vontade executora, efeitos externos, alteracao de
 politica de seguranca, adaptador do hospedeiro e qualquer acao em producao.
@@ -58,7 +62,6 @@ import logging
 import sqlite3
 from typing import Any, Dict, Optional
 
-from core.db.cognitive_provenance import resolve_cognitive_origin
 from core.db.interiority_store import (
     CONTRACT_VERSION,
     DEFAULT_CONTEXT_LIMIT,
@@ -88,6 +91,10 @@ from engines.interiority_requests import (
     check_source_refs as _check_refs,
     experience_envelope as _experience_envelope,
 )
+from engines.interiority_scope import (
+    bind_instance as _bind_instance,
+    resolve_verified_origin as _resolve_verified_origin,
+)
 from engines.interiority_voices import VoiceGenerator
 
 logger = logging.getLogger(__name__)
@@ -102,9 +109,19 @@ class InteriorityCircuit:
     chamado de modelo acontece sem ``voice_generator`` explicito.
     """
 
-    def __init__(self, db: Any, voice_generator: Optional[VoiceGenerator] = None):
+    def __init__(
+        self,
+        db: Any,
+        voice_generator: Optional[VoiceGenerator] = None,
+        agent_instance: Optional[str] = None,
+    ):
         self.db = db
         self.voice_generator = voice_generator
+        # Instancia autenticada do circuito (M2): fixada na construcao, no
+        # lado server-side (argumento de construcao e vinculo de servidor,
+        # nao claim de cliente). Claims de cliente que a contradizem sao
+        # recusados em toda operacao; nunca ampliam o tenancy.
+        self._instance = _bind_instance(db, agent_instance)
         ensure_schema(db)
 
     # ------------------------------------------------------------------
@@ -140,12 +157,13 @@ class InteriorityCircuit:
         refs = _check_refs(source_refs)
 
         instance, resolved_origin, resolved_relation, participant = (
-            resolve_cognitive_origin(
+            _resolve_verified_origin(
                 self.db,
                 participant_user_id=participant_user_id,
                 relation_id=relation_id,
                 origin_class=origin_class,
                 agent_instance=agent_instance,
+                bound_instance=self._instance,
             )
         )
         if not resolved_relation:
@@ -226,12 +244,13 @@ class InteriorityCircuit:
         provam escopo.
         """
         instance, resolved_origin, resolved_relation, participant = (
-            resolve_cognitive_origin(
+            _resolve_verified_origin(
                 self.db,
                 participant_user_id=participant_user_id,
                 relation_id=relation_id,
                 origin_class=origin_class,
                 agent_instance=agent_instance,
+                bound_instance=self._instance,
             )
         )
         if not resolved_relation:
@@ -287,7 +306,28 @@ class InteriorityCircuit:
 
         Destinos de `_REASON_ALWAYS` ou reabertura de estado encerrado exigem
         motivo (Secao 3.2 do contrato M0); as demais transicoes nao exigem.
+        Autenticacao efetiva (M2): o escopo e verificado antes da transicao —
+        claims falsificados de instancia/Relation sao recusados. Fail-closed
+        M1 (mesmo gate da ``propose_question``): Relation elegivel resolvida e
+        obrigatoria — participante sem Relation nao altera questao alguma
+        (nem a global sem Relation), e a recusa nao escreve nada
+        (`relation_scope_required_for_production`).
         """
+        instance, _resolved_origin, resolved_relation, _participant = (
+            _resolve_verified_origin(
+                self.db,
+                participant_user_id=participant_user_id,
+                relation_id=relation_id,
+                agent_instance=agent_instance,
+                bound_instance=self._instance,
+            )
+        )
+        if not resolved_relation:
+            # M1: revisao de questao viva exige Relation elegivel; a questao
+            # global sem Relation nunca e alterada por participante sem
+            # Relation resolvida.
+            raise ValueError(SCOPE_REQUIRED)
+        require_eligible_relation(self.db, str(resolved_relation))
         result = transition_question_state(
             self.db,
             int(gap_id),
@@ -295,9 +335,9 @@ class InteriorityCircuit:
             reason=reason,
             interpretation=interpretation,
             relevance_justification=relevance_justification,
-            relation_id=relation_id,
+            relation_id=resolved_relation,
             user_id=participant_user_id,
-            agent_instance=agent_instance,
+            agent_instance=instance,
         )
         return {
             "contract_version": CONTRACT_VERSION,
@@ -340,6 +380,7 @@ class InteriorityCircuit:
             source_refs=source_refs,
             relation_id=relation_id,
             agent_instance=agent_instance,
+            bound_instance=self._instance,
             experience_id=experience_id,
             gap_id=gap_id,
             subject=subject,
@@ -375,6 +416,7 @@ class InteriorityCircuit:
             limit=limit,
             relation_id=relation_id,
             agent_instance=agent_instance,
+            bound_instance=self._instance,
         )
         return {
             "contract_version": CONTRACT_VERSION,
