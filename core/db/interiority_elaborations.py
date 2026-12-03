@@ -11,7 +11,10 @@ gravado.
 Retentativas nunca duplicam: ``UNIQUE(elaboration_id, voice)`` com
 ``ON CONFLICT DO UPDATE`` na voz e ``UNIQUE(agent_instance, idempotency_key)``
 na elaboracao. Voz concluida (``recorded``) e imutavel: primeiro gravador
-vence e processamento concorrente nunca sobrescreve o texto persistido.
+vence e processamento concorrente nunca sobrescreve o texto persistido. O
+fechamento (`finalize_elaboration`) deriva o status das vozes persistidas
+dentro da propria tentativa CAS: nunca grava resultado calculado sobre vozes
+mais antigas que as gravadas.
 """
 from __future__ import annotations
 
@@ -250,23 +253,38 @@ def elaboration_status(voices: Sequence[Dict[str, Any]]) -> tuple:
     return ELABORATION_COMPLETED, warnings
 
 
+def _voice_fingerprint(voices: Sequence[Dict[str, Any]]) -> str:
+    """Impressao digital do estado das vozes (``voz:status`` por voz).
+
+    E o unico estado do qual ``elaboration_status`` deriva; comparada na
+    gravacao, impede que o fechamento registre um resultado calculado sobre
+    vozes mais antigas que as persistidas.
+    """
+    return "|".join(
+        f"{item.get('voice')}:{item.get('status')}"
+        for item in sorted(voices or (), key=lambda item: str(item.get("voice")))
+    )
+
+
 def finalize_elaboration(
     db: Any,
     elaboration_id: int,
     *,
-    status: str,
-    warnings: Sequence[str],
     attempts: int = _MAX_FINALIZE_ATTEMPTS,
 ) -> Dict[str, Any]:
-    """Fecha a elaboracao com o status derivado das vozes (CAS por versao).
+    """Fecha a elaboracao com o status derivado das vozes persistidas (CAS).
 
-    Concorrencia com a mesma chave nunca perde o fechamento: conflito de
-    versao rele a linha e tenta de novo (mesmo padrao de
-    ``knowledge_questions._MAX_TRANSITION_ATTEMPTS``); so apos esgotar as
-    tentativas o conflito e declarado.
+    O status e calculado **dentro** de cada tentativa, a partir de uma leitura
+    das vozes posterior a leitura da versao — nunca calculado antes e gravado
+    depois. A gravacao e condicional (``version`` + impressao digital das
+    vozes): se outra conexao gravou voz ou fechamento entre a leitura e a
+    escrita, nada e gravado e a proxima tentativa recalcula pelo estado
+    vigente. Assim o fechamento reflete as vozes persistidas de forma
+    concorrente segura: um fechamento que calculou ``partial`` nunca
+    sobrescreve o ``completed`` ja gravado. Conflito rele a linha e tenta de
+    novo (mesmo padrao de ``knowledge_questions._MAX_TRANSITION_ATTEMPTS``);
+    so apos esgotar as tentativas o conflito e declarado.
     """
-    if status not in ELABORATION_STATUSES:
-        raise ValueError(f"elaboration_status_unknown:{status}")
     ensure_schema(db)
     cursor = db.conn.cursor()
     for _ in range(max(1, int(attempts))):
@@ -276,22 +294,31 @@ def finalize_elaboration(
         ).fetchone()
         if row is None:
             raise ValueError("elaboration_not_found")
-        current = dict(row)
-        version = int(current.get("version") or 1) + 1
+        version = int(dict(row).get("version") or 1)
+        # Vozes relidas DEPOIS da versao: nunca mais antigas que a versao lida.
+        voices = voices_for(db, int(elaboration_id))
+        status, warnings = elaboration_status(voices)
+        fingerprint = _voice_fingerprint(voices)
         try:
             cursor.execute(
                 """
                 UPDATE interiority_elaborations
                 SET status = ?, warnings_json = ?, version = ?, updated_at = ?
                 WHERE id = ? AND version = ?
+                  AND COALESCE((SELECT group_concat(voice_kind || ':' || status, '|')
+                                FROM (SELECT voice_kind, status FROM interiority_voices
+                                      WHERE elaboration_id = ? ORDER BY voice_kind)), '')
+                      = ?
                 """,
                 (
                     status,
                     json_payload(list(warnings), []),
-                    version,
+                    version + 1,
                     now,
                     int(elaboration_id),
-                    version - 1,
+                    version,
+                    int(elaboration_id),
+                    fingerprint,
                 ),
             )
             if cursor.rowcount != 1:

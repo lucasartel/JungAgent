@@ -59,15 +59,9 @@ import sqlite3
 from typing import Any, Dict, Optional
 
 from core.db.cognitive_provenance import resolve_cognitive_origin
-from core.db.interiority_elaborations import (
-    elaboration_by_key,
-    create_elaboration,
-)
 from core.db.interiority_store import (
     CONTRACT_VERSION,
     DEFAULT_CONTEXT_LIMIT,
-    ELABORATION_REFUSED,
-    ELABORATION_RUNNING,
     EXPERIENCE_ADMITTED,
     MAX_EXPERIENCE_CONTENT_CHARS,
     SCOPE_REQUIRED,
@@ -86,17 +80,15 @@ from core.db.knowledge_questions import (
 )
 from core.db.relations import require_eligible_relation
 from engines.interiority_context import retrieve_context as _retrieve_context
+from engines.interiority_elaborate import run_elaboration
 from engines.interiority_requests import (
     assert_same_payload as _assert_same_payload,
     assert_same_scope as _assert_same_scope,
     check_idempotency_key as _check_key,
     check_source_refs as _check_refs,
     experience_envelope as _experience_envelope,
-    load_experience as _load_experience,
-    load_question as _load_question,
-    recorded_outcome as _recorded_outcome,
 )
-from engines.interiority_voices import VoiceGenerator, run_voice_flow
+from engines.interiority_voices import VoiceGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -332,172 +324,30 @@ class InteriorityCircuit:
     ) -> Dict[str, Any]:
         """Orquestra canto, contracanto e coro em fluxo explicito.
 
-        As tres vozes sao registros distintos com proveniencia propria. O coro
-        so recebe base do canto; sem canto gravado nao ha geracao e a
-        elaboracao fecha ``failed``. Falha do coro (ou retorno vazio) nunca
-        fabrica sintese: ``synthesis_absent`` e declarado. Retentativa com a
-        mesma `idempotency_key` executa apenas vozes nao gravadas.
-
-        As referencias sao verificadas **antes de qualquer geracao de texto**
-        e os vereditos ficam preservados na elaboracao (``anchor_support``):
-        ancora bloqueante (``missing``/``unauthorized``) recusa com motivo
-        auditavel (``refused``) sem gerar nenhuma voz; ``unverifiable`` segue
-        com ``pending_review`` (amostra revisavel, nunca consentimento).
-
-        O ``subject`` do pedido e normalizado, persistido na elaboracao e
-        vinculado a chave: retomada e replay exigem o mesmo assunto
-        (``idempotency_key_payload_mismatch``).
-
-        Politica de replay (ancoras): a decisao registrada no primeiro pedido
-        e a decisao do replay. Recusa registrada e final — o replay devolve a
-        recusa original e nunca gera vozes, mesmo com a referencia depois
-        valida; e nenhuma recusa e devolvida sem estar registrada — referencia
-        que deixa de ser valida nao transforma o replay em recusa. Retomada de
-        elaboracao nao finalizada so gera texto com veredito atual nao
-        bloqueante; em qualquer caso o estado devolvido e o registrado.
+        Garantias do contrato — idempotencia vinculada ao pedido, politica de
+        replay das ancoras, referencias verificadas antes de qualquer texto e
+        ``subject`` vinculado a chave — estao documentadas e aplicadas em
+        `engines.interiority_elaborate.run_elaboration`, que executa o fluxo.
         """
         generator = voice_generator or self.voice_generator
         if generator is None:
             raise ValueError("voice_generator_required")
-        key = _check_key(idempotency_key)
-        refs = _check_refs(source_refs)
-        subject_text = str(subject or "").strip()
-
-        instance, resolved_origin, resolved_relation, participant = (
-            resolve_cognitive_origin(
-                self.db,
-                participant_user_id=participant_user_id,
-                relation_id=relation_id,
-                agent_instance=agent_instance,
-            )
+        outcome = run_elaboration(
+            self.db,
+            generator=generator,
+            participant_user_id=participant_user_id,
+            idempotency_key=idempotency_key,
+            source_refs=source_refs,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+            experience_id=experience_id,
+            gap_id=gap_id,
+            subject=subject,
         )
-        if not resolved_relation:
-            raise ValueError(SCOPE_REQUIRED)
-        require_eligible_relation(self.db, str(resolved_relation))
-
-        linked_experience = int(experience_id) if experience_id is not None else None
-        linked_gap = int(gap_id) if gap_id is not None else None
-
-        experience = None
-        if linked_experience is not None:
-            experience = _load_experience(
-                self.db, linked_experience, instance, resolved_relation
-            )
-            if experience["lifecycle_state"] != EXPERIENCE_ADMITTED:
-                raise ValueError("experience_not_admitted")
-            refs = list(
-                dict.fromkeys(refs + list(experience.get("source_refs") or ()))
-            )
-
-        question = None
-        if linked_gap is not None:
-            question = _load_question(
-                self.db, linked_gap, instance, resolved_relation
-            )
-            gap_ref = f"knowledge_gap#{linked_gap}"
-            if gap_ref not in refs:
-                refs = refs + [gap_ref]
-
-        existing = elaboration_by_key(self.db, instance, key)
-        reused = False
-        if existing is not None:
-            _assert_same_scope(existing, resolved_relation, participant)
-            _assert_same_payload(
-                existing,
-                refs,
-                experience_id=linked_experience,
-                gap_id=linked_gap,
-                subject=subject_text,
-            )
-            row = existing
-            reused = True
-        else:
-            row = None
-
-        # Verificacao das referencias antes de qualquer geracao de texto;
-        # os vereditos (inclusive o motivo de recusa) ficam preservados.
-        support = verify_anchor_support(
-            self.db, refs, agent_instance=instance, relation_id=resolved_relation
-        )
-        blocking = [
-            ref for ref, verdict in support["refs"].items() if verdict in BLOCKING_VERDICTS
-        ]
-        refusal_reason = support_reason(support["refs"]) if blocking else None
-
-        if row is None:
-            try:
-                row = create_elaboration(
-                    self.db,
-                    agent_instance=instance,
-                    user_id=participant,
-                    origin_relation_id=resolved_relation,
-                    origin_class=resolved_origin,
-                    idempotency_key=key,
-                    experience_id=linked_experience,
-                    gap_id=linked_gap,
-                    source_refs=refs,
-                    anchor_support={**support, "reason": refusal_reason},
-                    status=ELABORATION_REFUSED if blocking else ELABORATION_RUNNING,
-                    refusal_reason=refusal_reason,
-                    warnings=["source_refs_blocking"] if blocking else [],
-                    subject=subject_text,
-                )
-            except sqlite3.IntegrityError:
-                # Corrida de concorrencia com a mesma chave: o vencedor gravou
-                # primeiro e o replay devolve o resultado original, sem duplicar.
-                existing = elaboration_by_key(self.db, instance, key)
-                if existing is None:
-                    raise
-                _assert_same_scope(existing, resolved_relation, participant)
-                _assert_same_payload(
-                    existing,
-                    refs,
-                    experience_id=linked_experience,
-                    gap_id=linked_gap,
-                    subject=subject_text,
-                )
-                row = existing
-                reused = True
-
-        if reused and (
-            str(row.get("status")) == ELABORATION_REFUSED or blocking
-        ):
-            # Politica de replay: a decisao registrada decide. Recusa gravada e
-            # final (nunca gera vozes depois dela) e nenhuma recusa e devolvida
-            # sem estar registrada — com veredito atual bloqueante, nada e
-            # gerado e o estado gravado e devolvido como esta.
-            outcome = _recorded_outcome(
-                self.db, row, row.get("refusal_reason"), reused=True
-            )
-        elif blocking:
-            # Ancora bloqueante em pedido novo nunca gera texto: a recusa e
-            # registrada e devolvida com os vereditos.
-            outcome = _recorded_outcome(
-                self.db, row, refusal_reason, reused=False
-            )
-        else:
-            outcome = run_voice_flow(
-                self.db,
-                row=row,
-                refs=refs,
-                generator=generator,
-                participant=participant,
-                instance=instance,
-                relation_id=resolved_relation,
-                origin_class=resolved_origin,
-                experience=experience,
-                question=question,
-                subject=subject_text,
-                reused=reused,
-            )
-        anchor_support = row.get("anchor_support") or {}
         return {
             "contract_version": CONTRACT_VERSION,
             "operation": "elaboration.elaborate",
             **outcome,
-            "anchor_support": anchor_support,
-            "refusal_reason": row.get("refusal_reason"),
-            "pending_review": bool(anchor_support.get("pending_review")),
         }
 
     # ------------------------------------------------------------------

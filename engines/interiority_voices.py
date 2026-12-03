@@ -18,7 +18,10 @@ Guarantias (mestre, Secao 5.1):
 * **Concorrencia converge**: processamento concorrente nunca conflita — o
   primeiro gravador vence por voz, a voz ``recorded`` nunca e sobrescrita e
   toda cadeia parte do texto persistido de fato (inclusive o gravado por
-  outra conexao), nunca do texto gerado e nao gravado.
+  outra conexao), nunca do texto gerado e nao gravado. O fechamento reflete
+  as vozes persistidas no momento da gravacao (CAS + impressao digital das
+  vozes): um resultado calculado ``partial`` nunca sobrescreve o
+  ``completed`` ja gravado.
 * **Persistencia antes da cadeia**: uma voz so alimenta a proxima apos a
   propria persistencia confirmada; geracao sem gravacao nunca vira base do
   coro (a voz fica ``failed`` com ``voice_persistence_failed``).
@@ -39,7 +42,6 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 from core.db.cognitive_provenance import cognitive_provenance
 from core.db.interiority_elaborations import (
-    elaboration_status,
     finalize_elaboration,
     record_voice,
     voices_for,
@@ -241,16 +243,20 @@ def run_voice_flow(
             # concorrente que venceu a gravacao desta voz.
             _adopt(voice, stored)
 
-    voices = voices_for(db, elaboration_id)
-    status, warnings = elaboration_status(voices)
     if reused and not reran and row.get("status") != ELABORATION_RUNNING:
         # Replay puro: nenhuma voz reexecutada, nada regravado.
         final = row
     else:
         # Inclui a recuperacao: elaboracao interrompida antes do fechamento
         # (vozes gravadas, status ``running``) e finalizada pelo que ja esta
-        # gravado, sem gerar vozes novamente.
-        final = finalize_elaboration(db, elaboration_id, status=status, warnings=warnings)
+        # gravado, sem gerar vozes novamente. O fechamento deriva o status das
+        # vozes persistidas dentro da propria tentativa CAS — nunca de uma
+        # leitura anterior desta conexao, que uma gravacao concorrente pode
+        # ter deixado para tras.
+        final = finalize_elaboration(db, elaboration_id)
+    # Vozes relidas apos o fechamento: a resposta descreve o mesmo estado
+    # persistido que foi fechado, nunca uma fotografia anterior.
+    voices = voices_for(db, elaboration_id)
     coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})
     return {
         "reused": reused,
