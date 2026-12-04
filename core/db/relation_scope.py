@@ -98,14 +98,67 @@ def resolve_relation_query_scope(
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
     admin_user_id: Optional[str] = None,
+    bound_instance: Optional[str] = None,
 ) -> RelationQueryScope:
     """Resolve + verifica a Relation de ``user_id`` para consultas brutas.
 
     Inelegivel ou nao verificavel recusa a execucao; participante sem
     Relation resolvida recebe escopo vazio (leituras) ou recusa
     (``require_production``); o admin legado cai na quarentena.
+
+    Contrato M2: um ``relation_id`` de cliente so resolve com consistencia de
+    cadastro VERIFICADA sob a instancia vinculada (reuso de
+    ``engines.interiority_scope.verify_relation_claim``). Claim sem cadastro,
+    de outro participante ou de outra instancia recebe a MESMA resposta da
+    ausencia de Relation (``relation_scope_required_for_production``) — sem
+    oraculo de existencia — e a posse nao verificavel recusa
+    (``consent_gate_unavailable_for_relation_scope``). Participante VAZIO
+    tambem recusa: sem participante nao ha posse a conferir.
+
+    Instancia: a vinculada NO SERVIDOR (``bound_instance`` do chamador
+    server-side, ou o binding do ``db`` / cadeia canonica) nunca e
+    substituida pela recebida — ``agent_instance`` e CLAIM, e uma alegacao
+    que contradiz o vinculo recusa com ``agent_instance_authentication_mismatch``
+    (leitor com envelope fechado ``1 = 0``; produtor recusa em
+    ``require_production``), mesmo quando a Relation alegada existe e e
+    valida na instancia alegada.
     """
-    api = relations_api(db, agent_instance=agent_instance)
+    from core.db.cognitive_provenance import cognitive_agent_instance
+    from engines.interiority_scope import (
+        INSTANCE_AUTH_MISMATCH,
+        authenticated_instance,
+        verify_relation_claim,
+    )
+
+    bound = str(bound_instance or "").strip() or cognitive_agent_instance(db, None)
+    api = relations_api(db, agent_instance=bound)
+    # O claim de instancia so e conferido quando ha claim de Relation (o par
+    # alegado), como em `engines.will_scope`; sem claim, o valor recebido
+    # preserva a semantica de "instancia pedida" do resolvedor canonico.
+    if str(relation_id or "").strip():
+        try:
+            instance = authenticated_instance(
+                db, claimed=str(agent_instance or ""), bound=bound
+            )
+        except ValueError as exc:
+            if str(exc) != INSTANCE_AUTH_MISMATCH:
+                raise
+            return RelationQueryScope(denied=INSTANCE_AUTH_MISMATCH)
+        try:
+            relation_id = verify_relation_claim(
+                api,
+                participant_user_id=str(user_id),
+                instance=instance,
+                relation_id=relation_id,
+            )
+        except ValueError as exc:
+            if str(exc) != "relation_scope_required_for_production":
+                raise
+            # Mesma resposta da ausencia de Relation: o leitor segue com
+            # escopo vazio e o produtor recusa em ``require_production``.
+            return RelationQueryScope(
+                denied="relation_scope_required_for_production"
+            )
     try:
         resolved = api.resolve_relation_id(
             agent_instance=agent_instance,
@@ -117,6 +170,10 @@ def resolve_relation_query_scope(
             # O admin legado segue permitido mesmo sem a API de Relations.
             return RelationQueryScope(legacy_admin=True)
         raise ValueError("consent_gate_unavailable_for_relation_scope") from exc
+    except ValueError:
+        # Corrida entre a verificacao e a resolucao: resposta externa uniforme
+        # (nunca oraculo de existencia de Relation alheia).
+        return RelationQueryScope(denied="relation_scope_required_for_production")
     if resolved:
         require_eligible_relation(api, str(resolved))
         return RelationQueryScope(relation_id=str(resolved))

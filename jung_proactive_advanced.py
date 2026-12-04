@@ -1049,9 +1049,12 @@ Mensagem enviada: "{message}..."
     ) -> Optional[datetime]:
         """Prazo do cooldown relacional ou ``None`` apenas para ausencia genuina.
 
-        Caminho legado (sem ``agent_instance``): inalterado -- pick textual e
-        leitura permissiva (historico invalido vira "sem cooldown"). Fora do
-        escopo deste corte R3c.
+        Caminho legado (sem ``agent_instance``): pick textual e leitura
+        permissiva (historico invalido vira "sem cooldown"), inalterada em
+        R3c; a adaptacao M2 acrescenta apenas o isolamento de INSTANCIA
+        quando a tabela tem a coluna — linhas de outra instancia nunca
+        entram no diagnostico (``NULL`` = migracao sem carimbo segue
+        visivel). Sem claim de Relation neste caminho.
 
         Caminho ESCOPADO (``agent_instance`` informado): le TODAS as linhas do
         escopo (sem ``ORDER BY`` textual, com teto ``MAX_SCOPED_COOLDOWN_ROWS``),
@@ -1071,13 +1074,26 @@ Mensagem enviada: "{message}..."
             raise ValueError("relation_id requires agent_instance")
         if agent_instance is None:
             cursor = self.db.conn.cursor()
-            cursor.execute("""
-                SELECT timestamp
-                FROM proactive_approaches
-                WHERE user_id = ?
-                ORDER BY timestamp DESC
-                LIMIT 1
-            """, (user_id,))
+            query = "SELECT timestamp FROM proactive_approaches WHERE user_id = ?"
+            params: list = [user_id]
+            try:
+                legacy_columns = {
+                    col[1]
+                    for col in cursor.execute("PRAGMA table_info(proactive_approaches)")
+                }
+            except sqlite3.Error:
+                legacy_columns = set()
+            if "agent_instance" in legacy_columns:
+                # M2: o pick legado continua permissivo, mas o diagnostico de
+                # cooldown nunca decide com historico de OUTRA instancia.
+                from engines.will_scope import resolve_instance
+
+                query += " AND (agent_instance = ? OR agent_instance IS NULL)"
+                params.append(
+                    resolve_instance(getattr(self.db, "agent_instance", None))
+                )
+            query += " ORDER BY timestamp DESC LIMIT 1"
+            cursor.execute(query, tuple(params))
             row = cursor.fetchone()
             if not row:
                 return None
@@ -1319,7 +1335,31 @@ Responda APENAS com JSON válido:
         expression_id = (payload or {}).get("will_expression_id")
         if expression_id is None:
             raise ValueError("will_proactive_expression_required")
-        scope = scope_context(self.db, **((payload or {}).get("will_scope") or {}))
+        # O payload e dado (M2): so os atributos de escopo sao aceitos do
+        # dicionario recebido, e o participante vem SEMPRE do pedido do
+        # servidor — nunca do dicionario recebido — com o claim de Relation so
+        # resolvendo com a posse conferida sob a instancia vinculada.
+        received = dict((payload or {}).get("will_scope") or {})
+        # `bound_instance` e vinculo de SERVIDOR: o vinculo e determinado aqui
+        # (cadeia canonica do servidor), nunca pelos dados recebidos. O valor
+        # recebido vale no maximo como CLAIM do vinculo — ecoar o vinculo do
+        # servidor resolve; tentar SUBSTITUI-lo e recusado
+        # (agent_instance_authentication_mismatch) ANTES de gravar ou executar
+        # qualquer efeito.
+        from engines.interiority_scope import authenticated_instance, bind_instance
+
+        bound = bind_instance(self.db)
+        authenticated_instance(
+            self.db,
+            claimed=str(received.get("bound_instance") or ""),
+            bound=bound,
+        )
+        scope_payload = {
+            key: received.get(key) for key in ("agent_instance", "relation_id", "scope_kind")
+        }
+        if scope_payload.get("relation_id"):
+            scope_payload["resolve_participant_user_id"] = str(user_id)
+        scope = scope_context(self.db, **scope_payload)
         expected = {**scope, "user_id": user_id}
         conversation_id = record_delivery(self.db, expression_id, expected=expected)
         if conversation_id is not None:

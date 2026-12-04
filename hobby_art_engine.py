@@ -671,6 +671,7 @@ Responda APENAS com JSON valido:
             self.db,
             relation_id=scope.relation_id,
             agent_instance=self.agent_instance,
+            resolve_participant_user_id=user_id,
         )
         columns, values = scoped_insert_columns(
             cursor, "agent_hobby_artifacts", base_columns, base_values, will_scope

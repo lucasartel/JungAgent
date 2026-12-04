@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from engines.will_scope import (
     GLOBAL_SCOPE,
     RELATION_SCOPE,
+    resolve_instance,
     scope_context,
     scope_where_clause,
     scoped_insert_columns,
@@ -399,11 +400,24 @@ def load_latest_will_state_from_sqlite(
     conn.row_factory = sqlite3.Row
     try:
         cursor = conn.cursor()
+        # Item M2/R3a: o verificador recebe uma API de Relations sobre a
+        # PROPRIA conexao SQLite (nunca ``None``) e o participante do pedido —
+        # sem isso o claim de Relation e inevitavelmente recusado por falta de
+        # ferramentas de verificacao (fail-closed, mas imprestavel).
+        # O adaptador nasce com o vinculo de SERVIDOR (cadeia canonica), nunca
+        # com a ``agent_instance`` recebida: o valor do pedido e CLAIM e nao
+        # pode validar a si mesma — mesmo com uma Relation VALIDA na instancia
+        # alegada, a alegacao de outra instancia e recusada.
+        from core.db.relation_scope import RawConnectionRelationsAPI
+        from engines.interiority_scope import bind_instance
+
+        relations = RawConnectionRelationsAPI(conn, agent_instance=bind_instance(conn))
         scope = scope_context(
-            None,
+            relations,
             agent_instance=agent_instance,
             relation_id=relation_id,
             scope_kind=scope_kind,
+            resolve_participant_user_id=user_id if relation_id else None,
         )
         query = """
             SELECT *
@@ -473,6 +487,7 @@ def load_latest_will_state(
         agent_instance=agent_instance,
         relation_id=relation_id,
         scope_kind=scope_kind,
+        resolve_participant_user_id=user_id if relation_id else None,
     )
     query = """
         SELECT *
@@ -562,6 +577,7 @@ class WillEngine:
         user_id: str,
         limit: int = 5,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
     ) -> List[Dict[str, str]]:
         cursor = self.db.conn.cursor()
         query = """
@@ -584,7 +600,7 @@ class WillEngine:
             # migração sem carimbo continua visível (mesma política do
             # legacy_quarantine_clause: bloqueia só a outra instância).
             query += " AND (agent_instance = ? OR agent_instance IS NULL)"
-            params.append(self.agent_instance)
+            params.append(agent_instance or getattr(self, "agent_instance", None))
         query += " ORDER BY timestamp DESC LIMIT ?"
         params.append(limit)
         cursor.execute(query, tuple(params))
@@ -638,6 +654,7 @@ class WillEngine:
         user_id: str,
         limit: int = 3,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
         query = """
@@ -654,7 +671,7 @@ class WillEngine:
                 query += " AND relation_id IS NULL"
         if "agent_instance" in table_columns(cursor, "rumination_insights"):
             query += " AND (agent_instance = ? OR agent_instance IS NULL)"
-            params.append(self.agent_instance)
+            params.append(agent_instance or getattr(self, "agent_instance", None))
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         cursor.execute(query, tuple(params))
@@ -665,6 +682,7 @@ class WillEngine:
         user_id: str,
         limit: int = 4,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
         try:
@@ -684,7 +702,9 @@ class WillEngine:
                     query += " AND relation_id IS NULL"
                 if "agent_instance" in table_columns(cursor, "rumination_tensions"):
                     query += " AND (agent_instance = ? OR agent_instance IS NULL)"
-                    params.append(self.agent_instance)
+                    params.append(
+                        agent_instance or getattr(self, "agent_instance", None)
+                    )
             query += " ORDER BY maturity_score DESC, intensity DESC, id DESC LIMIT ?"
             params.append(limit)
             cursor.execute(query, tuple(params))
@@ -693,18 +713,30 @@ class WillEngine:
             logger.debug("WillEngine: sem tensoes ruminativas ativas: %s", exc)
             return []
 
-    def _latest_meta_consciousness(self, user_id: str) -> Optional[Dict[str, Any]]:
+    def _latest_meta_consciousness(
+        self, user_id: str, *, agent_instance: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
-        cursor.execute(
-            """
+        query = """
             SELECT dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json, created_at
             FROM agent_meta_consciousness
             WHERE user_id = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
+        """
+        params: List[Any] = [user_id]
+        if "agent_instance" in table_columns(cursor, "agent_meta_consciousness"):
+            # Mesma politica das conversas (C12g/M2): a leitura nunca mistura
+            # leituras metaconscientes de outra instancia; NULL = migracao sem
+            # carimbo continua visivel (so a outra instancia e bloqueada).
+            # A instancia e a do ESCOPO efetivamente autorizado (M2/R3a):
+            # ``self.agent_instance`` nunca substitui a escopo resolvido.
+            query += " AND (agent_instance = ? OR agent_instance IS NULL)"
+            params.append(
+                resolve_instance(
+                    agent_instance or getattr(self, "agent_instance", None)
+                )
+            )
+        query += " ORDER BY created_at DESC, id DESC LIMIT 1"
+        cursor.execute(query, tuple(params))
         row = cursor.fetchone()
         if not row:
             return None
@@ -771,10 +803,11 @@ class WillEngine:
         self,
         user_id: str,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         try:
             return self.db.get_latest_relational_state(
-                agent_instance=self.agent_instance,
+                agent_instance=agent_instance or getattr(self, "agent_instance", None),
                 user_id=user_id,
                 relation_id=relation_id,
             )
@@ -801,27 +834,39 @@ class WillEngine:
             scope_kind=scope_kind,
             resolve_participant_user_id=user_id,
         )
+        # Escopo efetivamente autorizado (M2/R3a): todas as fontes do
+        # diagnostico leem pela instancia/Relation do escopo resolvido —
+        # ``self.agent_instance`` nunca traz dado de outra instancia.
         scoped_relation_id = scope.get("relation_id")
+        scoped_instance = scope.get("agent_instance")
         dream = self._latest_dream(
             user_id,
             relation_id=scoped_relation_id,
-            agent_instance=scope.get("agent_instance"),
+            agent_instance=scoped_instance,
         )
-        rumination = self._recent_rumination(user_id, relation_id=scoped_relation_id)
-        active_tensions = self._active_rumination_tensions(user_id, relation_id=scoped_relation_id)
-        meta = self._latest_meta_consciousness(user_id)
+        rumination = self._recent_rumination(
+            user_id, relation_id=scoped_relation_id, agent_instance=scoped_instance
+        )
+        active_tensions = self._active_rumination_tensions(
+            user_id, relation_id=scoped_relation_id, agent_instance=scoped_instance
+        )
+        meta = self._latest_meta_consciousness(user_id, agent_instance=scoped_instance)
         hobby = self._latest_hobby(
             user_id,
             relation_id=scoped_relation_id,
-            agent_instance=scope.get("agent_instance"),
+            agent_instance=scoped_instance,
         )
         world = self._latest_world_state(world_state)
         relational = (
-            self._latest_relational_state(user_id, relation_id=scoped_relation_id)
+            self._latest_relational_state(
+                user_id, relation_id=scoped_relation_id, agent_instance=scoped_instance
+            )
             if scoped_relation_id
-            else self._latest_relational_state(user_id)
+            else self._latest_relational_state(user_id, agent_instance=scoped_instance)
         )
-        conversations = self._recent_conversations(user_id, relation_id=scoped_relation_id)
+        conversations = self._recent_conversations(
+            user_id, relation_id=scoped_relation_id, agent_instance=scoped_instance
+        )
         pressure_state = None
         try:
             from will_pressure import load_latest_pressure_state
@@ -1474,13 +1519,16 @@ Material do ciclo:
         cycle_id: Optional[str] = None,
         *,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
         scope_kind: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        # M2/R3a: a instancia do escopo da chamada prevalece sobre a do
+        # motor; ``self.agent_instance`` so vale como padrao.
         return load_latest_will_state(
             self.db,
             user_id=user_id,
             cycle_id=cycle_id,
             relation_id=relation_id,
-            agent_instance=self.agent_instance,
+            agent_instance=agent_instance or self.agent_instance,
             scope_kind=scope_kind,
         )

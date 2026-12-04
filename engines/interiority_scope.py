@@ -42,13 +42,17 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional, Tuple
 
-from core.db.cognitive_provenance import (
-    cognitive_agent_instance,
-    resolve_cognitive_origin,
-)
-from core.db.interiority_store import SCOPE_REQUIRED
-
+# As dependencias de `core.db.*` sao importadas DENTRO das funcoes que as usam:
+# `core/__init__` puxa embeddings/provedores e os consumidores leves da
+# verificacao (`engines.will_scope`, testes sem stub de `openai`) precisam
+# importa-la sem esse custo.
 logger = logging.getLogger(__name__)
+
+# Sentinela canonica de recusa de escopo: espelha literalmente
+# `core.db.interiority_store.SCOPE_REQUIRED` (mesma pratica de
+# `core/db/relation_scope.py`), mantida como literal para a verificacao ser
+# importavel sem `core.__init__`.
+SCOPE_REQUIRED = "relation_scope_required_for_production"
 
 # Claim de instancia que contradiz a instancia autenticada: recusa seca, sem
 # ampliar o tenancy nem revelar dados de outra instancia.
@@ -78,6 +82,8 @@ def bind_instance(db: Any, explicit: Optional[str] = None) -> str:
     instancia da operacao), nunca um claim de cliente: sem ele vale a cadeia
     canonica do proprio agente em execucao.
     """
+    from core.db.cognitive_provenance import cognitive_agent_instance
+
     return str(explicit or "").strip() or cognitive_agent_instance(db, None)
 
 
@@ -90,8 +96,15 @@ def authenticated_instance(
     `InteriorityCircuit`) foi construido; sem ela vale a cadeia canonica do
     proprio agente em execucao. Um claim igual e aceito (o cliente pode
     ecoar a instancia); um claim diferente e recusado.
+
+    Com ``bound`` explicito nada de ``core.db.*` e importado: consumidores
+    leves (testes sem stub de ``openai``) verificam sem custo de import.
     """
-    base = str(bound or "").strip() or cognitive_agent_instance(db, None)
+    base = str(bound or "").strip()
+    if not base:
+        from core.db.cognitive_provenance import cognitive_agent_instance
+
+        base = cognitive_agent_instance(db, None)
     claim = str(claimed or "").strip()
     if claim and claim != base:
         logger.warning(
@@ -125,10 +138,18 @@ def verify_relation_claim(
     a sentinela canonica (`relation_scope_required_for_production`) —
     identica a ausencia de Relation. A disponibilidade das ferramentas e
     conferida ANTES do cadastro, para que a resposta tambem nao dependa do id.
+    Participante VAZIO tambem recusa (mesma sentinela): sem participante nao
+    ha posse a conferir, e uma Relation existente nunca resolve so por existir.
     """
     claim = str(relation_id or "").strip() or None
     if claim is None:
         return None
+    participant = str(participant_user_id or "").strip()
+    if not participant:
+        # Sem participante nao ha posse a conferir: uma Relation existente
+        # nunca resolve so por existir (fail-closed, sentinela canonica).
+        logger.warning("interiority_scope: claim sem participante recusado")
+        raise ValueError(SCOPE_REQUIRED)
     reader = getattr(db, "get_agent_relation", None)
     resolver = getattr(db, "resolve_relation_id", None)
     if not callable(reader) or not callable(resolver):
@@ -138,13 +159,13 @@ def verify_relation_claim(
     if reader(claim) is None:
         logger.warning(
             "interiority_scope: relation_id sem cadastro recusado user=%s",
-            participant_user_id,
+            participant,
         )
         raise ValueError(SCOPE_REQUIRED)
     try:
         resolved = resolver(
             agent_instance=instance,
-            participant_user_id=participant_user_id,
+            participant_user_id=participant,
             relation_id=claim,
         )
     except ValueError:
@@ -152,13 +173,13 @@ def verify_relation_claim(
         # ausencia de cadastro — resposta externa uniforme.
         logger.warning(
             "interiority_scope: relation_id sem posse recusado user=%s",
-            participant_user_id,
+            participant,
         )
         raise ValueError(SCOPE_REQUIRED) from None
     if str(resolved or "").strip() != claim:
         logger.warning(
             "interiority_scope: relation_id nao resolvido recusado user=%s",
-            participant_user_id,
+            participant,
         )
         raise ValueError(SCOPE_REQUIRED)
     return claim
@@ -192,6 +213,8 @@ def resolve_verified_origin(
     participant = str(participant_user_id or "").strip()
     if not participant:
         raise ValueError(SCOPE_REQUIRED)
+    from core.db.cognitive_provenance import resolve_cognitive_origin
+
     instance = authenticated_instance(db, claimed=agent_instance, bound=bound_instance)
     verified_claim = verify_relation_claim(
         db, participant_user_id=participant, instance=instance, relation_id=relation_id

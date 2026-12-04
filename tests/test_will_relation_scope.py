@@ -287,8 +287,8 @@ def test_relation_will_states_and_pressure_are_separate_from_global_state():
     relation_b = _register(db, "participant_b")
     engine = will.WillEngine(db)
 
-    scope_a = db.resolve_will_scope(relation_id=relation_a)
-    scope_b = db.resolve_will_scope(relation_id=relation_b)
+    scope_a = db.resolve_will_scope(relation_id=relation_a, resolve_participant_user_id="participant_a")
+    scope_b = db.resolve_will_scope(relation_id=relation_b, resolve_participant_user_id="participant_b")
     global_scope = db.resolve_will_scope()
     engine._save_state("participant_a", "2026-09-03", "will", "pytest", "fallback", _state("saber"), {}, scope_a)
     engine._save_state("participant_b", "2026-09-03", "will", "pytest", "fallback", _state("expressar"), {}, scope_b)
@@ -325,7 +325,7 @@ def test_probes_require_a_relation_id_for_relation_scope():
     pressure = _load_module("will_pressure_probe_scope_test", "will_pressure.py")
     db = ScopedWillDB()
     relation_a = _register(db, "participant_a")
-    scope_a = db.resolve_will_scope(relation_id=relation_a)
+    scope_a = db.resolve_will_scope(relation_id=relation_a, resolve_participant_user_id="participant_a")
     will.WillEngine(db)._save_state(
         "participant_a", "2026-09-03", "will", "pytest", "fallback", _state("relacionar"), {}, scope_a
     )
