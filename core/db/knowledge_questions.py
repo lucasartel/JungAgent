@@ -44,7 +44,7 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from core.db.cognitive_ownership import is_globally_readable
 from core.db.db_lock import db_lock as _shared_db_lock
@@ -55,6 +55,13 @@ from core.db.cognitive_provenance import (
     json_payload,
     normalize_source_refs,
     resolve_cognitive_origin,
+)
+# Ledger de correcoes: a `question.revise` troca MATERIAL decidido e avanca a
+# versao dele no impacto, na mesma transacao (revisao M2).
+from core.db.derived_correction_material import material_change_write
+from core.db.derived_corrections import (
+    TARGET_KIND_QUESTION,
+    ensure_schema as _ensure_correction_schema,
 )
 from core.db.knowledge_question_anchors import (
     BLOCKING_VERDICTS,
@@ -110,6 +117,31 @@ ALLOWED_TRANSITIONS: Dict[str, frozenset] = {
 }
 
 # Verificacao de ancoras: ``core/db/knowledge_question_anchors.py``.
+
+# Material visivel de uma questao: o que a revisao decide. Trocar
+# ``question_state``, ``question_interpretation_json`` ou
+# ``relevance_justification`` muda o que o leitor ve da questao e volta a
+# exigir decisao no ledger de correcoes; motivo de transicao
+# (``question_state_reason``) e veredito de ancoras (``question_support_json``)
+# sao trilha/evidencia — troca-los sozinha nao reabre decisao nenhuma (mesmo
+# criterio de ``core.db.interiority_records.VOICE_MATERIAL_FIELDS``).
+QUESTION_MATERIAL_FIELDS: Sequence[str] = (
+    "question_state",
+    "question_interpretation_json",
+    "relevance_justification",
+)
+
+
+def question_material(row: Any) -> tuple:
+    """Material visivel da questao, em tupla comparavel.
+
+    ``None`` quando nao ha linha; para linhas, os campos de
+    ``QUESTION_MATERIAL_FIELDS`` na mesma ordem — a comparacao de
+    antes/depois da gravacao diz se o material mudou de fato para o leitor.
+    """
+    data = dict(row) if row is not None else {}
+    return tuple(data.get(field) for field in QUESTION_MATERIAL_FIELDS)
+
 
 _MAX_TRANSITION_ATTEMPTS = 3
 
@@ -331,6 +363,12 @@ def transition_question_state(
     ``active``. Valida escopo da instancia/Relation (fail-closed),
     exige Relation elegivel e, na reabertura de questao bloqueada,
     revalida as ancoras e atualiza o veredito de sustentacao.
+
+    A transicao troca o MATERIAL visivel da questao (``question_material``):
+    com impacto de correcao vivo sobre ela, a ``material_version`` avanca e o
+    ``retained`` volta a ``pending`` na MESMA transacao da gravacao — decisao
+    amarrada a versao antiga nunca libera material novo
+    (``core/db/derived_correction_material``).
     """
     target = str(new_state or "").strip().lower()
     if target not in QUESTION_STATES:
@@ -417,6 +455,16 @@ def transition_question_state(
                 if new_relevance is not None
                 else parent.get("relevance_justification")
             )
+            material_changed = question_material(parent) != question_material(
+                {
+                    "question_state": target,
+                    "question_interpretation_json": interpretation_value,
+                    "relevance_justification": relevance_value,
+                }
+            )
+            # Schema do ledger de correcoes sob a guarda e ANTES de qualquer
+            # escrita: o `ensure_schema` nunca roda no meio da transacao abaixo.
+            _ensure_correction_schema(db)
             cursor = db.conn.cursor()
             try:
                 cursor.execute(
@@ -455,6 +503,20 @@ def transition_question_state(
                         else (interpretation_value or "{}")
                     ),
                 )
+                if material_changed:
+                    # Material novo da questao exige decisao nova (revisao M2):
+                    # a decisao sobre o material ANTIGO — e sobre a versao
+                    # antiga dele — nao cobre o estado/interpretacao/
+                    # justificativa que a transicao gravou no lugar. A versao
+                    # do material AVANCA em todo impacto vivo (`pending`/
+                    # `retained`), o `retained` volta a `pending` e o pedido
+                    # reabre, na MESMA transacao da gravacao da questao. So uma
+                    # decisao amarrada a versao nova volta a liberar o material.
+                    material_change_write(
+                        db,
+                        record_kind=TARGET_KIND_QUESTION,
+                        record_id=int(gap_id),
+                    )
                 db.conn.commit()
             except sqlite3.Error:
                 db.conn.rollback()

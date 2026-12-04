@@ -33,6 +33,7 @@ from core.db import (  # noqa: E402
     derived_correction_records,
     derived_correction_resolve,
     derived_corrections,
+    knowledge_questions,
 )
 from core.db.derived_correction_records import record_captured_voice  # noqa: E402
 from core.db.derived_corrections import (  # noqa: E402
@@ -2171,6 +2172,244 @@ def test_material_change_during_a_decision_is_refused_and_keeps_the_block(
     )
     assert final_voices["contracanto"].get("withheld") is not True
     assert final["correction_withheld"] == {"pending": 0, "retracted": 0}
+
+
+# ---------------------------------------------------------------------------
+# `question.revise` troca material decidido: versao avanca, decisao reabre
+# ---------------------------------------------------------------------------
+
+
+def _question_material_version(db, gap_id):
+    row = db.conn.execute(
+        "SELECT material_version FROM derived_correction_impacts"
+        " WHERE record_kind = 'question' AND record_id = ?",
+        (int(gap_id),),
+    ).fetchone()
+    assert row is not None, f"impacto ausente: question#{gap_id}"
+    return int(row[0])
+
+
+def test_question_change_after_retained_demands_a_new_decision(tmp_path):
+    """`question.revise` apos decisao `retained`: material novo, decisao nova.
+
+    A revisao decide a questao como `retained` e o pedido fecha. A
+    `question.revise` troca depois o estado, a interpretacao e a justificativa
+    dela: a decisao sobre o material ANTIGO nao cobra o novo. O impacto volta
+    a `pending` (a `material_version` avanca), o pedido reabre e a questao sai
+    do recorte — a repeticao ATRASADA da decisao `retained` antiga e recusada
+    (`correction_impact_material_changed`) e so uma decisao amarrada a versao
+    nova devolve a questao, ja com o estado novo visivel.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    question = circuit.propose_question(
+        participant_user_id="alice",
+        topic="memoria",
+        the_gap=f"{MARK_GAP}: como separar fonte de inferencia?",
+        question_kind="sense_question",
+        source_kind="conversation",
+        relevance_justification="justificativa original da questao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    gap_id = int(question["gap_id"])
+
+    # A revisao decide a questao como mantida e o pedido fecha.
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-revisao-questao",
+        action=ACTION_CORRECTION,
+        target_kind="question",
+        target_id=gap_id,
+        reason="a questao foi derivada de material corrigido",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    assert {(i["record_kind"], i["record_id"]) for i in applied["impacts"]} == {
+        ("question", gap_id)
+    }
+    decided_payload = _decisions(applied["impacts"], STATE_RETAINED)
+    assert {item["material_version"] for item in decided_payload} == {0}
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=decided_payload,
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_GAP in _dump(ctx)
+
+    # `question.revise` troca o MATERIAL da questao decidida.
+    revised = knowledge_questions.transition_question_state(
+        db,
+        gap_id,
+        "investigating",
+        interpretation={"hipotese": "fonte separada por ancoras"},
+        relevance_justification="justificativa nova da questao",
+        relation_id=rel,
+        agent_instance=_INSTANCE_A,
+    )
+    assert revised["question_state"] == "investigating"
+
+    # A decisao antiga nao cobre o material novo: impacto de volta a
+    # `pending`, versao do material avancada e pedido reaberto.
+    assert _impact_states(db) == {("question", gap_id): STATE_PENDING}
+    assert _question_material_version(db, gap_id) == 1
+    assert (
+        db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
+        == "pending_reconciliation"
+    )
+    assert derived_corrections.blocked_records(
+        db, agent_instance=_INSTANCE_A, origin_relation_id=rel
+    ) == {("question", gap_id): STATE_PENDING}
+
+    # Repeticao ATRASADA da decisao antiga: recusa observavel, bloqueio intacto.
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=decided_payload,
+            relation_id=rel,
+        )
+    assert _impact_states(db) == {("question", gap_id): STATE_PENDING}
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_GAP not in _dump(ctx2)
+    assert ctx2["correction_withheld"] == {"pending": 1, "retracted": 0}
+
+    # A decisao amarrada a versao NOVA e so a que devolve a questao.
+    fresh = _decision(db, "question", gap_id, STATE_RETAINED)
+    assert fresh["material_version"] == 1
+    done2 = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=[fresh],
+        relation_id=rel,
+    )
+    assert done2["status"] == "reconciled"
+    assert done2["pending"] == []
+    ctx3 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_GAP in _dump(ctx3)
+    assert ctx3["correction_withheld"] == {"pending": 0, "retracted": 0}
+    item = next(row for row in ctx3["items"] if row.get("item_kind") == "question")
+    assert item["question_state"] == "investigating"
+
+    # Repeticao VALIDA da decisao nova: no-op idempotente (idem).
+    again = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=[fresh],
+        relation_id=rel,
+    )
+    assert again["reused"] is True
+    assert again["status"] == "reconciled"
+    # ...e a decisao antiga segue recusada, mesmo com o material ja decidido.
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=decided_payload,
+            relation_id=rel,
+        )
+
+
+def test_question_change_during_pending_rejects_the_stale_decision(tmp_path):
+    """`question.revise` com impacto `pending`: decisao da versao antiga recusada.
+
+    A revisao le os impactos (versao 0 do material) e manda decidir a questao
+    como `retained`. ANTES da gravacao da decisao, a `question.revise` troca o
+    estado, a interpretacao e a justificativa dela: a `material_version`
+    avanca MESMO com o impacto `pending`, e a decisao amarrada a versao antiga
+    e recusada (`correction_impact_material_changed`). Nada fica decidido pela
+    metade e a questao segue bloqueada ate uma decisao sobre a versao nova.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    question = circuit.propose_question(
+        participant_user_id="alice",
+        topic="memoria",
+        the_gap=f"{MARK_GAP}: como separar fonte de inferencia?",
+        question_kind="sense_question",
+        source_kind="conversation",
+        relevance_justification="justificativa original da questao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    gap_id = int(question["gap_id"])
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-corrida-questao",
+        action=ACTION_CORRECTION,
+        target_kind="question",
+        target_id=gap_id,
+        reason="a questao foi derivada de material corrigido",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    # Payload que o revisor montou sobre a versao 0 do material.
+    stale = _decisions(applied["impacts"], STATE_RETAINED)
+    assert {item["material_version"] for item in stale} == {0}
+    assert _question_material_version(db, gap_id) == 0
+
+    # `question.revise` troca o material ANTES da decisao ser gravada.
+    knowledge_questions.transition_question_state(
+        db,
+        gap_id,
+        "investigating",
+        interpretation={"hipotese": "fonte separada por ancoras"},
+        relevance_justification="justificativa nova da questao",
+        relation_id=rel,
+        agent_instance=_INSTANCE_A,
+    )
+
+    # O impacto segue `pending`, mas a versao do material ja avancou: a
+    # decisao montada sobre a versao antiga nao decide o material novo.
+    assert _impact_states(db) == {("question", gap_id): STATE_PENDING}
+    assert _question_material_version(db, gap_id) == 1
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=stale,
+            relation_id=rel,
+        )
+
+    # Rollback: nada ficou decidido pela metade e o pedido segue aberto.
+    assert (
+        db.conn.execute(
+            "SELECT COUNT(*) FROM derived_correction_impacts"
+            " WHERE decided_at IS NOT NULL OR reviewer_id IS NOT NULL"
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
+        == "pending_reconciliation"
+    )
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_GAP not in _dump(ctx)
+    assert ctx["correction_withheld"] == {"pending": 1, "retracted": 0}
+
+    # A decisao amarrada a versao VIGENTE e so a que fecha o pedido.
+    fresh = _decision(db, "question", gap_id, STATE_RETAINED)
+    assert fresh["material_version"] == 1
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=[fresh],
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    assert done["pending"] == []
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_GAP in _dump(ctx2)
+    assert ctx2["correction_withheld"] == {"pending": 0, "retracted": 0}
+    item = next(row for row in ctx2["items"] if row.get("item_kind") == "question")
+    assert item["question_state"] == "investigating"
 
 
 # ---------------------------------------------------------------------------

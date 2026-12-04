@@ -30,6 +30,9 @@ from typing import Any, Dict, List, Sequence
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
 from core.db.db_lock import db_lock
 from core.db.derived_correction_lineage import closure as _closure
+# Escrita compartilhada da troca de material decidido (voz retomada e
+# `question.revise`): a versao do material avanca e o pedido reabre.
+from core.db.derived_correction_material import material_change_write
 # Reexport: a decisao por registro vive em `derived_correction_resolve.py`
 # (limite de 500 linhas) e os chamadores seguem importando-a daqui.
 from core.db.derived_correction_resolve import resolve_impacts  # noqa: F401
@@ -42,7 +45,6 @@ from core.db.derived_corrections import (
     MAX_SOURCE_REFS,
     ROLE_DERIVATION,
     STATE_PENDING,
-    STATE_RETAINED,
     STATE_RETRACTED,
     STATUS_PENDING_RECONCILIATION,
     STATUS_RECONCILED,
@@ -283,33 +285,12 @@ def _capture_write(
         # Material novo exige decisao nova (revisao M2): a decisao sobre o
         # material ANTIGO da voz — e sobre a versao antiga dele — nao cobre o
         # texto que a retentativa gravou no lugar dele. A versao do material
-        # AVANCA em todo impacto vivo (`pending`/`retained`), o `retained`
-        # volta a `pending` e o pedido reabre: so uma decisao amarrada a
-        # versao nova libera o conteudo. `retracted` nao muda — ja bloqueia e
-        # e decisao sobre a linhagem, nao sobre o texto.
-        touched = cursor.execute(
-            "SELECT id, correction_id, state FROM derived_correction_impacts"
-            " WHERE agent_instance = ? AND origin_relation_id = ?"
-            "  AND record_kind = ? AND record_id = ?"
-            "  AND state IN (?, ?)",
-            (
-                str(agent_instance),
-                str(origin_relation_id or ""),
-                KIND_VOICE,
-                int(voice_id),
-                STATE_PENDING,
-                STATE_RETAINED,
-            ),
-        ).fetchall()
-        for impact in touched:
-            cursor.execute(
-                "UPDATE derived_correction_impacts"
-                " SET state = ?, material_version = material_version + 1,"
-                " updated_at = ? WHERE id = ?",
-                (STATE_PENDING, now, int(impact["id"])),
-            )
-            if str(impact["state"]) == STATE_RETAINED:
-                reopened.append(int(impact["correction_id"]))
+        # AVANCA, o `retained` volta a `pending` e o pedido reabre
+        # (`core/db/derived_correction_material`, mesma escrita da revisao de
+        # questao): so uma decisao amarrada a versao nova libera o conteudo.
+        material_change_write(
+            db, record_kind=KIND_VOICE, record_id=int(voice_id), now=now
+        )
     for correction_id, state in states.items():
         for shape in shapes:
             cursor.execute(
