@@ -32,6 +32,15 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload
+# Troca do MATERIAL visivel decidido (o `status`/`warnings` que o
+# `context.retrieve` mostra da elaboracao): a `material_version` do impacto
+# avanca na MESMA transacao do fechamento — mesma escrita pura da voz retomada
+# e da `question.revise` (`core/db/derived_correction_material`).
+from core.db.derived_correction_material import material_change_write
+from core.db.derived_corrections import (
+    TARGET_KIND_ELABORATION,
+    ensure_schema as ensure_correction_schema,
+)
 # Reexport: gravacao extraida para `interiority_records` (limite de 500
 # linhas) sem mudar os chamadores. `_now_iso` segue em uso aqui.
 from core.db.interiority_records import (  # noqa: F401
@@ -110,6 +119,26 @@ def elaboration_status(voices: Sequence[Dict[str, Any]]) -> tuple:
     return ELABORATION_COMPLETED, warnings
 
 
+# Material visivel da elaboracao: o que a revisao decide e o que o
+# `context.retrieve` mostra dela (`status` e `warnings`). Trocar um ou outro
+# muda o que o leitor ve e volta a exigir decisao; as vozes tem trilha e
+# `material_version` proprias, e `version`/`updated_at` sao metricas do
+# registro — troca-los sozinha nao reabre decisao nenhuma (o fechamento que
+# nao altera o material e idempotente e nada reabre).
+ELABORATION_MATERIAL_FIELDS: Sequence[str] = ("status", "warnings")
+
+
+def elaboration_material(row: Any) -> tuple:
+    """Material visivel da linha de elaboracao, em tupla comparavel.
+
+    Mesmo criterio de ``voice_material``
+    (`core.db.interiority_records`): a comparacao de antes/depois da gravacao
+    diz se o material mudou de fato para o leitor.
+    """
+    data = dict(row) if row is not None else {}
+    return tuple(data.get(field) for field in ELABORATION_MATERIAL_FIELDS)
+
+
 def _voice_fingerprint(voices: Sequence[Dict[str, Any]]) -> str:
     """Impressao digital do estado das vozes (``voz:status`` por voz).
 
@@ -141,8 +170,21 @@ def finalize_elaboration(
     sobrescreve o ``completed`` ja gravado. Conflito rele a linha e tenta de
     novo (mesmo padrao de ``knowledge_questions._MAX_TRANSITION_ATTEMPTS``);
     so apos esgotar as tentativas o conflito e declarado.
+
+    O fechamento e tambem um caminho que TROCA material decidido: ``status`` e
+    ``warnings`` sao o que o ``context.retrieve`` mostra da elaboracao. Quando a
+    gravacao altera de fato esses campos (``elaboration_material``, antes vs
+    depois), a ``material_version`` do impacto avanca, o ``retained`` volta a
+    ``pending`` e o pedido reabre — na MESMA transacao do fechamento. A decisao
+    sobre o material ANTIGO nao cobre o novo: so uma decisao amarrada a versao
+    nova libera a elaboracao. Fechamento que nao altera o material e idempotente
+    e nada reabre.
     """
     ensure_schema(db)
+    # O ledger de revisao precisa existir ANTES da transacao do fechamento:
+    # `ensure_schema` dele nao roda no meio de transacao alheia (e aqui a
+    # transacao e deste proprio fechamento).
+    ensure_correction_schema(db)
     cursor = db.conn.cursor()
     for _ in range(max(1, int(attempts))):
         now = _now_iso()
@@ -152,6 +194,9 @@ def finalize_elaboration(
         if row is None:
             raise ValueError("elaboration_not_found")
         version = int(dict(row).get("version") or 1)
+        # Material visivel lido NESTA tentativa: o que a decisao anterior
+        # cobria e o que esta gravado antes desta gravacao.
+        previous_material = elaboration_material(elaboration_item(dict(row)))
         # Vozes relidas DEPOIS da versao: nunca mais antigas que a versao lida.
         voices = voices_for(db, int(elaboration_id))
         status, warnings = elaboration_status(voices)
@@ -181,6 +226,20 @@ def finalize_elaboration(
             if cursor.rowcount != 1:
                 db.conn.rollback()
                 continue
+            if elaboration_material(
+                {"status": status, "warnings": list(warnings)}
+            ) != previous_material:
+                # Material visivel trocado: a decisao sobre o material ANTIGO
+                # nao cobra o novo — a `material_version` avanca, o `retained`
+                # volta a `pending` e o pedido reabre, ate a decisao da versao
+                # nova (mesma escrita pura da voz retomada e da
+                # `question.revise`; aqui na MESMA transacao do fechamento).
+                material_change_write(
+                    db,
+                    record_kind=TARGET_KIND_ELABORATION,
+                    record_id=int(elaboration_id),
+                    now=now,
+                )
             db.conn.commit()
         except sqlite3.Error:
             db.conn.rollback()

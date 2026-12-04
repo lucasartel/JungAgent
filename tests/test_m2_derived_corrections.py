@@ -33,9 +33,13 @@ from core.db import (  # noqa: E402
     derived_correction_records,
     derived_correction_resolve,
     derived_corrections,
+    interiority_elaborations,
     knowledge_questions,
 )
-from core.db.derived_correction_records import record_captured_voice  # noqa: E402
+from core.db.derived_correction_records import (  # noqa: E402
+    create_captured_elaboration,
+    record_captured_voice,
+)
 from core.db.derived_corrections import (  # noqa: E402
     ACTION_CORRECTION,
     ACTION_RETRACTION,
@@ -873,11 +877,24 @@ def test_correction_during_generation_captures_new_derived_material(tmp_path):
     assert "voz coro da ALICE" not in dump
     assert ctx["correction_withheld"] == {"pending": 5, "retracted": 0}
 
-    # Revisao parcial: a fonte mantida volta; as vozes seguem na fila.
+    # Revisao parcial: a fonte mantida volta; as vozes seguem na fila. A
+    # decisao carrega a `material_version` VIGENTE: o fechamento da elaboracao
+    # trocou o `status` visivel dela (`running` -> `completed`) depois que o
+    # pedido leu os impactos, e a decisao amarrada a versao ANTIGA e recusada.
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=raced["applied"]["correction_id"],
+            decisions=_decisions(raced["applied"]["impacts"], STATE_RETAINED),
+            relation_id=rel,
+        )
     partial = circuit.reconcile_correction(
         participant_user_id="alice",
         correction_id=raced["applied"]["correction_id"],
-        decisions=_decisions(raced["applied"]["impacts"], STATE_RETAINED),
+        decisions=[
+            _decision(db, item["record_kind"], int(item["record_id"]), STATE_RETAINED)
+            for item in raced["applied"]["impacts"]
+        ],
         relation_id=rel,
     )
     assert partial["status"] == "pending_reconciliation"
@@ -1158,7 +1175,9 @@ def test_partial_reconciliation_mid_generation_blocks_new_voices_at_birth(
     fonte ainda pendente. As vozes que nascem depois — antes da captura
     final — entram na trilha no NASCIMENTO e ficam bloqueadas ate a decisao
     DELAS: o leitor concorrente nao enxerga nenhuma sem revisao em nenhum
-    ponto de interrupcao da geracao.
+    ponto de interrupcao da geracao. O fechamento final troca o estado
+    visivel da elaboracao (`running` -> `completed`) e devolve a decisao DELA
+    a `pending`, ate a decisao amarrada a versao nova.
     """
     db = _db(tmp_path)
     rel = _register(db, "alice", instance=_INSTANCE_A)
@@ -1264,10 +1283,13 @@ def test_partial_reconciliation_mid_generation_blocks_new_voices_at_birth(
         voice["content"] is None and voice["withheld"] is True
         for voice in elab["voices"]
     )
-    assert elab["correction_withheld"] == {"pending": 3, "retracted": 0}
+    assert elab["correction_withheld"] == {"pending": 4, "retracted": 0}
 
     # Estado final: cada voz esta na trilha com estado proprio `pending` — a
-    # decisao da elaboracao nao serve de decisao para elas.
+    # decisao da elaboracao nao serve de decisao para elas. E o fechamento
+    # (`running` -> `completed`) trocou o estado visivel da elaboracao: a
+    # decisao `retained` sobre o estado ANTIGO nao cobra o novo, ela volta a
+    # `pending` e a `material_version` avanca.
     voice_rows = {
         row["voice_kind"]: int(row["id"])
         for row in db.conn.execute(
@@ -1276,30 +1298,25 @@ def test_partial_reconciliation_mid_generation_blocks_new_voices_at_birth(
     }
     assert _impact_states(db) == {
         ("experience", int(exp["experience_id"])): STATE_PENDING,
-        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_PENDING,
         ("voice", voice_rows["canto"]): STATE_PENDING,
         ("voice", voice_rows["contracanto"]): STATE_PENDING,
         ("voice", voice_rows["coro"]): STATE_PENDING,
     }
+    assert _elaboration_material_version(db, int(elab["elaboration_id"])) == 1
     assert _exposed_voices(reader, exp["experience_id"]) == []
 
-    # O recorte ja mostra a elaboracao concluida, mas so com as vozes que
-    # passaram pela revisao: as tres seguem bloqueadas ate a decisao delas.
+    # O recorte nao mostra a elaboracao enquanto o estado visivel novo dela
+    # nao for decidido — as tres vozes tambem seguem bloqueadas ate a decisao
+    # delas.
     ctx_blocked = circuit.retrieve_context(
         participant_user_id="alice", relation_id=rel
     )
-    item_blocked = next(
-        row
-        for row in ctx_blocked["items"]
-        if row.get("item_kind") == "elaboration"
+    assert all(
+        row.get("item_kind") != "elaboration" for row in ctx_blocked["items"]
     )
-    assert item_blocked["correction_withheld_voices"] == [
-        "canto",
-        "contracanto",
-        "coro",
-    ]
-    assert item_blocked["voices"] == []
-    assert item_blocked["content"] is None
+    assert "voz coro de ALICE_CORRIDA" not in _dump(ctx_blocked)
+    assert ctx_blocked["correction_withheld"] == {"pending": 5, "retracted": 0}
 
     # Decisao dos registros restantes: so ela devolve o material.
     pending_now = [
@@ -1483,7 +1500,10 @@ def test_retry_that_replaces_failed_voice_material_demands_a_new_decision(
     retentativa da geracao grava o conteudo novo na MESMA linha: o que ficou
     decidido sobre o material antigo nao cobre o novo. O impacto volta a
     `pending`, o pedido reabre e o conteudo novo nao aparece em nenhuma leitura
-    — nem no meio da geracao, nem depois dela — ate a decisao DELE.
+    — nem no meio da geracao, nem depois dela — ate a decisao DELE. O
+    fechamento da retentativa tambem troca o estado visivel da elaboracao
+    (`partial` -> `completed`): ela volta a `pending` junto, ate a decisao da
+    versao nova do estado dela.
     """
     db = _db(tmp_path)
     rel = _register(db, "alice", instance=_INSTANCE_A)
@@ -1600,15 +1620,17 @@ def test_retry_that_replaces_failed_voice_material_demands_a_new_decision(
     assert "texto novo de contracanto na retomada" not in _dump(mid["ctx"])
     assert mid["ctx"]["correction_withheld"] == {"pending": 1, "retracted": 0}
 
-    # Estado final da retomada: o material novo voltou a `pending`, os registros
-    # decididos seguem `retained` e o pedido reabriu.
+    # Estado final da retomada: o material novo da voz E o estado visivel da
+    # elaboracao (o fechamento trocou `partial` -> `completed`) voltaram a
+    # `pending`, e o pedido reabriu.
     assert _impact_states(db) == {
         ("experience", int(exp["experience_id"])): STATE_RETAINED,
-        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_PENDING,
         ("voice", voice_rows["canto"]): STATE_RETAINED,
         ("voice", voice_rows["contracanto"]): STATE_PENDING,
         ("voice", voice_rows["coro"]): STATE_RETAINED,
     }
+    assert _elaboration_material_version(db, int(elab["elaboration_id"])) == 1
     assert (
         db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
         == "pending_reconciliation"
@@ -1621,20 +1643,23 @@ def test_retry_that_replaces_failed_voice_material_demands_a_new_decision(
     voice_outcomes = {item["voice"]: item for item in retried["voices"]}
     assert voice_outcomes["contracanto"]["content"] is None
     assert voice_outcomes["contracanto"]["withheld"] is True
-    assert retried["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert retried["correction_withheld"] == {"pending": 2, "retracted": 0}
     ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
     assert "texto novo de contracanto na retomada" not in _dump(ctx)
-    assert "voz coro de ALICE_MATERIAL" in _dump(ctx)  # decididas seguem visiveis
-    item = next(row for row in ctx["items"] if row.get("item_kind") == "elaboration")
-    assert item["correction_withheld_voices"] == ["contracanto"]
-    assert {row["voice"] for row in item["voices"]} == {"canto", "coro"}
+    # A elaboracao cujo estado visivel mudou tambem sai do recorte ate a
+    # decisao da versao nova: nada do que mudou aparece sem revisao.
+    assert "voz coro de ALICE_MATERIAL" not in _dump(ctx)
+    assert all(row.get("item_kind") != "elaboration" for row in ctx["items"])
+    assert ctx["correction_withheld"] == {"pending": 2, "retracted": 0}
 
-    # A decisao NOVA sobre o material novo e so a que devolve o texto.
+    # A decisao NOVA sobre o material novo (voz e estado visivel da elaboracao)
+    # e so a que devolve o texto.
     done2 = circuit.reconcile_correction(
         participant_user_id="alice",
         correction_id=applied["correction_id"],
         decisions=[
-            _decision(db, "voice", voice_rows["contracanto"], STATE_RETAINED)
+            _decision(db, "voice", voice_rows["contracanto"], STATE_RETAINED),
+            _decision(db, "elaboration", int(elab["elaboration_id"]), STATE_RETAINED),
         ],
         relation_id=rel,
     )
@@ -1773,13 +1798,16 @@ def test_retry_that_keeps_the_voice_material_is_a_noop_for_the_decision(
         subject="voz ausente que e retomada sem mudar o material",
         voice_generator=recovered_contracanto,
     )
+    # A troca efetiva muda o material da voz E o estado visivel da elaboracao
+    # (`partial` -> `completed`): os dois voltam a `pending` e o pedido reabre.
     assert _impact_states(db) == {
         ("experience", int(exp["experience_id"])): STATE_RETAINED,
-        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_PENDING,
         ("voice", voice_rows["canto"]): STATE_RETAINED,
         ("voice", voice_rows["contracanto"]): STATE_PENDING,
         ("voice", voice_rows["coro"]): STATE_RETAINED,
     }
+    assert _elaboration_material_version(db, int(elab["elaboration_id"])) == 1
     assert (
         db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
         == "pending_reconciliation"
@@ -1788,10 +1816,11 @@ def test_retry_that_keeps_the_voice_material_is_a_noop_for_the_decision(
     changed_voices = {item["voice"]: item for item in changed["voices"]}
     assert changed_voices["contracanto"]["content"] is None
     assert changed_voices["contracanto"]["withheld"] is True
-    assert changed["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert changed["correction_withheld"] == {"pending": 2, "retracted": 0}
     assert "texto novo de contracanto na retomada" not in _dump(changed)
     ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
     assert "texto novo de contracanto na retomada" not in _dump(ctx2)
+    assert all(row.get("item_kind") != "elaboration" for row in ctx2["items"])
 
 
 # ---------------------------------------------------------------------------
@@ -1895,11 +1924,13 @@ def test_late_replay_of_an_old_decision_never_unveils_the_new_material(tmp_path)
         == "pending_reconciliation"
     )
     # O resultado da retentativa entrega a voz nova MASCARADA: o texto novo
-    # nao sai sem revisao em nenhum caminho de leitura.
+    # nao sai sem revisao em nenhum caminho de leitura. O fechamento tambem
+    # trocou o estado visivel da elaboracao (`partial` -> `completed`): os dois
+    # registros voltaram a `pending`.
     retried_voices = {item["voice"]: item for item in retried["voices"]}
     assert retried_voices["contracanto"]["content"] is None
     assert retried_voices["contracanto"]["withheld"] is True
-    assert retried["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert retried["correction_withheld"] == {"pending": 2, "retracted": 0}
 
     # Repeticao ATRASADA do payload decidido: recusa observavel — a decisao
     # `retained` antiga nao pode decidir o texto novo.
@@ -1928,22 +1959,24 @@ def test_late_replay_of_an_old_decision_never_unveils_the_new_material(tmp_path)
         )
 
     # Bloqueio intacto depois das recusas: o texto novo nao aparece em nenhuma
-    # leitura e as vozes decididas seguem visiveis.
+    # leitura e a elaboracao cujo estado visivel mudou segue fora do recorte.
     assert _exposed_voices(reader, int(exp["experience_id"])) == []
     ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
     assert "texto novo de contracanto na retomada" not in _dump(ctx)
-    assert ctx["correction_withheld"] == {"pending": 1, "retracted": 0}
-    item = next(row for row in ctx["items"] if row.get("item_kind") == "elaboration")
-    assert item["correction_withheld_voices"] == ["contracanto"]
-    assert {row["voice"] for row in item["voices"]} == {"canto", "coro"}
+    assert all(row.get("item_kind") != "elaboration" for row in ctx["items"])
+    assert ctx["correction_withheld"] == {"pending": 2, "retracted": 0}
 
-    # A decisao amarrada a versao NOVA e so a que devolve o texto.
-    fresh = _decision(db, "voice", voice_rows["contracanto"], STATE_RETAINED)
-    assert fresh["material_version"] == 1
+    # A decisao amarrada a versao NOVA (voz e estado da elaboracao) e so a que
+    # devolve o texto.
+    fresh = [
+        _decision(db, "voice", voice_rows["contracanto"], STATE_RETAINED),
+        _decision(db, "elaboration", int(elab["elaboration_id"]), STATE_RETAINED),
+    ]
+    assert [item["material_version"] for item in fresh] == [1, 1]
     done2 = circuit.reconcile_correction(
         participant_user_id="alice",
         correction_id=applied["correction_id"],
-        decisions=[fresh],
+        decisions=fresh,
         relation_id=rel,
     )
     assert done2["status"] == "reconciled"
@@ -1979,7 +2012,7 @@ def test_late_replay_of_an_old_decision_never_unveils_the_new_material(tmp_path)
     again = circuit.reconcile_correction(
         participant_user_id="alice",
         correction_id=applied["correction_id"],
-        decisions=[fresh],
+        decisions=fresh,
         relation_id=rel,
     )
     assert again["reused"] is True
@@ -2155,7 +2188,10 @@ def test_material_change_during_a_decision_is_refused_and_keeps_the_block(
         "contracanto",
         "coro",
     }
-    # Decidida a versao nova, o texto volta a ser entregue pelo fluxo.
+    # O fechamento da retentativa convergiu o registro e trocou o estado
+    # visivel da elaboracao (`partial` -> `completed`): a decisao sobre o
+    # estado ANTIGO nao cobra o novo, ela volta a `pending` e o texto segue
+    # mascarado ate a decisao da versao nova.
     final = circuit.elaborate(
         participant_user_id="alice",
         idempotency_key="elab-corrida-decisao",
@@ -2166,12 +2202,45 @@ def test_material_change_during_a_decision_is_refused_and_keeps_the_block(
         voice_generator=lambda voice, payload: f"texto novo de {voice} na corrida",
     )
     final_voices = {item["voice"]: item for item in final["voices"]}
+    assert final_voices["contracanto"]["content"] is None
+    assert final_voices["contracanto"]["withheld"] is True
+    assert _impact_states(db) == {
+        ("experience", int(exp["experience_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_PENDING,
+        ("voice", voice_rows["canto"]): STATE_RETAINED,
+        ("voice", voice_rows["contracanto"]): STATE_RETAINED,
+        ("voice", voice_rows["coro"]): STATE_RETAINED,
+    }
+    assert _elaboration_material_version(db, int(elab["elaboration_id"])) == 1
+    assert final["correction_withheld"] == {"pending": 1, "retracted": 0}
+
+    # Decisao amarrada a versao nova do estado visivel: so ela entrega o texto.
+    done2 = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=[
+            _decision(db, "elaboration", int(elab["elaboration_id"]), STATE_RETAINED)
+        ],
+        relation_id=rel,
+    )
+    assert done2["status"] == "reconciled"
+    assert done2["pending"] == []
+    final2 = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-corrida-decisao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz que falha e e retomada no meio da decisao",
+        voice_generator=lambda voice, payload: f"texto novo de {voice} na corrida",
+    )
+    final2_voices = {item["voice"]: item for item in final2["voices"]}
     assert (
-        final_voices["contracanto"]["content"]
+        final2_voices["contracanto"]["content"]
         == "texto novo de contracanto na corrida"
     )
-    assert final_voices["contracanto"].get("withheld") is not True
-    assert final["correction_withheld"] == {"pending": 0, "retracted": 0}
+    assert final2_voices["contracanto"].get("withheld") is not True
+    assert final2["correction_withheld"] == {"pending": 0, "retracted": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -2410,6 +2479,383 @@ def test_question_change_during_pending_rejects_the_stale_decision(tmp_path):
     assert ctx2["correction_withheld"] == {"pending": 0, "retracted": 0}
     item = next(row for row in ctx2["items"] if row.get("item_kind") == "question")
     assert item["question_state"] == "investigating"
+
+
+# ---------------------------------------------------------------------------
+# Fechamento da elaboracao troca `status`/`warnings`: versao avanca
+# ---------------------------------------------------------------------------
+
+
+def _elaboration_material_version(db, elaboration_id):
+    row = db.conn.execute(
+        "SELECT material_version FROM derived_correction_impacts"
+        " WHERE record_kind = 'elaboration' AND record_id = ?",
+        (int(elaboration_id),),
+    ).fetchone()
+    assert row is not None, f"impacto ausente: elaboration#{elaboration_id}"
+    return int(row[0])
+
+
+def test_elaboration_status_change_after_retained_demands_a_new_decision(tmp_path):
+    """Fechamento apos decisao `retained`: estado novo, decisao nova.
+
+    A revisao decide a elaboracao `partial` como `retained` e o pedido fecha. A
+    retentativa grava a voz que faltava e o FECHAMENTO troca o `status` visivel
+    (`partial` -> `completed`) e os `warnings` — o que o `context.retrieve`
+    mostra da elaboracao. A decisao sobre o material ANTIGO nao cobra o novo: o
+    impacto da elaboracao volta a `pending` (a `material_version` avanca), o
+    pedido reabre e a repeticao ATRASADA da decisao `retained` antiga e
+    recusada (`correction_impact_material_changed`). So uma decisao amarrada a
+    versao nova devolve a elaboracao, ja com o estado novo visivel.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-status-elaboracao",
+        relation_id=rel,
+    )
+
+    def failing_contracanto(voice, payload):
+        if voice == "contracanto":
+            raise ValueError("geracao_indisponivel")
+        return f"voz {voice} de ALICE_STATUS_ELABORACAO"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-status-elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="elaboracao que muda de estado visivel depois da decisao",
+        voice_generator=failing_contracanto,
+    )
+    assert elab["status"] == "partial"
+    assert elab["warnings"] == ["contracanto_failed"]
+    elaboration_id = int(elab["elaboration_id"])
+    voice_rows = {
+        row["voice_kind"]: int(row["id"])
+        for row in db.conn.execute(
+            "SELECT id, voice_kind FROM interiority_voices"
+        ).fetchall()
+    }
+
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-status-elaboracao",
+        action=ACTION_CORRECTION,
+        target_kind="elaboration",
+        target_id=elaboration_id,
+        reason="revisao do estado visivel da elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    assert {(i["record_kind"], i["record_id"]) for i in applied["impacts"]} == {
+        ("elaboration", elaboration_id),
+        ("voice", voice_rows["canto"]),
+        ("voice", voice_rows["contracanto"]),
+        ("voice", voice_rows["coro"]),
+    }
+    decided_payload = _decisions(applied["impacts"], STATE_RETAINED)
+    assert {item["material_version"] for item in decided_payload} == {0}
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=decided_payload,
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    item = next(row for row in ctx["items"] if row.get("item_kind") == "elaboration")
+    assert item["status"] == "partial"
+    assert item["warnings"] == ["contracanto_failed"]
+
+    # Retomada grava a voz que faltava e o fechamento troca o estado visivel da
+    # elaboracao: `partial` -> `completed`, warnings vazios.
+    retried = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-status-elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="elaboracao que muda de estado visivel depois da decisao",
+        voice_generator=lambda voice, payload: f"texto novo de {voice} na retomada",
+    )
+    assert retried["retried"] is True
+    assert retried["status"] == "completed"
+    assert retried["warnings"] == []
+
+    # A decisao `retained` antiga nao cobre o estado novo: o impacto da
+    # elaboracao volta a `pending` com a `material_version` avancada (a voz
+    # retomada tambem — cada registro com a propria versao) e o pedido reabre.
+    assert _impact_states(db) == {
+        ("elaboration", elaboration_id): STATE_PENDING,
+        ("voice", voice_rows["canto"]): STATE_RETAINED,
+        ("voice", voice_rows["contracanto"]): STATE_PENDING,
+        ("voice", voice_rows["coro"]): STATE_RETAINED,
+    }
+    assert _elaboration_material_version(db, elaboration_id) == 1
+    assert (
+        db.conn.execute(
+            "SELECT status FROM derived_corrections WHERE id = ?",
+            (int(applied["correction_id"]),),
+        ).fetchone()[0]
+        == "pending_reconciliation"
+    )
+
+    # Bloqueio: a elaboracao cujo estado visivel mudou nao entra no recorte e o
+    # texto novo tambem nao — nada fica visivel sem revisao.
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert all(row.get("item_kind") != "elaboration" for row in ctx2["items"])
+    assert "voz coro de ALICE_STATUS_ELABORACAO" not in _dump(ctx2)
+    assert "texto novo de contracanto na retomada" not in _dump(ctx2)
+    assert ctx2["correction_withheld"] == {"pending": 2, "retracted": 0}
+
+    # Repeticao ATRASADA da decisao antiga: recusa observavel — a decisao
+    # `retained` sobre o estado antigo nao decide o estado novo.
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=decided_payload,
+            relation_id=rel,
+        )
+    # A decisao antiga SO do registro da elaboracao tambem e recusada.
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=[
+                {
+                    "record_kind": "elaboration",
+                    "record_id": elaboration_id,
+                    "decision": STATE_RETAINED,
+                    "material_version": 0,
+                }
+            ],
+            relation_id=rel,
+        )
+
+    # A decisao amarrada a versao NOVA e so a que devolve a elaboracao.
+    fresh = [
+        _decision(db, "elaboration", elaboration_id, STATE_RETAINED),
+        _decision(db, "voice", voice_rows["contracanto"], STATE_RETAINED),
+    ]
+    assert fresh[0]["material_version"] == 1
+    done2 = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=fresh,
+        relation_id=rel,
+    )
+    assert done2["status"] == "reconciled"
+    assert done2["pending"] == []
+    ctx3 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert ctx3["correction_withheld"] == {"pending": 0, "retracted": 0}
+    item3 = next(row for row in ctx3["items"] if row.get("item_kind") == "elaboration")
+    assert item3["status"] == "completed"
+    assert item3["warnings"] == []
+    assert {row["voice"] for row in item3["voices"]} == {
+        "canto",
+        "contracanto",
+        "coro",
+    }
+
+    # Repeticao VALIDA da decisao nova: no-op idempotente; a antiga segue
+    # recusada, mesmo com o material ja decidido.
+    again = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=fresh,
+        relation_id=rel,
+    )
+    assert again["reused"] is True
+    assert again["status"] == "reconciled"
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=decided_payload,
+            relation_id=rel,
+        )
+
+
+def test_elaboration_status_change_during_pending_rejects_the_stale_decision(
+    tmp_path,
+):
+    """Fechamento com impacto `pending`: decisao da versao antiga recusada.
+
+    A revisao le os impactos (versao 0 do material) e manda decidir a
+    elaboracao como `retained`. ANTES da gravacao da decisao, o fechamento
+    converge o registro para as vozes gravadas e troca o `status` visivel
+    (`running` -> `completed`) e os `warnings` — sem nenhuma troca de material
+    de voz. A `material_version` avanca MESMO com o impacto `pending` e a
+    decisao amarrada a versao antiga e recusada
+    (`correction_impact_material_changed`): nada fica decidido pela metade e a
+    elaboracao segue bloqueada ate uma decisao sobre a versao nova. O
+    fechamento que nao altera o material e idempotente e nao avanca versao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-status-pendente",
+        relation_id=rel,
+    )
+    # Elaboracao interrompida ANTES do fechamento: as tres vozes estao
+    # gravadas e o registro ainda diz `running` (o fechamento nao aconteceu).
+    row = create_captured_elaboration(
+        db,
+        agent_instance=_INSTANCE_A,
+        user_id="alice",
+        origin_relation_id=rel,
+        origin_class="conversation",
+        idempotency_key="elab-status-pendente",
+        experience_id=int(exp["experience_id"]),
+        gap_id=None,
+        source_refs=[f"conversation#{conv}"],
+        subject="elaboracao interrompida antes do fechamento",
+    )
+    elaboration_id = int(row["id"])
+    assert row["status"] == "running"
+    voice_rows = {}
+    for voice in ("canto", "contracanto", "coro"):
+        stored = record_captured_voice(
+            db,
+            elaboration_id,
+            voice,
+            status="recorded",
+            content=f"voz {voice} gravada antes do fechamento",
+            error_detail=None,
+            duration_ms=1,
+            source_refs=[f"conversation#{conv}"],
+            provenance={},
+            origin_relation_id=rel,
+        )
+        voice_rows[voice] = int(stored["id"])
+
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-status-pendente",
+        action=ACTION_CORRECTION,
+        target_kind="elaboration",
+        target_id=elaboration_id,
+        reason="revisao do estado visivel da elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    assert len(applied["impacts"]) == 4
+    # Payload que o revisor montou sobre a versao 0 do material.
+    stale = _decisions(applied["impacts"], STATE_RETAINED)
+    assert {item["material_version"] for item in stale} == {0}
+    assert _elaboration_material_version(db, elaboration_id) == 0
+
+    # O fechamento troca o material visivel da elaboracao ANTES da decisao ser
+    # gravada — o que muda e so o dela (`status`/`warnings`), nao o das vozes.
+    closed = interiority_elaborations.finalize_elaboration(db, elaboration_id)
+    assert closed["status"] == "completed"
+    assert closed["warnings"] == []
+    assert _elaboration_material_version(db, elaboration_id) == 1
+    assert {
+        int(item["material_version"])
+        for item in db.conn.execute(
+            "SELECT material_version FROM derived_correction_impacts"
+            " WHERE record_kind = 'voice'"
+        ).fetchall()
+    } == {0}
+
+    # O impacto segue `pending`, mas a versao do material ja avancou: a decisao
+    # montada sobre a versao antiga nao decide o material novo.
+    assert _impact_states(db) == {
+        ("elaboration", elaboration_id): STATE_PENDING,
+        ("voice", voice_rows["canto"]): STATE_PENDING,
+        ("voice", voice_rows["contracanto"]): STATE_PENDING,
+        ("voice", voice_rows["coro"]): STATE_PENDING,
+    }
+    with pytest.raises(ValueError, match="correction_impact_material_changed"):
+        circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=stale,
+            relation_id=rel,
+        )
+
+    # Rollback: nada ficou decidido pela metade e o pedido segue aberto.
+    assert (
+        db.conn.execute(
+            "SELECT COUNT(*) FROM derived_correction_impacts"
+            " WHERE decided_at IS NOT NULL OR reviewer_id IS NOT NULL"
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        db.conn.execute(
+            "SELECT status FROM derived_corrections WHERE id = ?",
+            (int(applied["correction_id"]),),
+        ).fetchone()[0]
+        == "pending_reconciliation"
+    )
+    # Bloqueio intacto: a elaboracao sai do recorte (a experiencia, nao
+    # impactada, segue visivel) e a sintese gravada nao aparece.
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_ALICE in _dump(ctx)
+    assert all(row.get("item_kind") != "elaboration" for row in ctx["items"])
+    assert "voz coro gravada antes do fechamento" not in _dump(ctx)
+    assert ctx["correction_withheld"] == {"pending": 4, "retracted": 0}
+
+    # A decisao amarrada a versao VIGENTE e so a que fecha o pedido.
+    fresh = [
+        _decision(db, row["record_kind"], int(row["record_id"]), STATE_RETAINED)
+        for row in db.conn.execute(
+            "SELECT record_kind, record_id FROM derived_correction_impacts"
+            " WHERE correction_id = ? AND state = ?",
+            (int(applied["correction_id"]), STATE_PENDING),
+        ).fetchall()
+    ]
+    versions = {
+        (item["record_kind"], item["record_id"]): item["material_version"]
+        for item in fresh
+    }
+    assert versions[("elaboration", elaboration_id)] == 1
+    assert {version for (kind, _), version in versions.items() if kind == "voice"} == {
+        0
+    }
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=fresh,
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    assert done["pending"] == []
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert ctx2["correction_withheld"] == {"pending": 0, "retracted": 0}
+    item2 = next(row for row in ctx2["items"] if row.get("item_kind") == "elaboration")
+    assert item2["status"] == "completed"
+    assert item2["warnings"] == []
+    assert "voz coro gravada antes do fechamento" in _dump(ctx2)
+
+    # Fechamento repetido sobre o MESMO material: nada muda, versao preservada
+    # e a decisao segue valendo (idempotencia).
+    again_closed = interiority_elaborations.ensure_finalized(db, elaboration_id)
+    assert again_closed[0]["status"] == "completed"
+    assert _elaboration_material_version(db, elaboration_id) == 1
+    again = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=fresh,
+        relation_id=rel,
+    )
+    assert again["reused"] is True
+    assert again["status"] == "reconciled"
 
 
 # ---------------------------------------------------------------------------

@@ -88,7 +88,9 @@ de uma experiencia) permanece aberta (Secao 5).
    reconfere a versao (CAS) contra a mudanca concorrente entre a leitura e a
    escrita. A troca efetiva do material (retentativa que grava conteudo novo
    na linha da voz; `question.revise` que troca o estado, a interpretacao e a
-   justificativa da questao, na mesma transacao da gravacao) avanca a versao e
+   justificativa da questao, na mesma transacao da gravacao; o fechamento da
+   elaboracao (`finalize_elaboration`) que troca o `status`/`warnings`
+   visiveis dela, na mesma transacao do fechamento) avanca a versao e
    devolve o impacto a `pending`.
    Decisoes parciais mantem o pedido `pending_reconciliation` e o bloqueio
    nos registros restantes; sem impactos pendentes o pedido fecha como
@@ -114,7 +116,7 @@ revisor, carimbos).
 | Concurrencia entre processos | a guarda `core.db.db_lock` e exclusiva TAMBEM entre processos (mutex por transacao SQLite em `<banco>.guard`): com dois processos sobre o mesmo arquivo, a confirmacao de uma correcao nao cai entre a lista de bloqueios e a busca de conteudo, nem entre a verificacao da fonte e a gravacao da elaboracao | `test_second_process_confirmation_cannot_land_inside_the_read_window`, `test_second_process_correction_cannot_land_inside_the_source_verification_window` |
 | Isolamento entre instancias e Relations | escopo fail-closed do M2 (`engines/interiority_scope.py`); alvo de outro escopo recusado (`correction_target_out_of_scope`); impactos carimbados por instancia + Relation | idem |
 | Preservacao dos demais escopos | correcao/retratacao numa Relation nao altera leitura nem linhas de outra Relation/instancia | idem |
-| Decisao amarrada a versao do material | cada decisao carrega a `material_version` que o revisor leu (vem em cada impacto do envelope); repeticao atrasada de decisao velha e mudanca concorrente do material sao recusadas (`correction_impact_material_changed`), decisao sem versao e recusada (`correction_impact_material_version_required`) e o conteudo novo so aparece com decisao sobre a versao nova — bloqueio ate la. Vale para todo caminho que troca material decidido: retentativa de voz e `question.revise` (estado/interpretacao/justificativa), esta na mesma transacao da gravacao da questao | `test_late_replay_of_an_old_decision_never_unveils_the_new_material`, `test_material_change_during_a_decision_is_refused_and_keeps_the_block`, `test_question_change_after_retained_demands_a_new_decision`, `test_question_change_during_pending_rejects_the_stale_decision` |
+| Decisao amarrada a versao do material | cada decisao carrega a `material_version` que o revisor leu (vem em cada impacto do envelope); repeticao atrasada de decisao velha e mudanca concorrente do material sao recusadas (`correction_impact_material_changed`), decisao sem versao e recusada (`correction_impact_material_version_required`) e o conteudo novo so aparece com decisao sobre a versao nova — bloqueio ate la. Vale para todo caminho que troca material decidido: retentativa de voz, `question.revise` (estado/interpretacao/justificativa, na mesma transacao da gravacao da questao) e o fechamento da elaboracao (`status`/`warnings` visiveis, na mesma transacao do fechamento) | `test_late_replay_of_an_old_decision_never_unveils_the_new_material`, `test_material_change_during_a_decision_is_refused_and_keeps_the_block`, `test_question_change_after_retained_demands_a_new_decision`, `test_question_change_during_pending_rejects_the_stale_decision`, `test_elaboration_status_change_after_retained_demands_a_new_decision`, `test_elaboration_status_change_during_pending_rejects_the_stale_decision` |
 | Repeticao idempotente | `UNIQUE(agent_instance, idempotency_key)` + replay do payload (`idempotency_key_payload_mismatch`); reconciliacao repetida sobre a versao vigente do material e no-op; corrida de chave devolve o vencedor | idem |
 | Falhas observaveis | codigos `ValueError` (`correction_target_not_found`, `correction_target_out_of_scope`, `correction_impact_unknown`, `correction_impact_already_resolved`, `correction_impact_material_changed`, `correction_impact_material_version_required`, `correction_decisions_required`, ...); transacao unica com rollback | idem |
 | Expurgo por Relation completo | `derived_corrections`/`derived_correction_impacts` no mapa de `core/db/erase.py` (motivo/decisao redigidos; escopo e auditoria preservados) | idem |
@@ -128,7 +130,8 @@ revisor, carimbos).
   vez; decisao igual repetida sobre a versao vigente do material e no-op,
   decisao diferente responde `correction_impact_already_resolved`). Cada
   impacto carrega a `material_version` do material revisado: a troca efetiva
-  do material (retentativa de voz; `question.revise`) avanca a versao
+  do material (retentativa de voz; `question.revise`; fechamento da
+  elaboracao, que troca `status`/`warnings`) avanca a versao
   (decisao amarrada a versao antiga responde
   `correction_impact_material_changed`) e devolve o impacto `retained` a
   `pending`. Retratacao nasce `retracted`.
