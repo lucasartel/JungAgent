@@ -45,7 +45,7 @@ from core.db.erase import (  # noqa: E402
     verify_relation_erase,
 )
 from core.db.interiority_records import record_voice  # noqa: E402
-from engines import interiority_context, interiority_elaborate  # noqa: E402
+from engines import interiority_context, interiority_elaborate, interiority_voices  # noqa: E402
 from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
 
 _INSTANCE_A = "jung_m2d_a"
@@ -1451,6 +1451,331 @@ def test_reconciled_mid_generation_new_voice_is_captured_and_reopens_the_request
     ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
     assert ctx2["correction_withheld"] == {"pending": 0, "retracted": 0}
     assert _exposed_voices(reader, exp["experience_id"]) == []
+
+
+def test_retry_that_replaces_failed_voice_material_demands_a_new_decision(
+    tmp_path, monkeypatch
+):
+    """Retentativa troca o material de uma voz `failed`: decisao nova ou nada.
+
+    A voz falhou (`failed`) e a revisao decidiu o REGISTRO dela como
+    `retained` — decisao sobre a falha gravada, nao sobre texto nenhum. A
+    retentativa da geracao grava o conteudo novo na MESMA linha: o que ficou
+    decidido sobre o material antigo nao cobre o novo. O impacto volta a
+    `pending`, o pedido reabre e o conteudo novo nao aparece em nenhuma leitura
+    — nem no meio da geracao, nem depois dela — ate a decisao DELE.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-material-falho",
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+
+    def failing_contracanto(voice, payload):
+        if voice == "contracanto":
+            raise ValueError("geracao_indisponivel")
+        return f"voz {voice} de ALICE_MATERIAL"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-material-falho",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz que falha e e retomada depois",
+        voice_generator=failing_contracanto,
+    )
+    assert {item["voice"]: item["status"] for item in elab["voices"]} == {
+        "canto": "recorded",
+        "contracanto": "failed",
+        "coro": "recorded",
+    }
+    voice_rows = {
+        row["voice_kind"]: int(row["id"])
+        for row in db.conn.execute(
+            "SELECT id, voice_kind FROM interiority_voices"
+        ).fetchall()
+    }
+
+    # A revisao decide TODOS os registros — inclusive a voz `failed` — como
+    # `retained` e o pedido fecha.
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-material-falho",
+        action=ACTION_CORRECTION,
+        target_kind="experience",
+        target_id=int(exp["experience_id"]),
+        reason="revisao do material derivado",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=_decisions(applied["impacts"], STATE_RETAINED),
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    assert _impact_states(db) == {
+        ("experience", int(exp["experience_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("voice", voice_rows["canto"]): STATE_RETAINED,
+        ("voice", voice_rows["contracanto"]): STATE_RETAINED,
+        ("voice", voice_rows["coro"]): STATE_RETAINED,
+    }
+
+    # Retomada da geracao: a voz falha reexecuta e o conteudo novo nasce na
+    # MESMA linha. Leitura concorrente em cima da gravacao (o ponto critico:
+    # o conteudo novo ja esta commitado) comprova o bloqueio durante o fluxo.
+    observed: dict = {}
+    real_seam = interiority_voices.record_voice
+
+    def observing_seam(db_, elaboration_id_, voice_, **fields_):
+        row = real_seam(db_, elaboration_id_, voice_, **fields_)
+        observed[voice_] = {
+            "leaks": _exposed_voices(reader, exp["experience_id"]),
+            "impacts": _impact_states(db),
+            "ctx": circuit.retrieve_context(
+                participant_user_id="alice", relation_id=rel
+            ),
+        }
+        return row
+
+    monkeypatch.setattr(interiority_voices, "record_voice", observing_seam)
+
+    def retry_generator(voice, payload):
+        return f"texto novo de {voice} na retomada"
+
+    retried = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-material-falho",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz que falha e e retomada depois",
+        voice_generator=retry_generator,
+    )
+    assert retried["retried"] is True  # a retentativa regravou de fato a voz
+    row_now = db.conn.execute(
+        "SELECT status, content FROM interiority_voices WHERE id = ?",
+        (voice_rows["contracanto"],),
+    ).fetchone()
+    assert (row_now["status"], row_now["content"]) == (
+        "recorded",
+        "texto novo de contracanto na retomada",
+    )
+
+    # Durante a geracao: gravado e bloqueado ao mesmo tempo — o leitor nunca
+    # enxerga o conteudo novo sem revisao.
+    mid = observed["contracanto"]
+    assert mid["leaks"] == []
+    assert mid["impacts"][("voice", voice_rows["contracanto"])] == STATE_PENDING
+    assert "texto novo de contracanto na retomada" not in _dump(mid["ctx"])
+    assert mid["ctx"]["correction_withheld"] == {"pending": 1, "retracted": 0}
+
+    # Estado final da retomada: o material novo voltou a `pending`, os registros
+    # decididos seguem `retained` e o pedido reabriu.
+    assert _impact_states(db) == {
+        ("experience", int(exp["experience_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("voice", voice_rows["canto"]): STATE_RETAINED,
+        ("voice", voice_rows["contracanto"]): STATE_PENDING,
+        ("voice", voice_rows["coro"]): STATE_RETAINED,
+    }
+    assert (
+        db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
+        == "pending_reconciliation"
+    )
+    assert _exposed_voices(reader, exp["experience_id"]) == []
+    # O resultado da retentativa tambem entrega a voz nova MASCARADA: o
+    # conteudo novo nao sai sem revisao em nenhum caminho de leitura.
+    dump = _dump(retried)
+    assert "texto novo de contracanto na retomada" not in dump
+    voice_outcomes = {item["voice"]: item for item in retried["voices"]}
+    assert voice_outcomes["contracanto"]["content"] is None
+    assert voice_outcomes["contracanto"]["withheld"] is True
+    assert retried["correction_withheld"] == {"pending": 1, "retracted": 0}
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert "texto novo de contracanto na retomada" not in _dump(ctx)
+    assert "voz coro de ALICE_MATERIAL" in _dump(ctx)  # decididas seguem visiveis
+    item = next(row for row in ctx["items"] if row.get("item_kind") == "elaboration")
+    assert item["correction_withheld_voices"] == ["contracanto"]
+    assert {row["voice"] for row in item["voices"]} == {"canto", "coro"}
+
+    # A decisao NOVA sobre o material novo e so a que devolve o texto.
+    done2 = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=[
+            {
+                "record_kind": "voice",
+                "record_id": voice_rows["contracanto"],
+                "decision": STATE_RETAINED,
+            }
+        ],
+        relation_id=rel,
+    )
+    assert done2["status"] == "reconciled"
+    assert done2["pending"] == []
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    item2 = next(row for row in ctx2["items"] if row.get("item_kind") == "elaboration")
+    assert item2["correction_withheld_voices"] == []
+    assert {row["voice"] for row in item2["voices"]} == {
+        "canto",
+        "contracanto",
+        "coro",
+    }
+    assert _exposed_voices(reader, exp["experience_id"]) == []
+    # Decidido o material novo, ele volta a ser entregue.
+    final = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-material-falho",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz que falha e e retomada depois",
+        voice_generator=retry_generator,
+    )
+    final_voices = {item["voice"]: item for item in final["voices"]}
+    assert (
+        final_voices["contracanto"]["content"] == "texto novo de contracanto na retomada"
+    )
+    assert final_voices["contracanto"].get("withheld") is not True
+    assert final["correction_withheld"] == {"pending": 0, "retracted": 0}
+
+
+def test_retry_that_keeps_the_voice_material_is_a_noop_for_the_decision(
+    tmp_path,
+):
+    """Retentativa que nao troca o material nao reabre decisao nenhuma.
+
+    A voz ficou `absent` e a revisao decidiu o registro dela como `retained`.
+    A retentativa reexecuta a voz e grava o MESMO material (mesmo status,
+    mesmo conteudo, mesmo motivo): a decisao continua valendo, nada volta a
+    bloquear e o pedido segue `reconciled` — a idempotencia das gravacoes que
+    nao alteram o material. So a troca efetiva dele exige decisao de novo.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-material-ausente",
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+
+    def empty_contracanto(voice, payload):
+        if voice == "contracanto":
+            return ""
+        return f"voz {voice} de ALICE_AUSENTE"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-material-ausente",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz ausente que e retomada sem mudar o material",
+        voice_generator=empty_contracanto,
+    )
+    assert {item["voice"]: item["status"] for item in elab["voices"]} == {
+        "canto": "recorded",
+        "contracanto": "absent",
+        "coro": "recorded",
+    }
+    voice_rows = {
+        row["voice_kind"]: int(row["id"])
+        for row in db.conn.execute(
+            "SELECT id, voice_kind FROM interiority_voices"
+        ).fetchall()
+    }
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-material-ausente",
+        action=ACTION_CORRECTION,
+        target_kind="experience",
+        target_id=int(exp["experience_id"]),
+        reason="revisao do material derivado",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=_decisions(applied["impacts"], STATE_RETAINED),
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    before = _impact_states(db)
+
+    # Retentativa com o MESMO material (mesmo status/conteudo/motivo): a
+    # gravacao reexecutou, mas nada do que o leitor ve mudou.
+    retried = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-material-ausente",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz ausente que e retomada sem mudar o material",
+        voice_generator=empty_contracanto,
+    )
+    assert retried["retried"] is True  # a voz foi reexecutada e regravada
+    assert _impact_states(db) == before  # decisao intacta, nada reaberto
+    assert (
+        db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
+        == "reconciled"
+    )
+    retried_voices = {item["voice"]: item for item in retried["voices"]}
+    assert retried_voices["contracanto"]["status"] == "absent"
+    assert retried_voices["contracanto"].get("withheld") is not True
+    assert retried["correction_withheld"] == {"pending": 0, "retracted": 0}
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert ctx["correction_withheld"] == {"pending": 0, "retracted": 0}
+    assert _exposed_voices(reader, exp["experience_id"]) == []
+
+    # A troca efetiva do material e que exige decisao de novo.
+    def recovered_contracanto(voice, payload):
+        return f"texto novo de {voice} na retomada"
+
+    changed = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-material-ausente",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="voz ausente que e retomada sem mudar o material",
+        voice_generator=recovered_contracanto,
+    )
+    assert _impact_states(db) == {
+        ("experience", int(exp["experience_id"])): STATE_RETAINED,
+        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("voice", voice_rows["canto"]): STATE_RETAINED,
+        ("voice", voice_rows["contracanto"]): STATE_PENDING,
+        ("voice", voice_rows["coro"]): STATE_RETAINED,
+    }
+    assert (
+        db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
+        == "pending_reconciliation"
+    )
+    assert _exposed_voices(reader, exp["experience_id"]) == []
+    changed_voices = {item["voice"]: item for item in changed["voices"]}
+    assert changed_voices["contracanto"]["content"] is None
+    assert changed_voices["contracanto"]["withheld"] is True
+    assert changed["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert "texto novo de contracanto na retomada" not in _dump(changed)
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert "texto novo de contracanto na retomada" not in _dump(ctx2)
 
 
 # ---------------------------------------------------------------------------

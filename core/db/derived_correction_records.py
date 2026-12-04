@@ -37,10 +37,12 @@ from core.db.derived_corrections import (
     ACTIONS,
     ACTION_RETRACTION,
     BLOCKING_STATES,
+    KIND_VOICE,
     MAX_REASON_CHARS,
     MAX_SOURCE_REFS,
     ROLE_DERIVATION,
     STATE_PENDING,
+    STATE_RETAINED,
     STATE_RETRACTED,
     STATUS_PENDING_RECONCILIATION,
     STATUS_RECONCILED,
@@ -52,7 +54,7 @@ from core.db.derived_corrections import (
     ensure_schema,
     impacts_for,
 )
-from core.db.interiority_records import create_elaboration, record_voice
+from core.db.interiority_records import create_elaboration, record_voice_change
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +202,7 @@ def _capture_write(
     agent_instance: str,
     origin_relation_id: str,
     elaboration_id: int,
+    changed_voices: Sequence[int] = (),
 ) -> List[Dict[str, Any]]:
     """Escrita pura da captura: sem lock nem commit — o dono da transacao manda.
 
@@ -218,6 +221,14 @@ def _capture_write(
     impacto novo `pending` reabre o pedido ja `reconciled` (ha reconciliacao
     pendente de novo). `ensure_schema` e do chamador: nada commita no meio da
     transacao de quem chama.
+
+    `changed_voices` sao as vozes cujo MATERIAL visivel foi substituido nesta
+    gravacao (retentativa que trocou `status`/`content`/`error_detail` de uma
+    linha `failed`/`absent`): a decisao `retained` sobre o material antigo nao
+    vale para o novo — o impacto delas volta a `pending` e o pedido reabre,
+    ate uma decisao sobre o material novo. Gravacao que nao altera o material
+    nao passa aqui (idempotencia): nada reabre. `retracted` nao muda — ja
+    bloqueia e e decisao sobre a linhagem, nao sobre o texto.
     """
     row = db.conn.execute(
         "SELECT experience_id, gap_id FROM interiority_elaborations WHERE id = ?",
@@ -266,6 +277,30 @@ def _capture_write(
     )
     now = _now_iso()
     reopened: List[int] = []
+    for voice_id in changed_voices:
+        # Material novo exige decisao nova (revisao M2): `retained` foi a
+        # decisao sobre o material ANTIGO da voz e nao cobre o texto que a
+        # retentativa gravou no lugar dele — o impacto volta a `pending` e o
+        # pedido reabre, ate a decisao sobre o material novo.
+        decided = cursor.execute(
+            "SELECT id, correction_id FROM derived_correction_impacts"
+            " WHERE agent_instance = ? AND origin_relation_id = ?"
+            "  AND record_kind = ? AND record_id = ? AND state = ?",
+            (
+                str(agent_instance),
+                str(origin_relation_id or ""),
+                KIND_VOICE,
+                int(voice_id),
+                STATE_RETAINED,
+            ),
+        ).fetchall()
+        for impact in decided:
+            cursor.execute(
+                "UPDATE derived_correction_impacts SET state = ?, updated_at = ?"
+                " WHERE id = ?",
+                (STATE_PENDING, now, int(impact["id"])),
+            )
+            reopened.append(int(impact["correction_id"]))
     for correction_id, state in states.items():
         for shape in shapes:
             cursor.execute(
@@ -411,9 +446,13 @@ def record_captured_voice(
     `context.retrieve` no meio da geracao) nunca enxerga voz nova sem o
     bloqueio dela. E o bloqueio e ate a decisao DO PROPRIO REGISTRO: a
     reconciliacao que ja marcou a elaboracao (ou a fonte) como `retained`
-    nao deixa a voz que nasce depois dela visivel sem revisao. Falha antes do
-    commit nao deixa voz nem bloqueio pela metade (rollback unico). Os kwargs
-    sao exatamente os de `core.db.interiority_records.record_voice`.
+    nao deixa a voz que nasce depois dela visivel sem revisao. Vale tambem
+    para a retentativa que SUBSTITUI o material de uma voz `failed`/`absent`
+    na mesma linha: a decisao `retained` sobre o material antigo nao cobre o
+    novo, que volta a `pending` ate a decisao dele (gravacao que nao altera o
+    material e idempotente e nada reabre). Falha antes do commit nao deixa voz
+    nem bloqueio pela metade (rollback unico). Os kwargs sao exatamente os de
+    `core.db.interiority_records.record_voice`.
     """
 
     def _write() -> Dict[str, Any]:
@@ -425,7 +464,7 @@ def record_captured_voice(
         if scope is None:
             raise ValueError("elaboration_not_found")
         try:
-            row = record_voice(
+            row, changed = record_voice_change(
                 db, elaboration_id, voice, commit=False, **fields
             )
             _capture_write(
@@ -433,6 +472,7 @@ def record_captured_voice(
                 agent_instance=str(scope["agent_instance"] or ""),
                 origin_relation_id=str(scope["origin_relation_id"] or ""),
                 elaboration_id=int(elaboration_id),
+                changed_voices=(int(row["id"]),) if changed else (),
             )
             db.conn.commit()
         except BaseException:
