@@ -1335,10 +1335,28 @@ Responda APENAS com JSON válido:
         expression_id = (payload or {}).get("will_expression_id")
         if expression_id is None:
             raise ValueError("will_proactive_expression_required")
-        # O payload e dado (M2): o participante vem SEMPRE do pedido do
-        # servidor — nunca do dicionario recebido — e o claim de Relation so
-        # resolve com a posse conferida sob a instancia vinculada.
-        scope_payload = dict((payload or {}).get("will_scope") or {})
+        # O payload e dado (M2): so os atributos de escopo sao aceitos do
+        # dicionario recebido, e o participante vem SEMPRE do pedido do
+        # servidor — nunca do dicionario recebido — com o claim de Relation so
+        # resolvendo com a posse conferida sob a instancia vinculada.
+        received = dict((payload or {}).get("will_scope") or {})
+        # `bound_instance` e vinculo de SERVIDOR: o vinculo e determinado aqui
+        # (cadeia canonica do servidor), nunca pelos dados recebidos. O valor
+        # recebido vale no maximo como CLAIM do vinculo — ecoar o vinculo do
+        # servidor resolve; tentar SUBSTITUI-lo e recusado
+        # (agent_instance_authentication_mismatch) ANTES de gravar ou executar
+        # qualquer efeito.
+        from engines.interiority_scope import authenticated_instance, bind_instance
+
+        bound = bind_instance(self.db)
+        authenticated_instance(
+            self.db,
+            claimed=str(received.get("bound_instance") or ""),
+            bound=bound,
+        )
+        scope_payload = {
+            key: received.get(key) for key in ("agent_instance", "relation_id", "scope_kind")
+        }
         if scope_payload.get("relation_id"):
             scope_payload["resolve_participant_user_id"] = str(user_id)
         scope = scope_context(self.db, **scope_payload)

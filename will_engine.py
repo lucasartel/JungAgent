@@ -404,11 +404,14 @@ def load_latest_will_state_from_sqlite(
         # PROPRIA conexao SQLite (nunca ``None``) e o participante do pedido —
         # sem isso o claim de Relation e inevitavelmente recusado por falta de
         # ferramentas de verificacao (fail-closed, mas imprestavel).
+        # O adaptador nasce com o vinculo de SERVIDOR (cadeia canonica), nunca
+        # com a ``agent_instance`` recebida: o valor do pedido e CLAIM e nao
+        # pode validar a si mesma — mesmo com uma Relation VALIDA na instancia
+        # alegada, a alegacao de outra instancia e recusada.
         from core.db.relation_scope import RawConnectionRelationsAPI
+        from engines.interiority_scope import bind_instance
 
-        relations = RawConnectionRelationsAPI(
-            conn, agent_instance=resolve_instance(agent_instance)
-        )
+        relations = RawConnectionRelationsAPI(conn, agent_instance=bind_instance(conn))
         scope = scope_context(
             relations,
             agent_instance=agent_instance,

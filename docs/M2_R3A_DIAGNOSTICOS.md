@@ -116,6 +116,30 @@ preservado do PR #52) continua valendo para operacoes SEM claim de Relation.
    Relations sobre a propria conexao (`RawConnectionRelationsAPI`) e o
    participante do pedido — antes o verificador recebia `None` e o escopo era
    inevitavelmente recusado (leitura imprestavel).
+5. **Vinculo de servidor nos leitores SQLite** (`will_engine.py`/
+   `will_pressure.py`, segunda rodada de revisao): o adaptador de Relations
+   passa a nascer com o vinculo de SERVIDOR (`engines.interiority_scope.
+   bind_instance`, cadeia canonica) e nao com a `agent_instance` do pedido —
+   antes o valor recebido era a propria instancia vinculada e uma alegacao de
+   outra instancia validava a si mesma. Agora a alegacao de outra instancia e
+   recusada (`agent_instance_authentication_mismatch`) mesmo com uma Relation
+   VALIDA na instancia alegada; os dois leitores respondem o mesmo `None` da
+   ausencia (sem oraculo) e o escopo do servidor segue legivel.
+   `tests/test_m2_r3a_diagnostics_isolation.py::
+   test_sqlite_readers_bind_to_the_server_instance_not_the_claim`.
+6. **`bound_instance` nunca vem do recebido**
+   (`jung_proactive_advanced.record_pressure_based_message`, segunda rodada de
+   revisao): `payload["will_scope"]` deixou de ser repassado integralmente a
+   `scope_context` — so os atributos de escopo (`agent_instance`,
+   `relation_id`, `scope_kind`) sao aceitos dos dados recebidos e o vinculo e
+   determinado no servidor (`bind_instance(self.db)`). O `bound_instance`
+   recebido vale no maximo como CLAIM do vinculo: ecoar o vinculo do servidor
+   resolve; tentar substitui-lo e recusado
+   (`agent_instance_authentication_mismatch`) ANTES de `record_delivery`/
+   `run_pending_effects` (nada gravado, nenhum efeito executado). O
+   participante segue vindo sempre do pedido.
+   `tests/test_m2_r3a_diagnostics_isolation.py::
+   test_delivery_record_refuses_a_substituted_bound_instance`.
 
 ## Notas de compatibilidade (legado)
 

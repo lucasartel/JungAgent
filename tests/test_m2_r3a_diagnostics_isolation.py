@@ -596,6 +596,72 @@ def test_delivery_record_propagates_the_participant(scenario, monkeypatch):
     assert recorded[0]["relation_id"] == scenario["rel_a"]
 
 
+def test_delivery_record_refuses_a_substituted_bound_instance(scenario, monkeypatch):
+    """`bound_instance` recebido nunca e o vinculo do servidor: a substituicao e recusada."""
+    import engines.will_proactive_record as proactive_record
+
+    db = scenario["db"]
+    recorded = []
+    effects = []
+    monkeypatch.setattr(
+        proactive_record,
+        "record_delivery",
+        lambda _db, _expression_id, expected: recorded.append(expected) or 7,
+    )
+    monkeypatch.setattr(
+        proactive_record,
+        "run_pending_effects",
+        lambda *args, **kwargs: effects.append(args) or None,
+    )
+    system = object.__new__(proactive.ProactiveAdvancedSystem)
+    system.db = db
+
+    legit = {
+        "agent_instance": _INSTANCE_A,
+        "scope_kind": "relation",
+        "relation_id": scenario["rel_a"],
+    }
+
+    # Tentativa de SUBSTITUIR o vinculo de servidor pelo da instancia alheia
+    # (com o resto do escopo consistente): recusa seca antes de gravar ou
+    # executar qualquer efeito.
+    payload = {
+        "will_expression_id": 1,
+        "will_scope": {**legit, "bound_instance": _INSTANCE_B},
+    }
+    with pytest.raises(ValueError) as excinfo:
+        system.record_pressure_based_message("alice", "Alice", payload)
+    assert str(excinfo.value) == _INSTANCE_MISMATCH
+    assert recorded == [] and effects == []
+
+    # Substituicao junto do claim da instancia alheia (Relation VALIDA nela):
+    # mesma recusa uniforme, nada gravado nem executado.
+    payload = {
+        "will_expression_id": 1,
+        "will_scope": {
+            "agent_instance": _INSTANCE_B,
+            "scope_kind": "relation",
+            "relation_id": scenario["rel_b"],
+            "bound_instance": _INSTANCE_B,
+        },
+    }
+    with pytest.raises(ValueError) as excinfo:
+        system.record_pressure_based_message("alice", "Alice", payload)
+    assert str(excinfo.value) == _INSTANCE_MISMATCH
+    assert recorded == [] and effects == []
+
+    # Eco do vinculo do servidor (um chamador pode ecoar o vinculo legitimo):
+    # resolve e grava normalmente.
+    payload = {
+        "will_expression_id": 1,
+        "will_scope": {**legit, "bound_instance": _INSTANCE_A},
+    }
+    system.record_pressure_based_message("alice", "Alice", payload)
+    assert [entry["relation_id"] for entry in recorded] == [scenario["rel_a"]]
+    assert recorded[0]["user_id"] == "alice"
+    assert effects
+
+
 # ---------------------------------------------------------------------------
 # instancia vinculada no servidor x alegada pelo cliente (revisao M2/R3a)
 # ---------------------------------------------------------------------------
@@ -743,10 +809,16 @@ def _file_db(path):
     return db
 
 
-def test_sqlite_readers_verify_relation_scope_with_a_relations_api(tmp_path):
+def test_sqlite_readers_verify_relation_scope_with_a_relations_api(tmp_path, monkeypatch):
     """Os leitores SQLite verificam o claim com API de Relations + participante."""
+    import instance_config
     from will_engine import load_latest_will_state_from_sqlite
     from will_pressure import load_latest_pressure_state_from_sqlite
+
+    # O servidor deste banco roda na instancia A: e o vinculo obtido do
+    # servidor, nunca o valor do pedido.
+    monkeypatch.setenv("AGENT_INSTANCE", _INSTANCE_A)
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", _INSTANCE_A)
 
     path = tmp_path / "will_scope.db"
     db = _file_db(path)
@@ -812,3 +884,85 @@ def test_sqlite_readers_verify_relation_scope_with_a_relations_api(tmp_path):
         )
         is None
     )
+
+
+def test_sqlite_readers_bind_to_the_server_instance_not_the_claim(tmp_path, monkeypatch):
+    """O vinculo dos leitores SQLite vem do servidor; o claim nao valida a si mesmo.
+
+    Uma Relation VALIDA na instancia alheia (mesmo participante, cadastro
+    ativo) nao faz a alegacao de outra instancia resolver: os DOIS leitores
+    ficam fechados, com o mesmo ``None`` da ausencia (sem oraculo).
+    """
+    import instance_config
+    from will_engine import load_latest_will_state_from_sqlite
+    from will_pressure import load_latest_pressure_state_from_sqlite
+
+    # O servidor roda na instancia A; o pedido vai alegar a instancia B.
+    monkeypatch.setenv("AGENT_INSTANCE", _INSTANCE_A)
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", _INSTANCE_A)
+
+    path = tmp_path / "will_scope_vinculo.db"
+    db = _file_db(path)
+    rel_a = _register(db, "alice", instance=_INSTANCE_A)
+    rel_b = _register(db, "alice", instance=_INSTANCE_B)
+    for instance, relation, marker, ts in (
+        (_INSTANCE_A, rel_a, MARK_A, "2026-12-01 10:00:00"),
+        (_INSTANCE_B, rel_b, MARK_B, "2026-12-01 11:00:00"),
+    ):
+        _seed_will_state(
+            db,
+            user="alice",
+            instance=instance,
+            relation=relation,
+            marker=marker,
+            status="fallback",
+            ts=ts,
+        )
+        _seed_pressure(
+            db,
+            user="alice",
+            instance=instance,
+            relation=relation,
+            cycle=f"pressao-{marker}",
+            ts=ts,
+        )
+    db.conn.commit()
+    db.conn.close()
+
+    # Claim da instancia alheia com uma Relation VALIDA nela: recusado nos
+    # dois leitores, antes de qualquer consulta de estado.
+    for reader in (
+        load_latest_will_state_from_sqlite,
+        load_latest_pressure_state_from_sqlite,
+    ):
+        assert (
+            reader(
+                "alice",
+                db_path=str(path),
+                relation_id=rel_b,
+                agent_instance=_INSTANCE_B,
+                scope_kind="relation",
+            )
+            is None
+        )
+
+    # A recusa e do claim de vinculo alheio, nao uma quebra dos leitores: o
+    # escopo do servidor continua legivel e sem marcador da outra instancia.
+    state = load_latest_will_state_from_sqlite(
+        "alice",
+        db_path=str(path),
+        relation_id=rel_a,
+        agent_instance=_INSTANCE_A,
+        scope_kind="relation",
+    )
+    assert state and MARK_A in json.dumps(state, ensure_ascii=False)
+    pressure = load_latest_pressure_state_from_sqlite(
+        "alice",
+        db_path=str(path),
+        relation_id=rel_a,
+        agent_instance=_INSTANCE_A,
+        scope_kind="relation",
+    )
+    assert pressure and pressure["dominant_pressure"] == "relacionar"
+    dump = json.dumps([state, pressure], ensure_ascii=False)
+    assert MARK_B not in dump

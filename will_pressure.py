@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from engines.will_scope import (
     GLOBAL_SCOPE,
-    resolve_instance,
     scope_context,
     scope_where_clause,
     scoped_insert_columns,
@@ -144,11 +143,14 @@ def load_latest_pressure_state_from_sqlite(
         # Item M2/R3a: o verificador recebe uma API de Relations sobre a
         # PROPRIA conexao SQLite (nunca ``None``) e o participante do pedido,
         # entao o claim de Relation e de fato conferido (fail-closed).
+        # O adaptador nasce com o vinculo de SERVIDOR (cadeia canonica), nunca
+        # com a ``agent_instance`` recebida: o valor do pedido e CLAIM e nao
+        # pode validar a si mesma — mesmo com uma Relation VALIDA na instancia
+        # alegada, a alegacao de outra instancia e recusada.
         from core.db.relation_scope import RawConnectionRelationsAPI
+        from engines.interiority_scope import bind_instance
 
-        relations = RawConnectionRelationsAPI(
-            conn, agent_instance=resolve_instance(agent_instance)
-        )
+        relations = RawConnectionRelationsAPI(conn, agent_instance=bind_instance(conn))
         scope = scope_context(
             relations,
             agent_instance=agent_instance,
