@@ -66,6 +66,12 @@ from core.db.interiority_store import (
 
 logger = logging.getLogger(__name__)
 
+# Costura de gravacao do fluxo: a voz nova nasce capturada — voz e bloqueio
+# no MESMO commit (`record_captured_voice`, M2 item 3). O nome `record_voice`
+# da costura e preservado de proposito: a falha de persistencia e simulada
+# trocando exatamente este alvo (`tests/test_m1_interiority_refs_and_voices`).
+record_voice = record_captured_voice
+
 # Contrato do gerador de voz (fluxo explicito): recebe a voz e o payload de
 # material e devolve o texto gerado; ``None``/vazio = ausencia legitima de
 # conteudo (para ``coro``, ausencia de sintese). Excecao = falha observavel.
@@ -312,10 +318,11 @@ def _record_voice(
 ) -> Dict[str, Any]:
     """Grava a voz pelo caminho capturado: voz nova e bloqueio sao UM commit.
 
-    A voz nasce ja na trilha do pedido que cobre a elaboracao
-    (`core/db/derived_correction_records.record_captured_voice`) e fica
-    bloqueada ate a decisao dela — inclusive durante a geracao e mesmo com a
-    revisao tendo marcado a elaboracao (ou a fonte) como `retained`.
+    A voz nasce ja na trilha do pedido que cobre a elaboracao (a costura
+    `record_voice` deste modulo e o `record_captured_voice` do
+    `core/db/derived_correction_records`) e fica bloqueada ate a decisao dela
+    — inclusive durante a geracao e mesmo com a revisao tendo marcado a
+    elaboracao (ou a fonte) como `retained`.
     """
     provenance = cognitive_provenance(
         origin_class=origin_class,
@@ -323,7 +330,7 @@ def _record_voice(
         participant_user_id=participant,
         extra={"voice": voice, "generated": bool(generated)},
     )
-    return record_captured_voice(
+    return record_voice(
         db,
         elaboration_id,
         voice,
