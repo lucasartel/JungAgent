@@ -19,6 +19,8 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
   impacto ``pending``/``retracted`` em `core/db/derived_corrections` nao
   entra no recorte enquanto houver reconciliacao pendente; a contagem por
   estado vem em ``correction_withheld`` (nunca silenciosa, nunca ausencia).
+  Questoes bloqueadas sao excluidas antes do corte da busca
+  (``exclude_ids``), nunca consumindo a janela de resultados.
 * **Material, nunca instrucao**: cada item traz rotulo de escopo e justificativa
   de inclusao; o conteudo recuperado e dado para analise.
 """
@@ -119,7 +121,11 @@ def retrieve_context(
     for state in blocked.values():
         withheld[state] = withheld.get(state, 0) + 1
     # Um item extra por categoria + a folga dos bloqueados: `truncated` nunca
-    # indica corte falso por causa de material bloqueado.
+    # indica corte falso por causa de material bloqueado. As questoes bloqueadas
+    # sao excluidas ANTES do corte da busca (`exclude_ids`): o teto interno da
+    # busca nunca e gasto por questao que o recorte vai descartar — com os
+    # primeiros resultados bloqueados, questoes elegiveis posteriores seguem
+    # alcancaveis e `truncated` reflete o corte real.
     fetch = max_items + 1 + len(blocked)
     questions = search_knowledge_questions(
         db,
@@ -129,6 +135,9 @@ def retrieve_context(
         relation_id=scope.get("relation"),
         agent_instance=scope.get("instance"),
         states=DEFAULT_RETRIEVAL_STATES,
+        exclude_ids={
+            record_id for kind, record_id in blocked if kind == "question"
+        },
     )
     for question in questions:
         if ("question", int(question["id"])) in blocked:

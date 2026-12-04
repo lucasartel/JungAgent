@@ -51,15 +51,23 @@ de uma experiencia) permanece aberta (Secao 5).
    alvo (`experience`, `question` ou `elaboracao`) com `reason` e
    `source_refs` (proveniencia do proprio pedido) e `idempotency_key`
    vinculada ao pedido original.
-2. **Propagacao** (`core/db/derived_corrections._closure`): alvo + derivacoes
-   deterministicas viram impactos com `role` (`source`/`derivation`) e fonte
-   imediata (`upstream_kind`/`upstream_id` — voz -> elaboracao ->
-   experiencia/questao). So linhas do MESMO escopo sao alcancadas.
+2. **Propagacao** (`core/db/derived_correction_lineage.closure`): alvo +
+   derivacoes deterministicas viram impactos com `role`
+   (`source`/`derivation`) e fonte imediata (`upstream_kind`/`upstream_id` —
+   voz -> elaboracao -> experiencia/questao). So linhas do MESMO escopo sao
+   alcancadas. **Derivacoes novas** (corrida entre pedido e elaboracao) sao
+   capturadas de forma transacional ao nascer
+   (`core/db/derived_correction_records.capture_new_derivation`), e fonte
+   bloqueada recusa nova geracao (`refused`, motivo auditavel): nada
+   derivado de fonte `pending`/`retracted` entra na leitura.
 3. **Bloqueio de recuperacao**: `retraction` nasce com todos os impactos
    `retracted` (exclusao definitiva da leitura, tombstone auditavel);
    `correction` nasce com todos `pending` e `context.retrieve` **nao entrega
    o material** enquanto houver reconciliacao pendente — as contagens por
    estado vem em `correction_withheld` (nunca silenciosa, nunca ausencia).
+   O bloqueio de questoes e aplicado antes do corte da busca
+   (`exclude_ids`): material bloqueado nunca consome a janela de resultados,
+   nunca oculta questao elegivel nem torna `truncated` falso.
 4. **Reconciliacao** (`reconcile_correction`): decisao por registro
    (`retracted` = retirado; `retained` = mantido apos revisao) com `reason`
    e `reviewer_id`, gravada na trilha (`derived_correction_impacts`).
@@ -80,6 +88,7 @@ papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
 |---|---|---|
 | Correcao/retratacao rastreavel ate a fonte e suas derivacoes | impacto por registro com `role` e `upstream_kind`/`upstream_id`; pedido com `source_refs` e `reason` | `tests/test_m2_derived_corrections.py` |
 | Leitura segura com reconciliacao pendente | `pending`/`retracted` fora de `context.retrieve`; `correction_withheld` por estado; voz bloqueada nao entrega `content` | idem |
+| Material derivado novo sob fonte bloqueada | geracao recusada (`refused`, motivo auditavel); derivacoes nascidas depois do pedido — inclusive na corrida com a geracao — capturadas de forma transacional na trilha do pedido | idem |
 | Isolamento entre instancias e Relations | escopo fail-closed do M2 (`engines/interiority_scope.py`); alvo de outro escopo recusado (`correction_target_out_of_scope`); impactos carimbados por instancia + Relation | idem |
 | Preservacao dos demais escopos | correcao/retratacao numa Relation nao altera leitura nem linhas de outra Relation/instancia | idem |
 | Repeticao idempotente | `UNIQUE(agent_instance, idempotency_key)` + replay do payload (`idempotency_key_payload_mismatch`); reconciliacao repetida e no-op; corrida de chave devolve o vencedor | idem |

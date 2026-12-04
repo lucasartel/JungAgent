@@ -593,6 +593,7 @@ def search_knowledge_questions(
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
     states: Optional[Any] = None,
+    exclude_ids: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Recupera questoes pertinentes alem da janela de recencia (R1c).
 
@@ -607,6 +608,10 @@ def search_knowledge_questions(
     vinculo como ativo: vinculo superado/em revisao nunca e apresentado
     como evidencia fresca. A selecao pontua TODA linha do escopo — nunca
     um pre-filtro por id — e o corte final e o ``limit`` do chamador.
+    ``exclude_ids`` retira linhas ANTES desse corte (ex.: material com
+    correcao/retratacao pendente): o teto interno nunca e gasto por registro
+    que a leitura vai descartar depois, entao questoes elegiveis de id
+    posterior continuam alcancaveis e o corte do chamador continua exato.
 
     Escopo fail-closed igual ao de ``list_candidate_questions``;
     ``states`` aceita subconjunto de ``QUESTION_STATES``.
@@ -634,6 +639,7 @@ def search_knowledge_questions(
         cursor = db.conn.cursor()
         state_marks = ",".join("?" * len(wanted_states))
         query_tokens = set(search_tokens(query_text)) if query_text else set()
+        excluded = {int(item) for item in (exclude_ids or ())}
         scored: List[Dict[str, Any]] = []
         offset = 0
         batch = 50
@@ -657,6 +663,10 @@ def search_knowledge_questions(
             rows = cursor.fetchall()
             for row in rows:
                 item = dict(row)
+                if int(item.get("id") or 0) in excluded:
+                    # Excluido ANTES do corte final: o limite nunca e gasto
+                    # por registro que a chamada vai descartar depois.
+                    continue
                 # F-5e: afirmacao global passa pelo contrato REAL; a
                 # recusa e exclusao na leitura, linha intacta.
                 if not is_globally_readable(item, agent_instance=scope["instance"]):

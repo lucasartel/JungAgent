@@ -18,6 +18,11 @@ mestre):
   antes de qualquer geracao e preserva os vereditos (`anchor_support`);
   ancora bloqueante recusa sem gerar nenhuma voz (`refused` com motivo
   auditavel), `unverifiable` segue com `pending_review`.
+* **Fonte bloqueada nunca gera derivado (M2, item 3)**: experiencia/questao
+  sob correcao/retratacao pendente recusa a geracao (`refused`, motivo
+  auditavel) e derivacoes nascidas depois do pedido — inclusive na corrida
+  entre pedido e geracao — sao capturadas de forma transacional na trilha do
+  pedido (`core/db/derived_correction_records.capture_new_derivation`).
 * **Fail-closed**: sem Relation elegivel resolvida nao ha leitura nem escrita
   (`relation_scope_required_for_production`); IDs do cliente nunca provam
   escopo.
@@ -29,8 +34,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+from core.db.derived_correction_records import capture_new_derivation
+from core.db.derived_corrections import blocked_records
 from core.db.interiority_elaborations import (
     create_elaboration,
     elaboration_by_key,
@@ -142,6 +149,19 @@ def run_elaboration(
         if gap_ref not in refs:
             refs = refs + [gap_ref]
 
+    # M2, item 3: fonte sob correcao/retratacao nunca gera material derivado
+    # novo — a recusa e registrada e auditavel. A corrida com um pedido que
+    # chega durante a geracao e resolvida pela captura transacional no fim do
+    # fluxo (`capture_new_derivation`).
+    blocked = blocked_records(
+        db, agent_instance=instance, origin_relation_id=str(resolved_relation or "")
+    )
+    blocked_refs: List[str] = []
+    if linked_experience is not None and ("experience", linked_experience) in blocked:
+        blocked_refs.append(f"experience#{linked_experience}")
+    if linked_gap is not None and ("question", linked_gap) in blocked:
+        blocked_refs.append(f"knowledge_gap#{linked_gap}")
+
     existing = elaboration_by_key(db, instance, key)
     reused = False
     if existing is not None:
@@ -155,6 +175,9 @@ def run_elaboration(
         )
         row = existing
         reused = True
+        # Reaproveitamento de elaboracao ja bloqueada tambem nao gera texto.
+        if ("elaboration", int(existing["id"])) in blocked:
+            blocked_refs.append(f"elaboration#{int(existing['id'])}")
     else:
         row = None
 
@@ -167,6 +190,14 @@ def run_elaboration(
         ref for ref, verdict in support["refs"].items() if verdict in BLOCKING_VERDICTS
     ]
     refusal_reason = support_reason(support["refs"]) if blocking else None
+    source_blocked = bool(blocked_refs)
+    blocked_reason = ";".join(
+        f"fonte_bloqueada_por_correcao:{ref}" for ref in blocked_refs
+    ) or None
+    if blocked_reason:
+        refusal_reason = ";".join(
+            part for part in (refusal_reason, blocked_reason) if part
+        )
 
     if row is None:
         try:
@@ -181,9 +212,18 @@ def run_elaboration(
                 gap_id=linked_gap,
                 source_refs=refs,
                 anchor_support={**support, "reason": refusal_reason},
-                status=ELABORATION_REFUSED if blocking else ELABORATION_RUNNING,
+                status=ELABORATION_REFUSED
+                if (blocking or source_blocked)
+                else ELABORATION_RUNNING,
                 refusal_reason=refusal_reason,
-                warnings=["source_refs_blocking"] if blocking else [],
+                warnings=[
+                    name
+                    for name, active in (
+                        ("source_refs_blocking", blocking),
+                        ("source_blocked_by_correction", source_blocked),
+                    )
+                    if active
+                ],
                 subject=subject_text,
             )
         except sqlite3.IntegrityError:
@@ -204,18 +244,21 @@ def run_elaboration(
             reused = True
 
     if reused and (
-        str(row.get("status")) == ELABORATION_REFUSED or blocking
+        str(row.get("status")) == ELABORATION_REFUSED
+        or blocking
+        or source_blocked
     ):
         # Politica de replay: a decisao registrada decide. Recusa gravada e
         # final (nunca gera vozes depois dela) e nenhuma recusa e devolvida
-        # sem estar registrada — com veredito atual bloqueante, nada e
-        # gerado e o estado gravado e devolvido como esta.
+        # sem estar registrada — com veredito atual bloqueante (ancora ou
+        # fonte sob correcao/retratacao), nada e gerado e o estado gravado e
+        # devolvido como esta.
         outcome = _recorded_outcome(
             db, row, row.get("refusal_reason"), reused=True
         )
-    elif blocking:
-        # Ancora bloqueante em pedido novo nunca gera texto: a recusa e
-        # registrada e devolvida com os vereditos.
+    elif blocking or source_blocked:
+        # Ancora bloqueante ou fonte bloqueada em pedido novo nunca gera
+        # texto: a recusa e registrada e devolvida com os vereditos.
         outcome = _recorded_outcome(
             db, row, refusal_reason, reused=False
         )
@@ -234,6 +277,15 @@ def run_elaboration(
             subject=subject_text,
             reused=reused,
         )
+    # M2, item 3: derivacoes nascidas depois do pedido (inclusive na corrida
+    # entre pedido e geracao) entram na trilha do pedido sobre a fonte; o que
+    # ficar `pending`/`retracted` nao aparece em `context.retrieve`.
+    capture_new_derivation(
+        db,
+        agent_instance=instance,
+        origin_relation_id=str(resolved_relation or ""),
+        elaboration_id=int(row["id"]),
+    )
     anchor_support = row.get("anchor_support") or {}
     return {
         **outcome,

@@ -29,6 +29,7 @@ from core.database import HybridDatabaseManager  # noqa: E402
 from core.db.derived_corrections import (  # noqa: E402
     ACTION_CORRECTION,
     ACTION_RETRACTION,
+    STATE_PENDING,
     STATE_RETRACTED,
     STATE_RETAINED,
 )
@@ -49,6 +50,7 @@ MARK_ALICE = "SEGREDO_DA_ALICE_CORRECAO_DERIVADA"
 MARK_CAROL = "SEGREDO_DA_CAROL_NAO_PODE_VAZAR"
 MARK_BOB = "SEGREDO_DA_INSTANCIA_B_NAO_PODE_VAZAR"
 MARK_GAP = "PERGUNTA_PRIVADA_DA_ALICE_EM_CORRECAO"
+MARK_RETIRADA = "EXPERIENCIA_RETRATADA_NAO_PODE_VAZAR"
 
 
 def _db(tmp_path):
@@ -599,6 +601,259 @@ def test_question_target_traces_derived_elaborations(tmp_path):
     assert MARK_GAP not in dump
     assert "voz coro da ALICE" not in dump
     assert ctx["correction_withheld"] == {"pending": 5, "retracted": 0}
+
+
+# ---------------------------------------------------------------------------
+# Derivacao nova sob fonte bloqueada: recusa registrada, nunca material novo
+# ---------------------------------------------------------------------------
+
+
+def test_late_elaboration_from_blocked_source_never_generates(tmp_path):
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    generated = []
+
+    def generator(voice, payload):
+        generated.append(voice)
+        return f"voz {voice} da ALICE"
+
+    circuit = InteriorityCircuit(db, generator, agent_instance=_INSTANCE_A)
+    exp_pending = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia em correcao",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-pendente",
+        relation_id=rel,
+    )
+    exp_retracted = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_RETIRADA}: experiencia retratada",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-retratada",
+        relation_id=rel,
+    )
+    circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-pendente",
+        action=ACTION_CORRECTION,
+        target_kind="experience",
+        target_id=exp_pending["experience_id"],
+        reason="correcao pendente sobre a fonte",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-retratada",
+        action=ACTION_RETRACTION,
+        target_kind="experience",
+        target_id=exp_retracted["experience_id"],
+        reason="retratacao da fonte",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+
+    # Elaboracoes criadas DEPOIS dos pedidos: recusa registrada, sem voz.
+    late_pending = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-tardia-p",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=exp_pending["experience_id"],
+        subject="derivacao tardia de fonte pendente",
+    )
+    late_retracted = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-tardia-r",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=exp_retracted["experience_id"],
+        subject="derivacao tardia de fonte retratada",
+    )
+    for late, exp in ((late_pending, exp_pending), (late_retracted, exp_retracted)):
+        assert late["status"] == "refused"
+        assert late["voices"] == []
+        assert f"experience#{exp['experience_id']}" in (late["refusal_reason"] or "")
+    assert generated == []  # nenhuma voz gerada a partir de fonte bloqueada
+
+    # Replay devolve a recusa registrada (final), sem gerar nada.
+    replay = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-tardia-p",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=exp_pending["experience_id"],
+        subject="derivacao tardia de fonte pendente",
+    )
+    assert replay["reused"] is True
+    assert replay["status"] == "refused"
+    assert generated == []
+
+    # As recusas entram na trilha do pedido sobre a fonte: em cada pedido,
+    # 1 impacto da fonte + 1 da derivacao tardia.
+    assert _count(db, "derived_correction_impacts") == 4
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    dump = _dump(ctx)
+    assert MARK_ALICE not in dump
+    assert MARK_RETIRADA not in dump
+    assert ctx["correction_withheld"] == {"pending": 2, "retracted": 2}
+
+
+# ---------------------------------------------------------------------------
+# Corrida entre correcao e elaboracao: bloqueio propagado de forma transacional
+# ---------------------------------------------------------------------------
+
+
+def test_correction_during_generation_captures_new_derived_material(tmp_path):
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-corrida",
+        relation_id=rel,
+    )
+    calls = []
+    raced = {}
+
+    def racing_generator(voice, payload):
+        calls.append(voice)
+        if len(calls) == 1:
+            # Corrida: o pedido chega no meio da geracao, com a elaboracao ja
+            # criada mas ainda sem nenhuma voz gravada.
+            raced["applied"] = circuit.apply_correction(
+                participant_user_id="alice",
+                idempotency_key="corr-corrida",
+                action=ACTION_CORRECTION,
+                target_kind="experience",
+                target_id=exp["experience_id"],
+                reason="correcao concorrente a geracao",
+                source_refs=[f"conversation#{conv}"],
+                relation_id=rel,
+            )
+        return f"voz {voice} da ALICE"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-corrida",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=exp["experience_id"],
+        subject="elaboracao em corrida com a correcao",
+        voice_generator=racing_generator,
+    )
+    assert len(calls) == 3
+    assert elab["synthesis"]["present"] is True
+    # O pedido, no meio da geracao, so enxergou fonte + elaboracao...
+    raced_kinds = {
+        (item["record_kind"], item["record_id"])
+        for item in raced["applied"]["impacts"]
+    }
+    assert raced_kinds == {
+        ("experience", exp["experience_id"]),
+        ("elaboration", elab["elaboration_id"]),
+    }
+    # ...e a captura transacional levou as vozes nascidas depois para a trilha.
+    assert _count(db, "derived_correction_impacts") == 5
+
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    dump = _dump(ctx)
+    assert MARK_ALICE not in dump
+    assert "voz coro da ALICE" not in dump
+    assert ctx["correction_withheld"] == {"pending": 5, "retracted": 0}
+
+    # Revisao parcial: a fonte mantida volta; as vozes seguem na fila.
+    partial = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=raced["applied"]["correction_id"],
+        decisions=_decisions(raced["applied"]["impacts"], STATE_RETAINED),
+        relation_id=rel,
+    )
+    assert partial["status"] == "pending_reconciliation"
+    assert len(partial["pending"]) == 3
+    assert all(item["record_kind"] == "voice" for item in partial["pending"])
+
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=raced["applied"]["correction_id"],
+        decisions=_decisions(partial["pending"], STATE_RETAINED),
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    dump2 = _dump(ctx2)
+    assert MARK_ALICE in dump2
+    assert "voz coro da ALICE" in dump2
+
+
+# ---------------------------------------------------------------------------
+# Busca de questoes: bloqueadas nao consomem a janela de corte
+# ---------------------------------------------------------------------------
+
+
+def test_context_search_keeps_eligible_questions_beyond_blocked_window(tmp_path):
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+
+    # 56 questoes vivas no mesmo escopo; as 46 primeiras (mesmo ranking,
+    # desempate por id) vao ficar bloqueadas por correcao — mais do que o
+    # teto interno de 50 da busca pode devolver de uma vez.
+    gap_ids = []
+    for i in range(1, 57):
+        question = circuit.propose_question(
+            participant_user_id="alice",
+            topic=f"topico {i}",
+            the_gap=(
+                f"{MARK_GAP} {i}: como separar fonte de inferencia?"
+                if i <= 46
+                else f"pergunta elegivel {i}: como separar fonte de inferencia?"
+            ),
+            question_kind="sense_question",
+            source_kind="conversation",
+            relevance_justification=f"justificativa {i}",
+            source_refs=[f"conversation#{conv}"],
+            relation_id=rel,
+        )
+        assert question["accepted"] is True
+        gap_ids.append(int(question["gap_id"]))
+    blocked_ids, eligible_ids = gap_ids[:46], gap_ids[46:]
+    for i, gap_id in enumerate(blocked_ids, start=1):
+        circuit.apply_correction(
+            participant_user_id="alice",
+            idempotency_key=f"corr-questao-{i}",
+            action=ACTION_CORRECTION,
+            target_kind="question",
+            target_id=gap_id,
+            reason=f"correcao da questao {i}",
+            source_refs=[f"conversation#{conv}"],
+            relation_id=rel,
+        )
+
+    # Recorte curto: corte REAL declarado, nada de material bloqueado.
+    ctx = circuit.retrieve_context(
+        participant_user_id="alice", relation_id=rel, limit=5
+    )
+    ids_out = [item["item_id"] for item in ctx["items"]]
+    assert len(ids_out) == 5
+    assert set(ids_out) <= set(eligible_ids)
+    assert ctx["truncated"] is True
+    assert MARK_GAP not in _dump(ctx)
+    assert ctx["correction_withheld"] == {"pending": 46, "retracted": 0}
+
+    # Recorte largo: TODAS as elegiveis aparecem — inclusive as que estavam
+    # alem do teto interno da busca quando as bloqueadas ocupavam a janela.
+    ctx2 = circuit.retrieve_context(
+        participant_user_id="alice", relation_id=rel, limit=20
+    )
+    ids_out2 = [item["item_id"] for item in ctx2["items"]]
+    assert set(ids_out2) == set(eligible_ids)
+    assert ctx2["truncated"] is False
 
 
 # ---------------------------------------------------------------------------
