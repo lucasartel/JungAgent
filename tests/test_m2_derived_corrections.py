@@ -1282,6 +1282,130 @@ def test_failure_in_the_capture_window_rolls_back_despite_concurrent_commit(
 
 
 # ---------------------------------------------------------------------------
+# Janela do `ensure_schema`: nada de transacao alheia confirmada
+# ---------------------------------------------------------------------------
+
+
+class _HookedCursor:
+    """Cursor que dispara um gancho UMA vez na primeira execucao.
+
+    O ponto de interrupcao da revisao e logo APOS a criacao do cursor: a
+    primeira execucao e a proxima primitiva depois dela — exatamente a
+    janela em que o schema soltava a guarda antes do DDL e do `commit()`.
+    """
+
+    def __init__(self, cursor, hook, state):
+        self._cursor = cursor
+        self._hook = hook
+        self._state = state
+
+    def execute(self, *args, **kwargs):
+        if not self._state["fired"]:
+            self._state["fired"] = True
+            self._hook()
+        return self._cursor.execute(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _HookedConn:
+    """Proxy de conexao: o cursor criado por `cursor()` leva o gancho."""
+
+    def __init__(self, conn, hook):
+        self._conn = conn
+        self._hook = hook
+        self._state = {"fired": False}
+
+    def cursor(self, *args, **kwargs):
+        return _HookedCursor(
+            self._conn.cursor(*args, **kwargs), self._hook, self._state
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_ensure_schema_window_cannot_touch_a_concurrent_transaction(tmp_path):
+    """`ensure_schema` inteiro sob a guarda: nao confirma a transacao alheia.
+
+    Interrupcao exata: logo apos a criacao do cursor. Nela uma operacao REAL
+    (`transaction`) inicia a transacao dela na conexao compartilhada, grava
+    e termina em rollback. O `commit()` do schema nunca pode confirmar essa
+    gravacao: o rollback dela desfaz tudo, sem progresso fabricado.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    armed = threading.Event()
+    release = threading.Event()
+    written = threading.Event()
+    release_racer = threading.Event()
+
+    def _pause():
+        # Janela EXATA: cursor criado, DDL e commit ainda nao rodaram.
+        armed.set()
+        assert release.wait(timeout=10)
+
+    db.conn = _HookedConn(db.conn, _pause)
+    outcome: dict = {}
+
+    def _ensure():
+        try:
+            derived_corrections.ensure_schema(db)
+            outcome["ensured"] = True
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["ensure_error"] = exc
+
+    def _racer():
+        # Operacao real com gravacao e rollback na mesma conexao.
+        try:
+            with db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO conversations"
+                    " (user_id, user_name, user_input, ai_response,"
+                    "  relation_id, agent_instance)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        "janela",
+                        "janela",
+                        "escrita concorrente na janela do schema",
+                        "resposta",
+                        rel,
+                        _INSTANCE_A,
+                    ),
+                )
+                written.set()
+                assert release_racer.wait(timeout=10)
+                raise RuntimeError("falha_apos_gravacao_na_janela")
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["racer_error"] = exc
+
+    opener = threading.Thread(target=_ensure)
+    opener.start()
+    assert armed.wait(timeout=10)
+
+    racer = threading.Thread(target=_racer)
+    racer.start()
+    wrote_in_window = written.wait(timeout=0.5)
+
+    release.set()
+    opener.join(timeout=15)
+    release_racer.set()
+    racer.join(timeout=15)
+    assert not opener.is_alive() and not racer.is_alive()
+
+    assert "ensure_error" not in outcome and outcome.get("ensured") is True
+    # Sob a guarda, a gravacao concorrente nem comeca na janela...
+    assert not wrote_in_window
+    # ...e o rollback dela e real: nada sobra commitado.
+    assert isinstance(outcome.get("racer_error"), RuntimeError)
+    assert _count(db, "conversations", user_id="janela") == 0
+    # Schema criado inteiro, sem tocar em transacao de terceiros.
+    assert _count(db, "derived_corrections") == 0
+    assert _count(db, "derived_correction_impacts") == 0
+
+
+# ---------------------------------------------------------------------------
 # Dois objetos, duas conexoes: a leitura descreve um unico estado
 # ---------------------------------------------------------------------------
 
@@ -1396,6 +1520,135 @@ def test_two_db_objects_two_connections_read_one_consistent_state(
     ctx2 = circuit_a.retrieve_context(participant_user_id="alice", relation_id=rel)
     assert MARK_ALICE not in _dump(ctx2)
     assert ctx2["correction_withheld"] == {"pending": 1, "retracted": 0}
+
+
+def test_second_object_own_lock_commit_cannot_confirm_the_capture_window(
+    tmp_path, monkeypatch
+):
+    """No segundo objeto, `commit()` sob `self._lock` nao cai na janela.
+
+    A guarda registrada por banco era do primeiro objeto; para o segundo, o
+    proprio `_lock` era outra trava — e operacoes REAIS que usam
+    `self._lock` diretamente (`create_user`) faziam `commit()` na mesma
+    conexao no meio da transacao protegida: a elaboracao gravada virava
+    visivel sem o bloqueio dela. Com a guarda unificada por banco, o
+    `commit()` sob `self._lock` espera a janela fechar — gravacao e captura
+    seguem juntas.
+    """
+    db_a = _db(tmp_path)
+    rel = _register(db_a, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db_a, rel, instance=_INSTANCE_A, user="alice")
+    circuit_a = InteriorityCircuit(
+        db_a, _generator("ALICE"), agent_instance=_INSTANCE_A
+    )
+    exp = circuit_a.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-segundo-objeto",
+        relation_id=rel,
+    )
+    circuit_a.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-segundo-objeto",
+        action=ACTION_CORRECTION,
+        target_kind="experience",
+        target_id=exp["experience_id"],
+        reason="experiencia sob correcao antes da elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+
+    # Segundo objeto com CONEXAO e `_lock` proprios sobre o MESMO arquivo.
+    db_b = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db_b.conn = sqlite3.connect(str(tmp_path / "m2d.db"), check_same_thread=False)
+    db_b.conn.row_factory = sqlite3.Row
+    db_b._lock = threading.Lock()
+    db_b.agent_instance = _INSTANCE_A
+
+    probe = _reader(tmp_path)
+    written = threading.Event()
+    release = threading.Event()
+    real_create = derived_correction_records.create_elaboration
+
+    def paused_create(db_, **kwargs):
+        row = real_create(db_, **kwargs)
+        # Janela EXATA: elaboracao gravada no objeto B, bloqueio ainda nao.
+        written.set()
+        assert release.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(
+        derived_correction_records, "create_elaboration", paused_create
+    )
+
+    outcome: dict = {}
+
+    def _open():
+        try:
+            outcome["row"] = derived_correction_records.create_captured_elaboration(
+                db_b,
+                agent_instance=_INSTANCE_A,
+                user_id="alice",
+                origin_relation_id=rel,
+                origin_class="experience",
+                idempotency_key="elab-segundo-objeto",
+                experience_id=int(exp["experience_id"]),
+                gap_id=None,
+                source_refs=[f"conversation#{conv}"],
+                subject="elaboracao capturada pelo segundo objeto",
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    opener = threading.Thread(target=_open)
+    opener.start()
+    assert written.wait(timeout=10)
+
+    # Operacao REAL do segundo objeto que commita sob `self._lock` direto,
+    # na mesma conexao, no meio da janela gravacao-captura.
+    def _commit():
+        db_b.create_user("janela-objeto-b", "Usuario B")
+        outcome["user"] = True
+
+    racer = threading.Thread(target=_commit)
+    racer.start()
+    racer.join(timeout=0.5)
+
+    # Nada cai no meio: a derivacao nunca aparece sem o bloqueio e o
+    # `commit()` sob `self._lock` nao confirmou a transacao protegida.
+    assert _exposed_derivations(probe, exp["experience_id"]) == []
+    assert (
+        int(
+            probe.execute(
+                "SELECT COUNT(*) FROM users WHERE user_id = ?",
+                ("janela-objeto-b",),
+            ).fetchone()[0]
+        )
+        == 0
+    )
+
+    release.set()
+    opener.join(timeout=15)
+    racer.join(timeout=15)
+    assert not opener.is_alive() and not racer.is_alive()
+    assert "error" not in outcome and "row" in outcome
+
+    # Depois da janela: gravacao + captura viram visiveis juntas e a
+    # operacao sob `self._lock` conclui.
+    assert _exposed_derivations(probe, exp["experience_id"]) == []
+    assert _count(db_a, "interiority_elaborations") == 1
+    assert _count(db_a, "derived_correction_impacts") == 2  # fonte + derivacao
+    assert outcome.get("user") is True
+    assert (
+        int(
+            probe.execute(
+                "SELECT COUNT(*) FROM users WHERE user_id = ?",
+                ("janela-objeto-b",),
+            ).fetchone()[0]
+        )
+        == 1
+    )
 
 
 # ---------------------------------------------------------------------------

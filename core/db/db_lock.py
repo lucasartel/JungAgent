@@ -20,9 +20,17 @@ uma leitura numa conexao le a lista de bloqueios, outra conexao confirma uma
 correcao e a primeira continua a buscar conteudo com a lista antiga. A
 identidade do banco e o arquivo (`PRAGMA database_list`); sem arquivo (banco
 so em memoria), a guarda e a do proprio objeto — cada conexao e um banco
-diferente mesmo. O primeiro objeto do banco registra o proprio `_lock` como
-guarda dele: os usos diretos de `db._lock` continuam excluidos das secoes
-aqui protegidas.
+diferente mesmo.
+
+Exclusao UNICA para todos os caminhos (revisao M2, ponto 2): a guarda
+registrada vira o proprio `db._lock` de cada objeto do banco. Operacoes
+existentes que usam `self._lock` diretamente (`core/database.py`,
+`relations`, `users`, ...) e secoes `db_lock` passam a disputar o MESMO
+`RLock` — sem isso, no segundo objeto a guarda registrada era diferente do
+seu `_lock` e um `commit()` sob `self._lock` confirmava, no meio da janela,
+a transacao protegida pela guarda registrada. A guarda e sempre `RLock`:
+aquisicoes mistas (`_lock` direto aninhado em `db_lock`, ou o inverso) na
+mesma thread nao se travam.
 """
 from __future__ import annotations
 
@@ -61,23 +69,35 @@ def _database_key(db: Any) -> Optional[str]:
     return None
 
 
-def _guard_for(db: Any) -> Optional[Any]:
-    """Guarda compartilhada do banco; `db._lock` quando nao ha identidade."""
+def guard_for(db: Any) -> Optional[Any]:
+    """Guarda compartilhada do banco; unifica `db._lock` com ela.
+
+    Por banco: um `RLock` registrado para o arquivo e atribuido como
+    `_lock` de cada objeto que aponta para ele (a exclusao dos caminhos
+    `self._lock` diretos e a mesma das secoes `db_lock`). Sem identidade de
+    banco (sem `conn` ou banco so em memoria), a guarda e a do proprio
+    objeto.
+    """
     key = _database_key(db)
     if key is None:
         return getattr(db, "_lock", None)
     with _registry_lock:
         lock = _registry.get(key)
         if lock is None:
-            lock = getattr(db, "_lock", None) or RLock()
+            lock = RLock()
             _registry[key] = lock
-        return lock
+    if getattr(db, "_lock", None) is not lock:
+        try:
+            db._lock = lock
+        except Exception:
+            pass
+    return lock
 
 
 @contextmanager
 def db_lock(db: Any) -> Iterator[None]:
     """Guarda a secao na guarda do banco; secoes internas da mesma thread participam."""
-    lock = _guard_for(db)
+    lock = guard_for(db)
     if lock is None:
         yield
         return

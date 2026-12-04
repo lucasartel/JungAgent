@@ -128,14 +128,14 @@ _IMPACTS_STATEMENT = (
 def ensure_schema(db: Any) -> None:
     """Cria as tabelas do ledger se faltarem. Aditivo; nunca recria banco.
 
-    Sob a guarda do banco e nunca no meio de transacao alheia (revisao M2):
-    o `commit()` daqui, antes de qualquer guarda, confirmava em conexao
-    compartilhada a transacao em curso de outra operacao — a elaboracao
-    gravada e ainda nao capturada ficava visivel sem o bloqueio (e, se a
-    operacao depois falhasse, o rollback ja nao tinha o que desfazer). Com
-    transacao aberta na conexao, nada e criado nem commitado: o schema de
-    quem transaciona ja existe (ou a propria transacao o cria) e DDL no meio
-    dela desfaria junto num rollback.
+    INTEIRA sob a guarda do banco (revisao M2, ponto 1): da criacao do
+    cursor ao `commit()`. Liberar a guarda antes do DDL/commit abria uma
+    janela em que outra operacao iniciava a transacao dela na conexao
+    compartilhada e via a propria escrita confirmada pelo `commit()` daqui.
+    E nunca no meio de transacao alheia: com transacao aberta na conexao,
+    nada e criado nem commitado — o schema de quem transaciona ja existe (ou
+    a propria transacao o cria) e DDL no meio dela desfaria junto num
+    rollback.
     """
     if not hasattr(db, "conn"):
         return
@@ -143,17 +143,17 @@ def ensure_schema(db: Any) -> None:
         if getattr(db.conn, "in_transaction", False):
             return
         cursor = db.conn.cursor()
-    cursor.execute(_CORRECTIONS_STATEMENT)
-    cursor.execute(_IMPACTS_STATEMENT)
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_derived_corrections_scope ON "
-        "derived_corrections(agent_instance, origin_relation_id, status)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_derived_correction_impacts_scope ON "
-        "derived_correction_impacts(agent_instance, origin_relation_id, state)"
-    )
-    db.conn.commit()
+        cursor.execute(_CORRECTIONS_STATEMENT)
+        cursor.execute(_IMPACTS_STATEMENT)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_derived_corrections_scope ON "
+            "derived_corrections(agent_instance, origin_relation_id, status)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_derived_correction_impacts_scope ON "
+            "derived_correction_impacts(agent_instance, origin_relation_id, state)"
+        )
+        db.conn.commit()
 
 
 # ---------------------------------------------------------------------------
