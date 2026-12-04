@@ -111,6 +111,10 @@ def retrieve_context(
     # Leitura sob a guarda compartilhada com a escrita do bloqueio (M2,
     # item 3): bloqueio e itens sao lidos no mesmo estado — a leitura
     # concorrente nunca enxerga a derivacao nova sem o bloqueio aplicado.
+    # A guarda e do BANCO (`core.db.db_lock`): em duas conexoes/objetos
+    # sobre o mesmo arquivo, a confirmacao de uma correcao nao cai entre a
+    # lista de bloqueios e a busca de conteudo — a leitura inteira descreve
+    # um unico estado do banco.
     with db_lock(db):
         return _read_scope_context(
             db,

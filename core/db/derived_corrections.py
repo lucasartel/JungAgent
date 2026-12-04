@@ -37,6 +37,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.db.cognitive_provenance import normalize_source_refs
+from core.db.db_lock import db_lock
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +126,23 @@ _IMPACTS_STATEMENT = (
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria as tabelas do ledger se faltarem. Aditivo; nunca recria banco."""
+    """Cria as tabelas do ledger se faltarem. Aditivo; nunca recria banco.
+
+    Sob a guarda do banco e nunca no meio de transacao alheia (revisao M2):
+    o `commit()` daqui, antes de qualquer guarda, confirmava em conexao
+    compartilhada a transacao em curso de outra operacao — a elaboracao
+    gravada e ainda nao capturada ficava visivel sem o bloqueio (e, se a
+    operacao depois falhasse, o rollback ja nao tinha o que desfazer). Com
+    transacao aberta na conexao, nada e criado nem commitado: o schema de
+    quem transaciona ja existe (ou a propria transacao o cria) e DDL no meio
+    dela desfaria junto num rollback.
+    """
     if not hasattr(db, "conn"):
         return
-    cursor = db.conn.cursor()
+    with db_lock(db):
+        if getattr(db.conn, "in_transaction", False):
+            return
+        cursor = db.conn.cursor()
     cursor.execute(_CORRECTIONS_STATEMENT)
     cursor.execute(_IMPACTS_STATEMENT)
     cursor.execute(

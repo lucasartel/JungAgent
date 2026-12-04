@@ -26,7 +26,7 @@ else:
     sys.modules["openai"] = _oai
 
 from core.database import HybridDatabaseManager  # noqa: E402
-from core.db import derived_correction_records  # noqa: E402
+from core.db import derived_correction_records, derived_corrections  # noqa: E402
 from core.db.derived_corrections import (  # noqa: E402
     ACTION_CORRECTION,
     ACTION_RETRACTION,
@@ -41,7 +41,7 @@ from core.db.erase import (  # noqa: E402
     verify_relation_erase,
 )
 from core.db.interiority_records import record_voice  # noqa: E402
-from engines import interiority_elaborate  # noqa: E402
+from engines import interiority_context, interiority_elaborate  # noqa: E402
 from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
 
 _INSTANCE_A = "jung_m2d_a"
@@ -1076,6 +1076,326 @@ def test_failure_mid_generation_still_blocks_the_material(tmp_path, monkeypatch)
     assert "tese privada da alice" not in dump
     assert "antitese privada da alice" not in dump
     assert ctx["correction_withheld"] == {"pending": 4, "retracted": 0}
+
+
+# ---------------------------------------------------------------------------
+# Janela gravacao -> captura: commit de outra operacao nao confirma nada
+# ---------------------------------------------------------------------------
+
+
+def test_shared_connection_commit_cannot_confirm_between_write_and_capture(
+    tmp_path, monkeypatch
+):
+    """`ensure_schema` concorrente na MESMA conexao nao confirma a elaboracao.
+
+    Ponto de interrupcao exato: depois de gravar a elaboracao e antes de
+    capturar o bloqueio dela. Uma chamada concorrente que commita nessa
+    conexao (o `ensure_schema` do ledger, que rodava antes da guarda)
+    confirmaria a elaboracao no meio — visivel a OUTRA conexao sem o bloqueio.
+    Aqui a chamada concorrente nao poe nada: a gravacao e a captura viram
+    visiveis juntas, ou nada.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-confirma-alheia",
+        relation_id=rel,
+    )
+    circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-confirma-alheia",
+        action=ACTION_CORRECTION,
+        target_kind="experience",
+        target_id=exp["experience_id"],
+        reason="experiencia sob correcao antes da elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+    written = threading.Event()
+    release = threading.Event()
+    real_create = derived_correction_records.create_elaboration
+
+    def paused_create(db_, **kwargs):
+        row = real_create(db_, **kwargs)
+        # Janela EXATA: elaboracao gravada, bloqueio ainda nao capturado.
+        written.set()
+        assert release.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(
+        derived_correction_records, "create_elaboration", paused_create
+    )
+
+    outcome: dict = {}
+
+    def _open():
+        try:
+            outcome["row"] = derived_correction_records.create_captured_elaboration(
+                db,
+                agent_instance=_INSTANCE_A,
+                user_id="alice",
+                origin_relation_id=rel,
+                origin_class="experience",
+                idempotency_key="elab-confirma-alheia",
+                experience_id=int(exp["experience_id"]),
+                gap_id=None,
+                source_refs=[f"conversation#{conv}"],
+                subject="elaboracao na janela gravacao-captura",
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    opener = threading.Thread(target=_open)
+    opener.start()
+    assert written.wait(timeout=10)
+
+    # Chamada concorrente que, sem guarda, commitaria a transacao alheia.
+    def _ensure():
+        derived_corrections.ensure_schema(db)
+        outcome["ensured"] = True
+
+    racer = threading.Thread(target=_ensure)
+    racer.start()
+    racer.join(timeout=0.5)
+
+    # Nada foi confirmado no meio da janela: a outra conexao nao enxerga a
+    # elaboracao — nem ela sem o bloqueio.
+    assert _exposed_derivations(reader, exp["experience_id"]) == []
+    assert (
+        int(
+            reader.execute(
+                "SELECT COUNT(*) FROM interiority_elaborations"
+            ).fetchone()[0]
+        )
+        == 0
+    )
+
+    release.set()
+    opener.join(timeout=15)
+    racer.join(timeout=15)
+    assert not opener.is_alive() and not racer.is_alive()
+    assert "error" not in outcome and "row" in outcome
+
+    # Gravacao + captura viram visiveis juntas; nada fica sem bloqueio.
+    assert _exposed_derivations(reader, exp["experience_id"]) == []
+    assert _count(db, "interiority_elaborations") == 1
+    assert _count(db, "derived_correction_impacts") == 2  # fonte + derivacao
+
+
+def test_failure_in_the_capture_window_rolls_back_despite_concurrent_commit(
+    tmp_path, monkeypatch
+):
+    """Falha EXATAMENTE entre gravar e capturar: o rollback desfaz tudo.
+
+    Com a chamada concorrente (`ensure_schema`) rodando na mesma janela e a
+    operacao falhando antes da captura, nada pode sobrar commitado: sem
+    elaboracao orfa e sem derivacao sem bloqueio. Sem a protecao, o commit
+    da chamada concorrente confirmaria a elaboracao gravada e o rollback
+    seguinte ja nao teria o que desfazer.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-falha-janela",
+        relation_id=rel,
+    )
+    circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key="corr-falha-janela",
+        action=ACTION_CORRECTION,
+        target_kind="experience",
+        target_id=exp["experience_id"],
+        reason="experiencia sob correcao antes da elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+    written = threading.Event()
+    release = threading.Event()
+    real_create = derived_correction_records.create_elaboration
+
+    def failing_create(db_, **kwargs):
+        row = real_create(db_, **kwargs)
+        # Mesma janela do teste anterior, terminando em FALHA antes da captura.
+        written.set()
+        assert release.wait(timeout=10)
+        raise RuntimeError("falha_entre_gravacao_e_captura")
+
+    monkeypatch.setattr(
+        derived_correction_records, "create_elaboration", failing_create
+    )
+
+    outcome: dict = {}
+
+    def _open():
+        try:
+            derived_correction_records.create_captured_elaboration(
+                db,
+                agent_instance=_INSTANCE_A,
+                user_id="alice",
+                origin_relation_id=rel,
+                origin_class="experience",
+                idempotency_key="elab-falha-janela",
+                experience_id=int(exp["experience_id"]),
+                gap_id=None,
+                source_refs=[f"conversation#{conv}"],
+                subject="elaboracao que falha entre gravar e capturar",
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    opener = threading.Thread(target=_open)
+    opener.start()
+    assert written.wait(timeout=10)
+
+    def _ensure():
+        derived_corrections.ensure_schema(db)
+        outcome["ensured"] = True
+
+    racer = threading.Thread(target=_ensure)
+    racer.start()
+    racer.join(timeout=0.5)
+    assert _exposed_derivations(reader, exp["experience_id"]) == []
+
+    release.set()
+    opener.join(timeout=15)
+    racer.join(timeout=15)
+    assert not opener.is_alive() and not racer.is_alive()
+
+    assert isinstance(outcome.get("error"), RuntimeError)
+    # Rollback real mesmo com a chamada concorrente na janela: a elaboracao
+    # gravada antes da falha nao fica commitada nem sem bloqueio.
+    assert _count(db, "interiority_elaborations") == 0
+    assert _count(db, "derived_correction_impacts") == 1  # so o pedido
+    assert _exposed_derivations(reader, exp["experience_id"]) == []
+
+
+# ---------------------------------------------------------------------------
+# Dois objetos, duas conexoes: a leitura descreve um unico estado
+# ---------------------------------------------------------------------------
+
+
+def test_two_db_objects_two_connections_read_one_consistent_state(
+    tmp_path, monkeypatch
+):
+    """A confirmacao nao cai entre a lista de bloqueios e o conteudo.
+
+    Sequencia da revisao com DOIS objetos `db` e DUAS conexoes reais sobre o
+    mesmo arquivo: a leitura (conexao A) le a lista de bloqueios; no meio, a
+    OUTRA conexao confirma uma correcao; a leitura segue para o conteudo. A
+    guarda e do banco (`core.db.db_lock`), nao do objeto: a confirmacao nao
+    poe na janela e o recorte devolve um unico estado — nunca conteudo novo
+    com lista de bloqueios velha.
+    """
+    db_a = _db(tmp_path)
+    rel = _register(db_a, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db_a, rel, instance=_INSTANCE_A, user="alice")
+    circuit_a = InteriorityCircuit(
+        db_a, _generator("ALICE"), agent_instance=_INSTANCE_A
+    )
+    exp = circuit_a.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-estado-unico",
+        relation_id=rel,
+    )
+
+    # Segundo objeto `db` com CONEXAO e guarda proprias sobre o MESMO banco.
+    db_b = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db_b.conn = sqlite3.connect(str(tmp_path / "m2d.db"), check_same_thread=False)
+    db_b.conn.row_factory = sqlite3.Row
+    db_b._lock = threading.Lock()
+    db_b.agent_instance = _INSTANCE_A
+    circuit_b = InteriorityCircuit(
+        db_b, _generator("ALICE"), agent_instance=_INSTANCE_A
+    )
+
+    listed = threading.Event()
+    release = threading.Event()
+    real_blocked = interiority_context.blocked_records
+    state = {"reads": 0}
+
+    def pausing_blocked(db_, *, agent_instance, origin_relation_id):
+        result = real_blocked(
+            db_, agent_instance=agent_instance, origin_relation_id=origin_relation_id
+        )
+        state["reads"] += 1
+        if state["reads"] == 1:
+            # Janela exata: lista de bloqueios ja lida, conteudo ainda nao.
+            listed.set()
+            assert release.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(interiority_context, "blocked_records", pausing_blocked)
+
+    outcome: dict = {}
+
+    def _read():
+        outcome["ctx"] = circuit_a.retrieve_context(
+            participant_user_id="alice", relation_id=rel
+        )
+
+    reader = threading.Thread(target=_read)
+    reader.start()
+    assert listed.wait(timeout=10)
+
+    # A outra conexao "confirma uma correcao" no meio da leitura.
+    def _confirm():
+        circuit_b.apply_correction(
+            participant_user_id="alice",
+            idempotency_key="corr-no-meio-da-leitura",
+            action=ACTION_CORRECTION,
+            target_kind="experience",
+            target_id=int(exp["experience_id"]),
+            reason="correcao confirmada entre a lista de bloqueios e o conteudo",
+            source_refs=[f"conversation#{conv}"],
+            relation_id=rel,
+        )
+        outcome["confirmed"] = True
+
+    writer = threading.Thread(target=_confirm)
+    writer.start()
+    writer.join(timeout=0.5)
+
+    probe = _reader(tmp_path)
+    landed = int(
+        probe.execute("SELECT COUNT(*) FROM derived_corrections").fetchone()[0]
+    )
+    # A confirmacao nao poe no meio da leitura.
+    assert landed == 0
+
+    release.set()
+    reader.join(timeout=15)
+    writer.join(timeout=15)
+    assert not reader.is_alive() and not writer.is_alive()
+
+    # O recorte nunca mistura estados: ou reflete a confirmacao (material
+    # bloqueado) ou o estado anterior inteiro (material presente, nada
+    # withholdido).
+    ctx = outcome["ctx"]
+    if landed:
+        assert MARK_ALICE not in _dump(ctx)
+        assert ctx["correction_withheld"] == {"pending": 1, "retracted": 0}
+    else:
+        assert MARK_ALICE in _dump(ctx)
+        assert ctx["correction_withheld"] == {"pending": 0, "retracted": 0}
+
+    # Depois da confirmacao, a proxima leitura ja reflete o novo estado.
+    ctx2 = circuit_a.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_ALICE not in _dump(ctx2)
+    assert ctx2["correction_withheld"] == {"pending": 1, "retracted": 0}
 
 
 # ---------------------------------------------------------------------------

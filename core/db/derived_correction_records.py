@@ -94,7 +94,6 @@ def create_correction(
         raise ValueError("source_refs_required")
     if len(refs) > MAX_SOURCE_REFS:
         raise ValueError("source_refs_too_many")
-    ensure_schema(db)
 
     resolved_state = STATE_RETRACTED if action == ACTION_RETRACTION else STATE_PENDING
     status = (
@@ -182,6 +181,10 @@ def create_correction(
         }
 
     with db_lock(db):
+        # Schema sob a guarda (revisao M2): o `ensure_schema` nunca roda —
+        # nem commita — antes da guarda, no meio da transacao de outra
+        # operacao na mesma conexao.
+        ensure_schema(db)
         return _write()
 
 
@@ -297,7 +300,6 @@ def capture_new_derivation(
     tambem quando a geracao falha: bloqueio antes de qualquer leitura ou
     retorno do conteudo (M2, item 3).
     """
-    ensure_schema(db)
 
     def _write() -> List[Dict[str, Any]]:
         try:
@@ -318,6 +320,10 @@ def capture_new_derivation(
         return captured
 
     with db_lock(db):
+        # Schema sob a guarda (revisao M2): o `ensure_schema` nunca roda —
+        # nem commita — antes da guarda, no meio da transacao de outra
+        # operacao na mesma conexao.
+        ensure_schema(db)
         return _write()
 
 
@@ -332,7 +338,6 @@ def create_captured_elaboration(db: Any, **elaboration: Any) -> Dict[str, Any]:
     commit nao deixa derivacao nem bloqueio pela metade (rollback unico).
     Os kwargs sao exatamente os de `core.db.interiority_records.create_elaboration`.
     """
-    ensure_schema(db)
     instance = str(elaboration.get("agent_instance") or "")
     relation = str(elaboration.get("origin_relation_id") or "")
 
@@ -354,6 +359,10 @@ def create_captured_elaboration(db: Any, **elaboration: Any) -> Dict[str, Any]:
         return row
 
     with db_lock(db):
+        # Schema sob a guarda (revisao M2): o `ensure_schema` nunca roda —
+        # nem commita — antes da guarda, no meio da transacao de outra
+        # operacao na mesma conexao.
+        ensure_schema(db)
         return _write()
 
 
@@ -373,7 +382,6 @@ def resolve_impacts(
     repetida e no-op que devolve o estado registrado. Quando nenhum impacto
     resta `pending`, o pedido fecha como `reconciled` (CAS versionado).
     """
-    ensure_schema(db)
     if not decisions:
         raise ValueError("correction_decisions_required")
     impacts = impacts_for(db, int(correction["id"]))
@@ -485,4 +493,8 @@ def resolve_impacts(
         }
 
     with db_lock(db):
+        # Schema sob a guarda (revisao M2): o `ensure_schema` nunca roda —
+        # nem commita — antes da guarda, no meio da transacao de outra
+        # operacao na mesma conexao.
+        ensure_schema(db)
         return _write()
