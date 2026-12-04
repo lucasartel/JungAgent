@@ -228,6 +228,15 @@ def register_candidate_question(
     sucesso); ``ValueError`` = erro de entrada, sem registro escrito;
     replay/recorrencia devolve ``reused=True`` sem tocar estado, versao,
     revisao nem ``importance_score``.
+
+    A atualizacao e o ``commit``/``rollback`` da questao INTEIROS rodam sob
+    a guarda compartilhada do banco (``core.db.db_lock``, exclusiva tambem
+    entre processos). Sem isso, o registro que chegava a esse trecho com um
+    ``finalize_elaboration`` em transacao na MESMA conexao confirmava o
+    fechamento pela metade — ``status`` novo commitado antes do
+    versionamento do impacto (e, no caminho de falha, o ``rollback`` do
+    fechamento ja nao tinha o que desfazer). Com a guarda, o ``commit`` do
+    registro espera o fechamento inteiro terminar.
     """
     kind = str(question_kind or "").strip().lower()
     if kind not in QUESTION_KINDS:
@@ -278,70 +287,71 @@ def register_candidate_question(
         # Politica recusou (gate C12g): falsa sucesso nenhum.
         return None
 
-    cursor = db.conn.cursor()
-    for _ in range(_MAX_TRANSITION_ATTEMPTS):
+    with _db_lock(db):
+        cursor = db.conn.cursor()
+        for _ in range(_MAX_TRANSITION_ATTEMPTS):
+            row = cursor.execute(
+                "SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            parent = dict(row)
+            if parent.get("question_kind") is not None:
+                # Recorrencia/replay: dedup ja mesclou ancoras; linha manda.
+                return _reused_result(gap_id, parent)
+            try:
+                cursor.execute(
+                    """
+                    UPDATE knowledge_gaps SET question_kind = ?,
+                        question_state = ?, question_version = 1,
+                        question_interpretation_json = ?, relevance_justification = ?,
+                        linked_unit_ids = ?, question_support_json = ?,
+                        question_state_reason = ?
+                    WHERE id = ? AND question_kind IS NULL
+                    """,
+                    (
+                        kind,
+                        state,
+                        json_payload(interpretation, {}),
+                        str(relevance_justification).strip(),
+                        json_payload(links, []),
+                        json_payload(support, {}),
+                        reason,
+                        gap_id,
+                    ),
+                )
+                updated = cursor.rowcount
+                if updated == 1:
+                    _append_revision(
+                        db, parent,
+                        version=1, state=state, change_kind="register",
+                        reason=None,
+                        snapshot=json_payload(interpretation, {}),
+                    )
+                db.conn.commit()
+            except sqlite3.Error:
+                db.conn.rollback()
+                logger.exception("falha ao registrar questao gap_id=%s", gap_id)
+                raise
+            if updated == 1:
+                # R1c: a projecao de vinculos nasce junto com o registro (a
+                # questao canonica ja esta commitada; falha aqui nunca propaga).
+                _refresh_question_links_quietly(db, gap_id)
+                return {
+                    "gap_id": gap_id,
+                    "reused": False,
+                    "question_kind": kind,
+                    "question_state": state,
+                    "question_version": 1,
+                    "reason": reason,
+                    "support": support,
+                }
+            # Outra conexao registrou antes: rele (replay, nunca regrava).
+        logger.warning("questao candidata sem CAS gap_id=%s — releitura", gap_id)
         row = cursor.execute(
             "SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)
         ).fetchone()
-        if row is None:
-            return None
-        parent = dict(row)
-        if parent.get("question_kind") is not None:
-            # Recorrencia/replay: dedup ja mesclou ancoras; linha manda.
-            return _reused_result(gap_id, parent)
-        try:
-            cursor.execute(
-                """
-                UPDATE knowledge_gaps SET question_kind = ?,
-                    question_state = ?, question_version = 1,
-                    question_interpretation_json = ?, relevance_justification = ?,
-                    linked_unit_ids = ?, question_support_json = ?,
-                    question_state_reason = ?
-                WHERE id = ? AND question_kind IS NULL
-                """,
-                (
-                    kind,
-                    state,
-                    json_payload(interpretation, {}),
-                    str(relevance_justification).strip(),
-                    json_payload(links, []),
-                    json_payload(support, {}),
-                    reason,
-                    gap_id,
-                ),
-            )
-            updated = cursor.rowcount
-            if updated == 1:
-                _append_revision(
-                    db, parent,
-                    version=1, state=state, change_kind="register",
-                    reason=None,
-                    snapshot=json_payload(interpretation, {}),
-                )
-            db.conn.commit()
-        except sqlite3.Error:
-            db.conn.rollback()
-            logger.exception("falha ao registrar questao gap_id=%s", gap_id)
-            raise
-        if updated == 1:
-            # R1c: a projecao de vinculos nasce junto com o registro (a
-            # questao canonica ja esta commitada; falha aqui nunca propaga).
-            _refresh_question_links_quietly(db, gap_id)
-            return {
-                "gap_id": gap_id,
-                "reused": False,
-                "question_kind": kind,
-                "question_state": state,
-                "question_version": 1,
-                "reason": reason,
-                "support": support,
-            }
-        # Outra conexao registrou antes: rele (replay, nunca regrava).
-    logger.warning("questao candidata sem CAS gap_id=%s — releitura", gap_id)
-    row = cursor.execute(
-        "SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)
-    ).fetchone()
-    return _reused_result(gap_id, dict(row)) if row is not None else None
+        return _reused_result(gap_id, dict(row)) if row is not None else None
 
 
 def transition_question_state(

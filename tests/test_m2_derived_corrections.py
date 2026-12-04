@@ -4484,3 +4484,256 @@ def test_ensure_schema_commit_waits_for_a_close_failure_rollback(tmp_path, monke
     )
     assert _elaboration_material_version(db, elaboration_id) == 0
     assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_RETAINED
+
+
+# ---------------------------------------------------------------------------
+# Registro da questao candidata: `commit`/`rollback` sob a guarda compartilhada
+# ---------------------------------------------------------------------------
+
+
+def test_register_question_commit_waits_for_a_close_in_the_same_connection(
+    tmp_path, monkeypatch
+):
+    """`commit` da questao nao confirma o fechamento pela metade.
+
+    Interrupcao exata: o registro passa por `add_knowledge_gap` (admissao e
+    dedup ja commitados) e chega ao trecho da atualizacao enquanto o
+    `finalize_elaboration` esta com a transacao dele aberta na MESMA conexao
+    (registro do fechamento atualizado, versionamento e commit ainda nao).
+    Sem a guarda no trecho, o `commit` da questao confirmava o fechamento
+    antes do versionamento do impacto. Com a guarda, ele ESPERA o fechamento
+    inteiro — gravacao e versionamento viram visiveis juntos — e so entao
+    registra a questao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "REGISTRO_JUNTO_AO_FECHAMENTO"
+    )
+
+    probe = _reader(tmp_path)
+    reached = threading.Event()
+    reg_release = threading.Event()
+    window = threading.Event()
+    release = threading.Event()
+    real_add = db.add_knowledge_gap
+
+    def pausing_add(*args, **kwargs):
+        gap_id = real_add(*args, **kwargs)
+        # Janela EXATA: admissao e dedup commitados, atualizacao da questao
+        # ainda nao — o registro chega ao trecho com o fechamento em curso.
+        reached.set()
+        assert reg_release.wait(timeout=10)
+        return gap_id
+
+    monkeypatch.setattr(db, "add_knowledge_gap", pausing_add)
+    real_change = interiority_elaborations.material_change_write
+
+    def pausing_change(db_, **kwargs):
+        # Janela EXATA: registro do fechamento atualizado, versionamento e
+        # commit ainda nao.
+        window.set()
+        assert release.wait(timeout=10)
+        return real_change(db_, **kwargs)
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", pausing_change
+    )
+
+    outcome: dict = {}
+
+    def _register_question():
+        try:
+            outcome["registered"] = knowledge_questions.register_candidate_question(
+                db,
+                user_id="alice",
+                topic="memoria",
+                the_gap="O que a fonte sustenta sobre a conclusao apresentada?",
+                question_kind="sense_question",
+                source_kind="conversation",
+                relevance_justification="orienta a fronteira entre fonte e inferencia",
+                source_refs=[f"conversation#{conv}"],
+                relation_id=rel,
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["register_error"] = exc
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["close_error"] = exc
+
+    registrar = threading.Thread(target=_register_question)
+    registrar.start()
+    assert reached.wait(timeout=10)
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    # Registro no trecho com a transacao do fechamento aberta: o `commit` da
+    # questao tem de esperar o fechamento inteiro.
+    reg_release.set()
+    registrar.join(timeout=0.5)
+    assert registrar.is_alive() and "registered" not in outcome, (
+        "o `commit` da questao caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    registrar.join(timeout=15)
+    assert not closer.is_alive() and not registrar.is_alive()
+    assert "close_error" not in outcome and outcome["closed"]["status"] == "completed"
+    assert "register_error" not in outcome and outcome["registered"]["reused"] is False
+    # Gravacao e versionamento do fechamento viram visiveis juntos; a questao
+    # so nasce depois, ja commitada.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "completed",
+        STATE_PENDING,
+        1,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 1
+    row = probe.execute(
+        "SELECT question_kind, question_state, question_version"
+        " FROM knowledge_gaps WHERE id = ?",
+        (outcome["registered"]["gap_id"],),
+    ).fetchone()
+    assert (
+        row["question_kind"],
+        row["question_state"],
+        int(row["question_version"]),
+    ) == ("sense_question", "active", 1)
+
+
+def test_register_question_commit_waits_for_a_close_failure_rollback(
+    tmp_path, monkeypatch
+):
+    """Falha no fechamento com rollback: o `commit` da questao espera.
+
+    Mesma janela do fechamento terminando em FALHA antes do versionamento,
+    com o registro da questao chegando ao trecho na MESMA conexao. Sem a
+    guarda, o `commit` da questao confirmava a atualizacao antes do rollback
+    e o rollback ja nao teria o que desfazer: `status` novo gravado sem a
+    versao nova e com a decisao ainda na versao antiga. Com a guarda, o
+    `commit` espera o rollback e so roda depois dele.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "ROLLBACK_REGISTRO_ALHEIO"
+    )
+
+    probe = _reader(tmp_path)
+    reached = threading.Event()
+    reg_release = threading.Event()
+    window = threading.Event()
+    release = threading.Event()
+    real_add = db.add_knowledge_gap
+
+    def pausing_add(*args, **kwargs):
+        gap_id = real_add(*args, **kwargs)
+        # Janela EXATA: admissao e dedup commitados, atualizacao da questao
+        # ainda nao — o registro chega ao trecho com o fechamento em curso.
+        reached.set()
+        assert reg_release.wait(timeout=10)
+        return gap_id
+
+    monkeypatch.setattr(db, "add_knowledge_gap", pausing_add)
+
+    def failing_change(db_, **kwargs):
+        # Janela EXATA: registro do fechamento atualizado, versionamento e
+        # commit ainda nao — terminando em FALHA, com rollback em seguida.
+        window.set()
+        assert release.wait(timeout=10)
+        raise sqlite3.OperationalError("falha_no_meio_do_fechamento")
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", failing_change
+    )
+
+    outcome: dict = {}
+
+    def _register_question():
+        try:
+            outcome["registered"] = knowledge_questions.register_candidate_question(
+                db,
+                user_id="alice",
+                topic="memoria",
+                the_gap="O que a fonte sustenta sobre o recorte revisado?",
+                question_kind="sense_question",
+                source_kind="conversation",
+                relevance_justification="orienta a fronteira entre fonte e inferencia",
+                source_refs=[f"conversation#{conv}"],
+                relation_id=rel,
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["register_error"] = exc
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["close_error"] = exc
+
+    registrar = threading.Thread(target=_register_question)
+    registrar.start()
+    assert reached.wait(timeout=10)
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    # Registro no trecho com a transacao do fechamento aberta e terminando em
+    # falha: o `commit` da questao tem de esperar o rollback.
+    reg_release.set()
+    registrar.join(timeout=0.5)
+    assert registrar.is_alive() and "registered" not in outcome, (
+        "o `commit` da questao caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    registrar.join(timeout=15)
+    assert not closer.is_alive() and not registrar.is_alive()
+
+    assert isinstance(outcome.get("close_error"), sqlite3.OperationalError)
+    # Rollback real ANTES do `commit` da questao: nada da atualizacao fica
+    # commitado e a decisao continua cobrindo o material que ela revisou.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 0
+    assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_RETAINED
+    # A questao so se registra depois do rollback, ja commitada.
+    assert "register_error" not in outcome and outcome["registered"]["reused"] is False
+    row = probe.execute(
+        "SELECT question_kind, question_state, question_version"
+        " FROM knowledge_gaps WHERE id = ?",
+        (outcome["registered"]["gap_id"],),
+    ).fetchone()
+    assert (
+        row["question_kind"],
+        row["question_state"],
+        int(row["question_version"]),
+    ) == ("sense_question", "active", 1)
