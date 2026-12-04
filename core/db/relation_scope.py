@@ -132,10 +132,9 @@ def resolve_relation_query_scope(
 
     bound = str(bound_instance or "").strip() or cognitive_agent_instance(db, None)
     api = relations_api(db, agent_instance=bound)
-    # Instancia de OPERACAO: a recebida (contrato "instancia pedida") ou a
-    # vinculada no servidor; o claim de instancia so e conferido quando ha
-    # claim de Relation (o par alegado), como em `engines.will_scope`.
-    operation_instance = str(agent_instance or "").strip() or bound
+    # O claim de instancia so e conferido quando ha claim de Relation (o par
+    # alegado), como em `engines.will_scope`; sem claim, o valor recebido
+    # preserva a semantica de "instancia pedida" do resolvedor canonico.
     if str(relation_id or "").strip():
         try:
             instance = authenticated_instance(
@@ -162,7 +161,7 @@ def resolve_relation_query_scope(
             )
     try:
         resolved = api.resolve_relation_id(
-            agent_instance=operation_instance,
+            agent_instance=agent_instance,
             participant_user_id=str(user_id),
             relation_id=relation_id,
         )
