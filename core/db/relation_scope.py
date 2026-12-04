@@ -98,6 +98,7 @@ def resolve_relation_query_scope(
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
     admin_user_id: Optional[str] = None,
+    bound_instance: Optional[str] = None,
 ) -> RelationQueryScope:
     """Resolve + verifica a Relation de ``user_id`` para consultas brutas.
 
@@ -111,18 +112,44 @@ def resolve_relation_query_scope(
     de outro participante ou de outra instancia recebe a MESMA resposta da
     ausencia de Relation (``relation_scope_required_for_production``) — sem
     oraculo de existencia — e a posse nao verificavel recusa
-    (``consent_gate_unavailable_for_relation_scope``).
-    """
-    api = relations_api(db, agent_instance=agent_instance)
-    if str(relation_id or "").strip():
-        from core.db.cognitive_provenance import cognitive_agent_instance
-        from engines.interiority_scope import verify_relation_claim
+    (``consent_gate_unavailable_for_relation_scope``). Participante VAZIO
+    tambem recusa: sem participante nao ha posse a conferir.
 
+    Instancia: a vinculada NO SERVIDOR (``bound_instance`` do chamador
+    server-side, ou o binding do ``db`` / cadeia canonica) nunca e
+    substituida pela recebida — ``agent_instance`` e CLAIM, e uma alegacao
+    que contradiz o vinculo recusa com ``agent_instance_authentication_mismatch``
+    (leitor com envelope fechado ``1 = 0``; produtor recusa em
+    ``require_production``), mesmo quando a Relation alegada existe e e
+    valida na instancia alegada.
+    """
+    from core.db.cognitive_provenance import cognitive_agent_instance
+    from engines.interiority_scope import (
+        INSTANCE_AUTH_MISMATCH,
+        authenticated_instance,
+        verify_relation_claim,
+    )
+
+    bound = str(bound_instance or "").strip() or cognitive_agent_instance(db, None)
+    api = relations_api(db, agent_instance=bound)
+    # Instancia de OPERACAO: a recebida (contrato "instancia pedida") ou a
+    # vinculada no servidor; o claim de instancia so e conferido quando ha
+    # claim de Relation (o par alegado), como em `engines.will_scope`.
+    operation_instance = str(agent_instance or "").strip() or bound
+    if str(relation_id or "").strip():
+        try:
+            instance = authenticated_instance(
+                db, claimed=str(agent_instance or ""), bound=bound
+            )
+        except ValueError as exc:
+            if str(exc) != INSTANCE_AUTH_MISMATCH:
+                raise
+            return RelationQueryScope(denied=INSTANCE_AUTH_MISMATCH)
         try:
             relation_id = verify_relation_claim(
                 api,
                 participant_user_id=str(user_id),
-                instance=cognitive_agent_instance(api, agent_instance),
+                instance=instance,
                 relation_id=relation_id,
             )
         except ValueError as exc:
@@ -135,7 +162,7 @@ def resolve_relation_query_scope(
             )
     try:
         resolved = api.resolve_relation_id(
-            agent_instance=agent_instance,
+            agent_instance=operation_instance,
             participant_user_id=str(user_id),
             relation_id=relation_id,
         )

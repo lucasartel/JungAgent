@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from engines.will_scope import (
     GLOBAL_SCOPE,
+    resolve_instance,
     scope_context,
     scope_where_clause,
     scoped_insert_columns,
@@ -101,6 +102,7 @@ def load_latest_pressure_state(
         agent_instance=agent_instance,
         relation_id=relation_id,
         scope_kind=scope_kind,
+        resolve_participant_user_id=user_id if relation_id else None,
     )
     query = """
         SELECT *
@@ -139,11 +141,20 @@ def load_latest_pressure_state_from_sqlite(
     conn.row_factory = sqlite3.Row
     try:
         cursor = conn.cursor()
+        # Item M2/R3a: o verificador recebe uma API de Relations sobre a
+        # PROPRIA conexao SQLite (nunca ``None``) e o participante do pedido,
+        # entao o claim de Relation e de fato conferido (fail-closed).
+        from core.db.relation_scope import RawConnectionRelationsAPI
+
+        relations = RawConnectionRelationsAPI(
+            conn, agent_instance=resolve_instance(agent_instance)
+        )
         scope = scope_context(
-            None,
+            relations,
             agent_instance=agent_instance,
             relation_id=relation_id,
             scope_kind=scope_kind,
+            resolve_participant_user_id=user_id if relation_id else None,
         )
         query = """
             SELECT *
@@ -275,6 +286,7 @@ class WillPressureEngine:
             agent_instance=agent_instance or self._scope_instance(),
             relation_id=relation_id,
             scope_kind=scope_kind,
+            resolve_participant_user_id=user_id if relation_id else None,
         )
         query = """
             SELECT *
@@ -710,6 +722,7 @@ class WillPressureEngine:
             agent_instance=agent_instance or self._scope_instance(),
             relation_id=relation_id,
             scope_kind=scope_kind,
+            resolve_participant_user_id=user_id if relation_id else None,
         )
         state = self._get_or_create_state(
             user_id=user_id,
@@ -1136,6 +1149,7 @@ ESTADO QUALITATIVO:
             relation_id=relation_id,
             agent_instance=agent_instance or self._scope_instance(),
             scope_kind=scope_kind,
+            resolve_participant_user_id=user_id if relation_id else None,
         )
         state = finalize(
             self.db, expression_id=expression_id, event_id=event_id,
@@ -1166,7 +1180,9 @@ ESTADO QUALITATIVO:
         from engines.will_recovery import reconcile
 
         scope = scope_context(self.db, relation_id=relation_id,
-                              agent_instance=agent_instance or self._scope_instance(), scope_kind=scope_kind)
+                              agent_instance=agent_instance or self._scope_instance(),
+                              scope_kind=scope_kind,
+                              resolve_participant_user_id=user_id if relation_id else None)
         return reconcile(self, user_id=user_id, scope=scope, now=now)
 
     def run_pulse(
@@ -1186,6 +1202,7 @@ ESTADO QUALITATIVO:
             agent_instance=agent_instance or self._scope_instance(),
             relation_id=relation_id,
             scope_kind=scope_kind,
+            resolve_participant_user_id=user_id if relation_id else None,
         )
         if relation_id or agent_instance or scope_kind:
             pressure_state = self.recalculate_pressure(

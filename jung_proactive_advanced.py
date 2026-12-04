@@ -1335,7 +1335,13 @@ Responda APENAS com JSON válido:
         expression_id = (payload or {}).get("will_expression_id")
         if expression_id is None:
             raise ValueError("will_proactive_expression_required")
-        scope = scope_context(self.db, **((payload or {}).get("will_scope") or {}))
+        # O payload e dado (M2): o participante vem SEMPRE do pedido do
+        # servidor — nunca do dicionario recebido — e o claim de Relation so
+        # resolve com a posse conferida sob a instancia vinculada.
+        scope_payload = dict((payload or {}).get("will_scope") or {})
+        if scope_payload.get("relation_id"):
+            scope_payload["resolve_participant_user_id"] = str(user_id)
+        scope = scope_context(self.db, **scope_payload)
         expected = {**scope, "user_id": user_id}
         conversation_id = record_delivery(self.db, expression_id, expected=expected)
         if conversation_id is not None:

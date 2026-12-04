@@ -270,9 +270,21 @@ def test_recovery_does_not_cross_scope(delivery, scope):
             participant_user_id="other-participant",
             consent_status="granted",
         )}
-    fail_pressure(delivery)
-    allow_pressure(delivery)
-    assert delivery.pressure.reconcile_pending_deliveries(USER, **scope)["recovered"] == 0
+        fail_pressure(delivery)
+        allow_pressure(delivery)
+        # M2/R3a: participante obrigatorio — o claim da Relation ALHEIA e
+        # recusado para o usuario do pedido (nada cruza, nada e recuperado).
+        with pytest.raises(ValueError) as excinfo:
+            delivery.pressure.reconcile_pending_deliveries(USER, **scope)
+        assert str(excinfo.value) == "relation_scope_required_for_production"
+        # Mesmo entrando no escopo alheio pelo seu DONO, nada e recuperado.
+        assert delivery.pressure.reconcile_pending_deliveries(
+            "other-participant", **scope
+        )["recovered"] == 0
+    else:
+        fail_pressure(delivery)
+        allow_pressure(delivery)
+        assert delivery.pressure.reconcile_pending_deliveries(USER, **scope)["recovered"] == 0
     assert delivery.pressure.reconcile_pending_deliveries("other-user")["recovered"] == 0
     assert state(delivery)["relacionar_pressure"] == 70
 

@@ -11,6 +11,13 @@ mesma verificacao M2 do circuito de interioridade:
   instancia vinculada — sem cadastro, de outro participante ou de outra
   instancia respondem a MESMA sentinela canonica
   (`relation_scope_required_for_production`), sem oraculo de existencia;
+- participante VAZIO nunca confere posse: o claim nao resolve so por existir,
+  e os fluxos relacionais (pressao, entrega, leituras) propagam o
+  `user_id` do pedido como participante alegado;
+- a instancia vinculada NO SERVIDOR nunca e substituida pela recebida: uma
+  alegacao de outra instancia e recusada
+  (`agent_instance_authentication_mismatch`), mesmo com uma Relation valida
+  nela;
 - ausencia de vazamento: nenhuma linha, marcador ou decisao de cooldown de
   outro escopo entra no diagnostico;
 - trilha de revisao preservada: `knowledge_gap_revisions` (revisao de
@@ -45,12 +52,17 @@ from core.database import HybridDatabaseManager  # noqa: E402
 from core.db.relation_scope import resolve_relation_query_scope  # noqa: E402
 from engines.fallback_diagnostics import compute_table_fallback_telemetry  # noqa: E402
 from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
-from engines.will_scope import scope_context, scope_where_clause  # noqa: E402
+from engines.will_scope import (
+    scope_context,
+    scope_where_clause,
+    verify_relation_scope_claim,
+)  # noqa: E402
 from will_engine import WillEngine  # noqa: E402
 
 _INSTANCE_A = "jung_m2_a"
 _INSTANCE_B = "jung_m2_b"
 _SCOPE_REQUIRED = "relation_scope_required_for_production"
+_INSTANCE_MISMATCH = "agent_instance_authentication_mismatch"
 
 MARK_A = "SEGREDO_DA_INSTANCIA_A_NAO_PODE_VAZAR"
 MARK_B = "SEGREDO_DA_INSTANCIA_B_NAO_PODE_VAZAR"
@@ -66,6 +78,36 @@ def _db():
     db.agent_instance = _INSTANCE_A
     db._init_sqlite_schema()
     db._init_will_scope_schema()
+    # Fontes de rumina do diagnostico (criadas em runtime por
+    # `jung_rumination`): necessarias para o payload de fontes completo.
+    db.conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS rumination_insights (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            symbol_content TEXT,
+            question_content TEXT,
+            full_message TEXT,
+            crystallized_at TEXT,
+            relation_id TEXT,
+            agent_instance TEXT
+        );
+        CREATE TABLE IF NOT EXISTS rumination_tensions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            tension_type TEXT,
+            pole_a_content TEXT,
+            pole_b_content TEXT,
+            tension_description TEXT,
+            intensity REAL,
+            maturity_score REAL,
+            status TEXT,
+            relation_id TEXT,
+            agent_instance TEXT
+        );
+        """
+    )
+    db.conn.commit()
     return db
 
 
@@ -111,6 +153,19 @@ def _seed_meta(db, *, user, instance, marker, ts):
     db.conn.commit()
 
 
+def _seed_tension(db, *, user, instance, marker):
+    """Uma tensao ruminativa com marcador unico por instancia."""
+    db.conn.execute(
+        "INSERT INTO rumination_tensions"
+        " (user_id, tension_type, pole_a_content, pole_b_content,"
+        "  tension_description, intensity, maturity_score, status,"
+        "  agent_instance)"
+        " VALUES (?, 'contradiction', ?, ?, ?, 0.8, 0.7, 'open', ?)",
+        (user, marker, marker, marker, instance),
+    )
+    db.conn.commit()
+
+
 def _seed_proactive(db, *, user, instance, relation, ts):
     db.conn.execute(
         "INSERT INTO proactive_approaches"
@@ -148,9 +203,10 @@ def _telemetry(db, scope, user="alice"):
 
 
 def _scope(db, *, instance, relation, user="alice"):
+    """Escopo com a instancia do servidor explicita (vinculo, nao claim)."""
     return scope_context(
         db,
-        agent_instance=instance,
+        bound_instance=instance,
         relation_id=relation,
         scope_kind="relation",
         resolve_participant_user_id=user,
@@ -184,6 +240,8 @@ def scenario():
 
     _seed_meta(db, user="alice", instance=_INSTANCE_A, marker=MARK_A, ts="2026-12-01 10:00:00")
     _seed_meta(db, user="alice", instance=_INSTANCE_B, marker=MARK_B, ts="2026-12-01 11:00:00")
+    _seed_tension(db, user="alice", instance=_INSTANCE_A, marker=MARK_A)
+    _seed_tension(db, user="alice", instance=_INSTANCE_B, marker=MARK_B)
 
     _proactive_table(db)
     _seed_proactive(
@@ -431,3 +489,292 @@ def test_review_trail_is_preserved_through_diagnostics(scenario):
 
     assert _trail() == trail_before
     assert _diagnostic_trail() == diagnostics_before
+
+
+# ---------------------------------------------------------------------------
+# participante obrigatorio (revisao M2/R3a)
+# ---------------------------------------------------------------------------
+
+
+def test_relation_claims_refuse_empty_participant(scenario):
+    """Sem participante nao ha posse: a Relation nunca resolve so por existir."""
+    db = scenario["db"]
+    rel_a = scenario["rel_a"]
+
+    for empty in ("", "   ", None):
+        with pytest.raises(ValueError) as excinfo:
+            verify_relation_scope_claim(
+                db,
+                participant_user_id=empty,
+                agent_instance=_INSTANCE_A,
+                relation_id=rel_a,
+            )
+        assert str(excinfo.value) == _SCOPE_REQUIRED
+
+    # Chamadas diretas aos resolvedores de escopo tambem recusam.
+    with pytest.raises(ValueError) as excinfo:
+        scope_context(db, relation_id=rel_a, scope_kind="relation")
+    assert str(excinfo.value) == _SCOPE_REQUIRED
+    with pytest.raises(ValueError) as excinfo:
+        db.resolve_will_scope(relation_id=rel_a)
+    assert str(excinfo.value) == _SCOPE_REQUIRED
+
+    # Com o participante, a MESMA Relation resolve normalmente.
+    assert (
+        verify_relation_scope_claim(
+            db,
+            participant_user_id="alice",
+            agent_instance=_INSTANCE_A,
+            relation_id=rel_a,
+        )
+        == rel_a
+    )
+
+
+def test_pressure_and_will_flows_propagate_the_participant(scenario):
+    """Fluxos de pressao/leitura conferem posse pelo participante do pedido."""
+    db = scenario["db"]
+    rel_carol = scenario["rel_carol"]
+
+    from will_engine import load_latest_will_state
+    from will_pressure import load_latest_pressure_state
+
+    # Claim da Relation de OUTRO participante: recusado pelo fluxo. Sem a
+    # propagacao do user_id, o resolvedor aceitaria a Relation existente.
+    for reader in (load_latest_will_state, load_latest_pressure_state):
+        with pytest.raises(ValueError) as excinfo:
+            reader(db, "alice", relation_id=rel_carol, scope_kind="relation")
+        assert str(excinfo.value) == _SCOPE_REQUIRED
+
+    # O dono da Relation le o proprio estado (escopo resolvido, sem recusa).
+    state = load_latest_will_state(
+        db,
+        "carol",
+        relation_id=rel_carol,
+        scope_kind="relation",
+    )
+    assert state and MARK_CAROL in json.dumps(state, ensure_ascii=False)
+    assert MARK_A not in json.dumps(state, ensure_ascii=False)
+    assert (
+        load_latest_pressure_state(db, "carol", relation_id=rel_carol, scope_kind="relation")
+        is None
+    )
+
+
+def test_delivery_record_propagates_the_participant(scenario, monkeypatch):
+    """O registro de entrega confere posse pelo participante do pedido."""
+    import engines.will_proactive_record as proactive_record
+
+    db = scenario["db"]
+    recorded = []
+    monkeypatch.setattr(
+        proactive_record,
+        "record_delivery",
+        lambda _db, _expression_id, expected: recorded.append(expected) or None,
+    )
+    monkeypatch.setattr(proactive_record, "run_pending_effects", lambda *a, **k: None)
+    system = object.__new__(proactive.ProactiveAdvancedSystem)
+    system.db = db
+
+    payload = {
+        "will_expression_id": 1,
+        "will_scope": {
+            "agent_instance": _INSTANCE_A,
+            "scope_kind": "relation",
+            "relation_id": scenario["rel_carol"],
+        },
+    }
+    with pytest.raises(ValueError) as excinfo:
+        system.record_pressure_based_message("alice", "Alice", payload)
+    assert str(excinfo.value) == _SCOPE_REQUIRED
+    assert recorded == []
+
+    # Participante dono da Relation: o escopo resolve e a entrega e registrada.
+    payload["will_scope"]["relation_id"] = scenario["rel_a"]
+    system.record_pressure_based_message("alice", "Alice", payload)
+    assert recorded and recorded[0]["user_id"] == "alice"
+    assert recorded[0]["relation_id"] == scenario["rel_a"]
+
+
+# ---------------------------------------------------------------------------
+# instancia vinculada no servidor x alegada pelo cliente (revisao M2/R3a)
+# ---------------------------------------------------------------------------
+
+
+def test_instance_claims_cannot_substitute_the_bound_instance(scenario):
+    """A instancia recebida nunca substitui a vinculada no servidor."""
+    db = scenario["db"]
+    rel_b = scenario["rel_b"]
+
+    # Alegacao de OUTRA instancia, com uma Relation valida NELA: recusa seca.
+    with pytest.raises(ValueError) as excinfo:
+        verify_relation_scope_claim(
+            db,
+            participant_user_id="alice",
+            agent_instance=_INSTANCE_B,
+            relation_id=rel_b,
+        )
+    assert str(excinfo.value) == _INSTANCE_MISMATCH
+    with pytest.raises(ValueError) as excinfo:
+        scope_context(
+            db,
+            agent_instance=_INSTANCE_B,
+            relation_id=rel_b,
+            scope_kind="relation",
+            resolve_participant_user_id="alice",
+        )
+    assert str(excinfo.value) == _INSTANCE_MISMATCH
+
+    query_scope = resolve_relation_query_scope(
+        db, "alice", relation_id=rel_b, agent_instance=_INSTANCE_B
+    )
+    assert query_scope.denied == _INSTANCE_MISMATCH
+    assert query_scope.sql(("id", "relation_id"))[0] == " AND 1 = 0"
+    with pytest.raises(ValueError) as production_exc:
+        query_scope.require_production()
+    assert str(production_exc.value) == _INSTANCE_MISMATCH
+
+    # Alegacao IGUAL ao vinculo (ou ausente) resolve a Relation valida.
+    assert (
+        verify_relation_scope_claim(
+            db,
+            participant_user_id="alice",
+            agent_instance=_INSTANCE_B,
+            bound_instance=_INSTANCE_B,
+            relation_id=rel_b,
+        )
+        == rel_b
+    )
+    assert (
+        verify_relation_scope_claim(
+            db,
+            participant_user_id="alice",
+            agent_instance=None,
+            bound_instance=_INSTANCE_B,
+            relation_id=rel_b,
+        )
+        == rel_b
+    )
+
+
+def test_source_payload_diagnostics_follow_the_authorized_scope(scenario):
+    """O diagnostico do Will nunca incorpora dado de outra instancia."""
+    db = scenario["db"]
+    engine = WillEngine(db)  # vinculo do motor: _INSTANCE_A (binding do banco)
+
+    payload = engine._build_source_payload(
+        user_id="alice",
+        cycle_id="ciclo-escopo-b",
+        source_phase="will",
+        current_state={},
+        world_state={"atmosfera": "teste offline"},
+        agent_instance=_INSTANCE_B,
+        scope_kind="global",
+    )
+    dump = json.dumps(payload, ensure_ascii=False)
+    assert payload["will_scope"]["agent_instance"] == _INSTANCE_B
+    assert payload["meta_consciousness"]["dominant_form"] == MARK_B
+    assert any(
+        MARK_B in (t.get("description") or "") for t in payload["active_rumination_tensions"]
+    )
+    assert MARK_B in dump
+    assert MARK_A not in dump and MARK_CAROL not in dump
+
+
+# ---------------------------------------------------------------------------
+# leitores SQLite com verificacao real (revisao M2/R3a)
+# ---------------------------------------------------------------------------
+
+
+def _seed_pressure(db, *, user, instance, relation, cycle, ts):
+    db.conn.execute(
+        "INSERT INTO agent_will_pressure_state"
+        " (user_id, cycle_id, saber_pressure, relacionar_pressure,"
+        "  expressar_pressure, dominant_pressure, agent_instance, relation_id,"
+        "  scope_kind, updated_at, created_at)"
+        " VALUES (?, ?, 10, 20, 30, 'relacionar', ?, ?, 'relation', ?, ?)",
+        (user, cycle, instance, relation, ts, ts),
+    )
+    db.conn.commit()
+
+
+def _file_db(path):
+    db = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db.conn = sqlite3.connect(str(path))
+    db.conn.row_factory = sqlite3.Row
+    db._lock = threading.Lock()
+    db.agent_instance = _INSTANCE_A
+    db._init_sqlite_schema()
+    db._init_will_scope_schema()
+    return db
+
+
+def test_sqlite_readers_verify_relation_scope_with_a_relations_api(tmp_path):
+    """Os leitores SQLite verificam o claim com API de Relations + participante."""
+    from will_engine import load_latest_will_state_from_sqlite
+    from will_pressure import load_latest_pressure_state_from_sqlite
+
+    path = tmp_path / "will_scope.db"
+    db = _file_db(path)
+    rel_a = _register(db, "alice", instance=_INSTANCE_A)
+    _seed_will_state(
+        db,
+        user="alice",
+        instance=_INSTANCE_A,
+        relation=rel_a,
+        marker=MARK_A,
+        status="fallback",
+        ts="2026-12-01 10:00:00",
+    )
+    _seed_pressure(
+        db,
+        user="alice",
+        instance=_INSTANCE_A,
+        relation=rel_a,
+        cycle=f"pressao-{MARK_A}",
+        ts="2026-12-01 10:00:00",
+    )
+    db.conn.commit()
+    db.conn.close()
+
+    state = load_latest_will_state_from_sqlite(
+        "alice",
+        cycle_id=f"ciclo-{MARK_A}",
+        db_path=str(path),
+        relation_id=rel_a,
+        agent_instance=_INSTANCE_A,
+        scope_kind="relation",
+    )
+    assert state and state["cycle_id"] == f"ciclo-{MARK_A}"
+
+    pressure = load_latest_pressure_state_from_sqlite(
+        "alice",
+        cycle_id=f"pressao-{MARK_A}",
+        db_path=str(path),
+        relation_id=rel_a,
+        agent_instance=_INSTANCE_A,
+        scope_kind="relation",
+    )
+    assert pressure and pressure["dominant_pressure"] == "relacionar"
+
+    # Participante alheio: a verificacao recusa e a leitura fica fechada.
+    assert (
+        load_latest_will_state_from_sqlite(
+            "bob",
+            db_path=str(path),
+            relation_id=rel_a,
+            agent_instance=_INSTANCE_A,
+            scope_kind="relation",
+        )
+        is None
+    )
+    assert (
+        load_latest_pressure_state_from_sqlite(
+            "bob",
+            db_path=str(path),
+            relation_id=rel_a,
+            agent_instance=_INSTANCE_A,
+            scope_kind="relation",
+        )
+        is None
+    )

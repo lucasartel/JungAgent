@@ -388,13 +388,17 @@ def test_relational_confirmation_only_changes_its_own_state(delivery):
         )
     delivery.db.conn.commit()
     # M2: o escopo alheio e uma Relation REAL cadastrada — um claim sintetico
-    # nao verificavel e recusado pelo contrato M2 (sentinela canonica).
+    # nao verificavel e recusado pelo contrato M2 (sentinela canonica). O
+    # estado alheio e criado pelo DONO da Relation alheia (M2/R3a: o claim de
+    # Relation alheia para USER seria recusado — participante obrigatorio).
     other_relation = delivery.db.register_agent_relation(
         agent_instance=TEST_INSTANCE,
         participant_user_id="other-participant",
         consent_status="granted",
     )
-    other = delivery.pressure._get_or_create_state(USER, CYCLE, relation_id=other_relation)
+    other = delivery.pressure._get_or_create_state(
+        "other-participant", CYCLE, relation_id=other_relation
+    )
     delivery.pressure._update_state(other["id"], relacionar_pressure=90)
     assert finish(delivery, relation_id=relation_id)["relacionar_pressure"] == 8
     assert delivery.db.conn.execute(

@@ -38,6 +38,7 @@ def verify_relation_scope_claim(
     participant_user_id: Optional[str],
     agent_instance: Optional[str],
     relation_id: Optional[str],
+    bound_instance: Optional[str] = None,
 ) -> Optional[str]:
     """Verificacao M2 do claim de Relation usado por escopos de diagnostico.
 
@@ -50,16 +51,43 @@ def verify_relation_scope_claim(
     (`relation_scope_required_for_production`), sem oraculo de existencia;
     sem as ferramentas de verificacao o claim e recusado
     (`consent_gate_unavailable_for_relation_scope`). Nada e gravado aqui.
+
+    Duas garantias contratuais (revisao M2/R3a):
+
+    - **participante vazio recusa** — sem participante nao ha posse a
+      conferir, e uma Relation existente NUNCA resolve so por existir
+      (sentinela canonica uniforme);
+    - **a instancia vinculada no servidor nunca e substituida pela
+      recebida** — `bound_instance` (ou, sem ele, o binding do `db_manager` /
+      cadeia canonica) e o vinculo de servidor; `agent_instance` e claim, e
+      uma alegacao que contradiz o vinculo e recusada
+      (`agent_instance_authentication_mismatch`), mesmo quando a Relation
+      alegada existe e e valida na instancia alegada.
     """
     claim = str(relation_id or "").strip() or None
     if claim is None:
         return None
-    from engines.interiority_scope import verify_relation_claim
+    from engines.interiority_scope import (
+        SCOPE_REQUIRED,
+        authenticated_instance,
+        verify_relation_claim,
+    )
 
+    participant = str(participant_user_id or "").strip()
+    if not participant:
+        # Fail-closed: sem participante o par (participante, instancia) nao
+        # pode ser conferido e o claim nunca resolve so por existir.
+        raise ValueError(SCOPE_REQUIRED)
+    bound = resolve_instance(
+        bound_instance or getattr(db_manager, "agent_instance", None)
+    )
+    instance = authenticated_instance(
+        db_manager, claimed=str(agent_instance or ""), bound=bound
+    )
     return verify_relation_claim(
         db_manager,
-        participant_user_id=str(participant_user_id or ""),
-        instance=str(agent_instance or "").strip(),
+        participant_user_id=participant,
+        instance=instance,
         relation_id=claim,
     )
 
@@ -71,8 +99,16 @@ def scope_context(
     relation_id: Optional[str] = None,
     scope_kind: Optional[str] = None,
     resolve_participant_user_id: Optional[str] = None,
+    bound_instance: Optional[str] = None,
 ) -> Dict[str, Optional[str]]:
-    """Normalize a WILL scope while retaining compatibility with lightweight DBs."""
+    """Normalize a WILL scope while retaining compatibility with lightweight DBs.
+
+    ``bound_instance`` e o vinculo de SERVIDOR da operacao (o chamador
+    server-side escolhe a instancia); ``agent_instance`` e o valor recebido,
+    usado como tenancy da operacao e, quando ha claim de Relation, conferido
+    como CLAIM contra o vinculo (uma alegacao que contradiz o vinculo e
+    recusada com ``agent_instance_authentication_mismatch``).
+    """
     resolver = getattr(db_manager, "resolve_will_scope", None)
     if callable(resolver):
         return resolver(
@@ -80,9 +116,12 @@ def scope_context(
             relation_id=relation_id,
             scope_kind=scope_kind,
             resolve_participant_user_id=resolve_participant_user_id,
+            bound_instance=bound_instance,
         )
 
-    instance = resolve_instance(agent_instance or getattr(db_manager, "agent_instance", None))
+    instance = resolve_instance(
+        bound_instance or agent_instance or getattr(db_manager, "agent_instance", None)
+    )
     resolved_relation_id = str(relation_id).strip() if relation_id else None
     if resolved_relation_id:
         # Claim do chamador: so resolve com verificacao M2 de cadastro sob a
@@ -90,7 +129,8 @@ def scope_context(
         resolved_relation_id = verify_relation_scope_claim(
             db_manager,
             participant_user_id=resolve_participant_user_id,
-            agent_instance=instance,
+            agent_instance=agent_instance,
+            bound_instance=bound_instance,
             relation_id=resolved_relation_id,
         )
     elif resolve_participant_user_id:
@@ -261,8 +301,11 @@ class WillScopeDatabaseMixin:
         relation_id: Optional[str] = None,
         scope_kind: Optional[str] = None,
         resolve_participant_user_id: Optional[str] = None,
+        bound_instance: Optional[str] = None,
     ) -> Dict[str, Optional[str]]:
-        instance = (agent_instance or getattr(self, "agent_instance", None) or os.getenv("AGENT_INSTANCE") or "jung_v1").strip()
+        instance = resolve_instance(
+            bound_instance or agent_instance or getattr(self, "agent_instance", None)
+        )
         resolved_relation_id = str(relation_id).strip() if relation_id else None
         if resolved_relation_id:
             # Claim do chamador (contrato M2): so resolve com consistencia de
@@ -274,7 +317,8 @@ class WillScopeDatabaseMixin:
             resolved_relation_id = verify_relation_scope_claim(
                 self,
                 participant_user_id=resolve_participant_user_id,
-                agent_instance=instance,
+                agent_instance=agent_instance,
+                bound_instance=bound_instance,
                 relation_id=resolved_relation_id,
             )
         elif resolve_participant_user_id:
