@@ -25,6 +25,7 @@ existentes sao preservados.
 | Proveniencia | Linhas promovidas carimbam `source_refs_json` com TODAS as fontes corroboradoras e `provenance_json` com `epistemic_status`, `confidence_policy`, `promotion_reason`, `evidence_count`, `maturation_days`; reafirmacao mescla as referencias e a proveniencia existentes em vez de sobrescrever | idem |
 | Reafirmacao sem duplicar origem | Nova observacao de claim ja nuclear revisa a linha existente (mesmo conteudo, mesmo escopo) sem inserir linha duplicada; replay da mesma conversa nao infla evidencia | idem |
 | Isolamento por instancia e Relation | Evidencia e revisao sao consultadas por `agent_instance` + `COALESCE(origin_relation_id,'')`; claim em Relation/instancia vizinha nunca corrobora o escopo alheio e o nucleo so nasce no escopo resolvido no servidor | idem |
+| Expurgo por Relation (C12g) | A trilha nasce no schema canonico e entra no inventario de `core/db/erase.py`: `content`, `decision` e `reason` sao redigidos com a Relation; escopo, referencias, classificadores, politica, contagem e timestamp seguem audit-safe | `tests/test_c12t33_erase_relation.py` |
 | Fail-safe | Sem veredito nao ha promocao: falha do gate e recusa fechada (`refused`/`promotion_gate_unavailable`) auditavel, sem derrubar as demais categorias; erro de persistencia mantem o rollback transacional existente | idem |
 
 ## Mecanismo
@@ -43,11 +44,15 @@ existentes sao preservados.
    mesmo escopo (`agent_identity_promotion_reviews`), as referencias da linha
    existente do nucleo e a conversa atual. Replays da mesma conversa contam
    uma vez.
-3. **Trilha de revisao.** `agent_identity_promotion_reviews` e criada de forma
-   aditiva pelo proprio extrator (`_ensure_promotion_reviews`), no mesmo padrao
-   das colunas de proveniencia. Cada observacao vira uma linha com o veredito e
-   o motivo auditavel — inclusive recusas por piso de certeza
-   (`extraction_certainty_below_floor`) e por falha do gate.
+3. **Trilha de revisao.** `agent_identity_promotion_reviews` e criada no schema
+   canonico (`core/db/schema.py`) e garantida de novo, aditivamente, pelo
+   proprio extrator (`_ensure_promotion_reviews`), no mesmo padrao das colunas
+   de proveniencia. Cada observacao vira uma linha com o veredito e o motivo
+   auditavel — inclusive recusas por piso de certeza
+   (`extraction_certainty_below_floor`) e por falha do gate. Como carimba a
+   Relation, a trilha entra no inventario de expurgo (`core/db/erase.py`):
+   `content`, `decision` e `reason` sao redigidos com a Relation, o restante
+   segue audit-safe (`preserved_field`).
 4. **Reafirmacao.** Claim ja existente no mesmo escopo recebe a nova evidencia
    sem duplicar linha: `supporting_conversation_ids` cresce, `source_refs_json`
    e `provenance_json` sao mesclados (o que existia — inclusive
@@ -78,7 +83,11 @@ existentes sao preservados.
 ## Aceite local
 
 - `tests/test_c12e_identity_promotion_gate.py` (8), `tests/test_c12e_identity_ownership.py` (5),
-  `tests/test_r3a_identity_promotion.py` (15) e `tests/test_cognitive_ownership_contract.py` (6)
-  verdes, um arquivo por vez. `git diff --check origin/main...HEAD` limpo.
+  `tests/test_r3a_identity_promotion.py` (15), `tests/test_cognitive_ownership_contract.py` (6),
+  `tests/test_c12t33_erase_relation.py` (14), `tests/test_database_schema.py` (2) e os acoplados a
+  schema/expurgo (`test_c12c5_closing_audit`, `test_c12h_integrated_acceptance`,
+  `test_admin_memory_detail_quarantine`, `test_c12g_relation_file_erase`,
+  `test_c12c4_real_schema_flow`; 34) verdes, um arquivo por vez.
+  `git diff --check origin/main...HEAD` limpo.
 - Nenhuma chamada LLM, scheduler, Telegram, banco de producao, push ou custo
   foi acionada na validacao local; a suite completa roda na CI `test`.

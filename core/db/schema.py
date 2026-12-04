@@ -1572,6 +1572,40 @@ class SchemaDatabaseMixin:
                 f"ON {table}(agent_instance, origin_relation_id, origin_class)"
             )
 
+        # C12e/M2: trilha de revisao das promocoes ao nucleo identitario
+        # (veredito R3a por observacao). Criada no schema canonico para
+        # existir desde o init; o extrator
+        # (agent_identity_extractor._ensure_promotion_reviews) garante de novo,
+        # idempotente, em bancos anteriores.
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_identity_promotion_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_instance TEXT NOT NULL,
+                origin_relation_id TEXT,
+                origin_participant_user_id TEXT NOT NULL,
+                attribute_type TEXT,
+                content TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                epistemic_status TEXT,
+                policy_version TEXT,
+                evidence_count INTEGER NOT NULL DEFAULT 0,
+                reviewed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_identity_promotion_reviews_claim"
+            " ON agent_identity_promotion_reviews"
+            " (agent_instance, content, COALESCE(origin_relation_id, ''))"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_identity_promotion_reviews_source"
+            " ON agent_identity_promotion_reviews (agent_instance, source_ref)"
+        )
+
         # Rumination ownership is additive because these tables may also be
         # created lazily by RuminationEngine in older databases.
         for table in (
