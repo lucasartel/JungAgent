@@ -4,14 +4,17 @@ Gravacao de `derived_corrections` e `derived_correction_impacts` (schema,
 constantes e leituras em `core/db/derived_corrections.py`; extraido daqui
 pelo limite de 500 linhas do AGENTS.md, sem mudanca de comportamento — os
 chamadores importam estas funcoes deste modulo). Reune o pedido unico
-transacional (`create_correction`), a captura transacional de derivacoes
-novas (`capture_new_derivation`) e a decisao por registro
-(`resolve_impacts`); a caminhada de linhagem ficou em
+transacional (`create_correction`), a gravacao da derivacao nova com o
+bloqueio ja aplicado na mesma transacao (`create_captured_elaboration`), a
+captura transacional de derivacoes novas (`capture_new_derivation`) e a
+decisao por registro (`resolve_impacts`); a caminhada de linhagem ficou em
 `core/db/derived_correction_lineage.py` (mesmo criterio de extracao).
 
 Falha nunca fabrica progresso: transacao unica com rollback (inclusive em
 recusa de CAS/decisao apos gravacao parcial) e retentativa idempotente
 pelo par (`agent_instance`, `idempotency_key`) e pela decisao repetida.
+Escrita e leitura compartilham a guarda reentrante `core.db.db_lock`: o
+leitor concorrente nunca enxerga a derivacao nova sem o bloqueio (M2, item 3).
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Sequence
 
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
+from core.db.db_lock import db_lock
 from core.db.derived_correction_lineage import closure as _closure
 from core.db.derived_corrections import (
     ACTIONS,
@@ -42,6 +46,7 @@ from core.db.derived_corrections import (
     ensure_schema,
     impacts_for,
 )
+from core.db.interiority_records import create_elaboration
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +103,6 @@ def create_correction(
         else STATUS_PENDING_RECONCILIATION
     )
     now = _now_iso()
-    lock = getattr(db, "_lock", None)
 
     def _write() -> Dict[str, Any]:
         cursor = db.conn.cursor()
@@ -177,10 +181,102 @@ def create_correction(
             "impacts": impacts_for(db, correction_id),
         }
 
-    if lock is None:
+    with db_lock(db):
         return _write()
-    with lock:
-        return _write()
+
+
+def _capture_write(
+    db: Any,
+    *,
+    agent_instance: str,
+    origin_relation_id: str,
+    elaboration_id: int,
+) -> List[Dict[str, Any]]:
+    """Escrita pura da captura: sem lock nem commit — o dono da transacao manda.
+
+    A derivacao nova entra sob TODOS os pedidos cuja fonte
+    (experiencia/questao) ou a propria elaboracao estao bloqueados
+    (`pending`/`retracted`), com papel `derivation` e fonte imediata (mesmas
+    linhas do `_closure`); o estado segue o impacto bloqueador (`retracted`
+    prevalece). Insercao idempotente (`INSERT OR IGNORE`): o que o `_closure`
+    ja capturou — ou que a revisao ja decidiu — nunca duplica nem volta a
+    bloquear. `ensure_schema` e do chamador: nada commita no meio da transacao
+    de quem chama.
+    """
+    row = db.conn.execute(
+        "SELECT experience_id, gap_id FROM interiority_elaborations WHERE id = ?",
+        (int(elaboration_id),),
+    ).fetchone()
+    if row is None:
+        raise ValueError("elaboration_not_found")
+    chain = [(TARGET_KIND_ELABORATION, int(elaboration_id))]
+    if row["experience_id"] is not None:
+        chain.append((TARGET_KIND_EXPERIENCE, int(row["experience_id"])))
+    if row["gap_id"] is not None:
+        chain.append((TARGET_KIND_QUESTION, int(row["gap_id"])))
+    cursor = db.conn.cursor()
+    captured: List[Dict[str, Any]] = []
+    marks = " OR ".join("(record_kind = ? AND record_id = ?)" for _ in chain)
+    params: List[Any] = [
+        str(agent_instance),
+        str(origin_relation_id or ""),
+        STATE_PENDING,
+        STATE_RETRACTED,
+    ]
+    for kind, record_id in chain:
+        params.extend((kind, int(record_id)))
+    hits = cursor.execute(
+        "SELECT correction_id, state FROM derived_correction_impacts"
+        " WHERE agent_instance = ? AND origin_relation_id = ?"
+        f" AND state IN (?, ?) AND ({marks})",
+        params,
+    ).fetchall()
+    states: Dict[int, str] = {}
+    for hit in hits:
+        correction_id = int(hit["correction_id"])
+        if states.get(correction_id) != STATE_RETRACTED:
+            states[correction_id] = str(hit["state"])
+    shapes = _closure(
+        db,
+        agent_instance=str(agent_instance),
+        origin_relation_id=str(origin_relation_id or ""),
+        target_kind=TARGET_KIND_ELABORATION,
+        target_id=int(elaboration_id),
+        state=STATE_PENDING,
+    )
+    now = _now_iso()
+    for correction_id, state in states.items():
+        for shape in shapes:
+            cursor.execute(
+                "INSERT OR IGNORE INTO derived_correction_impacts"
+                " (correction_id, agent_instance, origin_relation_id,"
+                "  record_kind, record_id, role, upstream_kind, upstream_id,"
+                "  state, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    correction_id,
+                    str(agent_instance),
+                    str(origin_relation_id or ""),
+                    shape["record_kind"],
+                    shape["record_id"],
+                    ROLE_DERIVATION,
+                    shape["upstream_kind"],
+                    shape["upstream_id"],
+                    state,
+                    now,
+                    now,
+                ),
+            )
+            if cursor.rowcount:
+                captured.append(
+                    {
+                        "correction_id": correction_id,
+                        "record_kind": shape["record_kind"],
+                        "record_id": shape["record_id"],
+                        "state": state,
+                    }
+                )
+    return captured
 
 
 def capture_new_derivation(
@@ -195,93 +291,22 @@ def capture_new_derivation(
     O `_closure` do pedido so enxerga derivacoes existentes no momento do
     pedido: uma elaboracao criada depois — inclusive durante o proprio pedido
     (a corrida entre correcao e elaboracao) — ficaria fora da trilha e
-    apareceria em `context.retrieve`. Aqui as derivacoes novas entram sob
-    TODOS os pedidos cuja fonte (experiencia/questao) ou a propria elaboracao
-    estao bloqueados (`pending`/`retracted`), com papel `derivation` e fonte
-    imediata (mesmas linhas do `_closure`); o estado segue o impacto
-    bloqueador (`retracted` prevalece). Insercao idempotente
-    (`INSERT OR IGNORE`): o que o `_closure` ja capturou — ou que a revisao ja
-    decidiu — nunca duplica nem volta a bloquear. UMA transacao com rollback:
-    falha nunca propaga o bloqueio pela metade.
+    apareceria em `context.retrieve`. Aqui as derivacoes novas entram na
+    trilha (`_capture_write`), em UMA transacao com rollback: falha nunca
+    propaga o bloqueio pela metade. O chamador do fluxo executa esta captura
+    tambem quando a geracao falha: bloqueio antes de qualquer leitura ou
+    retorno do conteudo (M2, item 3).
     """
     ensure_schema(db)
-    row = db.conn.execute(
-        "SELECT experience_id, gap_id FROM interiority_elaborations WHERE id = ?",
-        (int(elaboration_id),),
-    ).fetchone()
-    if row is None:
-        raise ValueError("elaboration_not_found")
-    chain = [(TARGET_KIND_ELABORATION, int(elaboration_id))]
-    if row["experience_id"] is not None:
-        chain.append((TARGET_KIND_EXPERIENCE, int(row["experience_id"])))
-    if row["gap_id"] is not None:
-        chain.append((TARGET_KIND_QUESTION, int(row["gap_id"])))
-    lock = getattr(db, "_lock", None)
 
     def _write() -> List[Dict[str, Any]]:
-        cursor = db.conn.cursor()
-        captured: List[Dict[str, Any]] = []
         try:
-            marks = " OR ".join("(record_kind = ? AND record_id = ?)" for _ in chain)
-            params: List[Any] = [
-                str(agent_instance),
-                str(origin_relation_id or ""),
-                STATE_PENDING,
-                STATE_RETRACTED,
-            ]
-            for kind, record_id in chain:
-                params.extend((kind, int(record_id)))
-            hits = cursor.execute(
-                "SELECT correction_id, state FROM derived_correction_impacts"
-                " WHERE agent_instance = ? AND origin_relation_id = ?"
-                f" AND state IN (?, ?) AND ({marks})",
-                params,
-            ).fetchall()
-            states: Dict[int, str] = {}
-            for hit in hits:
-                correction_id = int(hit["correction_id"])
-                if states.get(correction_id) != STATE_RETRACTED:
-                    states[correction_id] = str(hit["state"])
-            shapes = _closure(
+            captured = _capture_write(
                 db,
                 agent_instance=str(agent_instance),
                 origin_relation_id=str(origin_relation_id or ""),
-                target_kind=TARGET_KIND_ELABORATION,
-                target_id=int(elaboration_id),
-                state=STATE_PENDING,
+                elaboration_id=int(elaboration_id),
             )
-            now = _now_iso()
-            for correction_id, state in states.items():
-                for shape in shapes:
-                    cursor.execute(
-                        "INSERT OR IGNORE INTO derived_correction_impacts"
-                        " (correction_id, agent_instance, origin_relation_id,"
-                        "  record_kind, record_id, role, upstream_kind, upstream_id,"
-                        "  state, created_at, updated_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            correction_id,
-                            str(agent_instance),
-                            str(origin_relation_id or ""),
-                            shape["record_kind"],
-                            shape["record_id"],
-                            ROLE_DERIVATION,
-                            shape["upstream_kind"],
-                            shape["upstream_id"],
-                            state,
-                            now,
-                            now,
-                        ),
-                    )
-                    if cursor.rowcount:
-                        captured.append(
-                            {
-                                "correction_id": correction_id,
-                                "record_kind": shape["record_kind"],
-                                "record_id": shape["record_id"],
-                                "state": state,
-                            }
-                        )
             db.conn.commit()
         except sqlite3.Error:
             db.conn.rollback()
@@ -292,9 +317,43 @@ def capture_new_derivation(
             raise
         return captured
 
-    if lock is None:
+    with db_lock(db):
         return _write()
-    with lock:
+
+
+def create_captured_elaboration(db: Any, **elaboration: Any) -> Dict[str, Any]:
+    """Cria a elaboracao e captura o bloqueio dela na MESMA transacao (M2).
+
+    A derivacao nova nunca fica visivel sem o bloqueio ja aplicado: gravacao
+    da elaboracao e propagacao do bloqueio sao UM commit — leitor concorrente
+    enxerga as duas coisas ou nada. E a gravacao do par com a verificacao da
+    fonte feita pelo chamador sob a mesma guarda (`core.db.db_lock`): o pedido
+    que chega entre a verificacao e a gravacao e coberto aqui. Falha antes do
+    commit nao deixa derivacao nem bloqueio pela metade (rollback unico).
+    Os kwargs sao exatamente os de `core.db.interiority_records.create_elaboration`.
+    """
+    ensure_schema(db)
+    instance = str(elaboration.get("agent_instance") or "")
+    relation = str(elaboration.get("origin_relation_id") or "")
+
+    def _write() -> Dict[str, Any]:
+        try:
+            row = create_elaboration(db, commit=False, **elaboration)
+            _capture_write(
+                db,
+                agent_instance=instance,
+                origin_relation_id=relation,
+                elaboration_id=int(row["id"]),
+            )
+            db.conn.commit()
+        except BaseException:
+            # Transacao unica: falha na captura desfaz tambem a elaboracao —
+            # nunca fica derivacao nova sem o bloqueio cobrindo-a.
+            db.conn.rollback()
+            raise
+        return row
+
+    with db_lock(db):
         return _write()
 
 
@@ -350,7 +409,6 @@ def resolve_impacts(
         return {"correction": correction, "impacts": impacts, "resolved": []}
 
     now = _now_iso()
-    lock = getattr(db, "_lock", None)
 
     def _write() -> Dict[str, Any]:
         cursor = db.conn.cursor()
@@ -426,7 +484,5 @@ def resolve_impacts(
             ],
         }
 
-    if lock is None:
-        return _write()
-    with lock:
+    with db_lock(db):
         return _write()

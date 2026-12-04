@@ -23,6 +23,12 @@ mestre):
   auditavel) e derivacoes nascidas depois do pedido — inclusive na corrida
   entre pedido e geracao — sao capturadas de forma transacional na trilha do
   pedido (`core/db/derived_correction_records.capture_new_derivation`).
+  Verificacao da fonte, gravacao da elaboracao e captura do bloqueio sao UMA
+  guarda + UMA transacao (`create_captured_elaboration`): a derivacao nunca
+  fica visivel sem o bloqueio ja aplicado, nem para leitura concorrente; a
+  captura roda tambem quando a geracao falha e o resultado so devolve
+  conteudo desbloqueado (`correction_withheld`, voz bloqueada com
+  ``content=None``/``withheld=True``).
 * **Fail-closed**: sem Relation elegivel resolvida nao ha leitura nem escrita
   (`relation_scope_required_for_production`); IDs do cliente nunca provam
   escopo.
@@ -36,17 +42,22 @@ import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
-from core.db.derived_correction_records import capture_new_derivation
+from core.db.db_lock import db_lock
+from core.db.derived_correction_records import (
+    capture_new_derivation,
+    create_captured_elaboration,
+)
 from core.db.derived_corrections import blocked_records
 from core.db.interiority_elaborations import (
-    create_elaboration,
     elaboration_by_key,
+    voices_for,
 )
 from core.db.interiority_store import (
     ELABORATION_REFUSED,
     ELABORATION_RUNNING,
     EXPERIENCE_ADMITTED,
     SCOPE_REQUIRED,
+    VOICE_CORO,
 )
 from core.db.knowledge_question_anchors import (
     BLOCKING_VERDICTS,
@@ -108,6 +119,11 @@ def run_elaboration(
     que deixa de ser valida nao transforma o replay em recusa. Retomada de
     elaboracao nao finalizada so gera texto com veredito atual nao
     bloqueante; em qualquer caso o estado devolvido e o registrado.
+
+    Bloqueio de correcao (M2, item 3): a abertura (verificacao da fonte +
+    gravacao + captura do bloqueio) e uma unidade atomica sob a guarda do
+    banco, a captura roda tambem quando a geracao falha e o resultado so
+    devolve conteudo desbloqueado (`correction_withheld`).
     """
     key = _check_key(idempotency_key)
     refs = _check_refs(source_refs)
@@ -149,89 +165,135 @@ def run_elaboration(
         if gap_ref not in refs:
             refs = refs + [gap_ref]
 
-    # M2, item 3: fonte sob correcao/retratacao nunca gera material derivado
-    # novo — a recusa e registrada e auditavel. A corrida com um pedido que
-    # chega durante a geracao e resolvida pela captura transacional no fim do
-    # fluxo (`capture_new_derivation`).
-    blocked = blocked_records(
-        db, agent_instance=instance, origin_relation_id=str(resolved_relation or "")
+    opened = _open_elaboration(
+        db,
+        instance=instance,
+        resolved_origin=resolved_origin,
+        resolved_relation=str(resolved_relation or ""),
+        participant=participant,
+        key=key,
+        refs=refs,
+        linked_experience=linked_experience,
+        linked_gap=linked_gap,
+        subject_text=subject_text,
     )
-    blocked_refs: List[str] = []
-    if linked_experience is not None and ("experience", linked_experience) in blocked:
-        blocked_refs.append(f"experience#{linked_experience}")
-    if linked_gap is not None and ("question", linked_gap) in blocked:
-        blocked_refs.append(f"knowledge_gap#{linked_gap}")
+    row = opened["row"]
+    reused = opened["reused"]
+    blocking = opened["blocking"]
+    refusal_reason = opened["refusal_reason"]
+    source_blocked = opened["source_blocked"]
 
-    existing = elaboration_by_key(db, instance, key)
-    reused = False
-    if existing is not None:
-        _assert_same_scope(existing, resolved_relation, participant)
-        _assert_same_payload(
-            existing,
-            refs,
-            experience_id=linked_experience,
-            gap_id=linked_gap,
-            subject=subject_text,
-        )
-        row = existing
-        reused = True
-        # Reaproveitamento de elaboracao ja bloqueada tambem nao gera texto.
-        if ("elaboration", int(existing["id"])) in blocked:
-            blocked_refs.append(f"elaboration#{int(existing['id'])}")
-    else:
-        row = None
-
-    # Verificacao das referencias antes de qualquer geracao de texto;
-    # os vereditos (inclusive o motivo de recusa) ficam preservados.
-    support = verify_anchor_support(
-        db, refs, agent_instance=instance, relation_id=resolved_relation
-    )
-    blocking = [
-        ref for ref, verdict in support["refs"].items() if verdict in BLOCKING_VERDICTS
-    ]
-    refusal_reason = support_reason(support["refs"]) if blocking else None
-    source_blocked = bool(blocked_refs)
-    blocked_reason = ";".join(
-        f"fonte_bloqueada_por_correcao:{ref}" for ref in blocked_refs
-    ) or None
-    if blocked_reason:
-        refusal_reason = ";".join(
-            part for part in (refusal_reason, blocked_reason) if part
-        )
-
-    if row is None:
-        try:
-            row = create_elaboration(
-                db,
-                agent_instance=instance,
-                user_id=participant,
-                origin_relation_id=resolved_relation,
-                origin_class=resolved_origin,
-                idempotency_key=key,
-                experience_id=linked_experience,
-                gap_id=linked_gap,
-                source_refs=refs,
-                anchor_support={**support, "reason": refusal_reason},
-                status=ELABORATION_REFUSED
-                if (blocking or source_blocked)
-                else ELABORATION_RUNNING,
-                refusal_reason=refusal_reason,
-                warnings=[
-                    name
-                    for name, active in (
-                        ("source_refs_blocking", blocking),
-                        ("source_blocked_by_correction", source_blocked),
-                    )
-                    if active
-                ],
-                subject=subject_text,
+    try:
+        if reused and (
+            str(row.get("status")) == ELABORATION_REFUSED
+            or blocking
+            or source_blocked
+        ):
+            # Politica de replay: a decisao registrada decide. Recusa gravada e
+            # final (nunca gera vozes depois dela) e nenhuma recusa e devolvida
+            # sem estar registrada — com veredito atual bloqueante (ancora ou
+            # fonte sob correcao/retratacao), nada e gerado e o estado gravado e
+            # devolvido como esta.
+            outcome = _recorded_outcome(
+                db, row, row.get("refusal_reason"), reused=True
             )
-        except sqlite3.IntegrityError:
-            # Corrida de concorrencia com a mesma chave: o vencedor gravou
-            # primeiro e o replay devolve o resultado original, sem duplicar.
-            existing = elaboration_by_key(db, instance, key)
-            if existing is None:
-                raise
+        elif blocking or source_blocked:
+            # Ancora bloqueante ou fonte bloqueada em pedido novo nunca gera
+            # texto: a recusa e registrada e devolvida com os vereditos.
+            outcome = _recorded_outcome(
+                db, row, refusal_reason, reused=False
+            )
+        else:
+            outcome = run_voice_flow(
+                db,
+                row=row,
+                refs=refs,
+                generator=generator,
+                participant=participant,
+                instance=instance,
+                relation_id=resolved_relation,
+                origin_class=resolved_origin,
+                experience=experience,
+                question=question,
+                subject=subject_text,
+                reused=reused,
+            )
+    except BaseException:
+        # M2, item 3: bloqueio garantido TAMBEM em falha — o que nasceu depois
+        # do pedido entra na trilha antes de qualquer leitura do material.
+        capture_new_derivation(
+            db,
+            agent_instance=instance,
+            origin_relation_id=str(resolved_relation or ""),
+            elaboration_id=int(row["id"]),
+        )
+        raise
+
+    # M2, item 3: derivacoes nascidas depois do pedido (inclusive na corrida
+    # entre pedido e geracao) entram na trilha do pedido sobre a fonte ANTES de
+    # qualquer retorno de conteudo; o que ficar `pending`/`retracted` nao volta
+    # no resultado nem aparece em `context.retrieve`.
+    with db_lock(db):
+        capture_new_derivation(
+            db,
+            agent_instance=instance,
+            origin_relation_id=str(resolved_relation or ""),
+            elaboration_id=int(row["id"]),
+        )
+        anchor_support = row.get("anchor_support") or {}
+        return {
+            **_withheld_outcome(
+                db,
+                outcome,
+                instance=instance,
+                relation_id=str(resolved_relation or ""),
+                elaboration_id=int(row["id"]),
+            ),
+            "anchor_support": anchor_support,
+            "refusal_reason": row.get("refusal_reason"),
+            "pending_review": bool(anchor_support.get("pending_review")),
+        }
+
+
+def _open_elaboration(
+    db: Any,
+    *,
+    instance: str,
+    resolved_origin: str,
+    resolved_relation: str,
+    participant: str,
+    key: str,
+    refs: List[str],
+    linked_experience: Optional[int],
+    linked_gap: Optional[int],
+    subject_text: str,
+) -> Dict[str, Any]:
+    """Decide e grava a abertura da elaboracao em UMA guarda (M2, item 3).
+
+    Verificacao da fonte bloqueada, leitura do replay pela chave e gravacao da
+    elaboracao com o bloqueio ja capturado (`create_captured_elaboration`)
+    acontecem sob a MESMA guarda `core.db.db_lock` e a gravacao e UMA transacao:
+    a correcao que chega entre a verificacao e a gravacao e coberta pela
+    captura, e nenhum leitor concorrente enxerga a derivacao nova sem o
+    bloqueio aplicado. Devolve o decidido (linha, replay, vereditos e recusa).
+    """
+    with db_lock(db):
+        # M2, item 3: fonte sob correcao/retratacao nunca gera material derivado
+        # novo — a recusa e registrada e auditavel.
+        blocked = blocked_records(
+            db,
+            agent_instance=instance,
+            origin_relation_id=resolved_relation,
+        )
+        blocked_refs: List[str] = []
+        if linked_experience is not None and ("experience", linked_experience) in blocked:
+            blocked_refs.append(f"experience#{linked_experience}")
+        if linked_gap is not None and ("question", linked_gap) in blocked:
+            blocked_refs.append(f"knowledge_gap#{linked_gap}")
+
+        existing = elaboration_by_key(db, instance, key)
+        reused = False
+        if existing is not None:
             _assert_same_scope(existing, resolved_relation, participant)
             _assert_same_payload(
                 existing,
@@ -240,56 +302,139 @@ def run_elaboration(
                 gap_id=linked_gap,
                 subject=subject_text,
             )
-            row = existing
+            row: Optional[Dict[str, Any]] = existing
             reused = True
+            # Reaproveitamento de elaboracao ja bloqueada tambem nao gera texto.
+            if ("elaboration", int(existing["id"])) in blocked:
+                blocked_refs.append(f"elaboration#{int(existing['id'])}")
+        else:
+            row = None
 
-    if reused and (
-        str(row.get("status")) == ELABORATION_REFUSED
-        or blocking
-        or source_blocked
-    ):
-        # Politica de replay: a decisao registrada decide. Recusa gravada e
-        # final (nunca gera vozes depois dela) e nenhuma recusa e devolvida
-        # sem estar registrada — com veredito atual bloqueante (ancora ou
-        # fonte sob correcao/retratacao), nada e gerado e o estado gravado e
-        # devolvido como esta.
-        outcome = _recorded_outcome(
-            db, row, row.get("refusal_reason"), reused=True
+        # Verificacao das referencias antes de qualquer geracao de texto;
+        # os vereditos (inclusive o motivo de recusa) ficam preservados.
+        support = verify_anchor_support(
+            db, refs, agent_instance=instance, relation_id=resolved_relation
         )
-    elif blocking or source_blocked:
-        # Ancora bloqueante ou fonte bloqueada em pedido novo nunca gera
-        # texto: a recusa e registrada e devolvida com os vereditos.
-        outcome = _recorded_outcome(
-            db, row, refusal_reason, reused=False
+        blocking = [
+            ref
+            for ref, verdict in support["refs"].items()
+            if verdict in BLOCKING_VERDICTS
+        ]
+        refusal_reason = support_reason(support["refs"]) if blocking else None
+        source_blocked = bool(blocked_refs)
+        blocked_reason = ";".join(
+            f"fonte_bloqueada_por_correcao:{ref}" for ref in blocked_refs
+        ) or None
+        if blocked_reason:
+            refusal_reason = ";".join(
+                part for part in (refusal_reason, blocked_reason) if part
+            )
+
+        if row is None:
+            try:
+                row = create_captured_elaboration(
+                    db,
+                    agent_instance=instance,
+                    user_id=participant,
+                    origin_relation_id=resolved_relation,
+                    origin_class=resolved_origin,
+                    idempotency_key=key,
+                    experience_id=linked_experience,
+                    gap_id=linked_gap,
+                    source_refs=refs,
+                    anchor_support={**support, "reason": refusal_reason},
+                    status=ELABORATION_REFUSED
+                    if (blocking or source_blocked)
+                    else ELABORATION_RUNNING,
+                    refusal_reason=refusal_reason,
+                    warnings=[
+                        name
+                        for name, active in (
+                            ("source_refs_blocking", blocking),
+                            ("source_blocked_by_correction", source_blocked),
+                        )
+                        if active
+                    ],
+                    subject=subject_text,
+                )
+            except sqlite3.IntegrityError:
+                # Corrida de concorrencia com a mesma chave: o vencedor gravou
+                # primeiro e o replay devolve o resultado original, sem duplicar.
+                existing = elaboration_by_key(db, instance, key)
+                if existing is None:
+                    raise
+                _assert_same_scope(existing, resolved_relation, participant)
+                _assert_same_payload(
+                    existing,
+                    refs,
+                    experience_id=linked_experience,
+                    gap_id=linked_gap,
+                    subject=subject_text,
+                )
+                row = existing
+                reused = True
+
+        return {
+            "row": row,
+            "reused": reused,
+            "blocking": blocking,
+            "refusal_reason": refusal_reason,
+            "source_blocked": source_blocked,
+        }
+
+
+def _withheld_outcome(
+    db: Any,
+    outcome: Dict[str, Any],
+    *,
+    instance: str,
+    relation_id: str,
+    elaboration_id: int,
+) -> Dict[str, Any]:
+    """Bloqueio aplicado tambem ao resultado: conteudo bloqueado nunca sai.
+
+    Retorno passa pelo mesmo estado de bloqueio registrado
+    (`pending`/`retracted`) que a leitura (`engines/interiority_context`): a
+    voz bloqueada devolve o status gravado com ``content=None`` e
+    ``withheld=True`` — a ausencia nunca e fabricada (a voz existe) nem o
+    conteudo entregue; a sintese segue ``present`` pelo que esta gravado e
+    ganha ``withheld`` quando esta bloqueada. A contagem por estado vem em
+    ``correction_withheld`` (nunca silenciosa).
+    """
+    with db_lock(db):
+        blocked = blocked_records(
+            db, agent_instance=instance, origin_relation_id=str(relation_id or "")
         )
-    else:
-        outcome = run_voice_flow(
-            db,
-            row=row,
-            refs=refs,
-            generator=generator,
-            participant=participant,
-            instance=instance,
-            relation_id=resolved_relation,
-            origin_class=resolved_origin,
-            experience=experience,
-            question=question,
-            subject=subject_text,
-            reused=reused,
-        )
-    # M2, item 3: derivacoes nascidas depois do pedido (inclusive na corrida
-    # entre pedido e geracao) entram na trilha do pedido sobre a fonte; o que
-    # ficar `pending`/`retracted` nao aparece em `context.retrieve`.
-    capture_new_derivation(
-        db,
-        agent_instance=instance,
-        origin_relation_id=str(resolved_relation or ""),
-        elaboration_id=int(row["id"]),
-    )
-    anchor_support = row.get("anchor_support") or {}
-    return {
-        **outcome,
-        "anchor_support": anchor_support,
-        "refusal_reason": row.get("refusal_reason"),
-        "pending_review": bool(anchor_support.get("pending_review")),
-    }
+        voice_ids = {
+            item["voice"]: int(item["id"])
+            for item in voices_for(db, int(elaboration_id))
+        }
+        chain = {("elaboration", int(elaboration_id))} | {
+            ("voice", voice_id) for voice_id in voice_ids.values()
+        }
+        withheld = {"pending": 0, "retracted": 0}
+        for record, state in blocked.items():
+            if record in chain:
+                withheld[state] = withheld.get(state, 0) + 1
+        elaboration_blocked = ("elaboration", int(elaboration_id)) in blocked
+
+        def _voice_blocked(voice: str) -> bool:
+            return elaboration_blocked or (
+                ("voice", voice_ids.get(voice, -1)) in blocked
+            )
+
+        voices: List[Dict[str, Any]] = []
+        for item in outcome.get("voices") or ():
+            if _voice_blocked(str(item.get("voice") or "")):
+                voices.append({**item, "content": None, "withheld": True})
+            else:
+                voices.append(dict(item))
+        synthesis = dict(outcome.get("synthesis") or {})
+        if _voice_blocked(VOICE_CORO):
+            synthesis["withheld"] = True
+        return {
+            **outcome,
+            "voices": voices,
+            "synthesis": synthesis,
+            "correction_withheld": withheld,
+        }

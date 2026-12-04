@@ -47,6 +47,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from core.db.cognitive_ownership import is_globally_readable
+from core.db.db_lock import db_lock as _shared_db_lock
 from core.db.cognitive_provenance import (
     AUTHORIZED_AGGREGATE,
     INSTANCE_GLOBAL,
@@ -115,12 +116,13 @@ _MAX_TRANSITION_ATTEMPTS = 3
 
 @contextmanager
 def _db_lock(db: Any) -> Iterator[None]:
-    """Lock do manager quando existe (mesmo contrato dos mixins)."""
-    lock = getattr(db, "_lock", None)
-    if lock is None:
-        yield
-        return
-    with lock:
+    """Lock do manager quando existe (mesmo contrato dos mixins).
+
+    Reentrante por thread via `core.db.db_lock`: secoes internas da mesma
+    thread participam da mesma guarda (leituras compostas como
+    `engines.interiority_context` nao re-adquirem um `_lock` simples).
+    """
+    with _shared_db_lock(db):
         yield
 
 

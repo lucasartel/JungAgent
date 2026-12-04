@@ -26,6 +26,7 @@ else:
     sys.modules["openai"] = _oai
 
 from core.database import HybridDatabaseManager  # noqa: E402
+from core.db import derived_correction_records  # noqa: E402
 from core.db.derived_corrections import (  # noqa: E402
     ACTION_CORRECTION,
     ACTION_RETRACTION,
@@ -39,6 +40,8 @@ from core.db.erase import (  # noqa: E402
     preserved_field,
     verify_relation_erase,
 )
+from core.db.interiority_records import record_voice  # noqa: E402
+from engines import interiority_elaborate  # noqa: E402
 from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
 
 _INSTANCE_A = "jung_m2d_a"
@@ -134,6 +137,37 @@ def _decisions(impacts, decision, reason="revisao do material derivado"):
 
 def _dump(value):
     return json.dumps(value, ensure_ascii=False)
+
+
+def _reader(tmp_path):
+    """Leitor concorrente: outra conexao, enxerga apenas o commitado (M2)."""
+    conn = sqlite3.connect(f"file:{tmp_path / 'm2d.db'}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _exposed_derivations(reader, experience_id):
+    """Derivacoes COMMITADAS da fonte ja bloqueada por pedido, sem impacto.
+
+    A garantia M2, item 3: a derivacao nunca fica visivel a outro leitor sem
+    o bloqueio aplicado — a janela entre gravar e capturar nao existe.
+    """
+    return [
+        int(row["id"])
+        for row in reader.execute(
+            "SELECT e.id FROM interiority_elaborations e"
+            " WHERE e.experience_id = ?"
+            "   AND EXISTS (SELECT 1 FROM derived_correction_impacts c"
+            "               WHERE c.record_kind = 'experience'"
+            "                 AND c.record_id = e.experience_id"
+            "                 AND c.state IN ('pending', 'retracted'))"
+            "   AND NOT EXISTS (SELECT 1 FROM derived_correction_impacts i"
+            "                   WHERE i.record_kind = 'elaboration'"
+            "                     AND i.record_id = e.id"
+            "                     AND i.state IN ('pending', 'retracted'))",
+            (int(experience_id),),
+        ).fetchall()
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -748,6 +782,14 @@ def test_correction_during_generation_captures_new_derived_material(tmp_path):
     )
     assert len(calls) == 3
     assert elab["synthesis"]["present"] is True
+    # Bloqueio antes do retorno (M2): a sintese gerada durante a correcao
+    # EXISTE (ausencia nunca e fabricada) mas o conteudo nao volta no resultado.
+    assert elab["synthesis"]["withheld"] is True
+    assert all(
+        voice["content"] is None and voice["withheld"] is True
+        for voice in elab["voices"]
+    )
+    assert elab["correction_withheld"] == {"pending": 4, "retracted": 0}
     # O pedido, no meio da geracao, so enxergou fonte + elaboracao...
     raced_kinds = {
         (item["record_kind"], item["record_id"])
@@ -788,6 +830,252 @@ def test_correction_during_generation_captures_new_derived_material(tmp_path):
     dump2 = _dump(ctx2)
     assert MARK_ALICE in dump2
     assert "voz coro da ALICE" in dump2
+
+
+# ---------------------------------------------------------------------------
+# Janela entre a verificacao da fonte e a gravacao: nada exposto
+# ---------------------------------------------------------------------------
+
+
+def test_correction_in_the_creation_window_never_exposes_the_derivation(
+    tmp_path, monkeypatch
+):
+    """A correcao chega DEPOIS da verificacao e ANTES da gravacao.
+
+    Pontos de interrupcao controlados — apos a correcao, dentro da transacao
+    de criacao, durante cada geracao e no fim — com leitura concorrente por
+    OUTRA conexao em todos eles: a derivacao nunca aparece commitada sem o
+    bloqueio aplicado (gravacao + captura sao UM commit) e o resultado do
+    `elaborate` nunca devolve o conteudo bloqueado.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-janela",
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+    leaks: list = []
+    state = {"checks": 0, "captures": 0}
+
+    def _observe(label):
+        leaks.extend(
+            (label, item) for item in _exposed_derivations(reader, exp["experience_id"])
+        )
+
+    real_blocked = interiority_elaborate.blocked_records
+
+    def racing_blocked(db_, *, agent_instance, origin_relation_id):
+        result = real_blocked(
+            db_, agent_instance=agent_instance, origin_relation_id=origin_relation_id
+        )
+        state["checks"] += 1
+        if state["checks"] == 1:
+            # Correcao na janela: depois da verificacao, antes da gravacao.
+            circuit.apply_correction(
+                participant_user_id="alice",
+                idempotency_key="corr-janela",
+                action=ACTION_CORRECTION,
+                target_kind="experience",
+                target_id=exp["experience_id"],
+                reason="correcao entre a verificacao e a gravacao",
+                source_refs=[f"conversation#{conv}"],
+                relation_id=rel,
+            )
+            _observe("apos-correcao")
+        return result
+
+    real_capture = derived_correction_records._capture_write
+
+    def observing_capture(db_, **kwargs):
+        state["captures"] += 1
+        # Ponto de interrupcao DENTRO da transacao que grava a derivacao e o
+        # bloqueio: o leitor concorrente enxerga as duas coisas ou nada.
+        _observe(f"captura-{state['captures']}")
+        return real_capture(db_, **kwargs)
+
+    monkeypatch.setattr(interiority_elaborate, "blocked_records", racing_blocked)
+    monkeypatch.setattr(
+        derived_correction_records, "_capture_write", observing_capture
+    )
+
+    def generator(voice, payload):
+        # Leitura concorrente durante a geracao: a derivacao ja gravada ja
+        # nasceu bloqueada pela captura atomica.
+        _observe(f"geracao-{voice}")
+        return f"voz {voice} da ALICE"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-janela",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=exp["experience_id"],
+        subject="elaboracao na janela da correcao",
+        voice_generator=generator,
+    )
+    _observe("fim-do-fluxo")
+
+    assert leaks == []  # nunca uma derivacao commitada sem o bloqueio
+    assert state["captures"] >= 2  # gravacao + captura apos a geracao
+    # O fluxo gerou (a correcao chegou depois da verificacao) mas o conteudo
+    # nao volta: bloqueio antes de qualquer retorno.
+    assert elab["status"] == "completed"
+    assert elab["synthesis"] == {
+        "status": "recorded",
+        "present": True,
+        "reason": None,
+        "withheld": True,
+    }
+    assert all(
+        voice["content"] is None and voice["withheld"] is True
+        for voice in elab["voices"]
+    )
+    assert elab["correction_withheld"] == {"pending": 4, "retracted": 0}
+    assert _count(db, "derived_correction_impacts") == 5
+
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    dump = _dump(ctx)
+    assert MARK_ALICE not in dump
+    assert "voz coro da ALICE" not in dump
+    assert ctx["correction_withheld"] == {"pending": 5, "retracted": 0}
+    assert _exposed_derivations(reader, exp["experience_id"]) == []
+
+
+# ---------------------------------------------------------------------------
+# Falha antes da captura final: o bloqueio entra mesmo assim
+# ---------------------------------------------------------------------------
+
+
+def test_failure_mid_generation_still_blocks_the_material(tmp_path, monkeypatch):
+    """O fluxo falha DEPOIS da correcao e de gravar uma voz nova.
+
+    O pedido so enxergou fonte + elaboracao; a voz nascida depois dele e o
+    proprio material ficam bloqueados pelo caminho de falha (a captura roda
+    ANTES do erro sair) e a leitura concorrente nunca enxerga o material sem
+    bloqueio em nenhum ponto de interrupcao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-falha",
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+    leaks: list = []
+    state = {"captures": 0}
+
+    def _observe():
+        leaks.extend(_exposed_derivations(reader, exp["experience_id"]))
+
+    real_capture = derived_correction_records._capture_write
+
+    def observing_capture(db_, **kwargs):
+        state["captures"] += 1
+        _observe()
+        return real_capture(db_, **kwargs)
+
+    monkeypatch.setattr(
+        derived_correction_records, "_capture_write", observing_capture
+    )
+
+    def failing_flow(db_, **kwargs):
+        row = kwargs["row"]
+        elaboration_id = int(row["id"])
+        refs = [f"conversation#{conv}"]
+        record_voice(
+            db_,
+            elaboration_id,
+            "canto",
+            status="recorded",
+            content="tese privada da alice",
+            error_detail=None,
+            duration_ms=1,
+            source_refs=refs,
+            provenance={},
+            origin_relation_id=rel,
+        )
+        # Correcao no meio da geracao: enxerga fonte + elaboracao + canto.
+        circuit.apply_correction(
+            participant_user_id="alice",
+            idempotency_key="corr-falha",
+            action=ACTION_CORRECTION,
+            target_kind="experience",
+            target_id=exp["experience_id"],
+            reason="correcao no meio de uma geracao que falha",
+            source_refs=refs,
+            relation_id=rel,
+        )
+        record_voice(
+            db_,
+            elaboration_id,
+            "contracanto",
+            status="recorded",
+            content="antitese privada da alice",
+            error_detail=None,
+            duration_ms=1,
+            source_refs=refs,
+            provenance={},
+            origin_relation_id=rel,
+        )
+        _observe()  # leitura concorrente durante a geracao
+        raise RuntimeError("falha_de_gravacao")
+
+    monkeypatch.setattr(interiority_elaborate, "run_voice_flow", failing_flow)
+
+    with pytest.raises(RuntimeError, match="falha_de_gravacao"):
+        circuit.elaborate(
+            participant_user_id="alice",
+            idempotency_key="elab-falha",
+            source_refs=[f"conversation#{conv}"],
+            relation_id=rel,
+            experience_id=exp["experience_id"],
+            subject="elaboracao que falha depois da correcao",
+        )
+
+    assert leaks == []
+    assert state["captures"] == 2  # gravacao da abertura + captura na falha
+    row = db.conn.execute(
+        "SELECT id FROM interiority_elaborations WHERE idempotency_key = ?",
+        ("elab-falha",),
+    ).fetchone()
+    elab_id = int(row["id"])
+    voices = {
+        item["voice_kind"]: int(item["id"])
+        for item in db.conn.execute(
+            "SELECT id, voice_kind FROM interiority_voices WHERE elaboration_id = ?",
+            (elab_id,),
+        ).fetchall()
+    }
+    traced = {
+        (item["record_kind"], int(item["record_id"]))
+        for item in db.conn.execute(
+            "SELECT record_kind, record_id FROM derived_correction_impacts"
+        ).fetchall()
+    }
+    # O pedido (no meio) capturou fonte + elaboracao + canto; a voz nascida
+    # depois dele so entra pelo caminho de falha — sem ele, ficaria sem bloqueio.
+    assert ("experience", exp["experience_id"]) in traced
+    assert ("elaboration", elab_id) in traced
+    assert ("voice", voices["canto"]) in traced
+    assert ("voice", voices["contracanto"]) in traced
+    assert _count(db, "derived_correction_impacts") == 4
+
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    dump = _dump(ctx)
+    assert "tese privada da alice" not in dump
+    assert "antitese privada da alice" not in dump
+    assert ctx["correction_withheld"] == {"pending": 4, "retracted": 0}
 
 
 # ---------------------------------------------------------------------------

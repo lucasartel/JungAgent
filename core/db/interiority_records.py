@@ -51,6 +51,7 @@ def create_elaboration(
     refusal_reason: Optional[str] = None,
     warnings: Optional[Sequence[str]] = None,
     subject: str = "",
+    commit: bool = True,
 ) -> Dict[str, Any]:
     """Cria a elaboracao; as vozes sao gravadas depois.
 
@@ -59,6 +60,10 @@ def create_elaboration(
     ancora bloqueante (mesmo criterio de ``experience.refused``): nada e
     gerado e ``refusal_reason`` traz o motivo auditavel. ``subject`` guarda o
     assunto do pedido original, vinculado a chave de idempotencia.
+
+    ``commit=False`` entrega a transacao ao chamador (a derivacao nova e o
+    bloqueio dela gravam no MESMO commit, M2, item 3): nada e commitado aqui
+    e o rollback tambem e do chamador.
     """
     if status not in ELABORATION_STATUSES:
         raise ValueError(f"elaboration_status_unknown:{status}")
@@ -94,9 +99,11 @@ def create_elaboration(
             ),
         )
         elaboration_id = int(cursor.lastrowid)
-        db.conn.commit()
+        if commit:
+            db.conn.commit()
     except sqlite3.Error:
-        db.conn.rollback()
+        if commit:
+            db.conn.rollback()
         logger.exception(
             "interiority_elaborations: falha ao gravar elaboracao instance=%s",
             agent_instance,

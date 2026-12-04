@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List
 
+from core.db.db_lock import db_lock
 from core.db.derived_corrections import blocked_records
 from core.db.interiority_elaborations import list_elaborations_in_scope, voices_for
 from core.db.interiority_store import (
@@ -107,6 +108,33 @@ def retrieve_context(
         # Fail-closed: sem Relation elegivel resolvida nao ha leitura.
         return _refused(max_items)
 
+    # Leitura sob a guarda compartilhada com a escrita do bloqueio (M2,
+    # item 3): bloqueio e itens sao lidos no mesmo estado — a leitura
+    # concorrente nunca enxerga a derivacao nova sem o bloqueio aplicado.
+    with db_lock(db):
+        return _read_scope_context(
+            db,
+            scope=scope,
+            participant_user_id=participant_user_id,
+            focus=focus,
+            max_items=max_items,
+        )
+
+
+def _read_scope_context(
+    db: Any,
+    *,
+    scope: Dict[str, Any],
+    participant_user_id: str,
+    focus: str,
+    max_items: int,
+) -> Dict[str, Any]:
+    """Corpo da leitura do recorte; roda sob a guarda `db_lock` do chamador.
+
+    O escopo ja resolveu (fail-closed no chamador); aqui o material bloqueado
+    e os itens sao lidos atomicamente contra os pedidos de correcao
+    (`core/db/derived_correction_records`).
+    """
     items: List[Dict[str, Any]] = []
     # Material com correcao/retratacao aplicada: recuperacao bloqueada
     # (contrato M0, Secao 7) enquanto houver reconciliacao pendente — nunca

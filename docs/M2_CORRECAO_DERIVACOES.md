@@ -57,9 +57,14 @@ de uma experiencia) permanece aberta (Secao 5).
    voz -> elaboracao -> experiencia/questao). So linhas do MESMO escopo sao
    alcancadas. **Derivacoes novas** (corrida entre pedido e elaboracao) sao
    capturadas de forma transacional ao nascer
-   (`core/db/derived_correction_records.capture_new_derivation`), e fonte
-   bloqueada recusa nova geracao (`refused`, motivo auditavel): nada
-   derivado de fonte `pending`/`retracted` entra na leitura.
+   (`core/db/derived_correction_records.capture_new_derivation`): a gravacao
+   da elaboracao e a captura do bloqueio sao UM commit sob a guarda
+   `core.db.db_lock` (`create_captured_elaboration`) — a derivacao nunca fica
+   visivel a leitor concorrente sem o bloqueio aplicado —, a captura roda
+   tambem quando a geracao falha e o resultado de `elaborate` so devolve
+   conteudo desbloqueado. Fonte bloqueada recusa nova geracao (`refused`,
+   motivo auditavel): nada derivado de fonte `pending`/`retracted` entra na
+   leitura.
 3. **Bloqueio de recuperacao**: `retraction` nasce com todos os impactos
    `retracted` (exclusao definitiva da leitura, tombstone auditavel);
    `correction` nasce com todos `pending` e `context.retrieve` **nao entrega
@@ -89,6 +94,7 @@ papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
 | Correcao/retratacao rastreavel ate a fonte e suas derivacoes | impacto por registro com `role` e `upstream_kind`/`upstream_id`; pedido com `source_refs` e `reason` | `tests/test_m2_derived_corrections.py` |
 | Leitura segura com reconciliacao pendente | `pending`/`retracted` fora de `context.retrieve`; `correction_withheld` por estado; voz bloqueada nao entrega `content` | idem |
 | Material derivado novo sob fonte bloqueada | geracao recusada (`refused`, motivo auditavel); derivacoes nascidas depois do pedido — inclusive na corrida com a geracao — capturadas de forma transacional na trilha do pedido | idem |
+| Bloqueio antes de qualquer leitura ou retorno do conteudo | verificacao da fonte, gravacao da elaboracao e captura do bloqueio sao UMA guarda + UM commit (`create_captured_elaboration`); a captura roda tambem quando a geracao falha; o resultado de `elaborate` so devolve conteudo desbloqueado (`correction_withheld`; voz bloqueada com `content=None`/`withheld=True`; sintese marcada `withheld`) e a leitura concorrente nunca enxerga a derivacao sem o bloqueio | `test_correction_in_the_creation_window_never_exposes_the_derivation`, `test_failure_mid_generation_still_blocks_the_material` |
 | Isolamento entre instancias e Relations | escopo fail-closed do M2 (`engines/interiority_scope.py`); alvo de outro escopo recusado (`correction_target_out_of_scope`); impactos carimbados por instancia + Relation | idem |
 | Preservacao dos demais escopos | correcao/retratacao numa Relation nao altera leitura nem linhas de outra Relation/instancia | idem |
 | Repeticao idempotente | `UNIQUE(agent_instance, idempotency_key)` + replay do payload (`idempotency_key_payload_mismatch`); reconciliacao repetida e no-op; corrida de chave devolve o vencedor | idem |
