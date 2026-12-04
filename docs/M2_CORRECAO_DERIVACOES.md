@@ -60,11 +60,16 @@ de uma experiencia) permanece aberta (Secao 5).
    (`core/db/derived_correction_records.capture_new_derivation`): a gravacao
    da elaboracao e a captura do bloqueio sao UM commit sob a guarda
    `core.db.db_lock` (`create_captured_elaboration`) — a derivacao nunca fica
-   visivel a leitor concorrente sem o bloqueio aplicado —, a captura roda
-   tambem quando a geracao falha e o resultado de `elaborate` so devolve
-   conteudo desbloqueado. Fonte bloqueada recusa nova geracao (`refused`,
-   motivo auditavel): nada derivado de fonte `pending`/`retracted` entra na
-   leitura.
+   visivel a leitor concorrente sem o bloqueio aplicado —, a **voz nova
+   tambem nasce capturada** (`record_captured_voice`: gravacao e captura no
+   MESMO commit) e fica bloqueada ate a decisao DELA, mesmo quando a
+   reconciliacao ja marcou a elaboracao (ou a fonte) como `retained` — a
+   captura acha o pedido pela elaboracao em QUALQUER estado e o registro novo
+   entra `pending` (`retracted` so quando a linhagem foi retirada), reabrindo
+   o pedido `reconciled`; a captura roda tambem quando a geracao falha e o
+   resultado de `elaborate` so devolve conteudo desbloqueado. Fonte bloqueada
+   recusa nova geracao (`refused`, motivo auditavel): nada derivado de fonte
+   `pending`/`retracted` entra na leitura.
 3. **Bloqueio de recuperacao**: `retraction` nasce com todos os impactos
    `retracted` (exclusao definitiva da leitura, tombstone auditavel);
    `correction` nasce com todos `pending` e `context.retrieve` **nao entrega
@@ -95,6 +100,7 @@ papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
 | Leitura segura com reconciliacao pendente | `pending`/`retracted` fora de `context.retrieve`; `correction_withheld` por estado; voz bloqueada nao entrega `content` | idem |
 | Material derivado novo sob fonte bloqueada | geracao recusada (`refused`, motivo auditavel); derivacoes nascidas depois do pedido — inclusive na corrida com a geracao — capturadas de forma transacional na trilha do pedido | idem |
 | Bloqueio antes de qualquer leitura ou retorno do conteudo | verificacao da fonte, gravacao da elaboracao e captura do bloqueio sao UMA guarda + UM commit (`create_captured_elaboration`); a captura roda tambem quando a geracao falha; o resultado de `elaborate` so devolve conteudo desbloqueado (`correction_withheld`; voz bloqueada com `content=None`/`withheld=True`; sintese marcada `withheld`) e a leitura concorrente nunca enxerga a derivacao sem o bloqueio | `test_correction_in_the_creation_window_never_exposes_the_derivation`, `test_failure_mid_generation_still_blocks_the_material` |
+| Voz nascida na corrida com a reconciliacao | a voz nova entra na trilha no NASCIMENTO (gravacao + captura no MESMO commit, `record_captured_voice`) e fica bloqueada ate a decisao DELA — inclusive durante a geracao e mesmo com a reconciliacao tendo marcado a elaboracao (ou a fonte) como `retained`, quando a captura encontra o pedido pela elaboracao em qualquer estado; o impacto novo `pending` reabre o pedido `reconciled` | `test_partial_reconciliation_mid_generation_blocks_new_voices_at_birth`, `test_reconciled_mid_generation_new_voice_is_captured_and_reopens_the_request` |
 | Concurrencia entre processos | a guarda `core.db.db_lock` e exclusiva TAMBEM entre processos (mutex por transacao SQLite em `<banco>.guard`): com dois processos sobre o mesmo arquivo, a confirmacao de uma correcao nao cai entre a lista de bloqueios e a busca de conteudo, nem entre a verificacao da fonte e a gravacao da elaboracao | `test_second_process_confirmation_cannot_land_inside_the_read_window`, `test_second_process_correction_cannot_land_inside_the_source_verification_window` |
 | Isolamento entre instancias e Relations | escopo fail-closed do M2 (`engines/interiority_scope.py`); alvo de outro escopo recusado (`correction_target_out_of_scope`); impactos carimbados por instancia + Relation | idem |
 | Preservacao dos demais escopos | correcao/retratacao numa Relation nao altera leitura nem linhas de outra Relation/instancia | idem |
@@ -104,10 +110,15 @@ papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
 
 ## 4. Mecanismo (estados e sentinelas)
 
-- **Pedido**: `pending_reconciliation` -> `reconciled` (CAS versionado).
+- **Pedido**: `pending_reconciliation` -> `reconciled` (CAS versionado); um
+  impacto novo `pending` (registro nascido depois) devolve o pedido a
+  `pending_reconciliation`.
 - **Impacto**: `pending` -> `retracted` | `retained` (decisao final, uma
   vez; decisao igual repetida e no-op, decisao diferente responde
   `correction_impact_already_resolved`). Retratacao nasce `retracted`.
+  Registro novo na trilha nasce `pending` (`retracted` quando a linhagem foi
+  retirada) e nunca herda `retained`: a decisao foi sobre o material antigo e
+  o novo fica bloqueado ate a decisao dele.
 - **Leitura**: bloqueado = impacto `pending` (bloqueio ate revisao) ou
   `retracted` (retirada permanente). O recorte nunca afirma ausencia: a
   contagem por estado vem em `correction_withheld`.

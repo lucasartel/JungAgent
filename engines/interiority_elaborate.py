@@ -22,8 +22,12 @@ mestre):
   sob correcao/retratacao pendente recusa a geracao (`refused`, motivo
   auditavel) e derivacoes nascidas depois do pedido — inclusive na corrida
   entre pedido e geracao — sao capturadas de forma transacional na trilha do
-  pedido (`core/db/derived_correction_records.capture_new_derivation`).
-  Verificacao da fonte, gravacao da elaboracao e captura do bloqueio sao UMA
+  pedido (`core/db/derived_correction_records.capture_new_derivation`). A
+  voz nova nasce ja capturada (gravacao e bloqueio no MESMO commit,
+  `record_captured_voice`) e fica bloqueada ate a decisao DELA: a
+  reconciliacao que no meio da geracao marcou a elaboracao (ou a fonte) como
+  `retained` nunca deixa voz nova visivel sem revisao. Verificacao da fonte,
+  gravacao da elaboracao e captura do bloqueio sao UMA
   guarda + UMA transacao (`create_captured_elaboration`): a derivacao nunca
   fica visivel sem o bloqueio ja aplicado, nem para leitura concorrente; a
   captura roda tambem quando a geracao falha e o resultado so devolve

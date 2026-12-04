@@ -47,9 +47,9 @@ import time
 from typing import Any, Callable, Dict, Optional, Sequence
 
 from core.db.cognitive_provenance import cognitive_provenance
+from core.db.derived_correction_records import record_captured_voice
 from core.db.interiority_elaborations import (
     ensure_finalized,
-    record_voice,
     state_snapshot,
     voices_for,
 )
@@ -310,13 +310,20 @@ def _record_voice(
     origin_class: str,
     generated: bool,
 ) -> Dict[str, Any]:
+    """Grava a voz pelo caminho capturado: voz nova e bloqueio sao UM commit.
+
+    A voz nasce ja na trilha do pedido que cobre a elaboracao
+    (`core/db/derived_correction_records.record_captured_voice`) e fica
+    bloqueada ate a decisao dela — inclusive durante a geracao e mesmo com a
+    revisao tendo marcado a elaboracao (ou a fonte) como `retained`.
+    """
     provenance = cognitive_provenance(
         origin_class=origin_class,
         relation_id=relation_id,
         participant_user_id=participant,
         extra={"voice": voice, "generated": bool(generated)},
     )
-    return record_voice(
+    return record_captured_voice(
         db,
         elaboration_id,
         voice,

@@ -1,4 +1,4 @@
-"""Escrita do ledger de correcoes: pedido idempotente + reconciliacao CAS.
+"""Escrita do ledger de correcoes: pedido idempotente + captura transacional.
 
 Gravacao de `derived_corrections` e `derived_correction_impacts` (schema,
 constantes e leituras em `core/db/derived_corrections.py`; extraido daqui
@@ -6,9 +6,12 @@ pelo limite de 500 linhas do AGENTS.md, sem mudanca de comportamento — os
 chamadores importam estas funcoes deste modulo). Reune o pedido unico
 transacional (`create_correction`), a gravacao da derivacao nova com o
 bloqueio ja aplicado na mesma transacao (`create_captured_elaboration`), a
-captura transacional de derivacoes novas (`capture_new_derivation`) e a
-decisao por registro (`resolve_impacts`); a caminhada de linhagem ficou em
-`core/db/derived_correction_lineage.py` (mesmo criterio de extracao).
+gravacao da voz nova tambem com o bloqueio ja aplicado
+(`record_captured_voice`), a captura transacional de derivacoes novas
+(`capture_new_derivation`) e a decisao por registro (`resolve_impacts`,
+reexportada de `core/db/derived_correction_resolve.py`); a caminhada de
+linhagem ficou em `core/db/derived_correction_lineage.py` (mesmo criterio de
+extracao).
 
 Falha nunca fabrica progresso: transacao unica com rollback (inclusive em
 recusa de CAS/decisao apos gravacao parcial) e retentativa idempotente
@@ -27,13 +30,15 @@ from typing import Any, Dict, List, Sequence
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
 from core.db.db_lock import db_lock
 from core.db.derived_correction_lineage import closure as _closure
+# Reexport: a decisao por registro vive em `derived_correction_resolve.py`
+# (limite de 500 linhas) e os chamadores seguem importando-a daqui.
+from core.db.derived_correction_resolve import resolve_impacts  # noqa: F401
 from core.db.derived_corrections import (
     ACTIONS,
     ACTION_RETRACTION,
+    BLOCKING_STATES,
     MAX_REASON_CHARS,
     MAX_SOURCE_REFS,
-    RECORD_KINDS,
-    RESOLUTION_DECISIONS,
     ROLE_DERIVATION,
     STATE_PENDING,
     STATE_RETRACTED,
@@ -47,7 +52,7 @@ from core.db.derived_corrections import (
     ensure_schema,
     impacts_for,
 )
-from core.db.interiority_records import create_elaboration
+from core.db.interiority_records import create_elaboration, record_voice
 
 logger = logging.getLogger(__name__)
 
@@ -198,14 +203,21 @@ def _capture_write(
 ) -> List[Dict[str, Any]]:
     """Escrita pura da captura: sem lock nem commit — o dono da transacao manda.
 
-    A derivacao nova entra sob TODOS os pedidos cuja fonte
-    (experiencia/questao) ou a propria elaboracao estao bloqueados
-    (`pending`/`retracted`), com papel `derivation` e fonte imediata (mesmas
-    linhas do `_closure`); o estado segue o impacto bloqueador (`retracted`
-    prevalece). Insercao idempotente (`INSERT OR IGNORE`): o que o `_closure`
-    ja capturou — ou que a revisao ja decidiu — nunca duplica nem volta a
-    bloquear. `ensure_schema` e do chamador: nada commita no meio da transacao
-    de quem chama.
+    O registro novo entra sob TODOS os pedidos que cobrem a elaboracao: o
+    impacto da propria elaboracao em QUALQUER estado (`pending`/`retracted`/
+    `retained`) — ou qualquer impacto bloqueante na cadeia (fonte
+    experiencia/questao) — encontra o pedido, mesmo quando a reconciliacao ja
+    decidiu os ancestrais como `retained` no meio da geracao (a captura final
+    achava pedido nenhum e a voz nova ficava sem revisao). O papel e
+    `derivation` com a fonte imediata (mesmas linhas do `_closure`) e o estado
+    e PROPRIO: `retracted` quando a linhagem foi retirada (`retracted`
+    prevalece), senao `pending` — registro novo nunca herda `retained`, que e
+    decisao sobre o material antigo; este fica bloqueado ate a decisao dele.
+    Insercao idempotente (`INSERT OR IGNORE`): o que o `_closure` ja capturou
+    — ou que a revisao ja decidiu — nunca duplica nem volta a bloquear. Um
+    impacto novo `pending` reabre o pedido ja `reconciled` (ha reconciliacao
+    pendente de novo). `ensure_schema` e do chamador: nada commita no meio da
+    transacao de quem chama.
     """
     row = db.conn.execute(
         "SELECT experience_id, gap_id FROM interiority_elaborations WHERE id = ?",
@@ -221,25 +233,29 @@ def _capture_write(
     cursor = db.conn.cursor()
     captured: List[Dict[str, Any]] = []
     marks = " OR ".join("(record_kind = ? AND record_id = ?)" for _ in chain)
-    params: List[Any] = [
-        str(agent_instance),
-        str(origin_relation_id or ""),
-        STATE_PENDING,
-        STATE_RETRACTED,
-    ]
+    params: List[Any] = [str(agent_instance), str(origin_relation_id or "")]
     for kind, record_id in chain:
         params.extend((kind, int(record_id)))
     hits = cursor.execute(
-        "SELECT correction_id, state FROM derived_correction_impacts"
-        " WHERE agent_instance = ? AND origin_relation_id = ?"
-        f" AND state IN (?, ?) AND ({marks})",
+        "SELECT correction_id, record_kind, record_id, state"
+        " FROM derived_correction_impacts"
+        f" WHERE agent_instance = ? AND origin_relation_id = ? AND ({marks})",
         params,
     ).fetchall()
     states: Dict[int, str] = {}
     for hit in hits:
         correction_id = int(hit["correction_id"])
-        if states.get(correction_id) != STATE_RETRACTED:
-            states[correction_id] = str(hit["state"])
+        state = str(hit["state"])
+        covers = state in BLOCKING_STATES or (
+            str(hit["record_kind"]) == TARGET_KIND_ELABORATION
+            and int(hit["record_id"]) == int(elaboration_id)
+        )
+        if not covers:
+            continue
+        if state == STATE_RETRACTED:
+            states[correction_id] = STATE_RETRACTED
+        elif states.get(correction_id) != STATE_RETRACTED:
+            states[correction_id] = STATE_PENDING
     shapes = _closure(
         db,
         agent_instance=str(agent_instance),
@@ -249,6 +265,7 @@ def _capture_write(
         state=STATE_PENDING,
     )
     now = _now_iso()
+    reopened: List[int] = []
     for correction_id, state in states.items():
         for shape in shapes:
             cursor.execute(
@@ -280,6 +297,21 @@ def _capture_write(
                         "state": state,
                     }
                 )
+                if state == STATE_PENDING:
+                    reopened.append(correction_id)
+    for correction_id in reopened:
+        # Registro novo `pending` = reconciliacao pendente de novo: o pedido ja
+        # `reconciled` reabre ate a decisao do proprio registro novo.
+        cursor.execute(
+            "UPDATE derived_corrections SET status = ?, version = version + 1,"
+            " updated_at = ? WHERE id = ? AND status = ?",
+            (
+                STATUS_PENDING_RECONCILIATION,
+                now,
+                int(correction_id),
+                STATUS_RECONCILED,
+            ),
+        )
     return captured
 
 
@@ -299,7 +331,9 @@ def capture_new_derivation(
     trilha (`_capture_write`), em UMA transacao com rollback: falha nunca
     propaga o bloqueio pela metade. O chamador do fluxo executa esta captura
     tambem quando a geracao falha: bloqueio antes de qualquer leitura ou
-    retorno do conteudo (M2, item 3).
+    retorno do conteudo (M2, item 3). A voz nova nao espera por ela:
+    `record_captured_voice` ja grava voz e bloqueio no mesmo commit; esta
+    captura cobre o que nasceu fora daquele caminho e reforca o fim do fluxo.
     """
 
     def _write() -> List[Dict[str, Any]]:
@@ -367,131 +401,46 @@ def create_captured_elaboration(db: Any, **elaboration: Any) -> Dict[str, Any]:
         return _write()
 
 
-def resolve_impacts(
-    db: Any,
-    *,
-    correction: Dict[str, Any],
-    decisions: Sequence[Dict[str, Any]],
-    reviewer_id: str,
+def record_captured_voice(
+    db: Any, elaboration_id: int, voice: str, **fields: Any
 ) -> Dict[str, Any]:
-    """Reconcilia decisao por registro, com CAS e repeticao idempotente.
+    """Grava a voz e captura o bloqueio dela na MESMA transacao (M2).
 
-    Toda decisao e conferida ANTES de qualquer escrita (falha observavel,
-    nada pela metade): registro desconhecido (`correction_impact_unknown`),
-    decisao ja registrada diferente (`correction_impact_already_resolved`) e
-    pedido sem decisoes (`correction_decisions_required`). A mesma decisao
-    repetida e no-op que devolve o estado registrado. Quando nenhum impacto
-    resta `pending`, o pedido fecha como `reconciled` (CAS versionado).
+    A voz nova nasce ja na trilha: gravacao e captura sao UM commit sob a
+    guarda `core.db.db_lock` — o leitor concorrente (inclusive o
+    `context.retrieve` no meio da geracao) nunca enxerga voz nova sem o
+    bloqueio dela. E o bloqueio e ate a decisao DO PROPRIO REGISTRO: a
+    reconciliacao que ja marcou a elaboracao (ou a fonte) como `retained`
+    nao deixa a voz que nasce depois dela visivel sem revisao. Falha antes do
+    commit nao deixa voz nem bloqueio pela metade (rollback unico). Os kwargs
+    sao exatamente os de `core.db.interiority_records.record_voice`.
     """
-    if not decisions:
-        raise ValueError("correction_decisions_required")
-    impacts = impacts_for(db, int(correction["id"]))
-    by_record = {(item["record_kind"], int(item["record_id"])): item for item in impacts}
-    normalized: List[Dict[str, Any]] = []
-    for decision in decisions or ():
-        kind = str(decision.get("record_kind") or "")
-        record_id = decision.get("record_id")
-        verdict = str(decision.get("decision") or "")
-        if kind not in RECORD_KINDS or record_id is None:
-            raise ValueError("correction_impact_unknown")
-        if verdict not in RESOLUTION_DECISIONS:
-            raise ValueError(f"correction_decision_unknown:{verdict}")
-        key = (kind, int(record_id))
-        impact = by_record.get(key)
-        if impact is None:
-            raise ValueError("correction_impact_unknown")
-        if impact["state"] != STATE_PENDING:
-            if impact["state"] == verdict:
-                continue  # repeticao da mesma decisao: no-op idempotente
-            raise ValueError("correction_impact_already_resolved")
-        normalized.append(
-            {
-                "impact": impact,
-                "decision": verdict,
-                "reason": str(decision.get("reason") or "").strip() or None,
-            }
-        )
-
-    if not normalized:
-        # Replay completo das mesmas decisoes: estado registrado devolvido,
-        # nada regravado (repeticao idempotente, versao preservada).
-        return {"correction": correction, "impacts": impacts, "resolved": []}
-
-    now = _now_iso()
 
     def _write() -> Dict[str, Any]:
-        cursor = db.conn.cursor()
+        scope = db.conn.execute(
+            "SELECT agent_instance, origin_relation_id"
+            " FROM interiority_elaborations WHERE id = ?",
+            (int(elaboration_id),),
+        ).fetchone()
+        if scope is None:
+            raise ValueError("elaboration_not_found")
         try:
-            for item in normalized:
-                cursor.execute(
-                    """
-                    UPDATE derived_correction_impacts
-                    SET state = ?, resolution_reason = ?, reviewer_id = ?,
-                        decided_at = ?, updated_at = ?
-                    WHERE id = ? AND state = ?
-                    """,
-                    (
-                        item["decision"],
-                        item["reason"],
-                        str(reviewer_id),
-                        now,
-                        now,
-                        item["impact"]["id"],
-                        STATE_PENDING,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    # Corrida entre a conferencia e a gravacao: nada avanca
-                    # silenciosamente.
-                    raise ValueError("correction_impact_already_resolved")
-            remaining = cursor.execute(
-                "SELECT COUNT(*) FROM derived_correction_impacts"
-                " WHERE correction_id = ? AND state = ?",
-                (int(correction["id"]), STATE_PENDING),
-            ).fetchone()[0]
-            status = STATUS_RECONCILED if not int(remaining) else STATUS_PENDING_RECONCILIATION
-            if status != str(correction.get("status")):
-                cursor.execute(
-                    "UPDATE derived_corrections SET status = ?,"
-                    " version = version + 1, updated_at = ?"
-                    " WHERE id = ? AND status = ?",
-                    (status, now, int(correction["id"]), str(correction.get("status"))),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError("correction_cas_conflict")
+            row = record_voice(
+                db, elaboration_id, voice, commit=False, **fields
+            )
+            _capture_write(
+                db,
+                agent_instance=str(scope["agent_instance"] or ""),
+                origin_relation_id=str(scope["origin_relation_id"] or ""),
+                elaboration_id=int(elaboration_id),
+            )
             db.conn.commit()
-        except sqlite3.Error:
-            db.conn.rollback()
-            logger.exception(
-                "derived_corrections: falha ao reconciliar pedido id=%s",
-                correction.get("id"),
-            )
-            raise
-        except ValueError:
-            # Recusa de CAS/decisao apos gravacao parcial: desfaz tudo —
-            # nada avanca pela metade.
+        except BaseException:
+            # Transacao unica: falha na captura desfaz tambem a voz — nunca
+            # fica voz nova sem o bloqueio cobrindo-a.
             db.conn.rollback()
             raise
-        refreshed = correction_item(
-            dict(
-                cursor.execute(
-                    "SELECT * FROM derived_corrections WHERE id = ?",
-                    (int(correction["id"]),),
-                ).fetchone()
-            )
-        )
-        return {
-            "correction": refreshed,
-            "impacts": impacts_for(db, int(correction["id"])),
-            "resolved": [
-                {
-                    "record_kind": item["impact"]["record_kind"],
-                    "record_id": item["impact"]["record_id"],
-                    "state": item["decision"],
-                }
-                for item in normalized
-            ],
-        }
+        return row
 
     with db_lock(db):
         # Schema sob a guarda (revisao M2): o `ensure_schema` nunca roda —

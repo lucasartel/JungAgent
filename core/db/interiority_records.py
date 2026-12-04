@@ -127,6 +127,7 @@ def record_voice(
     source_refs: Sequence[str],
     provenance: Dict[str, Any],
     origin_relation_id: Optional[str] = None,
+    commit: bool = True,
 ) -> Dict[str, Any]:
     """Grava (ou atualiza) uma voz; nunca sobrescreve uma voz concluida.
 
@@ -138,6 +139,10 @@ def record_voice(
     bloqueada por uma voz ja concluida, devolve a linha gravada, que e a base
     honesta para a voz seguinte. O carimbo de Relation acompanha o da
     elaboracao (expurgo direto, ``core/db/erase.py``).
+
+    ``commit=False`` entrega a transacao ao chamador (a voz nova e o bloqueio
+    dela gravam no MESMO commit, M2, item 3): nada e commitado aqui e o
+    rollback tambem e do chamador.
     """
     if voice not in VOICE_ORDER:
         raise ValueError(f"voice_unknown:{voice}")
@@ -178,9 +183,11 @@ def record_voice(
                 now,
             ),
         )
-        db.conn.commit()
+        if commit:
+            db.conn.commit()
     except sqlite3.Error:
-        db.conn.rollback()
+        if commit:
+            db.conn.rollback()
         logger.exception(
             "interiority_elaborations: falha ao gravar voz elaboration_id=%s voice=%s",
             elaboration_id,

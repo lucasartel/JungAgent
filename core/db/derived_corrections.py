@@ -22,8 +22,9 @@ Garantias: propagacao traceavel fonte<->derivacoes (`role`,
 `origin_relation_id` em toda linha, idempotencia pelo par
 (`agent_instance`, `idempotency_key`) e por decisao repetida, falhas
 observaveis por codigos (`ValueError`) e transacao unica com rollback. A
-gravacao (`create_correction`/`resolve_impacts`) e a propaga
-(`_closure`) vivem em `core/db/derived_correction_records.py` (limite de
+gravacao (`create_correction`) e a propaga (`_closure`) vivem em
+`core/db/derived_correction_records.py`; a decisao por registro
+(`resolve_impacts`) em `core/db/derived_correction_resolve.py` (limite de
 500 linhas do AGENTS.md).
 
 Fora do escopo deste modulo (aberto no doc do corte): reescrita de conteudo

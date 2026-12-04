@@ -30,6 +30,7 @@ else:
 
 from core.database import HybridDatabaseManager  # noqa: E402
 from core.db import derived_correction_records, derived_corrections  # noqa: E402
+from core.db.derived_correction_records import record_captured_voice  # noqa: E402
 from core.db.derived_corrections import (  # noqa: E402
     ACTION_CORRECTION,
     ACTION_RETRACTION,
@@ -171,6 +172,43 @@ def _exposed_derivations(reader, experience_id):
             (int(experience_id),),
         ).fetchall()
     ]
+
+
+def _exposed_voices(reader, experience_id):
+    """Vozes COMMITADAS que nunca entraram na trilha do pedido que as cobre.
+
+    A garantia da revisao: toda voz criada enquanto o pedido cobre a
+    elaboracao nasce na trilha do pedido e fica bloqueada (`pending`) ate a
+    decisao DELA — inclusive durante a geracao e mesmo com a revisao tendo
+    marcado a elaboracao (ou a fonte) como `retained`. A voz commitada sem
+    nenhum impacto esta visivel sem revisao: a janela entre gravar a voz e a
+    captura final nao pode existir.
+    """
+    return [
+        int(row["id"])
+        for row in reader.execute(
+            "SELECT v.id FROM interiority_voices v"
+            " JOIN interiority_elaborations e ON e.id = v.elaboration_id"
+            " WHERE e.experience_id = ?"
+            "   AND EXISTS (SELECT 1 FROM derived_correction_impacts c"
+            "               WHERE c.record_kind = 'elaboration'"
+            "                 AND c.record_id = e.id)"
+            "   AND NOT EXISTS (SELECT 1 FROM derived_correction_impacts i"
+            "                   WHERE i.record_kind = 'voice'"
+            "                     AND i.record_id = v.id)",
+            (int(experience_id),),
+        ).fetchall()
+    ]
+
+
+def _impact_states(db):
+    """Estado de cada impacto do ledger, por registro (kind + id)."""
+    return {
+        (row["record_kind"], int(row["record_id"])): row["state"]
+        for row in db.conn.execute(
+            "SELECT record_kind, record_id, state FROM derived_correction_impacts"
+        ).fetchall()
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1117,340 @@ def test_failure_mid_generation_still_blocks_the_material(tmp_path, monkeypatch)
     assert "tese privada da alice" not in dump
     assert "antitese privada da alice" not in dump
     assert ctx["correction_withheld"] == {"pending": 4, "retracted": 0}
+
+
+# ---------------------------------------------------------------------------
+# Corrida entre geracao e reconciliacao: a voz nova nasce ja na trilha
+# ---------------------------------------------------------------------------
+
+
+def test_partial_reconciliation_mid_generation_blocks_new_voices_at_birth(
+    tmp_path,
+):
+    """Geracao continua enquanto a revisao decide a elaboracao `retained`.
+
+    A geracao comeca ANTES do pedido; no meio dela o pedido chega (so ve
+    fonte + elaboracao) e a revisao decide a ELABORACAO como `retained`, com a
+    fonte ainda pendente. As vozes que nascem depois — antes da captura
+    final — entram na trilha no NASCIMENTO e ficam bloqueadas ate a decisao
+    DELAS: o leitor concorrente nao enxerga nenhuma sem revisao em nenhum
+    ponto de interrupcao da geracao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-corrida-revisao",
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+    applied: dict = {}
+    observed: list = []
+
+    def racing_generator(voice, payload):
+        if voice == "canto":
+            # A geracao ja comecou (elaboracao gravada); o pedido chega agora.
+            applied.update(
+                circuit.apply_correction(
+                    participant_user_id="alice",
+                    idempotency_key="corr-corrida-revisao",
+                    action=ACTION_CORRECTION,
+                    target_kind="experience",
+                    target_id=int(exp["experience_id"]),
+                    reason="revisao no meio de uma geracao em curso",
+                    source_refs=[f"conversation#{conv}"],
+                    relation_id=rel,
+                )
+            )
+        elif voice == "contracanto":
+            # Reconciliacao no meio da geracao: a ELABORACAO e mantida e a
+            # fonte segue pendente.
+            applied["partial"] = circuit.reconcile_correction(
+                participant_user_id="alice",
+                correction_id=applied["correction_id"],
+                decisions=_decisions(
+                    [
+                        item
+                        for item in applied["impacts"]
+                        if item["record_kind"] == "elaboration"
+                    ],
+                    STATE_RETAINED,
+                ),
+                relation_id=rel,
+            )
+        # Pontos de interrupcao: leitura concorrente por OUTRA conexao e pelo
+        # caminho real (`context.retrieve`) durante a geracao.
+        observed.append(
+            {
+                "voice": voice,
+                "leaks": _exposed_voices(reader, exp["experience_id"]),
+                "ctx": circuit.retrieve_context(
+                    participant_user_id="alice", relation_id=rel
+                ),
+            }
+        )
+        return f"voz {voice} de ALICE_CORRIDA"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key="elab-corrida-revisao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+        subject="geracao que continua durante a reconciliacao",
+        voice_generator=racing_generator,
+    )
+
+    # Nenhuma voz nasceu visivel sem revisao em ponto algum da geracao.
+    assert [item["leaks"] for item in observed] == [[], [], []]
+    snapshots = {item["voice"]: item["ctx"] for item in observed}
+    # Durante a geracao a elaboracao ainda nao e recortavel (`running`); o que
+    # a leitura concorrente mostra e o bloqueio contado em
+    # `correction_withheld` — a voz ja gravada conta como bloqueada, nunca
+    # some da trilha. Antes da captura no nascimento, as vozes nascidas depois
+    # da revisao nao contavam (visiveis sem revisao).
+    assert snapshots["canto"]["correction_withheld"] == {
+        "pending": 2,
+        "retracted": 0,
+    }
+    assert snapshots["contracanto"]["correction_withheld"] == {
+        "pending": 2,
+        "retracted": 0,
+    }
+    assert snapshots["coro"]["correction_withheld"] == {"pending": 3, "retracted": 0}
+    for ctx in snapshots.values():
+        assert MARK_ALICE not in _dump(ctx)  # fonte pendente: fora do recorte
+        assert "voz canto de ALICE_CORRIDA" not in _dump(ctx)
+        assert "voz coro de ALICE_CORRIDA" not in _dump(ctx)
+
+    # Revisao parcial registrada: elaboracao mantida; fonte e a voz nascida
+    # antes dela seguem ate a propria decisao.
+    assert applied["partial"]["status"] == "pending_reconciliation"
+    assert len(applied["partial"]["pending"]) == 2
+
+    # Resultado: nenhuma voz bloqueada devolve conteudo; a voz existe.
+    assert elab["status"] == "completed"
+    assert elab["synthesis"]["present"] is True
+    assert elab["synthesis"]["withheld"] is True
+    assert all(
+        voice["content"] is None and voice["withheld"] is True
+        for voice in elab["voices"]
+    )
+    assert elab["correction_withheld"] == {"pending": 3, "retracted": 0}
+
+    # Estado final: cada voz esta na trilha com estado proprio `pending` — a
+    # decisao da elaboracao nao serve de decisao para elas.
+    voice_rows = {
+        row["voice_kind"]: int(row["id"])
+        for row in db.conn.execute(
+            "SELECT id, voice_kind FROM interiority_voices"
+        ).fetchall()
+    }
+    assert _impact_states(db) == {
+        ("experience", int(exp["experience_id"])): STATE_PENDING,
+        ("elaboration", int(elab["elaboration_id"])): STATE_RETAINED,
+        ("voice", voice_rows["canto"]): STATE_PENDING,
+        ("voice", voice_rows["contracanto"]): STATE_PENDING,
+        ("voice", voice_rows["coro"]): STATE_PENDING,
+    }
+    assert _exposed_voices(reader, exp["experience_id"]) == []
+
+    # O recorte ja mostra a elaboracao concluida, mas so com as vozes que
+    # passaram pela revisao: as tres seguem bloqueadas ate a decisao delas.
+    ctx_blocked = circuit.retrieve_context(
+        participant_user_id="alice", relation_id=rel
+    )
+    item_blocked = next(
+        row
+        for row in ctx_blocked["items"]
+        if row.get("item_kind") == "elaboration"
+    )
+    assert item_blocked["correction_withheld_voices"] == [
+        "canto",
+        "contracanto",
+        "coro",
+    ]
+    assert item_blocked["voices"] == []
+    assert item_blocked["content"] is None
+
+    # Decisao dos registros restantes: so ela devolve o material.
+    pending_now = [
+        {
+            "record_kind": row["record_kind"],
+            "record_id": int(row["record_id"]),
+            "decision": STATE_RETAINED,
+        }
+        for row in db.conn.execute(
+            "SELECT record_kind, record_id FROM derived_correction_impacts"
+            " WHERE state = ?",
+            (STATE_PENDING,),
+        ).fetchall()
+    ]
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=pending_now,
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    assert done["pending"] == []
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    dump2 = _dump(ctx2)
+    assert MARK_ALICE in dump2
+    assert "voz coro de ALICE_CORRIDA" in dump2
+    item2 = next(row for row in ctx2["items"] if row.get("item_kind") == "elaboration")
+    assert item2["correction_withheld_voices"] == []
+    assert {row["voice"] for row in item2["voices"]} == {
+        "canto",
+        "contracanto",
+        "coro",
+    }
+
+
+def test_reconciled_mid_generation_new_voice_is_captured_and_reopens_the_request(
+    tmp_path, monkeypatch
+):
+    """Fonte e elaboracao ja `retained`: a voz nova entra na trilha do mesmo jeito.
+
+    A geracao comecou ANTES do pedido; a reconciliacao decide TODOS os
+    impactos existentes (fonte + elaboracao) como `retained` e o pedido fecha
+    `reconciled` — e a captura final nao achava mais pedido nenhum. A voz que
+    nasce depois entra na trilha pela elaboracao ja decidida, com estado
+    proprio `pending` (bloqueada ate a decisao DELA) e reabre a reconciliacao.
+    A geracao e interrompida em seguida: nem a leitura concorrente nem o
+    estado final deixam a voz visivel sem revisao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-revisao-total",
+        relation_id=rel,
+    )
+    reader = _reader(tmp_path)
+    applied: dict = {}
+    collected: dict = {}
+
+    def interrupted_flow(db_, **kwargs):
+        row = kwargs["row"]
+        elaboration_id = int(row["id"])
+        # O pedido chega no meio da geracao (so ve fonte + elaboracao) e a
+        # reconciliacao decide os DOIS como `retained`: o pedido fecha.
+        applied.update(
+            circuit.apply_correction(
+                participant_user_id="alice",
+                idempotency_key="corr-revisao-total",
+                action=ACTION_CORRECTION,
+                target_kind="experience",
+                target_id=int(exp["experience_id"]),
+                reason="revisao que decide tudo no meio da geracao",
+                source_refs=[f"conversation#{conv}"],
+                relation_id=rel,
+            )
+        )
+        collected["reconciled"] = circuit.reconcile_correction(
+            participant_user_id="alice",
+            correction_id=applied["correction_id"],
+            decisions=_decisions(applied["impacts"], STATE_RETAINED),
+            relation_id=rel,
+        )
+        # A voz nasce DEPOIS da reconciliacao total e antes de qualquer
+        # captura final: ela precisa entrar na trilha no nascimento.
+        record_captured_voice(
+            db_,
+            elaboration_id,
+            "canto",
+            status="recorded",
+            content="tese privada de ALICE_CORRIDA",
+            error_detail=None,
+            duration_ms=1,
+            source_refs=[f"conversation#{conv}"],
+            provenance={},
+            origin_relation_id=rel,
+        )
+        # Leitura concorrente no meio da geracao interrompida.
+        collected["leaks"] = _exposed_voices(reader, exp["experience_id"])
+        collected["ctx"] = circuit.retrieve_context(
+            participant_user_id="alice", relation_id=rel
+        )
+        raise RuntimeError("geracao_interrompida")
+
+    monkeypatch.setattr(
+        interiority_elaborate, "run_voice_flow", interrupted_flow
+    )
+
+    with pytest.raises(RuntimeError, match="geracao_interrompida"):
+        circuit.elaborate(
+            participant_user_id="alice",
+            idempotency_key="elab-revisao-total",
+            source_refs=[f"conversation#{conv}"],
+            relation_id=rel,
+            experience_id=int(exp["experience_id"]),
+            subject="geracao interrompida apos a reconciliacao total",
+        )
+
+    # A reconciliacao total fechou o pedido antes da voz nova...
+    assert collected["reconciled"]["status"] == "reconciled"
+    assert collected["reconciled"]["pending"] == []
+    # ...e a voz que nasceu depois entrou na trilha no nascimento: o leitor
+    # concorrente nao a enxerga sem revisao nem no meio da geracao.
+    assert collected["leaks"] == []
+    ctx = collected["ctx"]
+    assert MARK_ALICE in _dump(ctx)  # a fonte `retained` volta a ser lida
+    # A elaboracao interrompida ainda nao e recortavel (`running`); o que a
+    # leitura concorrente mostra e a voz nova ja CONTADA como bloqueada —
+    # nunca visivel sem revisao.
+    assert ctx["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert "tese privada de ALICE_CORRIDA" not in _dump(ctx)
+
+    # Estado final apos a interrupcao: a voz esta na trilha com estado
+    # proprio `pending` e o pedido REABRIU — ha reconciliacao pendente de novo.
+    elab_row = db.conn.execute(
+        "SELECT id FROM interiority_elaborations WHERE idempotency_key = ?",
+        ("elab-revisao-total",),
+    ).fetchone()
+    voice_row = db.conn.execute(
+        "SELECT id FROM interiority_voices WHERE elaboration_id = ? AND voice_kind = ?",
+        (int(elab_row["id"]), "canto"),
+    ).fetchone()
+    assert _count(db, "derived_correction_impacts") == 3
+    assert _impact_states(db) == {
+        ("experience", int(exp["experience_id"])): STATE_RETAINED,
+        ("elaboration", int(elab_row["id"])): STATE_RETAINED,
+        ("voice", int(voice_row["id"])): STATE_PENDING,
+    }
+    assert (
+        db.conn.execute("SELECT status FROM derived_corrections").fetchone()[0]
+        == "pending_reconciliation"
+    )
+    assert _exposed_voices(reader, exp["experience_id"]) == []
+
+    # A decisao do PROPRIO registro fecha o pedido de novo.
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=[
+            {
+                "record_kind": "voice",
+                "record_id": int(voice_row["id"]),
+                "decision": STATE_RETAINED,
+            }
+        ],
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    assert done["pending"] == []
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert ctx2["correction_withheld"] == {"pending": 0, "retracted": 0}
+    assert _exposed_voices(reader, exp["experience_id"]) == []
 
 
 # ---------------------------------------------------------------------------
