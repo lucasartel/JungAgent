@@ -680,6 +680,40 @@ def test_source_payload_diagnostics_follow_the_authorized_scope(scenario):
     assert MARK_B in dump
     assert MARK_A not in dump and MARK_CAROL not in dump
 
+    # Inverso (mesma pessoa, mesmo banco): motor vinculado a B, pedido na
+    # instancia A — espelhado, sem marcadores cruzados.
+    engine_b = WillEngine(db)
+    engine_b.agent_instance = _INSTANCE_B
+    payload_a = engine_b._build_source_payload(
+        user_id="alice",
+        cycle_id="ciclo-escopo-a",
+        source_phase="will",
+        current_state={},
+        world_state={"atmosfera": "teste offline"},
+        agent_instance=_INSTANCE_A,
+        scope_kind="global",
+    )
+    dump_a = json.dumps(payload_a, ensure_ascii=False)
+    assert payload_a["will_scope"]["agent_instance"] == _INSTANCE_A
+    assert payload_a["meta_consciousness"]["dominant_form"] == MARK_A
+    assert MARK_A in dump_a
+    assert MARK_B not in dump_a and MARK_CAROL not in dump_a
+
+    # E o inverso do inverso: sem pedido explicito, o motor em B diagnostica
+    # a propria instancia — nunca a A.
+    payload_default = engine_b._build_source_payload(
+        user_id="alice",
+        cycle_id="ciclo-escopo-b-padrao",
+        source_phase="will",
+        current_state={},
+        world_state={"atmosfera": "teste offline"},
+        scope_kind="global",
+    )
+    dump_default = json.dumps(payload_default, ensure_ascii=False)
+    assert payload_default["will_scope"]["agent_instance"] == _INSTANCE_B
+    assert MARK_B in dump_default
+    assert MARK_A not in dump_default and MARK_CAROL not in dump_default
+
 
 # ---------------------------------------------------------------------------
 # leitores SQLite com verificacao real (revisao M2/R3a)

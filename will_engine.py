@@ -1516,13 +1516,16 @@ Material do ciclo:
         cycle_id: Optional[str] = None,
         *,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
         scope_kind: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        # M2/R3a: a instancia do escopo da chamada prevalece sobre a do
+        # motor; ``self.agent_instance`` so vale como padrao.
         return load_latest_will_state(
             self.db,
             user_id=user_id,
             cycle_id=cycle_id,
             relation_id=relation_id,
-            agent_instance=self.agent_instance,
+            agent_instance=agent_instance or self.agent_instance,
             scope_kind=scope_kind,
         )
