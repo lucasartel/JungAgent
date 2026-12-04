@@ -37,6 +37,8 @@ from core.db import (  # noqa: E402
     interiority_store,
     knowledge_question_links,
     knowledge_questions,
+    knowledge_unit_index,
+    processing_queue,
 )
 from core.db.derived_correction_records import (  # noqa: E402
     create_captured_elaboration,
@@ -5020,3 +5022,285 @@ def test_register_question_never_self_locks_on_a_memory_db():
         "o registro travou dentro da propria guarda (rebuild dos vinculos)"
     )
     assert "error" not in outcome and outcome["registered"]["reused"] is False
+
+
+# ---------------------------------------------------------------------------
+# Fila e indice de unidades (R1a-2/R1c-1): o dreno do agendador nunca cai no
+# meio do fechamento da elaboracao
+# ---------------------------------------------------------------------------
+
+
+def _index_gap(db):
+    """Unidade SEM projecao e SEM item na fila: o dreno tem trabalho real."""
+    db.conn.execute("DELETE FROM knowledge_unit_index")
+    db.conn.execute(
+        "DELETE FROM processing_queue WHERE queue_kind = ?",
+        (knowledge_unit_index.QUEUE_KNOWLEDGE_UNIT_INDEX,),
+    )
+    db.conn.commit()
+
+
+def _index_state(probe):
+    """(projecoes commitadas, itens `done` commitados) do dreno do indice."""
+    projected = int(
+        probe.execute("SELECT COUNT(*) FROM knowledge_unit_index").fetchone()[0]
+    )
+    done = int(
+        probe.execute(
+            "SELECT COUNT(*) FROM processing_queue WHERE queue_kind = ?"
+            " AND status = 'done'",
+            (knowledge_unit_index.QUEUE_KNOWLEDGE_UNIT_INDEX,),
+        ).fetchone()[0]
+    )
+    return projected, done
+
+
+def test_index_drain_waits_for_a_close_in_the_same_connection(tmp_path, monkeypatch):
+    """O dreno do agendador ESPERA o fechamento inteiro (sucesso).
+
+    O agendador de `main.py` drena a fila do indice em OUTRA thread sobre
+    `bot_state.db` — a mesma conexao do `finalize_elaboration`. O `ensure_schema`
+    da fila/indice e as escritas do dreno davam `commit` fora da guarda: com o
+    fechamento em transacao na conexao, esse `commit` confirmava o fechamento
+    pela metade — `status` novo visivel antes do versionamento do impacto. Aqui
+    o dreno entra na janela exata (registro do fechamento atualizado,
+    versionamento e commit ainda nao) e nada dele aparece commitado: o
+    fechamento termina INTEIRO, gravacao e versionamento viram visiveis juntos
+    e so depois o dreno grava a projecao e finaliza o item.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "DRENAGEM_NO_MEIO_DO_FECHAMENTO"
+    )
+    gap_id, unit_id = _linked_question(
+        db, rel, conv, "DRENAGEM_NO_MEIO_DO_FECHAMENTO"
+    )
+    _index_gap(db)
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+    real_change = interiority_elaborations.material_change_write
+
+    def pausing_change(db_, **kwargs):
+        # Janela EXATA: registro atualizado, versionamento e commit ainda nao.
+        window.set()
+        assert release.wait(timeout=10)
+        return real_change(db_, **kwargs)
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", pausing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["close_error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    drained = threading.Event()
+
+    def _drain():
+        knowledge_unit_index.run_knowledge_unit_index_drain(db)
+        drained.set()
+
+    racer = threading.Thread(target=_drain)
+    racer.start()
+    racer.join(timeout=0.5)
+    # O dreno ESPERA a guarda do fechamento: nada da atualizacao dele aparece
+    # commitado e a projecao do dreno ainda nao nasce commitada.
+    assert not drained.is_set(), (
+        "o dreno caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _index_state(probe) == (0, 0)
+
+    release.set()
+    closer.join(timeout=15)
+    racer.join(timeout=15)
+    assert not closer.is_alive() and not racer.is_alive()
+    assert "close_error" not in outcome and outcome["closed"]["status"] == "completed"
+    assert drained.is_set()
+    # Fechamento inteiro junto: gravacao e versionamento visiveis juntos.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "completed",
+        STATE_PENDING,
+        1,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 1
+    # O dreno so gravou DEPOIS do fechamento inteiro: projecao e fila juntas.
+    assert _index_state(probe) == (1, 1)
+    assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_PENDING
+
+
+def test_index_drain_waits_for_a_close_failure_rollback(tmp_path, monkeypatch):
+    """Falha no fechamento: o dreno espera e o rollback desfaz INTEIRO.
+
+    Mesma janela do fechamento terminando em FALHA antes do versionamento,
+    com o dreno da fila/indice do agendador concorrente na MESMA conexao. O
+    `commit` do dreno tem de esperar o rollback do fechamento: sem a guarda,
+    ele confirmaria a atualizacao no meio e o rollback ja nao teria o que
+    desfazer — `status` novo ficaria gravado sem a versao nova do impacto.
+    Com a guarda, o rollback desfaz a alteracao inteira, a decisao continua
+    cobrindo o material que ela de fato revisou e o dreno so grava depois.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "ROLLBACK_DA_DRENAGEM"
+    )
+    gap_id, unit_id = _linked_question(db, rel, conv, "ROLLBACK_DA_DRENAGEM")
+    _index_gap(db)
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+
+    def failing_change(db_, **kwargs):
+        # Janela EXATA: registro atualizado, versionamento e commit ainda nao,
+        # terminando em FALHA — o rollback do fechamento vem em seguida.
+        window.set()
+        assert release.wait(timeout=10)
+        raise sqlite3.OperationalError("falha_no_meio_do_fechamento")
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", failing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    drained = threading.Event()
+
+    def _drain():
+        knowledge_unit_index.run_knowledge_unit_index_drain(db)
+        drained.set()
+
+    racer = threading.Thread(target=_drain)
+    racer.start()
+    racer.join(timeout=0.5)
+    assert not drained.is_set(), (
+        "o dreno caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _index_state(probe) == (0, 0)
+
+    release.set()
+    closer.join(timeout=15)
+    racer.join(timeout=15)
+    assert not closer.is_alive() and not racer.is_alive()
+
+    assert isinstance(outcome.get("error"), sqlite3.OperationalError)
+    assert drained.is_set()  # o dreno so rodou depois do rollback
+    # Rollback real mesmo com o dreno na janela: nada da atualizacao fica
+    # commitado e a decisao continua cobrindo o material que ela revisou.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 0
+    assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_RETAINED
+    # O dreno, so depois do rollback, grava a projecao dele por inteiro.
+    assert _index_state(probe) == (1, 1)
+
+
+def test_queue_drain_never_confirms_a_foreign_open_transaction(tmp_path):
+    """Com transacao aberta na conexao, o dreno nao confirma NADA.
+
+    `ensure_schema` da fila/indice e as escritas do dreno davam `commit`
+    incondicional: na mesma conexao, esse `commit` confirmava a transacao de
+    quem transaciona — o fechamento da elaboracao pela metade e, aqui, a
+    propria transacao do chamador sem ele querer. Com o criterio do ledger
+    (`core/db/derived_corrections.ensure_schema`), a escrita do dreno entra na
+    transacao de quem transaciona e so o DONO commita ou desfaz — o rollback
+    do chamador desfaz junto, e o `commit` do chamador confirma junto.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, unit_id = _linked_question(db, rel, conv, "TRANSACAO_DO_CHAMADOR")
+    _index_gap(db)
+    # O schema ja existe em producao (init do banco): a criacao espera a
+    # conexao livre e aqui o banco esta pronto antes da transacao do chamador.
+    processing_queue.ensure_schema(db)
+    knowledge_unit_index.ensure_schema(db)
+
+    probe = _reader(tmp_path)
+    marker = "transacao_aberta_do_chamador"
+
+    def _foreign_open():
+        db.conn.execute(
+            "INSERT INTO conversations"
+            " (user_id, user_name, user_input, ai_response, relation_id,"
+            "  agent_instance) VALUES (?, ?, ?, ?, ?, ?)",
+            ("alice", "alice", marker, "resposta", rel, _INSTANCE_A),
+        )
+        assert db.conn.in_transaction
+
+    _foreign_open()
+    knowledge_unit_index.run_knowledge_unit_index_drain(db)
+    # Nada confirmado pelo dreno: a transacao do chamador continua aberta e
+    # nem a linha do chamador nem as escritas do dreno estao commitadas.
+    assert db.conn.in_transaction
+    assert int(
+        probe.execute(
+            "SELECT COUNT(*) FROM conversations WHERE user_input = ?", (marker,)
+        ).fetchone()[0]
+    ) == 0
+    assert _index_state(probe) == (0, 0)
+
+    db.conn.rollback()
+    assert not db.conn.in_transaction
+    # O rollback do chamador desfez as escritas do dreno junto com as dele.
+    assert int(
+        probe.execute(
+            "SELECT COUNT(*) FROM conversations WHERE user_input = ?", (marker,)
+        ).fetchone()[0]
+    ) == 0
+    assert _index_state(probe) == (0, 0)
+
+    # E o commit do chamador confirma tudo junto — nunca o `commit` do dreno.
+    _foreign_open()
+    knowledge_unit_index.run_knowledge_unit_index_drain(db)
+    assert db.conn.in_transaction
+    assert _index_state(probe) == (0, 0)
+    db.conn.commit()
+    assert int(
+        probe.execute(
+            "SELECT COUNT(*) FROM conversations WHERE user_input = ?", (marker,)
+        ).fetchone()[0]
+    ) == 1
+    assert _index_state(probe) == (1, 1)

@@ -254,3 +254,41 @@ def db_lock(db: Any) -> Iterator[None]:
             held.pop()
             if process is not None:
                 process.release()
+
+
+def _in_transaction(db: Any) -> bool:
+    """`True` quando a conexao do banco ja esta em transacao (ou nao diz)."""
+    return bool(getattr(db.conn, "in_transaction", False))
+
+
+@contextmanager
+def db_write(db: Any) -> Iterator[bool]:
+    """Seccao de ESCRITA completa sob a guarda, sem confirmar transacao alheia.
+
+    Da primeira escrita ao termino (`commit`/`rollback`) sob `db_lock` — o
+    mesmo criterio do fechamento da elaboracao
+    (`core/db/interiority_elaborations.finalize_elaboration`). O `commit` de
+    uma operacao nunca cai no meio da transacao de outra operacao na MESMA
+    conexao: ele ESPERA a guarda. E o que fecha o risco do dreno da fila e do
+    indice (`core/db/processing_queue`, `core/db/knowledge_unit_index`), que o
+    agendador roda em OUTRA thread sobre `bot_state.db`: sem a guarda, o
+    `commit` do dreno confirmava um fechamento de elaboracao pela metade.
+
+    `yield` entrega `owned`: `True` quando a conexao entrou SEM transacao
+    aberta — a transacao que a escrita abrir e DESTA operacao, e so ela e
+    confirmada (ou desfeita em excecao) no fim da secao. Com transacao ja
+    aberta na conexao (chamador que transaciona), a escrita entra na transacao
+    de quem transaciona e NADA e confirmado aqui: um `commit()` daqui
+    confirmaria a transacao de quem transaciona — o mesmo criterio do
+    `ensure_schema` do ledger (`core/db/derived_corrections`).
+    """
+    with db_lock(db):
+        owned = not _in_transaction(db)
+        try:
+            yield owned
+        except BaseException:
+            if owned and _in_transaction(db):
+                db.conn.rollback()
+            raise
+        if owned and _in_transaction(db):
+            db.conn.commit()
