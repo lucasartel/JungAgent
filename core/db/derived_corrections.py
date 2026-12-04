@@ -12,7 +12,9 @@ Modelo:
 * `correction` — alegacao de correcao sobre o registro alvo: alvo e
   derivacoes entram `pending` e a recuperacao fica BLOQUEADA enquanto a
   reconciliacao nao decide (`blocked_records`); decisao por registro:
-  `retained` (mantido apos revisao) ou `retracted` (retirado).
+  `retained` (mantido apos revisao) ou `retracted` (retirado), sempre
+  amarrada a versao do material revisado (`material_version`) — decisao
+  sobre versao antiga e recusada e material novo volta a exigir decisao.
 * `retraction` — retratacao do material: alvo e derivacoes ficam `retracted`
   de imediato (tombstone auditavel, nunca apagamento silencioso) e a leitura
   os exclui em definitivo.
@@ -117,6 +119,11 @@ _IMPACTS_STATEMENT = (
     " upstream_kind TEXT,"
     " upstream_id INTEGER,"
     " state TEXT NOT NULL,"
+    # Versao do MATERIAL revisado por decisao: avanca quando a gravacao
+    # substitui o que o leitor ve do registro (voz retomada). A decisao e
+    # amarrada a versao que o revisor leu — decisao sobre versao antiga e
+    # recusada e o conteudo novo nunca fica visivel sem revisao.
+    " material_version INTEGER NOT NULL DEFAULT 0,"
     " resolution_reason TEXT,"
     " reviewer_id TEXT,"
     " decided_at DATETIME,"
@@ -146,6 +153,20 @@ def ensure_schema(db: Any) -> None:
         cursor = db.conn.cursor()
         cursor.execute(_CORRECTIONS_STATEMENT)
         cursor.execute(_IMPACTS_STATEMENT)
+        # Migracao aditiva: bancos criados antes do vinculo decisao<->material
+        # ganham a coluna da versao sem recriar tabela (0 = material de quando
+        # o impacto entrou na trilha).
+        impact_columns = {
+            row[1]
+            for row in cursor.execute(
+                "PRAGMA table_info(derived_correction_impacts)"
+            )
+        }
+        if "material_version" not in impact_columns:
+            cursor.execute(
+                "ALTER TABLE derived_correction_impacts"
+                " ADD COLUMN material_version INTEGER NOT NULL DEFAULT 0"
+            )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_derived_corrections_scope ON "
             "derived_corrections(agent_instance, origin_relation_id, status)"

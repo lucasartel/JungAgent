@@ -96,6 +96,9 @@ def _impact_envelope(item: Dict[str, Any]) -> Dict[str, Any]:
         "upstream_kind": item.get("upstream_kind"),
         "upstream_id": item.get("upstream_id"),
         "state": item.get("state"),
+        # Versao do material revisado: o chamador a devolve na decisao
+        # (`material_version`) para a decisao valer so sobre o que foi lido.
+        "material_version": item.get("material_version"),
     }
 
 
@@ -244,10 +247,14 @@ def reconcile_correction(
     """Reconcilia um pedido de correcao, decisao por registro afetado.
 
     ``decisions``: lista de ``{"record_kind", "record_id", "decision",
-    "reason?"}`` com ``decision`` em ``retracted``/``retained``. Decisoes
+    "material_version", "reason?"}`` com ``decision`` em ``retracted``/
+    ``retained``. ``material_version`` e a versao do material que o revisor
+    LEU (vem em cada impacto do envelope); decisao sobre versao que ja mudou
+    e recusada (`correction_impact_material_changed`) e decisao sem versao e
+    recusada (`correction_impact_material_version_required`). Decisoes
     parciais mantem o pedido pendente (recuperacao segue bloqueada nos
-    registros restantes); repeticao da mesma decisao e idempotente e decisao
-    conflitante e recusada de forma observavel.
+    registros restantes); repeticao da mesma decisao sobre a versao vigente e
+    idempotente e decisao conflitante e recusada de forma observavel.
     """
     instance, resolved_relation, participant = _resolve_scope(
         db,

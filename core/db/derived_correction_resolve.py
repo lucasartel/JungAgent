@@ -13,7 +13,10 @@ pode reabrir o pedido ja `reconciled` (o recorte antigo do chamador deixaria
 Falha nunca fabrica progresso: toda decisao e conferida antes de qualquer
 escrita, a gravacao e UMA transacao com rollback (inclusive em recusa de
 CAS/decisao apos gravacao parcial) e a repeticao da mesma decisao e no-op
-idempotente. Escrita e leitura compartilham a guarda `core.db.db_lock`
+idempotente. Cada decisao e amarrada a `material_version` do material que o
+revisor leu: decisao sobre versao antiga (repeticao atrasada ou material
+trocado no meio da decisao) e recusada e nada fica visivel sem revisao.
+Escrita e leitura compartilham a guarda `core.db.db_lock`
 (reentrante por thread e exclusiva TAMBEM ENTRE PROCESSOS).
 """
 from __future__ import annotations
@@ -53,10 +56,18 @@ def resolve_impacts(
 
     Toda decisao e conferida ANTES de qualquer escrita (falha observavel,
     nada pela metade): registro desconhecido (`correction_impact_unknown`),
-    decisao ja registrada diferente (`correction_impact_already_resolved`) e
-    pedido sem decisoes (`correction_decisions_required`). A mesma decisao
-    repetida e no-op que devolve o estado registrado. Quando nenhum impacto
-    resta `pending`, o pedido fecha como `reconciled` (CAS versionado).
+    decisao sem a versao do material revisado
+    (`correction_impact_material_version_required`), decisao amarrada a
+    material que ja mudou (`correction_impact_material_changed`), decisao ja
+    registrada diferente (`correction_impact_already_resolved`) e pedido sem
+    decisoes (`correction_decisions_required`). Cada decisao carrega a
+    `material_version` que o revisor LEU: versao que nao e mais a vigente e
+    recusada — a repeticao atrasada de uma decisao velha nunca decide sobre o
+    material novo — e a gravacao reconfere a versao (CAS) contra a mudanca
+    concorrente entre a leitura e a escrita. A mesma decisao repetida sobre a
+    versao vigente e no-op que devolve o estado registrado (idempotencia).
+    Quando nenhum impacto resta `pending`, o pedido fecha como `reconciled`
+    (CAS versionado).
     """
     if not decisions:
         raise ValueError("correction_decisions_required")
@@ -75,6 +86,20 @@ def resolve_impacts(
         impact = by_record.get(key)
         if impact is None:
             raise ValueError("correction_impact_unknown")
+        raw_version = decision.get("material_version")
+        if raw_version is None:
+            raise ValueError("correction_impact_material_version_required")
+        try:
+            material_version = int(raw_version)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "correction_impact_material_version_required"
+            ) from None
+        if material_version != int(impact["material_version"]):
+            # Decisao sobre material que ja mudou (repeticao atrasada ou
+            # alteracao concorrente): recusa observavel e o bloqueio segue ate
+            # uma decisao amarrada a versao vigente.
+            raise ValueError("correction_impact_material_changed")
         if impact["state"] != STATE_PENDING:
             if impact["state"] == verdict:
                 continue  # repeticao da mesma decisao: no-op idempotente
@@ -103,7 +128,7 @@ def resolve_impacts(
                     UPDATE derived_correction_impacts
                     SET state = ?, resolution_reason = ?, reviewer_id = ?,
                         decided_at = ?, updated_at = ?
-                    WHERE id = ? AND state = ?
+                    WHERE id = ? AND state = ? AND material_version = ?
                     """,
                     (
                         item["decision"],
@@ -113,11 +138,22 @@ def resolve_impacts(
                         now,
                         item["impact"]["id"],
                         STATE_PENDING,
+                        item["impact"]["material_version"],
                     ),
                 )
                 if cursor.rowcount != 1:
-                    # Corrida entre a conferencia e a gravacao: nada avanca
-                    # silenciosamente.
+                    # Corrida entre a conferencia e a gravacao (o material
+                    # mudou no meio da decisao): nada avanca silenciosamente e
+                    # a causa e a versao do material, nao a decisao repetida.
+                    current = cursor.execute(
+                        "SELECT material_version FROM derived_correction_impacts"
+                        " WHERE id = ?",
+                        (int(item["impact"]["id"]),),
+                    ).fetchone()
+                    if current is None or int(current["material_version"]) != int(
+                        item["impact"]["material_version"]
+                    ):
+                        raise ValueError("correction_impact_material_changed")
                     raise ValueError("correction_impact_already_resolved")
             remaining = cursor.execute(
                 "SELECT COUNT(*) FROM derived_correction_impacts"
@@ -174,6 +210,7 @@ def resolve_impacts(
                     "record_kind": item["impact"]["record_kind"],
                     "record_id": item["impact"]["record_id"],
                     "state": item["decision"],
+                    "material_version": item["impact"]["material_version"],
                 }
                 for item in normalized
             ],

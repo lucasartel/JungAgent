@@ -81,6 +81,13 @@ de uma experiencia) permanece aberta (Secao 5).
 4. **Reconciliacao** (`reconcile_correction`): decisao por registro
    (`retracted` = retirado; `retained` = mantido apos revisao) com `reason`
    e `reviewer_id`, gravada na trilha (`derived_correction_impacts`).
+   Cada decisao carrega a `material_version` do material que o revisor LEU
+   (vem em cada impacto do envelope): decisao sobre versao que ja mudou e
+   recusada (`correction_impact_material_changed`), decisao sem versao e
+   recusada (`correction_impact_material_version_required`) e a gravacao
+   reconfere a versao (CAS) contra a mudanca concorrente entre a leitura e a
+   escrita. A troca efetiva do material (retentativa que grava conteudo novo
+   na linha da voz) avanca a versao e devolve o impacto a `pending`.
    Decisoes parciais mantem o pedido `pending_reconciliation` e o bloqueio
    nos registros restantes; sem impactos pendentes o pedido fecha como
    `reconciled`.
@@ -90,7 +97,8 @@ de uma experiencia) permanece aberta (Secao 5).
 
 Tabelas novas: `derived_corrections` (pedido: acao, alvo, motivo,
 referencias, status) e `derived_correction_impacts` (trilha por registro:
-papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
+papel, fonte imediata, estado/decisao, versao do material revisado, motivo,
+revisor, carimbos).
 
 ## 3. Garantias e testes
 
@@ -104,8 +112,9 @@ papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
 | Concurrencia entre processos | a guarda `core.db.db_lock` e exclusiva TAMBEM entre processos (mutex por transacao SQLite em `<banco>.guard`): com dois processos sobre o mesmo arquivo, a confirmacao de uma correcao nao cai entre a lista de bloqueios e a busca de conteudo, nem entre a verificacao da fonte e a gravacao da elaboracao | `test_second_process_confirmation_cannot_land_inside_the_read_window`, `test_second_process_correction_cannot_land_inside_the_source_verification_window` |
 | Isolamento entre instancias e Relations | escopo fail-closed do M2 (`engines/interiority_scope.py`); alvo de outro escopo recusado (`correction_target_out_of_scope`); impactos carimbados por instancia + Relation | idem |
 | Preservacao dos demais escopos | correcao/retratacao numa Relation nao altera leitura nem linhas de outra Relation/instancia | idem |
-| Repeticao idempotente | `UNIQUE(agent_instance, idempotency_key)` + replay do payload (`idempotency_key_payload_mismatch`); reconciliacao repetida e no-op; corrida de chave devolve o vencedor | idem |
-| Falhas observaveis | codigos `ValueError` (`correction_target_not_found`, `correction_target_out_of_scope`, `correction_impact_unknown`, `correction_impact_already_resolved`, `correction_decisions_required`, ...); transacao unica com rollback | idem |
+| Decisao amarrada a versao do material | cada decisao carrega a `material_version` que o revisor leu (vem em cada impacto do envelope); repeticao atrasada de decisao velha e mudanca concorrente do material sao recusadas (`correction_impact_material_changed`), decisao sem versao e recusada (`correction_impact_material_version_required`) e o conteudo novo so aparece com decisao sobre a versao nova — bloqueio ate la | `test_late_replay_of_an_old_decision_never_unveils_the_new_material`, `test_material_change_during_a_decision_is_refused_and_keeps_the_block` |
+| Repeticao idempotente | `UNIQUE(agent_instance, idempotency_key)` + replay do payload (`idempotency_key_payload_mismatch`); reconciliacao repetida sobre a versao vigente do material e no-op; corrida de chave devolve o vencedor | idem |
+| Falhas observaveis | codigos `ValueError` (`correction_target_not_found`, `correction_target_out_of_scope`, `correction_impact_unknown`, `correction_impact_already_resolved`, `correction_impact_material_changed`, `correction_impact_material_version_required`, `correction_decisions_required`, ...); transacao unica com rollback | idem |
 | Expurgo por Relation completo | `derived_corrections`/`derived_correction_impacts` no mapa de `core/db/erase.py` (motivo/decisao redigidos; escopo e auditoria preservados) | idem |
 
 ## 4. Mecanismo (estados e sentinelas)
@@ -114,8 +123,12 @@ papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
   impacto novo `pending` (registro nascido depois) devolve o pedido a
   `pending_reconciliation`.
 - **Impacto**: `pending` -> `retracted` | `retained` (decisao final, uma
-  vez; decisao igual repetida e no-op, decisao diferente responde
-  `correction_impact_already_resolved`). Retratacao nasce `retracted`.
+  vez; decisao igual repetida sobre a versao vigente do material e no-op,
+  decisao diferente responde `correction_impact_already_resolved`). Cada
+  impacto carrega a `material_version` do material revisado: a troca efetiva
+  do material avanca a versao (decisao amarrada a versao antiga responde
+  `correction_impact_material_changed`) e devolve o impacto `retained` a
+  `pending`. Retratacao nasce `retracted`.
   Registro novo na trilha nasce `pending` (`retracted` quando a linhagem foi
   retirada) e nunca herda `retained`: a decisao foi sobre o material antigo e
   o novo fica bloqueado ate a decisao dele.

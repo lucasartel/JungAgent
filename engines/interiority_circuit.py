@@ -481,9 +481,13 @@ class InteriorityCircuit:
         """Reconcilia o pedido de correcao, decisao por registro afetado.
 
         ``retracted`` retira o material; ``retained`` o mantem apos revisao.
-        Repeticao e idempotente; decisao conflitante e recusada de forma
-        observavel. Enquanto restar impacto ``pending``, a recuperacao
-        segue bloqueada.
+        Cada decisao carrega ``material_version`` — a versao do material que o
+        revisor leu (vem em cada impacto do envelope); decisao sobre versao
+        antiga e recusada (`correction_impact_material_changed`) e o material
+        novo so aparece com decisao sobre a versao dele. Repeticao da decisao
+        sobre a versao vigente e idempotente; decisao conflitante e recusada
+        de forma observavel. Enquanto restar impacto ``pending``, a
+        recuperacao segue bloqueada.
         """
         return _reconcile_correction(
             self.db,
