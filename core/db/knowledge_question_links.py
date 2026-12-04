@@ -97,24 +97,45 @@ def _db_lock(db: Any) -> Iterator[None]:
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria a projecao se faltar. Additive; nunca derruba schema."""
+    """Cria a projecao se faltar. Additive; nunca derruba schema.
+
+    INTEIRA sob a guarda compartilhada do banco (revisao do circuito): da
+    criacao do cursor ao ``commit()``, o mesmo criterio de
+    ``core/db/derived_corrections.ensure_schema``. Os chamadores —
+    ``rebuild_question_unit_links`` e ``refresh_question_links_for_unit`` —
+    chamam antes da guarda deles, e o ``commit()`` fora da guarda confirmava
+    a transacao de um fechamento de elaboracao na mesma conexao no MEIO do
+    fechamento: ``status`` novo commitado antes do versionamento do impacto e,
+    no caminho de falha, o ``rollback`` do fechamento sem o que desfazer. Sob
+    a guarda, fechamento e esta chamada disputam a mesma secao — o ``commit``
+    daqui nunca cai dentro da transacao de outra operacao.
+
+    E nunca no meio de transacao alheia (mesmo criterio de
+    ``core/db/derived_corrections.ensure_schema``): com transacao aberta na
+    conexao, nada e criado nem commitado — o ``commit()`` daqui confirmaria a
+    transacao de quem transaciona. O schema de quem transaciona ja existe (a
+    projecao nasce no init do schema) e a criacao espera a conexao livre.
+    """
     if not hasattr(db, "conn"):
         return
-    cursor = db.conn.cursor()
-    cursor.execute(_CREATE_TABLE)
-    cursor.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_question_unit_links "
-        "ON knowledge_question_unit_links(gap_id, unit_id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_scope "
-        "ON knowledge_question_unit_links(agent_instance, origin_relation_id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_unit "
-        "ON knowledge_question_unit_links(unit_id)"
-    )
-    db.conn.commit()
+    with _db_lock(db):
+        if getattr(db.conn, "in_transaction", False):
+            return
+        cursor = db.conn.cursor()
+        cursor.execute(_CREATE_TABLE)
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_question_unit_links "
+            "ON knowledge_question_unit_links(gap_id, unit_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_scope "
+            "ON knowledge_question_unit_links(agent_instance, origin_relation_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_unit "
+            "ON knowledge_question_unit_links(unit_id)"
+        )
+        db.conn.commit()
 
 
 def _now_iso() -> str:

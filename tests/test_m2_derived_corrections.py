@@ -35,6 +35,7 @@ from core.db import (  # noqa: E402
     derived_corrections,
     interiority_elaborations,
     interiority_store,
+    knowledge_question_links,
     knowledge_questions,
 )
 from core.db.derived_correction_records import (  # noqa: E402
@@ -4475,6 +4476,223 @@ def test_ensure_schema_commit_waits_for_a_close_failure_rollback(tmp_path, monke
     assert isinstance(outcome.get("error"), sqlite3.OperationalError)
     assert ensured.is_set()  # o `commit` so rodou depois do rollback
     # Rollback real mesmo com o `commit` concorrente na janela: nada da
+    # atualizacao fica commitado e a decisao continua cobrindo o material
+    # que ela de fato revisou.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 0
+    assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_RETAINED
+
+
+# ---------------------------------------------------------------------------
+# `ensure_schema` dos vinculos da questao: o `commit` nunca cai no meio do
+# fechamento da elaboracao
+# ---------------------------------------------------------------------------
+
+
+def _linked_question(db, rel, conv, tag):
+    """Questao candidata com UMA unidade vinculada (R1c).
+
+    Da trabalho real ao chamador do schema dos vinculos
+    (`refresh_question_links_for_unit` / `rebuild_question_unit_links`).
+    Devolve `(gap_id, unit_id)`.
+    """
+    unit = db.consolidate_knowledge_unit(
+        content=f"unidade vinculada de ALICE em {tag}",
+        unit_kind="distinction",
+        epistemic_status="source_claim",
+        source_kind="conversation",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    registered = knowledge_questions.register_candidate_question(
+        db,
+        user_id="alice",
+        topic="memoria",
+        the_gap=f"como a unidade de {tag} sustenta a resposta?",
+        question_kind="sense_question",
+        source_kind="conversation",
+        relevance_justification="orienta o suporte da questao na resposta",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        linked_unit_ids=[int(unit["unit_id"])],
+    )
+    assert registered is not None
+    return int(registered["gap_id"]), int(unit["unit_id"])
+
+
+def test_links_ensure_schema_commit_waits_for_a_close_in_the_same_connection(
+    tmp_path, monkeypatch
+):
+    """`commit` do schema dos vinculos espera o fechamento inteiro.
+
+    O `ensure_schema` de `core/db/knowledge_question_links` commitava FORA da
+    guarda compartilhada (`rebuild_question_unit_links` e
+    `refresh_question_links_for_unit` chamam antes da guarda deles): com um
+    `finalize_elaboration` em transacao na MESMA conexao, esse `commit`
+    confirmava o fechamento pela metade — `status` novo visivel antes do
+    versionamento do impacto. Aqui o chamador dos vinculos entra na janela
+    exata (registro do fechamento atualizado, versionamento e commit ainda
+    nao) e nada do fechamento fica commitado antes da hora: o fechamento
+    termina INTEIRO e gravacao e versionamento viram visiveis juntos.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "VINCULOS_NO_MEIO_DO_FECHAMENTO"
+    )
+    gap_id, unit_id = _linked_question(
+        db, rel, conv, "VINCULOS_NO_MEIO_DO_FECHAMENTO"
+    )
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+    real_change = interiority_elaborations.material_change_write
+
+    def pausing_change(db_, **kwargs):
+        # Janela EXATA: registro atualizado, versionamento e commit ainda nao.
+        window.set()
+        assert release.wait(timeout=10)
+        return real_change(db_, **kwargs)
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", pausing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["close_error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    refreshed = threading.Event()
+
+    def _refresh():
+        knowledge_question_links.refresh_question_links_for_unit(db, unit_id)
+        refreshed.set()
+
+    racer = threading.Thread(target=_refresh)
+    racer.start()
+    racer.join(timeout=0.5)
+    # O `commit` do schema dos vinculos ESPERA o fechamento inteiro: nada da
+    # atualizacao do fechamento aparece commitado e o chamador nao termina no
+    # meio da transacao dele.
+    assert not refreshed.is_set(), (
+        "o `commit` do schema dos vinculos caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    racer.join(timeout=15)
+    assert not closer.is_alive() and not racer.is_alive()
+    assert "close_error" not in outcome and outcome["closed"]["status"] == "completed"
+    assert refreshed.is_set()
+    # Fechamento inteiro junto: gravacao e versionamento visiveis juntos.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "completed",
+        STATE_PENDING,
+        1,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 1
+
+
+def test_links_ensure_schema_commit_waits_for_a_close_failure_rollback(
+    tmp_path, monkeypatch
+):
+    """Falha no fechamento: o `commit` dos vinculos espera e o rollback desfaz.
+
+    Mesma janela do fechamento terminando em FALHA antes do versionamento,
+    com o chamador do schema dos vinculos (`rebuild_question_unit_links`)
+    concorrente na MESMA conexao. O `commit` dele tem de esperar o rollback
+    do fechamento: sem a guarda no `ensure_schema`, ele confirmaria a
+    atualizacao no meio e o rollback ja nao teria o que desfazer — `status`
+    novo ficaria gravado sem a versao nova do impacto. Com a guarda, o
+    rollback desfaz a alteracao inteira e a decisao continua cobrindo o
+    material que ela de fato revisou.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "ROLLBACK_DOS_VINCULOS"
+    )
+    gap_id, unit_id = _linked_question(db, rel, conv, "ROLLBACK_DOS_VINCULOS")
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+
+    def failing_change(db_, **kwargs):
+        # Janela EXATA: registro atualizado, versionamento e commit ainda nao,
+        # terminando em FALHA — o rollback do fechamento vem em seguida.
+        window.set()
+        assert release.wait(timeout=10)
+        raise sqlite3.OperationalError("falha_no_meio_do_fechamento")
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", failing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    rebuilt = threading.Event()
+
+    def _rebuild():
+        knowledge_question_links.rebuild_question_unit_links(db, gap_id)
+        rebuilt.set()
+
+    racer = threading.Thread(target=_rebuild)
+    racer.start()
+    racer.join(timeout=0.5)
+    assert not rebuilt.is_set(), (
+        "o `commit` do schema dos vinculos caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    racer.join(timeout=15)
+    assert not closer.is_alive() and not racer.is_alive()
+
+    assert isinstance(outcome.get("error"), sqlite3.OperationalError)
+    assert rebuilt.is_set()  # o `commit` so rodou depois do rollback
+    # Rollback real mesmo com a chamada concorrente na janela: nada da
     # atualizacao fica commitado e a decisao continua cobrindo o material
     # que ela de fato revisou.
     assert _finalize_window_state(probe, elaboration_id) == (
