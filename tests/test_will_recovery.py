@@ -13,7 +13,15 @@ import pytest
 from engines.will_phase_arbitration import WillPhaseArbitration
 from engines.will_recovery import classify_proactive_cooldown, utc_time
 from scripts.remote_db_probe import query_expressions
-from test_will_delivery_receipt import CYCLE, EVIDENCE, USER, delivery, finish, state
+from test_will_delivery_receipt import (
+    CYCLE,
+    EVIDENCE,
+    TEST_INSTANCE,
+    USER,
+    delivery,
+    finish,
+    state,
+)
 from test_will_expression import _engine
 from test_will_phase_arbitration import USER as WORLD_USER, completed, context
 from will_pressure import WillPressureEngine
@@ -254,6 +262,14 @@ def test_probe_reads_pre_recovery_schema_without_migration(delivery):
 
 @pytest.mark.parametrize("scope", [{"agent_instance": "other"}, {"relation_id": "other"}])
 def test_recovery_does_not_cross_scope(delivery, scope):
+    if "relation_id" in scope:
+        # M2: o escopo alheio e uma Relation REAL cadastrada — claim sintetico
+        # nao verificavel e recusado pelo contrato M2 (sentinela canonica).
+        scope = {"relation_id": delivery.db.register_agent_relation(
+            agent_instance=TEST_INSTANCE,
+            participant_user_id="other-participant",
+            consent_status="granted",
+        )}
     fail_pressure(delivery)
     allow_pressure(delivery)
     assert delivery.pressure.reconcile_pending_deliveries(USER, **scope)["recovered"] == 0

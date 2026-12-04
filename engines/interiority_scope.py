@@ -42,13 +42,17 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional, Tuple
 
-from core.db.cognitive_provenance import (
-    cognitive_agent_instance,
-    resolve_cognitive_origin,
-)
-from core.db.interiority_store import SCOPE_REQUIRED
-
+# As dependencias de `core.db.*` sao importadas DENTRO das funcoes que as usam:
+# `core/__init__` puxa embeddings/provedores e os consumidores leves da
+# verificacao (`engines.will_scope`, testes sem stub de `openai`) precisam
+# importa-la sem esse custo.
 logger = logging.getLogger(__name__)
+
+# Sentinela canonica de recusa de escopo: espelha literalmente
+# `core.db.interiority_store.SCOPE_REQUIRED` (mesma pratica de
+# `core/db/relation_scope.py`), mantida como literal para a verificacao ser
+# importavel sem `core.__init__`.
+SCOPE_REQUIRED = "relation_scope_required_for_production"
 
 # Claim de instancia que contradiz a instancia autenticada: recusa seca, sem
 # ampliar o tenancy nem revelar dados de outra instancia.
@@ -78,6 +82,8 @@ def bind_instance(db: Any, explicit: Optional[str] = None) -> str:
     instancia da operacao), nunca um claim de cliente: sem ele vale a cadeia
     canonica do proprio agente em execucao.
     """
+    from core.db.cognitive_provenance import cognitive_agent_instance
+
     return str(explicit or "").strip() or cognitive_agent_instance(db, None)
 
 
@@ -91,6 +97,8 @@ def authenticated_instance(
     proprio agente em execucao. Um claim igual e aceito (o cliente pode
     ecoar a instancia); um claim diferente e recusado.
     """
+    from core.db.cognitive_provenance import cognitive_agent_instance
+
     base = str(bound or "").strip() or cognitive_agent_instance(db, None)
     claim = str(claimed or "").strip()
     if claim and claim != base:
@@ -192,6 +200,8 @@ def resolve_verified_origin(
     participant = str(participant_user_id or "").strip()
     if not participant:
         raise ValueError(SCOPE_REQUIRED)
+    from core.db.cognitive_provenance import resolve_cognitive_origin
+
     instance = authenticated_instance(db, claimed=agent_instance, bound=bound_instance)
     verified_claim = verify_relation_claim(
         db, participant_user_id=participant, instance=instance, relation_id=relation_id

@@ -66,11 +66,29 @@ Ordem fail-closed nos dois resolvers usados pelos diagnosticos
 4. mismatch que aparecer entre a verificacao e a resolucao (corrida) e
    normalizado para a mesma sentinela uniforme.
 
+A verificacao confere o par ALEGADO (participante, instancia); quando o
+chamador nao alega participante (chaves de escopo internas do Will), o claim
+ainda exige cadastro existente sob a instancia vinculada — id sintetico
+continua recusado. A implementacao canonica segue em
+`engines/interiority_scope.verify_relation_claim` (importavel sem
+`core.__init__`, para que os consumidores leves de `engines/will_scope` nao
+puxem embeddings/provedores).
+
 A instancia do escopo continua sendo vinculo de servidor (cadeia canonica
 `resolve_instance`/`cognitive_agent_instance`, ou a instancia com que o
 componente foi construido); claims de cliente que contradizem a instancia
 vinculada seguem sendo recusados na camada do circuito
 (`agent_instance_authentication_mismatch`).
+
+## Notas de compatibilidade (legado)
+
+Dois testes legados usavam `relation_id` sintetico (sem cadastro) como chave
+de escopo de outra particao; sob o contrato M2 esse claim e recusado, entao
+as fixtures passam a cadastrar uma Relation real (de outro participante) para
+representar o escopo alheio, preservando a garantia original de cada teste:
+`tests/test_will_delivery_receipt.py::test_relational_confirmation_only_changes_its_own_state`
+e `tests/test_will_recovery.py::test_recovery_does_not_cross_scope`. Nenhuma
+garantia foi removida ou enfraquecida.
 
 ## Limites (o que este corte NAO cobre)
 
