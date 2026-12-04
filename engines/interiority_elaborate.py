@@ -272,10 +272,13 @@ def _open_elaboration(
 
     Verificacao da fonte bloqueada, leitura do replay pela chave e gravacao da
     elaboracao com o bloqueio ja capturado (`create_captured_elaboration`)
-    acontecem sob a MESMA guarda `core.db.db_lock` e a gravacao e UMA transacao:
-    a correcao que chega entre a verificacao e a gravacao e coberta pela
-    captura, e nenhum leitor concorrente enxerga a derivacao nova sem o
-    bloqueio aplicado. Devolve o decidido (linha, replay, vereditos e recusa).
+    acontecem sob a MESMA guarda `core.db.db_lock` (exclusiva tambem ENTRE
+    PROCESSOS) e a gravacao e UMA transacao: a correcao que chega entre a
+    verificacao e a gravacao — neste ou em outro processo — ou cai antes da
+    guarda (e a recusa e registrada) ou depois da secao (e e coberta pela
+    captura), nunca no meio; e nenhum leitor concorrente enxerga a derivacao
+    nova sem o bloqueio aplicado. Devolve o decidido (linha, replay, vereditos
+    e recusa).
     """
     with db_lock(db):
         # M2, item 3: fonte sob correcao/retratacao nunca gera material derivado

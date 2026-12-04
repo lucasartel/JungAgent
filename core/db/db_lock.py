@@ -1,4 +1,5 @@
-"""Guarda de concorrencia do banco: UMA guarda por banco, reentrante por thread.
+"""Guarda de concorrencia do banco: UMA guarda por banco, reentrante por thread
+e EXCLUSIVA ENTRE PROCESSOS via transacao SQLite.
 
 Mesmo contrato dos mixins (`core/db/knowledge_questions._db_lock`): usa o
 `_lock` do manager quando existe e participa dele sem trava quando nao ha.
@@ -31,13 +32,34 @@ seu `_lock` e um `commit()` sob `self._lock` confirmava, no meio da janela,
 a transacao protegida pela guarda registrada. A guarda e sempre `RLock`:
 aquisicoes mistas (`_lock` direto aninhado em `db_lock`, ou o inverso) na
 mesma thread nao se travam.
+
+Exclusao TAMBEM ENTRE PROCESSOS (revisao M2, ponto 3): um `RLock` em memoria
+so existe dentro de um processo — com dois processos sobre o mesmo SQLite,
+uma leitura podia obter a lista de bloqueios, outro processo confirmar uma
+correcao e a primeira buscar conteudo com a lista antiga (o mesmo entre a
+verificacao da fonte e a gravacao da elaboracao). A secao `db_lock` segura
+`BEGIN IMMEDIATE` aberto numa conexao dedicada a um banco de guarda SQLite ao
+lado do arquivo real (`<arquivo>.guard`) ate o fim da secao: o lock de escrita
+do SQLite e por arquivo, vale entre processos e o proprio kernel o libera se o
+processo morrer (nunca trava morto). O banco real nao e tocado pela guarda:
+nenhuma transacao dele nasce nem morre por causa dela. Sem arquivo
+identificado (banco so em memoria, URI `file:`), nao ha o que compartilhar
+entre processos e a guarda in-process basta.
+
+Falha da guarda e observavel: esgotada a espera, a excecao do SQLite propaga
+— a secao nunca roda sem exclusao.
 """
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
+import time
 from contextlib import contextmanager
 from threading import Lock, RLock, local
 from typing import Any, Dict, Iterator, List, Optional
+
+logger = logging.getLogger(__name__)
 
 _local = local()
 
@@ -45,6 +67,14 @@ _local = local()
 # conexoes que apontam para ele.
 _registry: Dict[str, Any] = {}
 _registry_lock = Lock()
+
+# Mutex entre processos por banco: um banco de guarda SQLite ao lado do
+# arquivo real; a secao segura `BEGIN IMMEDIATE` nele (mesma espera/busy do
+# banco real em producao, `core/database.py`).
+_GUARD_SUFFIX = ".guard"
+_GUARD_TIMEOUT_S = 30.0
+_GUARD_RETRY_SLEEP_S = 0.02
+_process_registry: Dict[str, "_ProcessGuard"] = {}
 
 
 def _database_key(db: Any) -> Optional[str]:
@@ -94,9 +124,112 @@ def guard_for(db: Any) -> Optional[Any]:
     return lock
 
 
+class _ProcessGuard:
+    """Mutex entre processos por banco, baseado em transacao SQLite.
+
+    A secao inteira roda segurando `BEGIN IMMEDIATE` numa conexao DEDICADA ao
+    banco de guarda: a exclusao vem do lock de escrita do proprio SQLite, vale
+    entre processos e threads e e liberada pelo `COMMIT` do fim da secao (ou
+    pelo kernel, se o processo morrer). O banco real nao participa — nenhuma
+    transacao dele e iniciada, confirmada ou desfeita pela guarda.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._conn: Optional[sqlite3.Connection] = None
+        self._pid: Optional[int] = None
+
+    def _connection(self) -> sqlite3.Connection:
+        # Conexao por processo: apos `fork` a herdada nao serve (locks do
+        # POSIX nao atravessam fork) — o pid trocado recria a conexao.
+        pid = os.getpid()
+        if self._conn is not None and self._pid == pid:
+            return self._conn
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                logger.exception(
+                    "db_lock: falha ao fechar guarda herdada de %s", self.path
+                )
+            self._conn = None
+        conn = sqlite3.connect(
+            self.path, timeout=_GUARD_TIMEOUT_S, check_same_thread=False
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS guard (id INTEGER PRIMARY KEY, holder TEXT)"
+        )
+        conn.execute("INSERT OR IGNORE INTO guard (id, holder) VALUES (1, '')")
+        conn.commit()
+        self._conn = conn
+        self._pid = pid
+        return conn
+
+    def acquire(self) -> None:
+        """Reserva a guarda do banco para o processo ate `release()`.
+
+        `BEGIN IMMEDIATE` e o mutex: com outro processo na secao, o SQLite
+        responde `database is locked` e a retentativa espera a janela fechar.
+        Esgotada a espera, a excecao propaga — a secao nunca roda sem exclusao.
+        """
+        conn = self._connection()
+        deadline = time.monotonic() + _GUARD_TIMEOUT_S
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError:
+                if conn.in_transaction or time.monotonic() >= deadline:
+                    raise
+                time.sleep(_GUARD_RETRY_SLEEP_S)
+
+    def release(self) -> None:
+        """Libera a guarda; falha de `COMMIT` nao deixa transacao pendurada."""
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            logger.exception("db_lock: falha ao liberar a guarda de %s", self.path)
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                logger.exception(
+                    "db_lock: falha ao desfazer a guarda de %s", self.path
+                )
+
+
+def _process_guard(db: Any) -> Optional[_ProcessGuard]:
+    """Mutex entre processos do banco; None quando nao ha arquivo compartilhavel.
+
+    Identidade igual a `guard_for` (`PRAGMA database_list`): URI `file:` e
+    banco so em memoria nao tem arquivo comum a dois processos — cada processo
+    e um banco diferente e a guarda in-process basta.
+    """
+    key = _database_key(db)
+    if key is None or key.startswith("file:"):
+        return None
+    with _registry_lock:
+        guard = _process_registry.get(key)
+        if guard is None:
+            guard = _ProcessGuard(key + _GUARD_SUFFIX)
+            _process_registry[key] = guard
+    return guard
+
+
 @contextmanager
 def db_lock(db: Any) -> Iterator[None]:
-    """Guarda a secao na guarda do banco; secoes internas da mesma thread participam."""
+    """Guarda a secao na guarda do banco; secoes internas da mesma thread participam.
+
+    Alem da exclusao por thread (o `RLock` do banco), a secao segura a guarda
+    ENTRE PROCESSOS (`_ProcessGuard`): com dois processos sobre o mesmo
+    arquivo, a confirmacao de uma correcao em outro processo nao cai entre a
+    lista de bloqueios e a busca de conteudo (`engines/interiority_context`),
+    nem entre a verificacao da fonte e a gravacao da elaboracao
+    (`engines/interiority_elaborate`) — a secao inteira descreve um unico
+    estado do banco para todos os processos.
+    """
     lock = guard_for(db)
     if lock is None:
         yield
@@ -110,9 +243,14 @@ def db_lock(db: Any) -> Iterator[None]:
         # (nunca re-adquire — `_lock` pode ser um Lock simples).
         yield
         return
+    process = _process_guard(db)
     with lock:
+        if process is not None:
+            process.acquire()
         held.append(lock)
         try:
             yield
         finally:
             held.pop()
+            if process is not None:
+                process.release()

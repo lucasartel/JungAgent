@@ -9,9 +9,12 @@ idempotente, falhas observaveis e expurgo por Relation do ledger.
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -1808,3 +1811,309 @@ def test_erase_reaches_correction_ledger_and_preserves_other_relations(tmp_path)
         (rel_carol,),
     ).fetchone()
     assert carol_impact["state"] == STATE_RETRACTED
+
+
+# ---------------------------------------------------------------------------
+# Guarda entre processos: as janelas nao abrem para OUTRO processo
+# ---------------------------------------------------------------------------
+
+# Segundo processo = interpretador NOVO com conexao propria sobre o MESMO
+# arquivo. `multiprocessing` com `fork` nao serve: o filho herda conexoes
+# abertas e a exclusao do SQLite nao se sustenta entre os dois. O filho aplica
+# o MESMO isolamento do `tests/conftest.py` (os stubs de dependencias pesadas
+# vivem so no processo do pytest; sem eles o import do `core` morre em CI).
+_RACER_SCRIPT = """
+import importlib.util
+import json
+import os
+import sqlite3
+import sys
+import threading
+
+args = json.loads(sys.argv[1])
+sys.path.insert(0, args["repo"])
+
+_spec = importlib.util.spec_from_file_location(
+    "jungagent_test_conftest", os.path.join(args["repo"], "tests", "conftest.py")
+)
+_conftest = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_conftest)
+
+# `core/__init__` importa `from openai import OpenAI`; o stub do conftest nao
+# traz o atributo — mesmo ajuste da capa deste arquivo de teste.
+if "openai" in sys.modules:
+    if not hasattr(sys.modules["openai"], "OpenAI"):
+        sys.modules["openai"].OpenAI = object
+else:
+    _oai = type(sys)("openai")
+    _oai.OpenAI = object
+    sys.modules["openai"] = _oai
+
+from core.database import HybridDatabaseManager  # noqa: E402
+from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
+
+db = HybridDatabaseManager.__new__(HybridDatabaseManager)
+db.conn = sqlite3.connect(args["db_path"], check_same_thread=False)
+db.conn.row_factory = sqlite3.Row
+db._lock = threading.RLock()
+db.agent_instance = args["instance"]
+
+with open(args["attempt"], "w", encoding="utf-8") as handle:
+    handle.write("1")
+result = {"ok": False, "error": "nao chegou a confirmar"}
+try:
+    circuit = InteriorityCircuit(db, agent_instance=args["instance"])
+    applied = circuit.apply_correction(
+        participant_user_id=args["user"],
+        idempotency_key=args["key"],
+        action=args["action"],
+        target_kind="experience",
+        target_id=int(args["experience_id"]),
+        reason=args["reason"],
+        source_refs=[args["ref"]],
+        relation_id=args["relation_id"],
+    )
+    result = {"ok": True, "correction_id": int(applied["correction_id"])}
+except BaseException as exc:  # noqa: BLE001 — o erro volta para o teste
+    result = {"ok": False, "error": repr(exc)}
+with open(args["done"], "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(result))
+"""
+
+
+def _spawn_racer(tmp_path, **fields):
+    """Segundo PROCESSO pronto para confirmar uma correcao no mesmo banco."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    payload = {
+        "repo": repo,
+        "db_path": str(tmp_path / "m2d.db"),
+        "attempt": str(tmp_path / "racer-attempt.json"),
+        "done": str(tmp_path / "racer-done.json"),
+        "instance": _INSTANCE_A,
+        "user": "alice",
+        "action": ACTION_CORRECTION,
+    }
+    payload.update(fields)
+    return subprocess.Popen(
+        [sys.executable, "-c", _RACER_SCRIPT, json.dumps(payload)],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _wait_marker(path, proc, timeout=60.0):
+    """Espera o marcador do processo filho; sem ele, o erro dele vira assert."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and not os.path.exists(path):
+        time.sleep(0.05)
+    if os.path.exists(path):
+        return
+    detail = ""
+    if proc.poll() is not None:
+        _out, err = proc.communicate(timeout=10)
+        detail = (err or "")[-2000:]
+    raise AssertionError(f"marcador {path} nao chegou rc={proc.poll()}: {detail}")
+
+
+def _landed_corrections(conn):
+    return int(
+        conn.execute("SELECT COUNT(*) FROM derived_corrections").fetchone()[0]
+    )
+
+
+def _assert_window_closed(racer, done, probe, grace=2.0):
+    """Com a janela aberta, a confirmacao do outro processo nao acontece.
+
+    Ate a janela fechar nada aterrissa no banco nem conclui no outro processo
+    — sem a guarda entre processos, a confirmacao cai no meio e o contador
+    para de ser zero.
+    """
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        assert _landed_corrections(probe) == 0
+        assert not os.path.exists(done)
+        time.sleep(0.05)
+    assert racer.poll() is None, "o outro processo concluiu dentro da janela"
+
+
+def test_second_process_confirmation_cannot_land_inside_the_read_window(
+    tmp_path, monkeypatch
+):
+    """Dois processos, conexoes reais: a janela de leitura nao abre.
+
+    A leitura pausa na janela exata — lista de bloqueios ja lida, conteudo
+    ainda nao — e OUTRO processo (interpretador novo, conexao propria sobre o
+    MESMO arquivo) tenta confirmar a correcao ali. A guarda do banco
+    (`core.db.db_lock`) e exclusiva TAMBEM entre processos (mutex por
+    transacao SQLite): a confirmacao nao aterrissa nem conclui com a janela
+    aberta e o recorte nunca busca conteudo com lista de bloqueios antiga.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-processo-leitura",
+        relation_id=rel,
+    )
+
+    listed = threading.Event()
+    release = threading.Event()
+    real_blocked = interiority_context.blocked_records
+    state = {"reads": 0}
+
+    def pausing_blocked(db_, *, agent_instance, origin_relation_id):
+        result = real_blocked(
+            db_, agent_instance=agent_instance, origin_relation_id=origin_relation_id
+        )
+        state["reads"] += 1
+        if state["reads"] == 1:
+            # Janela exata: lista de bloqueios ja lida, conteudo ainda nao.
+            listed.set()
+            assert release.wait(timeout=30)
+        return result
+
+    monkeypatch.setattr(interiority_context, "blocked_records", pausing_blocked)
+
+    outcome: dict = {}
+
+    def _read():
+        outcome["ctx"] = circuit.retrieve_context(
+            participant_user_id="alice", relation_id=rel
+        )
+
+    reader = threading.Thread(target=_read)
+    reader.start()
+    assert listed.wait(timeout=30)
+
+    # OUTRO PROCESSO tenta confirmar a correcao no meio da leitura.
+    attempt = tmp_path / "racer-attempt.json"
+    done = tmp_path / "racer-done.json"
+    racer = _spawn_racer(
+        tmp_path,
+        key="corr-processo-leitura",
+        reason="correcao confirmada por outro processo na janela de leitura",
+        ref=f"conversation#{conv}",
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+    )
+    _wait_marker(attempt, racer)
+    probe = _reader(tmp_path)
+    _assert_window_closed(racer, done, probe)
+
+    release.set()
+    reader.join(timeout=30)
+    assert not reader.is_alive()
+    _wait_marker(done, racer)
+    _out, err = racer.communicate(timeout=30)
+    assert racer.returncode == 0, err
+    payload = json.loads(done.read_text(encoding="utf-8"))
+    assert payload["ok"] is True, payload
+
+    # O recorte descreveu o estado ANTERIOR inteiro — nunca uma mistura de
+    # lista de bloqueios antiga com conteudo novo.
+    ctx = outcome["ctx"]
+    assert MARK_ALICE in _dump(ctx)
+    assert ctx["correction_withheld"] == {"pending": 0, "retracted": 0}
+
+    # Depois da janela, a proxima leitura ja reflete a confirmacao inteira.
+    ctx2 = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_ALICE not in _dump(ctx2)
+    assert ctx2["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert _exposed_derivations(probe, exp["experience_id"]) == []
+
+
+def test_second_process_correction_cannot_land_inside_the_source_verification_window(
+    tmp_path, monkeypatch
+):
+    """Dois processos: verificacao da fonte e gravacao nao se entreabrem.
+
+    A elaboracao pausa DEPOIS da verificacao da fonte (ancoras verificadas,
+    gravacao pendente) sob a guarda, e OUTRO processo tenta confirmar a
+    correcao da fonte ali. A confirmacao nao cai no meio: ou e anterior a
+    guarda (e a recusa fica registrada) ou posterior a secao (e a captura
+    cobre a derivacao) — nunca entre a verificacao e a gravacao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(
+        participant_user_id="alice",
+        content=f"{MARK_ALICE}: experiencia privada de alice",
+        source_refs=[f"conversation#{conv}"],
+        idempotency_key="exp-processo-fonte",
+        relation_id=rel,
+    )
+
+    verified = threading.Event()
+    release = threading.Event()
+    real_verify = interiority_elaborate.verify_anchor_support
+    state = {"verifies": 0}
+
+    def pausing_verify(db_, refs, **kwargs):
+        support = real_verify(db_, refs, **kwargs)
+        state["verifies"] += 1
+        if state["verifies"] == 1:
+            # Janela exata: fonte ja verificada, gravacao ainda pendente.
+            verified.set()
+            assert release.wait(timeout=30)
+        return support
+
+    monkeypatch.setattr(
+        interiority_elaborate, "verify_anchor_support", pausing_verify
+    )
+
+    outcome: dict = {}
+
+    def _open():
+        outcome["elab"] = circuit.elaborate(
+            participant_user_id="alice",
+            idempotency_key="elab-processo-fonte",
+            source_refs=[f"conversation#{conv}"],
+            relation_id=rel,
+            experience_id=int(exp["experience_id"]),
+            subject="elaboracao com correcao em outro processo",
+        )
+
+    worker = threading.Thread(target=_open)
+    worker.start()
+    assert verified.wait(timeout=30)
+
+    # OUTRO PROCESSO tenta confirmar a correcao no meio da abertura.
+    attempt = tmp_path / "racer-attempt.json"
+    done = tmp_path / "racer-done.json"
+    racer = _spawn_racer(
+        tmp_path,
+        key="corr-processo-fonte",
+        reason="correcao da fonte entre a verificacao e a gravacao",
+        ref=f"conversation#{conv}",
+        relation_id=rel,
+        experience_id=int(exp["experience_id"]),
+    )
+    _wait_marker(attempt, racer)
+    probe = _reader(tmp_path)
+    _assert_window_closed(racer, done, probe)
+
+    release.set()
+    worker.join(timeout=30)
+    assert not worker.is_alive()
+    _wait_marker(done, racer)
+    _out, err = racer.communicate(timeout=30)
+    assert racer.returncode == 0, err
+    payload = json.loads(done.read_text(encoding="utf-8"))
+    assert payload["ok"] is True, payload
+
+    # A confirmacao entrou DEPOIS da janela: gravacao + captura vieram antes e
+    # o pedido cobre a derivacao gravada — nada fica exposto.
+    assert _exposed_derivations(probe, exp["experience_id"]) == []
+    assert _count(db, "interiority_elaborations") == 1
+    assert "elab" in outcome
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    assert MARK_ALICE not in _dump(ctx)
+    assert ctx["correction_withheld"]["pending"] >= 1

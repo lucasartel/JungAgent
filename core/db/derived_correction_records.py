@@ -13,8 +13,9 @@ decisao por registro (`resolve_impacts`); a caminhada de linhagem ficou em
 Falha nunca fabrica progresso: transacao unica com rollback (inclusive em
 recusa de CAS/decisao apos gravacao parcial) e retentativa idempotente
 pelo par (`agent_instance`, `idempotency_key`) e pela decisao repetida.
-Escrita e leitura compartilham a guarda reentrante `core.db.db_lock`: o
-leitor concorrente nunca enxerga a derivacao nova sem o bloqueio (M2, item 3).
+Escrita e leitura compartilham a guarda `core.db.db_lock` (reentrante por
+thread e exclusiva TAMBEM ENTRE PROCESSOS): o leitor concorrente nunca
+enxerga a derivacao nova sem o bloqueio (M2, item 3).
 """
 from __future__ import annotations
 
