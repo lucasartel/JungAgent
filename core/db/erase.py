@@ -246,6 +246,16 @@ _ERASE_FIELDS: Dict[str, list] = {
         "relacionar_delta",
         "expressar_delta",
     ],
+    # C12e/M2: trilha de revisao da promocao identitaria — a alegacao (content),
+    # o desfecho (decision) e o motivo auditavel (reason) sao conteudo da
+    # Relation e sao redigidos; escopo, referencias, classificador epistemico,
+    # versao da politica, contagem de evidencia e timestamp seguem audit-safe
+    # pelo padrao preserved_field.
+    "agent_identity_promotion_reviews": [
+        "content",
+        "decision",
+        "reason",
+    ],
     "archetype_conflicts": [
         "archetype1",
         "archetype2",

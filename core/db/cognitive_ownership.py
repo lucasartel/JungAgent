@@ -133,13 +133,16 @@ OWNERSHIP_CONTRACTS: Tuple[CognitiveOwnershipContract, ...] = (
        "Instance internal; Relation prompts receive approved residue only.", INSTANCE_ONLY,
        "Preserve admin dreams as private-derived, not universally shareable.", READY, "none",
        "New dreams carry instance, origin Relation, source refs and provenance; legacy/null and other-Relation residues remain quarantined."),
-    _c("identity_core", ("agent_identity_core", "agent_identity_contradictions", "agent_possible_selves", "agent_narrative_chapters", "agent_relational_identity"),
+    _c("identity_core", ("agent_identity_core", "agent_identity_contradictions", "agent_possible_selves", "agent_narrative_chapters", "agent_relational_identity", "agent_identity_promotion_reviews"),
        INSTANCE_GLOBAL, INSTANCE_GLOBAL, ("agent_instance", "supporting_conversation_ids"), _GLOBAL,
        "Repeated internal and relational evidence.", "Global identity with scoped relational facets.",
        "Version as autobiography; sever private evidence on deletion.",
        "Instance internal; relational facets stay in their source Relation.", INSTANCE_ONLY,
        "Keep identity but audit admin-derived evidence before cross-Relation use.", READY, "none",
-       "Global self records preserve private origin; relational facets and context readers are limited to the source Relation."),
+       "Global self records preserve private origin; relational facets and context readers are limited to the source Relation."
+       " The promotion review trail (agent_identity_promotion_reviews) is Relation-private content"
+       " (claim text, verdict and reason): severed field-by-field with the Relation in core/db/erase.py,"
+       " never readable across Relations."),
     _c("integrative_self", ("integrative_self_snapshots",), LEGACY_UNSCOPED, INSTANCE_GLOBAL,
        ("agent_instance", "user_id", "source_refs"), _GLOBAL,
        "Synthesis of identity, memory and loop state.", "Read-only global self-model.",
@@ -807,6 +810,25 @@ class IdentityPromotionPolicy:
 
 
 IDENTITY_PROMOTION_POLICY = IdentityPromotionPolicy()
+
+
+# Politica declarativa do fluxo de consolidacao de identidade (C12e: extrator de
+# conversas do job de consolidacao, do trigger admin e do consciousness loop).
+# O veredito e o MESMO (`assess_identity_promotion`); o que muda sao os eixos
+# que o fluxo consegue medir sem fabricar sinais:
+# - completude/legibilidade e classe epistemica: verificadas no servidor;
+# - evidencia: fontes corroboradoras distintas da MESMA alegacao no MESMO
+#   escopo (instancia + Relation), com o mesmo piso da politica base —
+#   hipotese de fonte unica nao vira nucleo;
+# - profundidade/novidade: o extrator nao produz esses scores (novidade e
+#   resolvida no servidor, entre nova promocao e reafirmacao), entao os pisos
+#   ficam em zero em vez de receber valores auto-reportados.
+IDENTITY_CONSOLIDATION_POLICY = IdentityPromotionPolicy(
+    policy_version="c12e_consolidation_v1",
+    min_depth_score=0.0,
+    min_novelty_score=0.0,
+    min_evidence_count=2,
+)
 
 
 @dataclass(frozen=True)

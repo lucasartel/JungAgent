@@ -20,6 +20,12 @@ from typing import Dict, List, Optional
 from anthropic import Anthropic
 
 from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
+from core.db.cognitive_ownership import (
+    EPISTEMIC_HEURISTIC_PROMOTED,
+    EPISTEMIC_SUSTAINED_IDENTITY,
+    IDENTITY_CONSOLIDATION_POLICY,
+    assess_identity_promotion,
+)
 from identity_config import (
     IDENTITY_EXTRACTION_ENABLED,
     MIN_CERTAINTY_FOR_NUCLEAR,
@@ -41,6 +47,19 @@ PROMPT_RESIDUE_MARKERS = (
     "minhas respostas são compostas pelo meu estado atual de consciência",
     "facilitar a sua jornada de autoconhecimento",
     "formato previsível do chatgpt",
+)
+
+# Revisão da PR #126: só observações ELEGÍVEIS contam como evidência de um
+# claim. Recusa (gate indisponível) e extração abaixo do piso de certeza
+# falham ANTES do veredito e nem chegam a carregar classe epistêmica; texto
+# incompleto e classes epistêmicas não identitárias também nunca corrobora.
+# Elegível é a observação que o veredito reconheceu como alegação identitária
+# sustentada (ou já promovida) — o critério vale para toda observação já
+# revisada; a fonte atual entra sempre e é julgada pelo veredito logo abaixo.
+_EVIDENCE_ELIGIBLE_DECISIONS = ("deferred", "promoted", "reaffirmed")
+_EVIDENCE_ELIGIBLE_EPISTEMIC = (
+    EPISTEMIC_SUSTAINED_IDENTITY,
+    EPISTEMIC_HEURISTIC_PROMOTED,
 )
 
 
@@ -490,15 +509,22 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
         origin_class: str,
         conversation_id: str,
         relational_facet: bool = False,
+        source_refs: Optional[List[str]] = None,
+        extra_provenance: Optional[Dict] = None,
     ) -> None:
         ownership_class = "relation_private" if relational_facet else "instance_global"
+        refs = [str(ref) for ref in (source_refs or []) if str(ref).strip()]
+        if not refs:
+            refs = [f"conversation#{conversation_id}"]
         provenance = {
             "private_derived": True,
             "origin_class": origin_class,
             "origin_relation_id": relation_id,
             "origin_participant_user_id": participant,
-            "source_refs": [f"conversation#{conversation_id}"],
+            "source_refs": refs,
         }
+        if extra_provenance:
+            provenance.update(extra_provenance)
         cursor.execute(
             f"""UPDATE {table}
                 SET ownership_class = ?, origin_class = ?, origin_relation_id = ?,
@@ -509,15 +535,190 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
                 origin_class,
                 relation_id,
                 participant,
-                json.dumps([f"conversation#{conversation_id}"]),
+                json.dumps(refs),
                 json.dumps(provenance, ensure_ascii=False, sort_keys=True),
                 row_id,
+            ),
+        )
+
+    def _ensure_promotion_reviews(self, cursor) -> None:
+        """Trilha de revisao das decisoes de promocao ao nucleo identitario.
+
+        Cada observacao de um claim candidato — promovida, reafirmada ou
+        adiada — fica registrada com motivo auditavel. Alem da auditoria, a
+        trilha e o livro de evidencia do fluxo: as fontes distintas de um mesmo
+        claim no mesmo escopo sao o `evidence_count` do veredito R3a.
+        """
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_identity_promotion_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_instance TEXT NOT NULL,
+                origin_relation_id TEXT,
+                origin_participant_user_id TEXT NOT NULL,
+                attribute_type TEXT,
+                content TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                epistemic_status TEXT,
+                policy_version TEXT,
+                evidence_count INTEGER NOT NULL DEFAULT 0,
+                reviewed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_identity_promotion_reviews_claim"
+            " ON agent_identity_promotion_reviews"
+            " (agent_instance, content, COALESCE(origin_relation_id, ''))"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_identity_promotion_reviews_source"
+            " ON agent_identity_promotion_reviews (agent_instance, source_ref)"
+        )
+
+    def _claim_evidence_refs(
+        self,
+        cursor,
+        *,
+        instance: str,
+        relation_id: Optional[str],
+        content: str,
+        source_ref: str,
+        existing_refs: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Fontes corroboradoras do claim, resolvidas no servidor.
+
+        Contam apenas observacoes ELEGIVEIS ja revisadas desta mesma alegacao
+        no MESMO escopo (instancia + Relation), as referencias da linha
+        existente do nucleo e a fonte atual. Recusas (gate indisponivel ou
+        certeza abaixo do piso) e observacoes que o veredito nao reconheceu
+        como alegacao identitaria nunca corrobora; alegacoes de outra
+        instancia ou Relation tambem nunca — sem oraculo de escopo.
+        """
+        refs: List[str] = []
+        seen = set()
+
+        def _add(ref) -> None:
+            text = str(ref or "").strip()
+            if text and text not in seen:
+                seen.add(text)
+                refs.append(text)
+
+        decision_marks = ", ".join("?" for _ in _EVIDENCE_ELIGIBLE_DECISIONS)
+        epistemic_marks = ", ".join("?" for _ in _EVIDENCE_ELIGIBLE_EPISTEMIC)
+        cursor.execute(
+            f"""
+            SELECT source_ref FROM agent_identity_promotion_reviews
+            WHERE agent_instance = ?
+              AND content = ?
+              AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
+              AND decision IN ({decision_marks})
+              AND epistemic_status IN ({epistemic_marks})
+            ORDER BY id ASC
+            """,
+            (
+                instance,
+                content,
+                relation_id,
+                *_EVIDENCE_ELIGIBLE_DECISIONS,
+                *_EVIDENCE_ELIGIBLE_EPISTEMIC,
+            ),
+        )
+        for row in cursor.fetchall():
+            _add(row[0])
+        for ref in existing_refs or []:
+            _add(ref)
+        _add(source_ref)
+        return refs
+
+    def _claim_maturation_days(
+        self,
+        cursor,
+        *,
+        instance: str,
+        relation_id: Optional[str],
+        content: str,
+    ) -> int:
+        row = cursor.execute(
+            """
+            SELECT CAST(julianday('now') - julianday(MIN(reviewed_at)) AS INTEGER)
+            FROM agent_identity_promotion_reviews
+            WHERE agent_instance = ?
+              AND content = ?
+              AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
+            """,
+            (instance, content, relation_id),
+        ).fetchone()
+        try:
+            return max(0, int(row[0] or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _record_promotion_review(
+        self,
+        cursor,
+        *,
+        instance: str,
+        relation_id: Optional[str],
+        participant: str,
+        attribute_type: Optional[str],
+        content: str,
+        source_ref: str,
+        decision: str,
+        reason: str,
+        epistemic_status: Optional[str],
+        policy_version: Optional[str],
+        evidence_count: int,
+    ) -> None:
+        duplicate = cursor.execute(
+            """
+            SELECT 1 FROM agent_identity_promotion_reviews
+            WHERE agent_instance = ?
+              AND content = ?
+              AND source_ref = ?
+              AND decision = ?
+              AND reason = ?
+              AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
+            LIMIT 1
+            """,
+            (instance, content, source_ref, decision, reason, relation_id),
+        ).fetchone()
+        if duplicate:
+            return
+        cursor.execute(
+            """
+            INSERT INTO agent_identity_promotion_reviews (
+                agent_instance, origin_relation_id, origin_participant_user_id,
+                attribute_type, content, source_ref, decision, reason,
+                epistemic_status, policy_version, evidence_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                instance,
+                relation_id,
+                participant,
+                attribute_type,
+                content,
+                source_ref,
+                decision,
+                reason,
+                epistemic_status,
+                policy_version,
+                int(evidence_count),
             ),
         )
 
     def store_extracted_identity(self, extracted: Dict) -> bool:
         """
         Armazena elementos extraídos nas tabelas de identidade
+
+        O núcleo (`agent_identity_core`) só recebe atributos aprovados pelo
+        veredito R3a (`assess_identity_promotion`): texto incompleto, classe
+        epistêmica não identitária ou hipótese sem evidência corroboradora no
+        mesmo escopo fica na trilha de revisão
+        (`agent_identity_promotion_reviews`) com motivo auditável.
 
         Args:
             extracted: Dict retornado por extract_from_conversation()
@@ -542,61 +743,207 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
         cursor = self.db.conn.cursor()
         conversation_id = extracted.get("conversation_id")
         self._ensure_identity_provenance(cursor)
+        self._ensure_promotion_reviews(cursor)
         instance, relation_id, participant, origin_class = self._identity_origin(extracted)
 
         try:
-            # 1. Memória Nuclear
+            # 1. Memória Nuclear — todo acesso ao núcleo passa pelo veredito R3a
+            # (`assess_identity_promotion`, política IDENTITY_CONSOLIDATION_POLICY):
+            # texto incompleto, classe epistêmica não identitária ou hipótese sem
+            # evidência corroboradora fica registrado na trilha de revisão, nunca
+            # em agent_identity_core.
             for item in extracted.get("nuclear", []):
-                if item.get("certainty", 0) >= MIN_CERTAINTY_FOR_NUCLEAR:
+                content = str(item.get("content") or "").strip()
+                attribute_type = item.get("type")
+                source_ref = f"conversation#{conversation_id}"
+
+                if float(item.get("certainty") or 0.0) < MIN_CERTAINTY_FOR_NUCLEAR:
+                    self._record_promotion_review(
+                        cursor,
+                        instance=instance,
+                        relation_id=relation_id,
+                        participant=participant,
+                        attribute_type=attribute_type,
+                        content=content,
+                        source_ref=source_ref,
+                        decision="deferred",
+                        reason="extraction_certainty_below_floor",
+                        epistemic_status=None,
+                        policy_version=IDENTITY_CONSOLIDATION_POLICY.policy_version,
+                        evidence_count=0,
+                    )
+                    continue
+
+                existing = cursor.execute(
+                    """
+                    SELECT id, certainty, supporting_conversation_ids,
+                           source_refs_json, provenance_json
+                    FROM agent_identity_core
+                    WHERE agent_instance = ? AND content = ? AND is_current = 1
+                      AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (instance, content, relation_id),
+                ).fetchone()
+
+                try:
+                    existing_refs: List[str] = []
+                    if existing:
+                        try:
+                            parsed_refs = json.loads(existing[3] or "[]")
+                        except ValueError:
+                            parsed_refs = []
+                        if isinstance(parsed_refs, list):
+                            existing_refs = [str(ref) for ref in parsed_refs]
+                    evidence_refs = self._claim_evidence_refs(
+                        cursor,
+                        instance=instance,
+                        relation_id=relation_id,
+                        content=content,
+                        source_ref=source_ref,
+                        existing_refs=existing_refs,
+                    )
+                    maturation_days = self._claim_maturation_days(
+                        cursor,
+                        instance=instance,
+                        relation_id=relation_id,
+                        content=content,
+                    )
+                    decision = assess_identity_promotion(
+                        content=content,
+                        insight_type=attribute_type,
+                        evidence_count=len(evidence_refs),
+                        maturation_days=maturation_days,
+                        policy=IDENTITY_CONSOLIDATION_POLICY,
+                    )
+                except Exception as gate_err:
+                    # Fail-closed: sem veredito não há promoção.
+                    logger.warning(
+                        f"⚠️ Veredito de promoção indisponível para item nuclear: {gate_err}"
+                    )
+                    self._record_promotion_review(
+                        cursor,
+                        instance=instance,
+                        relation_id=relation_id,
+                        participant=participant,
+                        attribute_type=attribute_type,
+                        content=content,
+                        source_ref=source_ref,
+                        decision="refused",
+                        reason="promotion_gate_unavailable",
+                        epistemic_status=None,
+                        policy_version=IDENTITY_CONSOLIDATION_POLICY.policy_version,
+                        evidence_count=0,
+                    )
+                    continue
+
+                if not decision.promotes:
+                    self._record_promotion_review(
+                        cursor,
+                        instance=instance,
+                        relation_id=relation_id,
+                        participant=participant,
+                        attribute_type=attribute_type,
+                        content=content,
+                        source_ref=source_ref,
+                        decision="deferred",
+                        reason=decision.reason,
+                        epistemic_status=decision.epistemic_status,
+                        policy_version=decision.policy_version,
+                        evidence_count=len(evidence_refs),
+                    )
+                    continue
+
+                nuclear_content = decision.nuclear_content
+                extra_provenance = {
+                    "epistemic_status": decision.epistemic_status,
+                    "confidence_policy": decision.policy_version,
+                    "promotion_reason": decision.reason,
+                    "evidence_count": len(evidence_refs),
+                    "maturation_days": maturation_days,
+                }
+
+                if existing:
+                    # Reafirmação: nova evidência válida revisa a linha existente
+                    # sem duplicar origem nem apagar a proveniência anterior.
+                    row_id = int(existing[0])
+                    updated_support = self._append_supporting_conversation_id(
+                        existing[2], conversation_id
+                    )
+                    merged_refs = list(existing_refs)
+                    for ref in evidence_refs:
+                        if ref not in merged_refs:
+                            merged_refs.append(ref)
+                    try:
+                        existing_prov = json.loads(existing[4] or "{}")
+                    except ValueError:
+                        existing_prov = {}
+                    if not isinstance(existing_prov, dict):
+                        existing_prov = {}
+                    existing_prov["source_refs"] = merged_refs
+                    existing_prov["last_revised_by"] = source_ref
+                    existing_prov.update(extra_provenance)
+                    cursor.execute(
+                        """
+                        UPDATE agent_identity_core
+                        SET last_reaffirmed_at = CURRENT_TIMESTAMP,
+                            supporting_conversation_ids = ?,
+                            source_refs_json = ?,
+                            provenance_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            updated_support,
+                            json.dumps(merged_refs),
+                            json.dumps(existing_prov, ensure_ascii=False, sort_keys=True),
+                            row_id,
+                        ),
+                    )
+                    review_decision = "reaffirmed"
+                else:
+                    conversation_refs = [
+                        ref.split("#", 1)[1]
+                        for ref in evidence_refs
+                        if ref.startswith("conversation#")
+                    ]
                     cursor.execute("""
-                        INSERT OR IGNORE INTO agent_identity_core (
+                        INSERT INTO agent_identity_core (
                             agent_instance, attribute_type, content, certainty,
                             first_crystallized_at, last_reaffirmed_at,
                             supporting_conversation_ids, emerged_in_relation_to
                         ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)
                     """, (
                         instance,
-                        item['type'],
-                        item['content'],
-                        item['certainty'],
-                        json.dumps([conversation_id]),
+                        attribute_type,
+                        nuclear_content,
+                        decision.certainty,
+                        json.dumps(conversation_refs),
                         item.get('context', 'usuário master')
                     ))
-
-                    # Se já existe, atualizar last_reaffirmed_at
-                    if cursor.rowcount == 0:
-                        cursor.execute("""
-                            SELECT supporting_conversation_ids
-                            FROM agent_identity_core
-                            WHERE agent_instance = ? AND content = ? AND is_current = 1
-                              AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
-                        """, (instance, item['content'], relation_id))
-                        existing = cursor.fetchone()
-                        updated_support = self._append_supporting_conversation_id(
-                            existing[0] if existing else None,
-                            conversation_id,
-                        )
-                        cursor.execute("""
-                            UPDATE agent_identity_core
-                            SET last_reaffirmed_at = CURRENT_TIMESTAMP,
-                                supporting_conversation_ids = ?
-                            WHERE agent_instance = ? AND content = ? AND is_current = 1
-                              AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
-                        """, (updated_support, instance, item['content'], relation_id))
-                        row_id = int(cursor.execute(
-                            """SELECT id FROM agent_identity_core
-                               WHERE agent_instance = ? AND content = ? AND is_current = 1
-                                 AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
-                               ORDER BY id DESC LIMIT 1""",
-                            (instance, item['content'], relation_id),
-                        ).fetchone()[0])
-                    else:
-                        row_id = int(cursor.lastrowid)
+                    row_id = int(cursor.lastrowid)
                     self._stamp_identity_row(
                         cursor, table="agent_identity_core", row_id=row_id,
                         relation_id=relation_id, participant=participant,
                         origin_class=origin_class, conversation_id=conversation_id,
+                        source_refs=evidence_refs,
+                        extra_provenance=extra_provenance,
                     )
+                    review_decision = "promoted"
+
+                self._record_promotion_review(
+                    cursor,
+                    instance=instance,
+                    relation_id=relation_id,
+                    participant=participant,
+                    attribute_type=attribute_type,
+                    content=nuclear_content,
+                    source_ref=source_ref,
+                    decision=review_decision,
+                    reason=decision.reason,
+                    epistemic_status=decision.epistemic_status,
+                    policy_version=decision.policy_version,
+                    evidence_count=len(evidence_refs),
+                )
 
             # 2. Contradições
             for item in extracted.get("contradictions", []):
