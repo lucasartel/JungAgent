@@ -83,6 +83,12 @@ from core.db.knowledge_questions import (
 )
 from core.db.relations import require_eligible_relation
 from engines.interiority_context import retrieve_context as _retrieve_context
+from engines.interiority_corrections import (
+    apply_correction as _apply_correction,
+)
+from engines.interiority_corrections import (
+    reconcile_correction as _reconcile_correction,
+)
 from engines.interiority_elaborate import run_elaboration
 from engines.interiority_requests import (
     assert_same_payload as _assert_same_payload,
@@ -423,3 +429,69 @@ class InteriorityCircuit:
             "operation": "context.retrieve",
             **result,
         }
+
+    # ------------------------------------------------------------------
+    # correction.apply / correction.reconcile (M2, item 3)
+    # ------------------------------------------------------------------
+
+    def apply_correction(
+        self,
+        *,
+        participant_user_id: str,
+        idempotency_key: str,
+        action: str,
+        target_kind: str,
+        target_id: int,
+        reason: str,
+        source_refs: Any,
+        relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Correcao ou retratacao de material derivado, com trilha propria.
+
+        Propaga alvo -> derivacoes com proveniencia e papel por impacto;
+        retratacao nasce resolvida (leitura exclui em definitivo) e correcao
+        nasce ``pending``, com recuperacao bloqueada ate
+        ``reconcile_correction`` (M2, item 3; `docs/M2_CORRECAO_DERIVACOES.md`).
+        """
+        return _apply_correction(
+            self.db,
+            participant_user_id=participant_user_id,
+            idempotency_key=idempotency_key,
+            action=action,
+            target_kind=target_kind,
+            target_id=target_id,
+            reason=reason,
+            source_refs=source_refs,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+            bound_instance=self._instance,
+        )
+
+    def reconcile_correction(
+        self,
+        *,
+        participant_user_id: str,
+        correction_id: int,
+        decisions: Any,
+        reviewer_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Reconcilia o pedido de correcao, decisao por registro afetado.
+
+        ``retracted`` retira o material; ``retained`` o mantem apos revisao.
+        Repeticao e idempotente; decisao conflitante e recusada de forma
+        observavel. Enquanto restar impacto ``pending``, a recuperacao
+        segue bloqueada.
+        """
+        return _reconcile_correction(
+            self.db,
+            participant_user_id=participant_user_id,
+            correction_id=correction_id,
+            decisions=decisions,
+            reviewer_id=reviewer_id,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+            bound_instance=self._instance,
+        )

@@ -1,0 +1,126 @@
+# M2 — Corte revisavel: retratacao e correcao de material derivado (item 3)
+
+**Status:** corte implementado e testado localmente; **nao declara aceite
+integral do M2**. Base: `origin/main` apos as PRs #122 (M1), #123/#124
+(isolamento), #125 (R3a) e #126 (bloqueio de promocao identitaria). Cobre o
+item 3 do `docs/M2_CORTE_ISOLAMENTO.md` — correcao de derivacoes, que ate
+aqui so tinha exclusao (`core/db/erase.py`) — sob o contrato M0
+(`docs/M0_CONTRATO_INTEGRACAO.md`, operacao `correction.apply`, principios
+2-5 e Secao 7).
+
+Nada aqui altera politica de seguranca, habilita execucao autonoma, envia
+mensagens ou toca producao; persistencia, proveniencia e trilha de revisao
+existentes sao preservadas.
+
+## 1. Inventario: caminhos e dados derivados do circuito M1
+
+O circuito M1 (`engines/interiority_circuit.py`) tem **uma fonte externa de
+conteudo** (o gerador explicito de vozes) e **dois tipos de fonte persistida**
+das quais todo o resto deriva por referencias explicitas:
+
+| Familia | Tabela | Papel | Linhagem |
+|---|---|---|---|
+| Experiencia | `interiority_experiences` | fonte (M0 3.1) | derivada de `source_refs` externos (`tipo#id`) |
+| Eventos de ciclo de vida | `interiority_experience_events` | historico proprio da fonte | `experience_id` |
+| Questao viva | `knowledge_gaps` (com `question_kind`) | fonte (M0 3.2, reuso R1) | derivada de `source_refs` |
+| Revisoes/ancoras da questao | `knowledge_gap_revisions`, `knowledge_question_anchors` | historico/proveniencia da fonte | `gap_id` |
+| Elaboracao (canto/contracanto/coro) | `interiority_elaborations` | **derivado** | `experience_id` ou `gap_id` (+ `source_refs`) |
+| Vozes | `interiority_voices` | **derivado** | `elaboration_id` |
+
+Caminhos de **leitura** do circuito: `context.retrieve`
+(`engines/interiority_context.py`) — questoes vivas (`search_knowledge_questions`),
+experiencias admitidas (`list_experiences_in_scope`) e elaboracoes com vozes
+(`list_elaborations_in_scope` + `voices_for`). Caminhos de **replay de
+escrita** (`experience.intake`/`elaboration.elaborate` por chave de
+idempotencia) devolvem o resultado original registrado.
+
+**Regra de linhagem deste corte**: so a linhagem por referencia explicita
+(`experience_id`/`gap_id`/`elaboration_id`) e alcancada. Historico proprio da
+fonte (eventos, revisoes, ancoras) nao e material derivado e nao e bloqueado;
+linhagem implicita por `source_refs` (ex.: questao que ancora a mesma fonte
+de uma experiencia) permanece aberta (Secao 5).
+
+## 2. O menor circuito completo coberto
+
+`correction.apply` -> propagacao fonte->derivacoes -> bloqueio de recuperacao
+-> `correction.reconcile` -> retomada da leitura, tudo no mesmo escopo
+(instancia + Relation):
+
+1. **Pedido** (`engines/interiority_corrections.apply_correction`): acao
+   `correction` (alegacao de correcao) ou `retraction` (retratacao) sobre um
+   alvo (`experience`, `question` ou `elaboracao`) com `reason` e
+   `source_refs` (proveniencia do proprio pedido) e `idempotency_key`
+   vinculada ao pedido original.
+2. **Propagacao** (`core/db/derived_corrections._closure`): alvo + derivacoes
+   deterministicas viram impactos com `role` (`source`/`derivation`) e fonte
+   imediata (`upstream_kind`/`upstream_id` — voz -> elaboracao ->
+   experiencia/questao). So linhas do MESMO escopo sao alcancadas.
+3. **Bloqueio de recuperacao**: `retraction` nasce com todos os impactos
+   `retracted` (exclusao definitiva da leitura, tombstone auditavel);
+   `correction` nasce com todos `pending` e `context.retrieve` **nao entrega
+   o material** enquanto houver reconciliacao pendente — as contagens por
+   estado vem em `correction_withheld` (nunca silenciosa, nunca ausencia).
+4. **Reconciliacao** (`reconcile_correction`): decisao por registro
+   (`retracted` = retirado; `retained` = mantido apos revisao) com `reason`
+   e `reviewer_id`, gravada na trilha (`derived_correction_impacts`).
+   Decisoes parciais mantem o pedido `pending_reconciliation` e o bloqueio
+   nos registros restantes; sem impactos pendentes o pedido fecha como
+   `reconciled`.
+5. **Retomada**: registros `retained` voltam a ser lidos; `retracted` e
+   `pending` continuam fora do recorte. Regra de uniao: decisao `retained`
+   de um pedido nunca desbloqueia o bloqueio de outro pedido.
+
+Tabelas novas: `derived_corrections` (pedido: acao, alvo, motivo,
+referencias, status) e `derived_correction_impacts` (trilha por registro:
+papel, fonte imediata, estado/decisao, motivo, revisor, carimbos).
+
+## 3. Garantias e testes
+
+| Garantia | Como fica | Teste |
+|---|---|---|
+| Correcao/retratacao rastreavel ate a fonte e suas derivacoes | impacto por registro com `role` e `upstream_kind`/`upstream_id`; pedido com `source_refs` e `reason` | `tests/test_m2_derived_corrections.py` |
+| Leitura segura com reconciliacao pendente | `pending`/`retracted` fora de `context.retrieve`; `correction_withheld` por estado; voz bloqueada nao entrega `content` | idem |
+| Isolamento entre instancias e Relations | escopo fail-closed do M2 (`engines/interiority_scope.py`); alvo de outro escopo recusado (`correction_target_out_of_scope`); impactos carimbados por instancia + Relation | idem |
+| Preservacao dos demais escopos | correcao/retratacao numa Relation nao altera leitura nem linhas de outra Relation/instancia | idem |
+| Repeticao idempotente | `UNIQUE(agent_instance, idempotency_key)` + replay do payload (`idempotency_key_payload_mismatch`); reconciliacao repetida e no-op; corrida de chave devolve o vencedor | idem |
+| Falhas observaveis | codigos `ValueError` (`correction_target_not_found`, `correction_target_out_of_scope`, `correction_impact_unknown`, `correction_impact_already_resolved`, `correction_decisions_required`, ...); transacao unica com rollback | idem |
+| Expurgo por Relation completo | `derived_corrections`/`derived_correction_impacts` no mapa de `core/db/erase.py` (motivo/decisao redigidos; escopo e auditoria preservados) | idem |
+
+## 4. Mecanismo (estados e sentinelas)
+
+- **Pedido**: `pending_reconciliation` -> `reconciled` (CAS versionado).
+- **Impacto**: `pending` -> `retracted` | `retained` (decisao final, uma
+  vez; decisao igual repetida e no-op, decisao diferente responde
+  `correction_impact_already_resolved`). Retratacao nasce `retracted`.
+- **Leitura**: bloqueado = impacto `pending` (bloqueio ate revisao) ou
+  `retracted` (retirada permanente). O recorte nunca afirma ausencia: a
+  contagem por estado vem em `correction_withheld`.
+- **Escopo**: mesma porta fail-closed do circuito (instancia vinculada
+  server-side + Relation com cadastro verificado +
+  `require_eligible_relation`); pedido/decisao de outro escopo responde
+  `correction_out_of_scope`, sem oraculo sobre alheios.
+- **Sem mudanca de conteudo da fonte**: este corte registra e propaga a
+  correcao/retratacao; reescrita do texto da fonte continua com os mecanismos
+  existentes (`question.revise` CAS para questoes) e permanece aberta para
+  experiencias/vozes (Secao 5).
+
+## 5. O que permanece aberto (nao declarado aceito)
+
+1. **Reescrita/substituicao de conteudo da fonte** (experiencias, vozes):
+   `correction` hoje bloqueia, propaga e reconcilia; o texto corrigido em si
+   entra como novo registro (nova experiencia/elaboracao), nunca sobrescrito.
+2. **Linhagem implicita por `source_refs`** e derivados fora do circuito M1
+   (unidades de conhecimento e `knowledge_question_unit_links` do R1c,
+   indices e caches vetoriais mem0/Qdrant — incerteza I6 do contrato M0).
+3. **Leitores fora de `context.retrieve`**: montagem de prompt legada,
+   cockpit/admin, probes e replay de escrita nao aplicam o bloqueio.
+4. **Autenticacao de transporte** (item 4 do M2): `participant_user_id`,
+   `reviewer_id` e claims de Relation continuam alegacao do chamador ate o
+   adaptador do hospedeiro provar a identidade.
+5. **C12 remanescente** (item 5 do M2): agregados globais auditaveis por
+   instancia, memoria historica do admin e inventario/expurgo de vetores.
+6. **Retencao/tombstone de longo prazo** dos pedidos reconciliados e
+   politica de expurgo do proprio ledger alem do expurgo por Relation.
+
+Nenhum item acima e declarado aceito por este corte; a suíte completa roda na
+CI `test`.

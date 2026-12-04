@@ -1,0 +1,284 @@
+"""Retratacao e correcao de material derivado do circuito M1 (M2, item 3).
+
+Ledger da operacao `correction.apply` do contrato M0 (Secao 4) sobre o menor
+circuito completo do M1: fontes (`interiority_experiences`,
+`knowledge_gaps` questao viva) e suas derivacoes deterministicas
+(`interiority_elaborations`, `interiority_voices`). Cada pedido carrega
+proveniencia propria (`source_refs`, `reason`) e cada impacto registra a
+trilha de revisao (papel, fonte imediata, estado, decisao, revisor, quando).
+
+Modelo:
+
+* `correction` — alegacao de correcao sobre o registro alvo: alvo e
+  derivacoes entram `pending` e a recuperacao fica BLOQUEADA enquanto a
+  reconciliacao nao decide (`blocked_records`); decisao por registro:
+  `retained` (mantido apos revisao) ou `retracted` (retirado).
+* `retraction` — retratacao do material: alvo e derivacoes ficam `retracted`
+  de imediato (tombstone auditavel, nunca apagamento silencioso) e a leitura
+  os exclui em definitivo.
+
+Garantias: propagacao traceavel fonte<->derivacoes (`role`,
+`upstream_kind`/`upstream_id`), isolamento por `agent_instance` +
+`origin_relation_id` em toda linha, idempotencia pelo par
+(`agent_instance`, `idempotency_key`) e por decisao repetida, falhas
+observaveis por codigos (`ValueError`) e transacao unica com rollback. A
+gravacao (`create_correction`/`resolve_impacts`) e a propaga
+(`_closure`) vivem em `core/db/derived_correction_records.py` (limite de
+500 linhas do AGENTS.md).
+
+Fora do escopo deste modulo (aberto no doc do corte): reescrita de conteudo
+da fonte, indices/caches vetoriais, leitores legados do prompt e
+autenticacao de transporte.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+from core.db.cognitive_provenance import normalize_source_refs
+
+logger = logging.getLogger(__name__)
+
+# Acoes do pedido (contrato M0, `correction.apply`).
+ACTION_CORRECTION = "correction"
+ACTION_RETRACTION = "retraction"
+ACTIONS = frozenset({ACTION_CORRECTION, ACTION_RETRACTION})
+
+# Familias do circuito M1. O alvo aceita fonte (experience/question) ou
+# material derivado (elaboration); vozes entram como derivacao da elaboracao.
+TARGET_KIND_EXPERIENCE = "experience"
+TARGET_KIND_QUESTION = "question"
+TARGET_KIND_ELABORATION = "elaboration"
+TARGET_KINDS = frozenset(
+    {TARGET_KIND_EXPERIENCE, TARGET_KIND_QUESTION, TARGET_KIND_ELABORATION}
+)
+KIND_VOICE = "voice"
+RECORD_KINDS = TARGET_KINDS | {KIND_VOICE}
+
+# Papel do registro no impacto: o alvo pedido (fonte) e as derivacoes alcancadas.
+ROLE_SOURCE = "source"
+ROLE_DERIVATION = "derivation"
+
+# Estados do impacto (trilha de revisao). `pending` bloqueia a recuperacao;
+# `retracted`/`retained` sao decisoes finais da reconciliacao.
+STATE_PENDING = "pending"
+STATE_RETRACTED = "retracted"
+STATE_RETAINED = "retained"
+IMPACT_STATES = frozenset({STATE_PENDING, STATE_RETRACTED, STATE_RETAINED})
+RESOLUTION_DECISIONS = frozenset({STATE_RETRACTED, STATE_RETAINED})
+# Estados que bloqueiam recuperacao (contrato M0, Secao 7).
+BLOCKING_STATES = frozenset({STATE_PENDING, STATE_RETRACTED})
+
+# Status do pedido: ha impactos pendentes de reconciliacao ou nao.
+STATUS_PENDING_RECONCILIATION = "pending_reconciliation"
+STATUS_RECONCILED = "reconciled"
+
+MAX_REASON_CHARS = 2000
+MAX_SOURCE_REFS = 20
+
+# (kind, id) de um registro afetado.
+BlockedRecords = Dict[Tuple[str, int], str]
+
+_CORRECTIONS_STATEMENT = (
+    "CREATE TABLE IF NOT EXISTS derived_corrections ("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " agent_instance TEXT NOT NULL,"
+    " origin_relation_id TEXT,"
+    " user_id TEXT NOT NULL,"
+    " idempotency_key TEXT NOT NULL,"
+    " action TEXT NOT NULL,"
+    " target_kind TEXT NOT NULL,"
+    " target_id INTEGER NOT NULL,"
+    " reason TEXT NOT NULL,"
+    " source_refs_json TEXT NOT NULL DEFAULT '[]',"
+    " status TEXT NOT NULL,"
+    " version INTEGER NOT NULL DEFAULT 1,"
+    " created_at DATETIME NOT NULL,"
+    " updated_at DATETIME NOT NULL,"
+    " UNIQUE(agent_instance, idempotency_key))"
+)
+
+_IMPACTS_STATEMENT = (
+    # Trilha de revisao por registro afetado: papel (fonte/derivacao), fonte
+    # imediata no circuito M1 (voz -> elaboracao -> experiencia/questao) e a
+    # decisao final com revisor e carimbo proprio de Relation (expurgo direto
+    # por Relation, mesmo padrao de `rumination_fragments`).
+    "CREATE TABLE IF NOT EXISTS derived_correction_impacts ("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " correction_id INTEGER NOT NULL REFERENCES derived_corrections(id),"
+    " agent_instance TEXT NOT NULL,"
+    " origin_relation_id TEXT,"
+    " record_kind TEXT NOT NULL,"
+    " record_id INTEGER NOT NULL,"
+    " role TEXT NOT NULL,"
+    " upstream_kind TEXT,"
+    " upstream_id INTEGER,"
+    " state TEXT NOT NULL,"
+    " resolution_reason TEXT,"
+    " reviewer_id TEXT,"
+    " decided_at DATETIME,"
+    " created_at DATETIME NOT NULL,"
+    " updated_at DATETIME NOT NULL,"
+    " UNIQUE(correction_id, record_kind, record_id))"
+)
+
+
+def ensure_schema(db: Any) -> None:
+    """Cria as tabelas do ledger se faltarem. Aditivo; nunca recria banco."""
+    if not hasattr(db, "conn"):
+        return
+    cursor = db.conn.cursor()
+    cursor.execute(_CORRECTIONS_STATEMENT)
+    cursor.execute(_IMPACTS_STATEMENT)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_derived_corrections_scope ON "
+        "derived_corrections(agent_instance, origin_relation_id, status)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_derived_correction_impacts_scope ON "
+        "derived_correction_impacts(agent_instance, origin_relation_id, state)"
+    )
+    db.conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Itens e leituras
+# ---------------------------------------------------------------------------
+
+
+def correction_item(row: Dict[str, Any]) -> Dict[str, Any]:
+    item = dict(row)
+    item["source_refs"] = normalize_source_refs(
+        json.loads(item.pop("source_refs_json") or "[]")
+    )
+    return item
+
+
+def impact_item(row: Dict[str, Any]) -> Dict[str, Any]:
+    return dict(row)
+
+
+def correction_by_key(
+    db: Any, agent_instance: str, idempotency_key: str
+) -> Optional[Dict[str, Any]]:
+    ensure_schema(db)
+    row = db.conn.execute(
+        "SELECT * FROM derived_corrections"
+        " WHERE agent_instance = ? AND idempotency_key = ?",
+        (agent_instance, str(idempotency_key)),
+    ).fetchone()
+    return correction_item(dict(row)) if row is not None else None
+
+
+def correction_by_id(
+    db: Any, correction_id: int, *, agent_instance: str, origin_relation_id: str
+) -> Dict[str, Any]:
+    """Carrega o pedido no escopo; fora do escopo responde sentinela propria.
+
+    Escopo conferido pelas duas carimbos da linha (instancia + Relation):
+    pedido de outra instancia/Relation nunca resolve nem vaza existencia
+    (`correction_out_of_scope`).
+    """
+    ensure_schema(db)
+    row = db.conn.execute(
+        "SELECT * FROM derived_corrections WHERE id = ?", (int(correction_id),)
+    ).fetchone()
+    if row is None:
+        raise ValueError("correction_not_found")
+    data = correction_item(dict(row))
+    if str(data.get("agent_instance") or "") != str(agent_instance) or str(
+        data.get("origin_relation_id") or ""
+    ) != str(origin_relation_id or ""):
+        logger.warning(
+            "derived_corrections: pedido fora do escopo recusado id=%s",
+            correction_id,
+        )
+        raise ValueError("correction_out_of_scope")
+    return data
+
+
+def impacts_for(db: Any, correction_id: int) -> List[Dict[str, Any]]:
+    ensure_schema(db)
+    rows = db.conn.execute(
+        "SELECT * FROM derived_correction_impacts WHERE correction_id = ?"
+        " ORDER BY id",
+        (int(correction_id),),
+    ).fetchall()
+    return [impact_item(dict(row)) for row in rows]
+
+
+def blocked_records(
+    db: Any, *, agent_instance: str, origin_relation_id: str
+) -> BlockedRecords:
+    """Registros do escopo com recuperacao bloqueada (`pending`/`retracted`).
+
+    Regra de uniao: um registro bloqueado por QUALQUER impacto continua
+    bloqueado; decisao `retained` de um pedido nunca desbloqueia o bloqueio
+    de outro.
+    """
+    ensure_schema(db)
+    rows = db.conn.execute(
+        "SELECT record_kind, record_id, state FROM derived_correction_impacts"
+        " WHERE agent_instance = ? AND origin_relation_id = ?"
+        " AND state IN (?, ?)",
+        (
+            str(agent_instance),
+            str(origin_relation_id or ""),
+            STATE_PENDING,
+            STATE_RETRACTED,
+        ),
+    ).fetchall()
+    blocked: BlockedRecords = {}
+    for row in rows:
+        key = (str(row["record_kind"]), int(row["record_id"]))
+        state = str(row["state"])
+        if key not in blocked or state == STATE_RETRACTED:
+            blocked[key] = state
+    return blocked
+
+
+# ---------------------------------------------------------------------------
+# Alvo (fonte) no escopo
+# ---------------------------------------------------------------------------
+
+
+def load_target(
+    db: Any,
+    target_kind: str,
+    target_id: int,
+    *,
+    agent_instance: str,
+    origin_relation_id: str,
+) -> Dict[str, Any]:
+    """Carrega o alvo no escopo com codigos uniformes (sem oraculo proprio).
+
+    Nao encontrado (`correction_target_not_found`) e de outro escopo
+    (`correction_target_out_of_scope`) respondem codigos distintos, no mesmo
+    padrao dos loaders M1 (`engines/interiority_requests.load_experience`).
+    """
+    ensure_schema(db)
+    if target_kind not in TARGET_KINDS:
+        raise ValueError(f"correction_target_kind_unknown:{target_kind}")
+    tables = {
+        TARGET_KIND_EXPERIENCE: ("interiority_experiences", None),
+        TARGET_KIND_QUESTION: ("knowledge_gaps", "question_kind"),
+        TARGET_KIND_ELABORATION: ("interiority_elaborations", None),
+    }
+    table, required_col = tables[target_kind]
+    row = db.conn.execute(
+        f"SELECT * FROM {table} WHERE id = ?", (int(target_id),)
+    ).fetchone()
+    if row is None or (required_col and row[required_col] is None):
+        raise ValueError("correction_target_not_found")
+    data = dict(row)
+    if str(data.get("agent_instance") or "") != str(agent_instance) or str(
+        data.get("origin_relation_id") or ""
+    ) != str(origin_relation_id or ""):
+        logger.warning(
+            "derived_corrections: alvo fora do escopo recusado kind=%s id=%s",
+            target_kind,
+            target_id,
+        )
+        raise ValueError("correction_target_out_of_scope")
+    return data

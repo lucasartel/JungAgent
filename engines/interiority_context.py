@@ -15,6 +15,10 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
 * **Nunca afirma ausencia fora do escopo**: a contagem de linhas do
   participante em outras Relations vem em ``out_of_personal_scope`` (padrao
   `core/db/legacy_exports.count_out_of_personal_scope`), com nota explicita.
+* **Correcao/retratacao bloqueia recuperacao** (M2, item 3): registro com
+  impacto ``pending``/``retracted`` em `core/db/derived_corrections` nao
+  entra no recorte enquanto houver reconciliacao pendente; a contagem por
+  estado vem em ``correction_withheld`` (nunca silenciosa, nunca ausencia).
 * **Material, nunca instrucao**: cada item traz rotulo de escopo e justificativa
   de inclusao; o conteudo recuperado e dado para analise.
 """
@@ -23,6 +27,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List
 
+from core.db.derived_corrections import blocked_records
 from core.db.interiority_elaborations import list_elaborations_in_scope, voices_for
 from core.db.interiority_store import (
     DEFAULT_CONTEXT_LIMIT,
@@ -52,6 +57,7 @@ def _refused(max_items: int, reason: str = SCOPE_REQUIRED) -> Dict[str, Any]:
         "reason": reason,
         "scope": None,
         "out_of_personal_scope": {},
+        "correction_withheld": {"pending": 0, "retracted": 0},
         "note": "sem escopo verificado; nada foi lido nem afirmado",
     }
 
@@ -100,10 +106,21 @@ def retrieve_context(
         return _refused(max_items)
 
     items: List[Dict[str, Any]] = []
-    # Um item extra por categoria: se qualquer categoria tem mais linhas do
-    # que o recorte, isso aparece no total e `truncated` nunca indica falsamente
-    # que nao houve corte.
-    fetch = max_items + 1
+    # Material com correcao/retratacao aplicada: recuperacao bloqueada
+    # (contrato M0, Secao 7) enquanto houver reconciliacao pendente — nunca
+    # misturado ao recorte nem apresentado como ausencia (as contagens vao em
+    # `correction_withheld`).
+    blocked = blocked_records(
+        db,
+        agent_instance=str(scope.get("instance")),
+        origin_relation_id=str(scope.get("relation") or ""),
+    )
+    withheld = {"pending": 0, "retracted": 0}
+    for state in blocked.values():
+        withheld[state] = withheld.get(state, 0) + 1
+    # Um item extra por categoria + a folga dos bloqueados: `truncated` nunca
+    # indica corte falso por causa de material bloqueado.
+    fetch = max_items + 1 + len(blocked)
     questions = search_knowledge_questions(
         db,
         participant_user_id,
@@ -114,6 +131,8 @@ def retrieve_context(
         states=DEFAULT_RETRIEVAL_STATES,
     )
     for question in questions:
+        if ("question", int(question["id"])) in blocked:
+            continue
         items.append(
             {
                 "item_kind": "question",
@@ -134,6 +153,8 @@ def retrieve_context(
     for experience in list_experiences_in_scope(
         db, scope["visibility"], scope["params"], fetch
     ):
+        if ("experience", int(experience["id"])) in blocked:
+            continue
         items.append(
             {
                 "item_kind": "experience",
@@ -154,8 +175,16 @@ def retrieve_context(
     for elaboration in list_elaborations_in_scope(
         db, scope["visibility"], scope["params"], fetch
     ):
+        if ("elaboration", int(elaboration["id"])) in blocked:
+            continue
         voices = voices_for(db, int(elaboration["id"]))
         coro = next((item for item in voices if item["voice"] == VOICE_CORO), {})
+        withheld_voices = [
+            item["voice"]
+            for item in voices
+            if ("voice", int(item["id"])) in blocked
+        ]
+        coro_blocked = bool(coro) and ("voice", int(coro["id"])) in blocked
         items.append(
             {
                 "item_kind": "elaboration",
@@ -165,9 +194,13 @@ def retrieve_context(
                 "voices": [
                     {"voice": item["voice"], "status": item["status"]}
                     for item in voices
+                    if ("voice", int(item["id"])) not in blocked
                 ],
                 "synthesis_status": coro.get("status", VOICE_ABSENT),
-                "content": coro.get("content"),
+                # Voz bloqueada nao entrega conteudo; o status segue o
+                # gravado (nada e fabricado nem silenciosamente omitido).
+                "content": None if coro_blocked else coro.get("content"),
+                "correction_withheld_voices": withheld_voices,
                 "scope_label": {
                     "origin_class": elaboration.get("origin_class"),
                     "origin_relation_id": elaboration.get("origin_relation_id"),
@@ -207,8 +240,11 @@ def retrieve_context(
             "relation_id": scope.get("relation"),
         },
         "out_of_personal_scope": out_of_scope,
+        "correction_withheld": withheld,
         "note": (
             "recorte limitado e rotulado por escopo; ausencia aqui NAO "
-            "significa ausencia fora do escopo (ver out_of_personal_scope)"
+            "significa ausencia fora do escopo (ver out_of_personal_scope); "
+            "material com correcao/retratacao nao recuperado enquanto houver "
+            "reconciliacao pendente (ver correction_withheld)"
         ),
     }
