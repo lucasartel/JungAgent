@@ -32,6 +32,7 @@ else:
 
 from core.database import HybridDatabaseManager  # noqa: E402
 from core.db import interiority_elaborations as elabs  # noqa: E402
+from core.db import interiority_records as records  # noqa: E402
 from core.db import interiority_store as store  # noqa: E402
 from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
 
@@ -351,10 +352,12 @@ def _sync_finalize_race(tmp_path, monkeypatch, *, close_by_other):
 
     A conexao A calcula o resultado com o coro ainda ausente e so grava depois
     que a conexao B concluir o coro (e, quando ``close_by_other``, fechar a
-    elaboracao). O fechamento inteiro roda sob a guarda do banco (M2): o
-    fechamento de B nao cai no meio do de A — roda em thread propria e fica
-    retido ate A entregar a guarda. Devolve os calculos de A, o resultado
-    gravado por A e o registrado pela conexao B.
+    elaboracao). O fechamento inteiro roda sob a guarda do banco (M2) e o
+    ``ensure_schema`` da gravacao tambem: a gravacao de B passa pela guarda
+    ANTES de A abrir a janela dele e a escrita cai no meio do fechamento de A —
+    a janela que o CAS do fechamento cobre. O fechamento de B nao cai no meio do
+    de A — roda em thread propria e fica retido ate A entregar a guarda. Devolve
+    os calculos de A, o resultado gravado por A e o registrado pela conexao B.
     """
     db_a = _db(tmp_path)
     db_b = _db(tmp_path)  # segunda conexao no mesmo banco: corrida real
@@ -366,6 +369,7 @@ def _sync_finalize_race(tmp_path, monkeypatch, *, close_by_other):
     computed: list = []
     outcome: list = []
     errors: list = []
+    other: list = []
     computed_event = threading.Event()
     release = threading.Event()
     real_status = elabs.elaboration_status
@@ -380,28 +384,59 @@ def _sync_finalize_race(tmp_path, monkeypatch, *, close_by_other):
 
     monkeypatch.setattr(elabs, "elaboration_status", synced_status)
 
+    real_ensure = records.ensure_schema
+    schema_passed = threading.Event()
+    release_writer = threading.Event()
+
+    def early_schema(db_):
+        # O `ensure_schema` da gravacao faz parte da guarda (M2): roda antes de
+        # A abrir a janela dele e a gravacao so grava depois — a escrita entra
+        # no meio do fechamento de A, exatamente o que o CAS dele detecta.
+        real_ensure(db_)
+        if threading.current_thread().name == "gravador_b":
+            schema_passed.set()
+            assert release_writer.wait(timeout=10)
+
+    monkeypatch.setattr(records, "ensure_schema", early_schema)
+
     def close():
         try:
             outcome.append(elabs.finalize_elaboration(db_a, elaboration_id))
         except Exception as exc:  # noqa: BLE001 — a corrida nao pode sumir
             errors.append(exc)
 
+    def record_b():
+        try:
+            other.append(
+                elabs.record_voice(
+                    db_b,
+                    elaboration_id,
+                    "coro",
+                    status=store.VOICE_RECORDED,
+                    content="sintese concluida pela conexao B",
+                    error_detail=None,
+                    duration_ms=5,
+                    source_refs=[f"conversation#{conv}"],
+                    provenance={"origin_class": "relation_private"},
+                    origin_relation_id=rel,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            errors.append(exc)
+
+    writer_b = threading.Thread(target=record_b, name="gravador_b")
+    writer_b.start()
+    assert schema_passed.wait(timeout=10)  # B ja passou pela guarda do schema
+
     thread_a = threading.Thread(target=close, name="fechador_a")
     thread_a.start()
     assert computed_event.wait(timeout=10)  # A ja calculou com o coro ausente
 
-    other_voice = elabs.record_voice(
-        db_b,
-        elaboration_id,
-        "coro",
-        status=store.VOICE_RECORDED,
-        content="sintese concluida pela conexao B",
-        error_detail=None,
-        duration_ms=5,
-        source_refs=[f"conversation#{conv}"],
-        provenance={"origin_class": "relation_private"},
-        origin_relation_id=rel,
-    )
+    release_writer.set()  # a gravacao de B cai na janela do fechamento de A
+    writer_b.join(timeout=15)
+    assert not writer_b.is_alive()
+    assert errors == [] and len(other) == 1
+
     closed: list = []
     closer_b = None
     if close_by_other:
@@ -431,7 +466,7 @@ def _sync_finalize_race(tmp_path, monkeypatch, *, close_by_other):
         "computed": computed,
         "errors": errors,
         "outcome": outcome,
-        "other_voice": other_voice,
+        "other_voice": other[0],
         "closed_by_other": closed_by_other,
     }
 

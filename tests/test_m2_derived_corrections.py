@@ -4116,14 +4116,15 @@ def test_finalize_window_shared_connection_commit_cannot_interfere(
 
     Interrupcao exata: depois de atualizar o registro e antes do versionamento
     e do `commit` — a transacao do fechamento aberta. Duas chamadas reais que
-    commitam nessa conexao ficam de fora da janela: `db.transaction` (gravacao
-    + `commit` sob `db._lock`, unificado a guarda do banco) e o `ensure_schema`
-    do circuito (DDL + `commit`, que os leitores concorrentes rodam). Sem a
-    protecao, o `commit` de qualquer uma delas confirmaria a atualizacao no
-    meio — `status` novo visivel com o impacto ainda decidido na versao
-    antiga, exatamente o material que voltou a `pending` exposto. Com a guarda
-    em todo o fechamento, nada entra na janela e a gravacao + o versionamento
-    viram visiveis juntos.
+    commitam nessa conexao disputam a MESMA guarda e ficam de fora da janela:
+    `db.transaction` (gravacao + `commit` sob `db._lock`, unificado a guarda do
+    banco) e o `ensure_schema` do circuito (DDL + `commit`, que os leitores
+    concorrentes rodam — tambem inteiro sob a guarda desde a verificacao,
+    revisao M2). Sem a protecao, o `commit` de qualquer uma delas confirmaria a
+    atualizacao no meio — `status` novo visivel com o impacto ainda decidido na
+    versao antiga, exatamente o material que voltou a `pending` exposto. Com a
+    guarda em todo o fechamento, as duas chamadas ESPERAM e a gravacao + o
+    versionamento viram visiveis juntos.
     """
     db = _db(tmp_path)
     rel = _register(db, "alice", instance=_INSTANCE_A)
@@ -4195,7 +4196,9 @@ def test_finalize_window_shared_connection_commit_cannot_interfere(
         "o `commit` sob `db._lock` caiu no meio da transacao do fechamento"
     )
     schema_racer.join(timeout=0.5)
-    assert ensured.is_set()  # o `ensure_schema` nao trava: so nao pode commitar
+    assert not ensured.is_set(), (
+        "o `commit` do `ensure_schema` caiu no meio da transacao do fechamento"
+    )
     assert _finalize_window_state(probe, elaboration_id) == (
         "partial",
         STATE_RETAINED,
@@ -4209,6 +4212,7 @@ def test_finalize_window_shared_connection_commit_cannot_interfere(
     assert (
         not closer.is_alive() and not racer.is_alive() and not schema_racer.is_alive()
     )
+    assert ensured.is_set()  # as duas chamadas rodaram depois do fechamento
     assert "error" not in outcome and "closed" in outcome
     assert outcome["closed"]["status"] == "completed"
 
@@ -4303,6 +4307,174 @@ def test_finalize_failure_rolls_back_inside_the_guard_window(tmp_path, monkeypat
 
     assert isinstance(outcome.get("error"), sqlite3.OperationalError)
     # Rollback real mesmo com a chamada concorrente na janela: nada da
+    # atualizacao fica commitado e a decisao continua cobrindo o material
+    # que ela de fato revisou.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 0
+    assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_RETAINED
+
+
+def test_ensure_schema_check_window_cannot_open_a_close_before_the_commit(
+    tmp_path,
+):
+    """Janela EXATA da revisao: verificacao passada, `commit` ainda nao.
+
+    Com a conexao livre, o `ensure_schema` do circuito passava pela verificacao
+    de `in_transaction` sem guarda e o fechamento iniciava a transacao dele na
+    mesma conexao antes do `commit()` daqui — o `commit` concorrente confirmava
+    a transacao do fechamento antes do versionamento do impacto (chamadores sem
+    guarda propria, `experience_by_id` e `elaboration_by_key`, vivem nessa
+    janela). Com a guarda em todo o `ensure_schema`, o fechamento iniciado
+    nessa janela ESPERA: a transacao dele so nasce depois do `commit`, e o
+    fechamento termina inteiro — gravacao e versionamento visiveis juntos.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "JANELA_DA_VERIFICACAO"
+    )
+
+    probe = _reader(tmp_path)
+    armed = threading.Event()
+    release = threading.Event()
+
+    def _pause():
+        # Janela EXATA: verificacao de `in_transaction` ja passou, DDL e
+        # `commit` ainda nao rodaram.
+        armed.set()
+        assert release.wait(timeout=10)
+
+    db.conn = _HookedConn(db.conn, _pause)
+    outcome: dict = {}
+
+    def _ensure():
+        try:
+            interiority_store.ensure_schema(db)
+            outcome["ensured"] = True
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["ensure_error"] = exc
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["close_error"] = exc
+
+    opener = threading.Thread(target=_ensure)
+    opener.start()
+    assert armed.wait(timeout=10)
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    closer.join(timeout=0.5)
+    # O fechamento iniciado na janela espera a guarda: nada de transacao dele
+    # aberta antes do `commit` do schema e nada decidido pela metade.
+    assert closer.is_alive() and "closed" not in outcome, (
+        "o fechamento entrou entre a verificacao e o `commit` do `ensure_schema`"
+    )
+    assert not db.conn.in_transaction
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    opener.join(timeout=15)
+    closer.join(timeout=15)
+    assert not opener.is_alive() and not closer.is_alive()
+    assert "ensure_error" not in outcome and outcome.get("ensured") is True
+    assert "close_error" not in outcome and outcome["closed"]["status"] == "completed"
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "completed",
+        STATE_PENDING,
+        1,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 1
+
+
+def test_ensure_schema_commit_waits_for_a_close_failure_rollback(tmp_path, monkeypatch):
+    """Falha no fechamento com rollback: o `commit` do `ensure_schema` espera.
+
+    Mesma janela do fechamento terminando em FALHA antes do versionamento, com
+    o `ensure_schema` do circuito (DDL + `commit`, que os leitores concorrentes
+    rodam) chamado de forma concorrente na mesma conexao. O `commit` dele tem
+    de esperar a guarda ate o rollback do fechamento — sem a protecao, ele
+    confirmaria a atualizacao antes do rollback e o rollback ja nao teria o que
+    desfazer: `status` novo sem a versao nova e com a decisao ainda na versao
+    antiga ficaria gravado.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "ROLLBACK_COMMIT_ALHEIO"
+    )
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+
+    def failing_change(db_, **kwargs):
+        # Janela EXATA: registro atualizado, versionamento e commit ainda nao,
+        # terminando em FALHA — o rollback do fechamento vem em seguida.
+        window.set()
+        assert release.wait(timeout=10)
+        raise sqlite3.OperationalError("falha_no_meio_do_fechamento")
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", failing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    ensured = threading.Event()
+
+    def _ensure():
+        interiority_store.ensure_schema(db)
+        ensured.set()
+
+    schema_racer = threading.Thread(target=_ensure)
+    schema_racer.start()
+    schema_racer.join(timeout=0.5)
+    assert not ensured.is_set(), (
+        "o `commit` do `ensure_schema` caiu no meio da transacao do fechamento"
+    )
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    schema_racer.join(timeout=15)
+    assert not closer.is_alive() and not schema_racer.is_alive()
+
+    assert isinstance(outcome.get("error"), sqlite3.OperationalError)
+    assert ensured.is_set()  # o `commit` so rodou depois do rollback
+    # Rollback real mesmo com o `commit` concorrente na janela: nada da
     # atualizacao fica commitado e a decisao continua cobrindo o material
     # que ela de fato revisou.
     assert _finalize_window_state(probe, elaboration_id) == (
