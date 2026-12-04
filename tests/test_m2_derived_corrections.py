@@ -4707,6 +4707,287 @@ def test_links_ensure_schema_commit_waits_for_a_close_failure_rollback(
 
 
 # ---------------------------------------------------------------------------
+# `rebuild_question_unit_links`: confirma ou desfaz APENAS a transacao que
+# ele proprio iniciou — a transacao do chamador e do chamador
+# ---------------------------------------------------------------------------
+
+
+_STAMP_2033 = "2033-01-01T00:00:00+00:00"
+
+
+def _links_rows(db, gap_id):
+    """Linhas da projecao de uma questao, em ordem estavel de unidade."""
+    return [
+        dict(row)
+        for row in db.conn.execute(
+            "SELECT * FROM knowledge_question_unit_links WHERE gap_id = ?"
+            " ORDER BY unit_id",
+            (int(gap_id),),
+        ).fetchall()
+    ]
+
+
+def _marker_insert(db, rel, tag):
+    """Insercao ANTERIOR do chamador, sem commit: a transacao e dele."""
+    db.conn.execute(
+        "INSERT INTO conversations"
+        " (user_id, user_name, user_input, ai_response, relation_id,"
+        " agent_instance)"
+        " VALUES ('alice', 'alice', ?, 'marcador', ?, ?)",
+        (f"marcador {tag}", rel, _INSTANCE_A),
+    )
+
+
+def _marker_count(db, rel, tag):
+    return int(
+        db.conn.execute(
+            "SELECT COUNT(*) FROM conversations WHERE user_input = ?"
+            " AND relation_id = ?",
+            (f"marcador {tag}", rel),
+        ).fetchone()[0]
+    )
+
+
+def _two_unit_question(db, rel, conv, tag):
+    """Questao candidata com DUAS unidades vinculadas (R1c).
+
+    Da trabalho real ao rebuild com mais de uma escrita no laco: a falha
+    injetada no meio (segunda unidade) alcanca a primeira ja gravada.
+    Devolve `(gap_id, unit_id_1, unit_id_2)`.
+    """
+    first = db.consolidate_knowledge_unit(
+        content=f"primeira unidade de ALICE em {tag}",
+        unit_kind="distinction",
+        epistemic_status="source_claim",
+        source_kind="conversation",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    second = db.consolidate_knowledge_unit(
+        content=f"segunda unidade de ALICE em {tag}",
+        unit_kind="distinction",
+        epistemic_status="source_claim",
+        source_kind="conversation",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    registered = knowledge_questions.register_candidate_question(
+        db,
+        user_id="alice",
+        topic="memoria",
+        the_gap=f"como as unidades de {tag} sustentam a resposta?",
+        question_kind="sense_question",
+        source_kind="conversation",
+        relevance_justification="orienta o suporte da questao na resposta",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        linked_unit_ids=[int(first["unit_id"]), int(second["unit_id"])],
+    )
+    assert registered is not None
+    return (
+        int(registered["gap_id"]),
+        int(first["unit_id"]),
+        int(second["unit_id"]),
+    )
+
+
+def _fail_on_second_unit(monkeypatch):
+    """Falha no MEIO do rebuild: primeira unidade ja gravada, segunda nao."""
+    calls: list = []
+    real_unit_row = knowledge_question_links._unit_row
+
+    def failing_unit_row(db_, unit_id):
+        calls.append(int(unit_id))
+        if len(calls) >= 2:
+            raise sqlite3.OperationalError("falha_no_meio_do_rebuild")
+        return real_unit_row(db_, unit_id)
+
+    monkeypatch.setattr(knowledge_question_links, "_unit_row", failing_unit_row)
+
+
+def test_rebuild_links_respects_caller_commit_in_the_same_connection(tmp_path):
+    """Chamador que transaciona commita: projecao e gravacao juntas.
+
+    O rebuild entra na transacao do chamador (a insercao anterior ja esta
+    la) e NADA confirma por conta propria: o `commit()` incondicional que
+    havia fechava a transacao do chamador no MEIO dela. Com a posse certa,
+    a transacao continua aberta depois do rebuild e o `commit` do chamador
+    leva projecao e insercao juntas.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, unit_id = _linked_question(db, rel, conv, "COMMIT_DO_CHAMADOR")
+    before = _links_rows(db, gap_id)
+
+    _marker_insert(db, rel, "COMMIT_DO_CHAMADOR")
+    result = knowledge_question_links.rebuild_question_unit_links(
+        db, gap_id, now=_STAMP_2033
+    )
+    # O rebuild nao terminou a transacao de quem transaciona.
+    assert db.conn.in_transaction, (
+        "o rebuild confirmou a transacao do chamador pela metade"
+    )
+    db.conn.commit()
+
+    assert result["links"] == 1
+    assert _marker_count(db, rel, "COMMIT_DO_CHAMADOR") == 1
+    rows = _links_rows(db, gap_id)
+    assert rows and all(row["refreshed_at"] == _STAMP_2033 for row in rows)
+    assert [row["id"] for row in rows] == [row["id"] for row in before]
+
+
+def test_rebuild_links_respects_caller_rollback_in_the_same_connection(tmp_path):
+    """Rollback do chamador desfaz TUDO — tambem a projecao regravada.
+
+    Reproducao da revisao: insercao anterior do chamador + rebuild na MESMA
+    transacao + `rollback`. O `commit()` incondicional do rebuild confirmava
+    a insercao pela metade e o `rollback` ja nao tinha o que desfazer — a
+    insercao ficava gravada. Com a posse certa, o `rollback` desfaz a
+    insercao E a projecao: o estado volta ao snapshot anterior.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, unit_id = _linked_question(db, rel, conv, "ROLLBACK_DO_CHAMADOR")
+    before = _links_rows(db, gap_id)
+
+    _marker_insert(db, rel, "ROLLBACK_DO_CHAMADOR")
+    knowledge_question_links.rebuild_question_unit_links(
+        db, gap_id, now=_STAMP_2033
+    )
+    assert db.conn.in_transaction, (
+        "o rebuild confirmou a transacao do chamador pela metade"
+    )
+    db.conn.rollback()
+
+    assert _marker_count(db, rel, "ROLLBACK_DO_CHAMADOR") == 0
+    assert _links_rows(db, gap_id) == before
+    assert not db.conn.in_transaction
+
+
+def test_rebuild_links_nested_under_guard_respects_caller_commit(tmp_path):
+    """Chamada aninhada sob a guarda: commit do chamador leva tudo junto.
+
+    Mesmo desenho do registro da questao (`register_candidate_question`),
+    que chama o rebuild DENTRO da secao guardada dele: a guarda e
+    reentrante e nao protege a transacao preexistente do `commit` do
+    rebuild. Aqui o chamador segura a guarda, transaciona, chama o rebuild
+    e commita — projecao e insercao aparecem juntas.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, unit_id = _linked_question(db, rel, conv, "SOB_A_GUARDA_COMMIT")
+
+    with knowledge_question_links._db_lock(db):
+        _marker_insert(db, rel, "SOB_A_GUARDA_COMMIT")
+        knowledge_question_links.rebuild_question_unit_links(
+            db, gap_id, now=_STAMP_2033
+        )
+        assert db.conn.in_transaction, (
+            "o rebuild confirmou a transacao do chamador pela metade"
+        )
+        db.conn.commit()
+
+    assert _marker_count(db, rel, "SOB_A_GUARDA_COMMIT") == 1
+    rows = _links_rows(db, gap_id)
+    assert rows and all(row["refreshed_at"] == _STAMP_2033 for row in rows)
+    assert not db.conn.in_transaction
+
+
+def test_rebuild_links_nested_under_guard_respects_caller_rollback(tmp_path):
+    """Chamada aninhada sob a guarda: rollback do chamador desfaz tudo.
+
+    Mesmo desenho do teste anterior terminando em `rollback`: nada da
+    insercao anterior nem da projecao pode sobrar commitado. Sem a posse
+    certa da transacao, o `commit` do rebuild confirmava os dois e o
+    rollback nao tinha o que desfazer — a insercao anterior ficava gravada.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, unit_id = _linked_question(db, rel, conv, "SOB_A_GUARDA_ROLLBACK")
+    before = _links_rows(db, gap_id)
+
+    with knowledge_question_links._db_lock(db):
+        _marker_insert(db, rel, "SOB_A_GUARDA_ROLLBACK")
+        knowledge_question_links.rebuild_question_unit_links(
+            db, gap_id, now=_STAMP_2033
+        )
+        assert db.conn.in_transaction, (
+            "o rebuild confirmou a transacao do chamador pela metade"
+        )
+        db.conn.rollback()
+
+    assert _marker_count(db, rel, "SOB_A_GUARDA_ROLLBACK") == 0
+    assert _links_rows(db, gap_id) == before
+    assert not db.conn.in_transaction
+
+
+def test_rebuild_links_rolls_back_only_the_transaction_it_started(
+    tmp_path, monkeypatch
+):
+    """Falha no meio: a transacao PROPRIA do rebuild e desfeita inteira.
+
+    Sem transacao do chamador, a transacao que a primeira escrita abriu e
+    DESTA reconstrucao — e so ela e confirmada (ou desfeita) por ela. A
+    falha injetada na segunda unidade alcanca a primeira ja gravada: o
+    resultado desfeito nao pode ficar nem pendente na conexao.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, _first, _second = _two_unit_question(
+        db, rel, conv, "FALHA_PROPRIA_DO_REBUILD"
+    )
+    before = _links_rows(db, gap_id)
+    _fail_on_second_unit(monkeypatch)
+
+    with pytest.raises(sqlite3.OperationalError):
+        knowledge_question_links.rebuild_question_unit_links(
+            db, gap_id, now=_STAMP_2033
+        )
+
+    assert _links_rows(db, gap_id) == before
+    assert not db.conn.in_transaction, (
+        "a transacao propria do rebuild ficou pendurada apos a falha"
+    )
+
+
+def test_rebuild_links_failure_never_rolls_back_the_caller_transaction(
+    tmp_path, monkeypatch
+):
+    """Falha no meio com chamador que transaciona: a transacao dele fica.
+
+    A reconstrucao confirma ou desfaz APENAS a transacao que ela iniciou —
+    com a transacao do chamador ja aberta ela nao iniciou nenhuma e a falha
+    nao pode desfazer a de quem transaciona: o marcador anterior continua
+    la e o chamador decide o fim (aqui, rollback desfaz tudo).
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    gap_id, _first, _second = _two_unit_question(
+        db, rel, conv, "ROLLBACK_NAO_E_DO_REBUILD"
+    )
+    before = _links_rows(db, gap_id)
+    _fail_on_second_unit(monkeypatch)
+
+    _marker_insert(db, rel, "ROLLBACK_NAO_E_DO_REBUILD")
+    with pytest.raises(sqlite3.OperationalError):
+        knowledge_question_links.rebuild_question_unit_links(
+            db, gap_id, now=_STAMP_2033
+        )
+
+    assert db.conn.in_transaction
+    assert _marker_count(db, rel, "ROLLBACK_NAO_E_DO_REBUILD") == 1
+    db.conn.rollback()
+    assert _marker_count(db, rel, "ROLLBACK_NAO_E_DO_REBUILD") == 0
+    assert _links_rows(db, gap_id) == before
+
+
+# ---------------------------------------------------------------------------
 # Registro da questao candidata: `commit`/`rollback` sob a guarda compartilhada
 # ---------------------------------------------------------------------------
 

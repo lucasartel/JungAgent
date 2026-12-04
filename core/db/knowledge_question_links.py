@@ -47,7 +47,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from core.db.cognitive_ownership import is_globally_readable
 from core.db.cognitive_provenance import AUTHORIZED_AGGREGATE, INSTANCE_GLOBAL
-from core.db.db_lock import db_lock as _shared_db_lock
+from core.db.db_lock import db_lock as _shared_db_lock, db_write as _shared_db_write
 
 logger = logging.getLogger(__name__)
 
@@ -253,10 +253,24 @@ def rebuild_question_unit_links(
     estado do vinculo por unidade. Linha canonica nunca e alterada; ids
     que sairam do canonico tem a projecao removida. A primeira projecao
     carimba ``pinned_content_version``; replays preservam o carimbo.
+
+    Respeita a transacao do CHAMADOR (revisao do circuito): confirma ou
+    desfaz APENAS a transacao que a propria reconstrucao iniciou — secao
+    completa ``core.db.db_write``, o mesmo criterio da fila e do indice.
+    Com transacao ja aberta na conexao (chamador que transaciona — tambem
+    o registro da questao, que chama esta funcao DENTRO da secao guardada
+    dele), a projecao entra na transacao de quem transaciona e NADA e
+    confirmado aqui: o ``commit()`` incondicional que havia confirmava a
+    insercao anterior do chamador no MEIO da transacao dele e o
+    ``rollback`` posterior ja nao tinha o que desfazer. Quem transaciona
+    decide o fim — ``commit`` leva a projecao junto, ``rollback`` desfaz
+    tudo. Sem transacao aberta, a transacao que a primeira escrita abrir
+    e DESTA reconstrucao, e so ela e confirmada (ou desfeita, se a
+    reconstrucao falhar no meio) no fim da secao.
     """
     ensure_schema(db)
     stamp = now or _now_iso()
-    with _db_lock(db):
+    with _shared_db_write(db):
         cursor = db.conn.cursor()
         gap = cursor.execute(
             "SELECT id, question_kind, linked_unit_ids, agent_instance,"
@@ -340,7 +354,6 @@ def rebuild_question_unit_links(
                     (int(gap_id), unit_id),
                 )
                 removed += int(cursor.rowcount or 0)
-        db.conn.commit()
         return {"gap_id": int(gap_id), "links": len(wanted), "removed": removed, **counts}
 
 
@@ -352,7 +365,9 @@ def refresh_question_links_for_unit(
     Descoberta = linhas de projecao existentes + pre-filtro no canonico
     (``linked_unit_ids``), com o filtro real em Python — a busca lexica
     nunca decide escopo. Nunca propaga: falha vira log e o proximo evento
-    ou o rebuild por questao completa.
+    ou o rebuild por questao completa. Cada rebuild respeita a transacao
+    do chamador (``rebuild_question_unit_links``): com transacao aberta na
+    conexao, nada e confirmado aqui — quem transaciona decide o fim.
     """
     ensure_schema(db)
     with _db_lock(db):
