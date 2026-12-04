@@ -1049,9 +1049,12 @@ Mensagem enviada: "{message}..."
     ) -> Optional[datetime]:
         """Prazo do cooldown relacional ou ``None`` apenas para ausencia genuina.
 
-        Caminho legado (sem ``agent_instance``): inalterado -- pick textual e
-        leitura permissiva (historico invalido vira "sem cooldown"). Fora do
-        escopo deste corte R3c.
+        Caminho legado (sem ``agent_instance``): pick textual e leitura
+        permissiva (historico invalido vira "sem cooldown"), inalterada em
+        R3c; a adaptacao M2 acrescenta apenas o isolamento de INSTANCIA
+        quando a tabela tem a coluna — linhas de outra instancia nunca
+        entram no diagnostico (``NULL`` = migracao sem carimbo segue
+        visivel). Sem claim de Relation neste caminho.
 
         Caminho ESCOPADO (``agent_instance`` informado): le TODAS as linhas do
         escopo (sem ``ORDER BY`` textual, com teto ``MAX_SCOPED_COOLDOWN_ROWS``),
@@ -1071,13 +1074,26 @@ Mensagem enviada: "{message}..."
             raise ValueError("relation_id requires agent_instance")
         if agent_instance is None:
             cursor = self.db.conn.cursor()
-            cursor.execute("""
-                SELECT timestamp
-                FROM proactive_approaches
-                WHERE user_id = ?
-                ORDER BY timestamp DESC
-                LIMIT 1
-            """, (user_id,))
+            query = "SELECT timestamp FROM proactive_approaches WHERE user_id = ?"
+            params: list = [user_id]
+            try:
+                legacy_columns = {
+                    col[1]
+                    for col in cursor.execute("PRAGMA table_info(proactive_approaches)")
+                }
+            except sqlite3.Error:
+                legacy_columns = set()
+            if "agent_instance" in legacy_columns:
+                # M2: o pick legado continua permissivo, mas o diagnostico de
+                # cooldown nunca decide com historico de OUTRA instancia.
+                from engines.will_scope import resolve_instance
+
+                query += " AND (agent_instance = ? OR agent_instance IS NULL)"
+                params.append(
+                    resolve_instance(getattr(self.db, "agent_instance", None))
+                )
+            query += " ORDER BY timestamp DESC LIMIT 1"
+            cursor.execute(query, tuple(params))
             row = cursor.fetchone()
             if not row:
                 return None

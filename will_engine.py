@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from engines.will_scope import (
     GLOBAL_SCOPE,
     RELATION_SCOPE,
+    resolve_instance,
     scope_context,
     scope_where_clause,
     scoped_insert_columns,
@@ -695,16 +696,20 @@ class WillEngine:
 
     def _latest_meta_consciousness(self, user_id: str) -> Optional[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
-        cursor.execute(
-            """
+        query = """
             SELECT dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json, created_at
             FROM agent_meta_consciousness
             WHERE user_id = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
+        """
+        params: List[Any] = [user_id]
+        if "agent_instance" in table_columns(cursor, "agent_meta_consciousness"):
+            # Mesma politica das conversas (C12g/M2): a leitura nunca mistura
+            # leituras metaconscientes de outra instancia; NULL = migracao sem
+            # carimbo continua visivel (so a outra instancia e bloqueada).
+            query += " AND (agent_instance = ? OR agent_instance IS NULL)"
+            params.append(resolve_instance(getattr(self, "agent_instance", None)))
+        query += " ORDER BY created_at DESC, id DESC LIMIT 1"
+        cursor.execute(query, tuple(params))
         row = cursor.fetchone()
         if not row:
             return None

@@ -609,16 +609,19 @@ class WillPressureEngine:
             markers["last_backlog_bucket"] = backlog_bucket
             reasons.append("expressar subiu porque o backlog de tensoes nao resolvidas cresceu")
 
-        cursor.execute(
-            """
+        meta_params: List[Any] = [user_id]
+        meta_query = """
             SELECT id
             FROM agent_meta_consciousness
             WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (user_id,),
-        )
+        """
+        if "agent_instance" in table_columns(cursor, "agent_meta_consciousness"):
+            # M2/C12g: os ganhos de pressao nunca leem leitura metaconsciente
+            # de OUTRA instancia; NULL = migracao sem carimbo segue visivel.
+            meta_query += " AND (agent_instance = ? OR agent_instance IS NULL)"
+            meta_params.append(scope_instance)
+        meta_query += " ORDER BY id DESC LIMIT 1"
+        cursor.execute(meta_query, tuple(meta_params))
         row = cursor.fetchone()
         latest_meta_id = int(row["id"]) if row else 0
         if latest_meta_id > int(markers.get("last_meta_id") or 0):

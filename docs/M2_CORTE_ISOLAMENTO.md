@@ -61,7 +61,12 @@ afirmado) e a escrita recusa com a sentinela auditavel.
 ## O que falta para completar o M2 (mestre, Secao 5.1)
 
 1. **R3a adaptado ao novo contrato**: diagnosticos de fallback/proatividade
-   com o mesmo isolamento e trilha de revisao; nao coberto por este corte.
+   com o mesmo isolamento e trilha de revisao; **coberto pelo corte
+   `docs/M2_R3A_DIAGNOSTICOS.md`** (verificacao de claim de Relation nos
+   resolvers de escopo dos diagnosticos, isolamento de instancia nas leituras
+   de metaconsciencia/cooldown e testes de regressao). Permanecem abertos os
+   limites ali documentados (dimensao de Relation da telemetria de
+   metaconsciencia, tabelas pre-tenancy e autenticacao de transporte).
 2. **Bloqueio de promocao identitaria**: impedir promocao de texto incompleto
    ou hipotese sem evidencia para identidade nuclear. O veredito
    (`core/db/cognitive_ownership.assess_identity_promotion`) existe; falta
