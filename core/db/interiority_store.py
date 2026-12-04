@@ -183,8 +183,20 @@ def _now_iso() -> str:
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria as tabelas do circuito se faltarem. Aditivo; nunca recria banco."""
+    """Cria as tabelas do circuito se faltarem. Aditivo; nunca recria banco.
+
+    Nunca no meio de transacao alheia (mesmo criterio de
+    `core/db/derived_corrections.ensure_schema`): com transacao aberta na
+    conexao, nada e criado nem commitado — o `commit()` daqui confirmaria a
+    transacao de outra operacao na mesma conexao (o fechamento da elaboracao,
+    `core/db/interiority_elaborations.finalize_elaboration`, segura a guarda e
+    a transacao dele nao pode ser confirmada por um leitor concorrente). O
+    schema de quem transaciona ja existe (ou a propria transacao o cria) e
+    DDL no meio dela desfaria junto num rollback.
+    """
     if not hasattr(db, "conn"):
+        return
+    if getattr(db.conn, "in_transaction", False):
         return
     cursor = db.conn.cursor()
     cursor.execute(_SCHEMA_STATEMENT)

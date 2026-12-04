@@ -13,7 +13,10 @@ Retentativas nunca duplicam e a voz concluida (``recorded``) e imutavel
 e `record_voice` sao reexportados — os chamadores nao mudam). O
 fechamento (`finalize_elaboration`) deriva o status das vozes persistidas
 dentro da propria tentativa CAS: nunca grava resultado calculado sobre vozes
-mais antigas que as gravadas.
+mais antigas que as gravadas. O fechamento inteiro — leitura, atualizacao,
+versionamento e commit/rollback — roda sob a guarda compartilhada do banco
+(`core.db.db_lock`): leitura concorrente e `commit` de outra operacao na mesma
+conexao nunca entram no meio dele.
 
 A resposta usa `state_snapshot`: status, warnings, vozes e versao vem do
 mesmo estado verificado — nunca o status de um fechamento com vozes de outra
@@ -32,6 +35,10 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload
+# O fechamento inteiro roda sob a guarda compartilhada do banco (M2): a
+# leitura do `context.retrieve` e o `commit` de outra operacao na mesma
+# conexao nunca entram no meio dele.
+from core.db.db_lock import db_lock
 # Troca do MATERIAL visivel decidido (o `status`/`warnings` que o
 # `context.retrieve` mostra da elaboracao): a `material_version` do impacto
 # avanca na MESMA transacao do fechamento — mesma escrita pura da voz retomada
@@ -179,80 +186,93 @@ def finalize_elaboration(
     sobre o material ANTIGO nao cobre o novo: so uma decisao amarrada a versao
     nova libera a elaboracao. Fechamento que nao altera o material e idempotente
     e nada reabre.
+
+    O fechamento INTEIRO — leitura, atualizacao, versionamento e commit ou
+    rollback — roda sob a guarda compartilhada do banco (`core.db.db_lock`,
+    exclusiva tambem entre processos). Sem isso, em outro processo o
+    ``context.retrieve`` podia ler a lista de bloqueios antes do fechamento e
+    buscar a elaboracao alterada depois dele, expondo material que voltou a
+    ``pending``; e na mesma conexao um ``commit`` concorrente confirmava a
+    transacao do fechamento no meio — ``status`` novo visivel com o impacto
+    ainda decidido na versao antiga. Com a guarda, o fechamento descreve um
+    unico estado do banco para todos os processos e conexoes.
     """
-    ensure_schema(db)
-    # O ledger de revisao precisa existir ANTES da transacao do fechamento:
-    # `ensure_schema` dele nao roda no meio de transacao alheia (e aqui a
-    # transacao e deste proprio fechamento).
-    ensure_correction_schema(db)
-    cursor = db.conn.cursor()
-    for _ in range(max(1, int(attempts))):
-        now = _now_iso()
-        row = cursor.execute(
-            "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
-        ).fetchone()
-        if row is None:
-            raise ValueError("elaboration_not_found")
-        version = int(dict(row).get("version") or 1)
-        # Material visivel lido NESTA tentativa: o que a decisao anterior
-        # cobria e o que esta gravado antes desta gravacao.
-        previous_material = elaboration_material(elaboration_item(dict(row)))
-        # Vozes relidas DEPOIS da versao: nunca mais antigas que a versao lida.
-        voices = voices_for(db, int(elaboration_id))
-        status, warnings = elaboration_status(voices)
-        fingerprint = _voice_fingerprint(voices)
-        try:
-            cursor.execute(
-                """
-                UPDATE interiority_elaborations
-                SET status = ?, warnings_json = ?, version = ?, updated_at = ?
-                WHERE id = ? AND version = ?
-                  AND COALESCE((SELECT group_concat(voice_kind || ':' || status, '|')
-                                FROM (SELECT voice_kind, status FROM interiority_voices
-                                      WHERE elaboration_id = ? ORDER BY voice_kind)), '')
-                      = ?
-                """,
-                (
-                    status,
-                    json_payload(list(warnings), []),
-                    version + 1,
-                    now,
-                    int(elaboration_id),
-                    version,
-                    int(elaboration_id),
-                    fingerprint,
-                ),
-            )
-            if cursor.rowcount != 1:
-                db.conn.rollback()
-                continue
-            if elaboration_material(
-                {"status": status, "warnings": list(warnings)}
-            ) != previous_material:
-                # Material visivel trocado: a decisao sobre o material ANTIGO
-                # nao cobra o novo — a `material_version` avanca, o `retained`
-                # volta a `pending` e o pedido reabre, ate a decisao da versao
-                # nova (mesma escrita pura da voz retomada e da
-                # `question.revise`; aqui na MESMA transacao do fechamento).
-                material_change_write(
-                    db,
-                    record_kind=TARGET_KIND_ELABORATION,
-                    record_id=int(elaboration_id),
-                    now=now,
+    with db_lock(db):
+        ensure_schema(db)
+        # O ledger de revisao precisa existir ANTES da transacao do fechamento:
+        # `ensure_schema` dele nao roda no meio de transacao alheia (e aqui a
+        # transacao e deste proprio fechamento).
+        ensure_correction_schema(db)
+        cursor = db.conn.cursor()
+        for _ in range(max(1, int(attempts))):
+            now = _now_iso()
+            row = cursor.execute(
+                "SELECT * FROM interiority_elaborations WHERE id = ?",
+                (int(elaboration_id),),
+            ).fetchone()
+            if row is None:
+                raise ValueError("elaboration_not_found")
+            version = int(dict(row).get("version") or 1)
+            # Material visivel lido NESTA tentativa: o que a decisao anterior
+            # cobria e o que esta gravado antes desta gravacao.
+            previous_material = elaboration_material(elaboration_item(dict(row)))
+            # Vozes relidas DEPOIS da versao: nunca mais antigas que a versao lida.
+            voices = voices_for(db, int(elaboration_id))
+            status, warnings = elaboration_status(voices)
+            fingerprint = _voice_fingerprint(voices)
+            try:
+                cursor.execute(
+                    """
+                    UPDATE interiority_elaborations
+                    SET status = ?, warnings_json = ?, version = ?, updated_at = ?
+                    WHERE id = ? AND version = ?
+                      AND COALESCE((SELECT group_concat(voice_kind || ':' || status, '|')
+                                    FROM (SELECT voice_kind, status FROM interiority_voices
+                                          WHERE elaboration_id = ? ORDER BY voice_kind)), '')
+                          = ?
+                    """,
+                    (
+                        status,
+                        json_payload(list(warnings), []),
+                        version + 1,
+                        now,
+                        int(elaboration_id),
+                        version,
+                        int(elaboration_id),
+                        fingerprint,
+                    ),
                 )
-            db.conn.commit()
-        except sqlite3.Error:
-            db.conn.rollback()
-            logger.exception(
-                "interiority_elaborations: falha ao fechar elaboration_id=%s",
-                elaboration_id,
-            )
-            raise
-        refreshed = cursor.execute(
-            "SELECT * FROM interiority_elaborations WHERE id = ?", (int(elaboration_id),)
-        ).fetchone()
-        return elaboration_item(dict(refreshed))
-    raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
+                if cursor.rowcount != 1:
+                    db.conn.rollback()
+                    continue
+                if elaboration_material(
+                    {"status": status, "warnings": list(warnings)}
+                ) != previous_material:
+                    # Material visivel trocado: a decisao sobre o material ANTIGO
+                    # nao cobra o novo — a `material_version` avanca, o `retained`
+                    # volta a `pending` e o pedido reabre, ate a decisao da versao
+                    # nova (mesma escrita pura da voz retomada e da
+                    # `question.revise`; aqui na MESMA transacao do fechamento).
+                    material_change_write(
+                        db,
+                        record_kind=TARGET_KIND_ELABORATION,
+                        record_id=int(elaboration_id),
+                        now=now,
+                    )
+                db.conn.commit()
+            except sqlite3.Error:
+                db.conn.rollback()
+                logger.exception(
+                    "interiority_elaborations: falha ao fechar elaboration_id=%s",
+                    elaboration_id,
+                )
+                raise
+            refreshed = cursor.execute(
+                "SELECT * FROM interiority_elaborations WHERE id = ?",
+                (int(elaboration_id),),
+            ).fetchone()
+            return elaboration_item(dict(refreshed))
+        raise ValueError(f"elaboration_cas_conflict:{elaboration_id}")
 
 
 _STATE_READ = (

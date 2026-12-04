@@ -34,6 +34,7 @@ from core.db import (  # noqa: E402
     derived_correction_resolve,
     derived_corrections,
     interiority_elaborations,
+    interiority_store,
     knowledge_questions,
 )
 from core.db.derived_correction_records import (  # noqa: E402
@@ -3639,18 +3640,41 @@ with open(args["attempt"], "w", encoding="utf-8") as handle:
     handle.write("1")
 result = {"ok": False, "error": "nao chegou a confirmar"}
 try:
-    circuit = InteriorityCircuit(db, agent_instance=args["instance"])
-    applied = circuit.apply_correction(
-        participant_user_id=args["user"],
-        idempotency_key=args["key"],
-        action=args["action"],
-        target_kind="experience",
-        target_id=int(args["experience_id"]),
-        reason=args["reason"],
-        source_refs=[args["ref"]],
-        relation_id=args["relation_id"],
-    )
-    result = {"ok": True, "correction_id": int(applied["correction_id"])}
+    if args.get("op") == "finalize":
+        import time
+
+        import core.db.interiority_elaborations as _iel
+
+        if args.get("midway"):
+            _real_change = _iel.material_change_write
+
+            def _paused_change(db_, **kwargs):
+                # Janela EXATA: registro atualizado, versionamento e commit ainda nao.
+                with open(args["midway"], "w", encoding="utf-8") as handle:
+                    handle.write("1")
+                deadline = time.time() + 30.0
+                while not os.path.exists(args["release"]):
+                    if time.time() >= deadline:
+                        raise RuntimeError("janela do fechamento nao liberada")
+                    time.sleep(0.02)
+                return _real_change(db_, **kwargs)
+
+            _iel.material_change_write = _paused_change
+        closed = _iel.finalize_elaboration(db, int(args["elaboration_id"]))
+        result = {"ok": True, "status": str(closed.get("status"))}
+    else:
+        circuit = InteriorityCircuit(db, agent_instance=args["instance"])
+        applied = circuit.apply_correction(
+            participant_user_id=args["user"],
+            idempotency_key=args["key"],
+            action=args["action"],
+            target_kind="experience",
+            target_id=int(args["experience_id"]),
+            reason=args["reason"],
+            source_refs=[args["ref"]],
+            relation_id=args["relation_id"],
+        )
+        result = {"ok": True, "correction_id": int(applied["correction_id"])}
 except BaseException as exc:  # noqa: BLE001 — o erro volta para o teste
     result = {"ok": False, "error": repr(exc)}
 with open(args["done"], "w", encoding="utf-8") as handle:
@@ -3894,3 +3918,397 @@ def test_second_process_correction_cannot_land_inside_the_source_verification_wi
     ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
     assert MARK_ALICE not in _dump(ctx)
     assert ctx["correction_withheld"]["pending"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Fechamento inteiro sob a guarda: leitura e commit alheio nao entram no meio
+# ---------------------------------------------------------------------------
+
+
+def _stale_partial_decided(db, circuit, rel, conv, tag):
+    """Elaboracao `partial` decidida `retained` com o fechamento pendente.
+
+    O registro guarda o estado do fechamento interrompido (`partial`, com
+    `contracanto_failed`) enquanto as tres vozes ja derivam `completed` — a
+    retentativa gravou a voz que faltava e ninguem fechou depois. O fechamento
+    que falta e o que TROCA o material visivel (`status`/`warnings`) e devolve
+    o impacto da elaboracao a `pending`. Devolve o id da elaboracao.
+    """
+
+    def failing_contracanto(voice, payload):
+        if voice == "contracanto":
+            raise ValueError("geracao_indisponivel")
+        return f"voz {voice} de ALICE_{tag}"
+
+    elab = circuit.elaborate(
+        participant_user_id="alice",
+        idempotency_key=f"elab-{tag.lower()}",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+        subject="elaboracao com o fechamento pendente",
+        voice_generator=failing_contracanto,
+    )
+    assert elab["status"] == "partial"
+    assert elab["warnings"] == ["contracanto_failed"]
+    elaboration_id = int(elab["elaboration_id"])
+    # Retentativa grava a voz que faltava; o fechamento continua pendente e o
+    # registro segue `partial` com as tres vozes ja gravadas.
+    record_captured_voice(
+        db,
+        elaboration_id,
+        "contracanto",
+        status="recorded",
+        content=f"texto novo de contracanto de ALICE_{tag}",
+        error_detail=None,
+        duration_ms=1,
+        source_refs=[f"conversation#{conv}"],
+        provenance={},
+        origin_relation_id=rel,
+    )
+    applied = circuit.apply_correction(
+        participant_user_id="alice",
+        idempotency_key=f"corr-{tag.lower()}",
+        action=ACTION_CORRECTION,
+        target_kind="elaboration",
+        target_id=elaboration_id,
+        reason="revisao do estado visivel da elaboracao",
+        source_refs=[f"conversation#{conv}"],
+        relation_id=rel,
+    )
+    assert len(applied["impacts"]) == 4
+    done = circuit.reconcile_correction(
+        participant_user_id="alice",
+        correction_id=applied["correction_id"],
+        decisions=_decisions(applied["impacts"], STATE_RETAINED),
+        relation_id=rel,
+    )
+    assert done["status"] == "reconciled"
+    assert _elaboration_material_version(db, elaboration_id) == 0
+    ctx = circuit.retrieve_context(participant_user_id="alice", relation_id=rel)
+    item = next(row for row in ctx["items"] if row.get("item_kind") == "elaboration")
+    assert item["status"] == "partial"
+    assert item["warnings"] == ["contracanto_failed"]
+    return elaboration_id
+
+
+def _finalize_window_state(reader, elaboration_id):
+    """(status, estado do impacto, `material_version`) commitados da elaboracao."""
+    row = reader.execute(
+        "SELECT status FROM interiority_elaborations WHERE id = ?",
+        (int(elaboration_id),),
+    ).fetchone()
+    impact = reader.execute(
+        "SELECT state, material_version FROM derived_correction_impacts"
+        " WHERE record_kind = 'elaboration' AND record_id = ?",
+        (int(elaboration_id),),
+    ).fetchone()
+    return row["status"], impact["state"], int(impact["material_version"])
+
+
+def test_second_process_finalize_cannot_land_inside_the_read_window(
+    tmp_path, monkeypatch
+):
+    """Dois processos: a leitura nao cai no meio do fechamento em voo.
+
+    O OUTRO processo (interpretador novo, conexao propria sobre o MESMO
+    arquivo) entra no `finalize_elaboration` que troca o material visivel da
+    elaboracao (`partial` -> `completed`) e devolve o impacto dela a `pending`,
+    e pausa DENTRO da transacao do fechamento (registro atualizado, versionamento
+    e commit ainda nao). A leitura do recorte — lista de bloqueios e busca de
+    conteudo — acontece nessa janela: com a guarda `core.db.db_lock` durante
+    TODO o fechamento (leitura, atualizacao, versionamento e commit), ela nem
+    comeca com o fechamento aberto e so roda depois do commit. Sem a guarda, a
+    leitura lia a lista de bloqueios antes do fechamento e buscava o material
+    alterado depois dele — expondo o material que voltou a `pending`.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(
+        db, circuit, rel, conv, "JANELA_FECHAMENTO"
+    )
+
+    # O outro processo entra no fechamento e pausa dentro da transacao dele.
+    attempt = tmp_path / "racer-attempt.json"
+    midway = tmp_path / "racer-midway.json"
+    release_file = tmp_path / "racer-release.json"
+    done = tmp_path / "racer-done.json"
+    racer = _spawn_racer(
+        tmp_path,
+        op="finalize",
+        elaboration_id=elaboration_id,
+        midway=str(midway),
+        release=str(release_file),
+    )
+    _wait_marker(attempt, racer)
+    _wait_marker(midway, racer)
+
+    # A leitura entra agora: com a janela do fechamento aberta no outro
+    # processo, ela nao chega nem a ler a lista de bloqueios.
+    listed = threading.Event()
+    release = threading.Event()
+    real_blocked = interiority_context.blocked_records
+    state = {"reads": 0}
+
+    def pausing_blocked(db_, *, agent_instance, origin_relation_id):
+        result = real_blocked(
+            db_, agent_instance=agent_instance, origin_relation_id=origin_relation_id
+        )
+        state["reads"] += 1
+        if state["reads"] == 1:
+            listed.set()
+            assert release.wait(timeout=30)
+        return result
+
+    monkeypatch.setattr(interiority_context, "blocked_records", pausing_blocked)
+
+    outcome: dict = {}
+
+    def _read():
+        outcome["ctx"] = circuit.retrieve_context(
+            participant_user_id="alice", relation_id=rel
+        )
+
+    reader = threading.Thread(target=_read)
+    reader.start()
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        assert not listed.is_set(), "a leitura entrou na janela do fechamento"
+        assert not os.path.exists(done)
+        time.sleep(0.05)
+    assert reader.is_alive(), "a leitura concluiu no meio do fechamento"
+
+    # O fechamento conclui e so entao a leitura acontece: nunca a lista de
+    # bloqueios de antes do fechamento com o material de depois dele.
+    release_file.write_text("1", encoding="utf-8")
+    _wait_marker(done, racer)
+    _out, err = racer.communicate(timeout=30)
+    assert racer.returncode == 0, err
+    payload = json.loads(done.read_text(encoding="utf-8"))
+    assert payload["ok"] is True, payload
+    assert payload["status"] == "completed"
+
+    release.set()
+    reader.join(timeout=30)
+    assert not reader.is_alive()
+    assert state["reads"] == 1
+
+    # O recorte nunca expoe o material que voltou a `pending`: descreve o
+    # estado pos-fechamento inteiro, com a elaboracao fora ate a decisao da
+    # versao nova.
+    ctx = outcome["ctx"]
+    assert all(row.get("item_kind") != "elaboration" for row in ctx["items"])
+    assert "voz coro de ALICE_JANELA_FECHAMENTO" not in _dump(ctx)
+    assert "texto novo de contracanto de ALICE_JANELA_FECHAMENTO" not in _dump(ctx)
+    assert ctx["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert _finalize_window_state(_reader(tmp_path), elaboration_id) == (
+        "completed",
+        STATE_PENDING,
+        1,
+    )
+
+
+def test_finalize_window_shared_connection_commit_cannot_interfere(
+    tmp_path, monkeypatch
+):
+    """`commit` concorrente na MESMA conexao nao confirma o fechamento pela metade.
+
+    Interrupcao exata: depois de atualizar o registro e antes do versionamento
+    e do `commit` — a transacao do fechamento aberta. Duas chamadas reais que
+    commitam nessa conexao ficam de fora da janela: `db.transaction` (gravacao
+    + `commit` sob `db._lock`, unificado a guarda do banco) e o `ensure_schema`
+    do circuito (DDL + `commit`, que os leitores concorrentes rodam). Sem a
+    protecao, o `commit` de qualquer uma delas confirmaria a atualizacao no
+    meio — `status` novo visivel com o impacto ainda decidido na versao
+    antiga, exatamente o material que voltou a `pending` exposto. Com a guarda
+    em todo o fechamento, nada entra na janela e a gravacao + o versionamento
+    viram visiveis juntos.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(db, circuit, rel, conv, "COMMIT_ALHEIO")
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+    real_change = interiority_elaborations.material_change_write
+
+    def pausing_change(db_, **kwargs):
+        # Janela EXATA: registro atualizado, versionamento e commit ainda nao.
+        window.set()
+        assert release.wait(timeout=10)
+        return real_change(db_, **kwargs)
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", pausing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    # Chamadas concorrentes reais que commitam na mesma conexao.
+    guarded = threading.Event()
+
+    def _transaction():
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO conversations"
+                " (user_id, user_name, user_input, ai_response, relation_id,"
+                "  agent_instance) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "janela",
+                    "janela",
+                    "commit concorrente na janela do fechamento",
+                    "resposta",
+                    rel,
+                    _INSTANCE_A,
+                ),
+            )
+        guarded.set()
+
+    ensured = threading.Event()
+
+    def _ensure():
+        interiority_store.ensure_schema(db)
+        ensured.set()
+
+    racer = threading.Thread(target=_transaction)
+    schema_racer = threading.Thread(target=_ensure)
+    racer.start()
+    schema_racer.start()
+    racer.join(timeout=0.5)
+    assert racer.is_alive() and not guarded.is_set(), (
+        "o `commit` sob `db._lock` caiu no meio da transacao do fechamento"
+    )
+    schema_racer.join(timeout=0.5)
+    assert ensured.is_set()  # o `ensure_schema` nao trava: so nao pode commitar
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    racer.join(timeout=15)
+    schema_racer.join(timeout=15)
+    assert (
+        not closer.is_alive() and not racer.is_alive() and not schema_racer.is_alive()
+    )
+    assert "error" not in outcome and "closed" in outcome
+    assert outcome["closed"]["status"] == "completed"
+
+    # Gravacao e versionamento viram visiveis juntos — nada decidido pela
+    # metade — e a chamada concorrente rodou depois, sem quebrar nada.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "completed",
+        STATE_PENDING,
+        1,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 1
+    assert _count(db, "conversations", user_id="janela") == 1
+
+
+def test_finalize_failure_rolls_back_inside_the_guard_window(tmp_path, monkeypatch):
+    """Falha EXATAMENTE no meio do fechamento: rollback real, nada confirmado.
+
+    Com o `commit` concorrente (`db.transaction`, sob `db._lock` unificado a
+    guarda) tentando entrar na mesma janela e o fechamento falhando antes do
+    versionamento, nada pode sobrar commitado: sem `status` novo sem a versao
+    nova e sem decisao que passe a cobrir material trocado. Sem a protecao, o
+    commit da chamada concorrente confirmaria a atualizacao e o rollback
+    seguinte ja nao teria o que desfazer.
+    """
+    db = _db(tmp_path)
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    conv = _conversation(db, rel, instance=_INSTANCE_A, user="alice")
+    circuit = InteriorityCircuit(db, _generator("ALICE"), agent_instance=_INSTANCE_A)
+    elaboration_id = _stale_partial_decided(db, circuit, rel, conv, "ROLLBACK_GUARDADO")
+
+    probe = _reader(tmp_path)
+    window = threading.Event()
+    release = threading.Event()
+
+    def failing_change(db_, **kwargs):
+        # Mesma janela do teste anterior, terminando em FALHA antes do commit.
+        window.set()
+        assert release.wait(timeout=10)
+        raise sqlite3.OperationalError("falha_no_meio_do_fechamento")
+
+    monkeypatch.setattr(
+        interiority_elaborations, "material_change_write", failing_change
+    )
+
+    outcome: dict = {}
+
+    def _close():
+        try:
+            outcome["closed"] = interiority_elaborations.finalize_elaboration(
+                db, elaboration_id
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    closer = threading.Thread(target=_close)
+    closer.start()
+    assert window.wait(timeout=10)
+
+    guarded = threading.Event()
+
+    def _transaction():
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO conversations"
+                " (user_id, user_name, user_input, ai_response, relation_id,"
+                "  agent_instance) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "janela",
+                    "janela",
+                    "commit concorrente na janela da falha",
+                    "resposta",
+                    rel,
+                    _INSTANCE_A,
+                ),
+            )
+        guarded.set()
+
+    racer = threading.Thread(target=_transaction)
+    racer.start()
+    racer.join(timeout=0.5)
+    assert racer.is_alive() and not guarded.is_set()
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+
+    release.set()
+    closer.join(timeout=15)
+    racer.join(timeout=15)
+    assert not closer.is_alive() and not racer.is_alive()
+
+    assert isinstance(outcome.get("error"), sqlite3.OperationalError)
+    # Rollback real mesmo com a chamada concorrente na janela: nada da
+    # atualizacao fica commitado e a decisao continua cobrindo o material
+    # que ela de fato revisou.
+    assert _finalize_window_state(probe, elaboration_id) == (
+        "partial",
+        STATE_RETAINED,
+        0,
+    )
+    assert _elaboration_material_version(db, elaboration_id) == 0
+    assert _impact_states(db)[("elaboration", elaboration_id)] == STATE_RETAINED
