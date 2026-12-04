@@ -203,12 +203,16 @@ def test_c12e_identity_writer_stamps_global_and_relational_facets(tmp_path):
     relation_a, _, _ = _relations(db)
     extractor = AgentIdentityExtractor.__new__(AgentIdentityExtractor)
     extractor.db = db
-    stored = extractor.store_extracted_identity(
+    claim = "Eu valorizo sustentar uma escuta rigorosa e honesta nas interacoes."
+
+    # Hipótese de fonte única fica pendente (sem núcleo), mas a faceta relacional
+    # é registrada com a proveniência da Relation.
+    assert extractor.store_extracted_identity(
         {
-            "conversation_id": "77",
+            "conversation_id": "76",
             "participant_user_id": "user_a",
             "nuclear": [
-                {"type": "value", "content": "global-from-a", "certainty": 0.99}
+                {"type": "value", "content": claim, "certainty": 0.9}
             ],
             "relational": [
                 {
@@ -219,11 +223,24 @@ def test_c12e_identity_writer_stamps_global_and_relational_facets(tmp_path):
                 }
             ],
         }
-    )
-    assert stored is True
+    ) is True
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM agent_identity_core"
+    ).fetchone()[0] == 0
+
+    # Segunda conversa distinta corrobora e promove, com os carimbos C12e.
+    assert extractor.store_extracted_identity(
+        {
+            "conversation_id": "77",
+            "participant_user_id": "user_a",
+            "nuclear": [
+                {"type": "value", "content": claim, "certainty": 0.9}
+            ],
+        }
+    ) is True
     nuclear = db.conn.execute(
         "SELECT ownership_class, origin_relation_id FROM agent_identity_core WHERE content = ?",
-        ("global-from-a",),
+        (claim,),
     ).fetchone()
     facet = db.conn.execute(
         "SELECT ownership_class, origin_relation_id FROM agent_relational_identity WHERE identity_content = ?",

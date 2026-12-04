@@ -68,9 +68,13 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    limites ali documentados (dimensao de Relation da telemetria de
    metaconsciencia, tabelas pre-tenancy e autenticacao de transporte).
 2. **Bloqueio de promocao identitaria**: impedir promocao de texto incompleto
-   ou hipotese sem evidencia para identidade nuclear. O veredito
-   (`core/db/cognitive_ownership.assess_identity_promotion`) existe; falta
-   fechar os fluxos de consolidacao de identidade (C12e) sobre ele.
+   ou hipotese sem evidencia para identidade nuclear. **coberto pelo corte
+   `docs/M2_BLOQUEIO_PROMOCAO_IDENTITARIA.md`** (fluxos de consolidacao C12e
+   fechados sobre o veredito `core/db/cognitive_ownership.assess_identity_promotion`,
+   com trilha de revisao e corroboracao resolvida no servidor por instancia e
+   Relation). Permanecem abertos os limites ali documentados (pisos de
+   profundidade/novidade sem sinal no extrator, facetas nao nucleares,
+   evidencia sem cruzamento entre fluxos e linhas legadas).
 3. **Correcao de derivacoes**: retratacao/correcao de material derivado com
    proveniencia e trilha proprias; este corte cobre so exclusao.
 4. **Autenticacao de transporte**: a garantia aqui e de camada de dominio

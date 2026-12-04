@@ -809,6 +809,25 @@ class IdentityPromotionPolicy:
 IDENTITY_PROMOTION_POLICY = IdentityPromotionPolicy()
 
 
+# Politica declarativa do fluxo de consolidacao de identidade (C12e: extrator de
+# conversas do job de consolidacao, do trigger admin e do consciousness loop).
+# O veredito e o MESMO (`assess_identity_promotion`); o que muda sao os eixos
+# que o fluxo consegue medir sem fabricar sinais:
+# - completude/legibilidade e classe epistemica: verificadas no servidor;
+# - evidencia: fontes corroboradoras distintas da MESMA alegacao no MESMO
+#   escopo (instancia + Relation), com o mesmo piso da politica base —
+#   hipotese de fonte unica nao vira nucleo;
+# - profundidade/novidade: o extrator nao produz esses scores (novidade e
+#   resolvida no servidor, entre nova promocao e reafirmacao), entao os pisos
+#   ficam em zero em vez de receber valores auto-reportados.
+IDENTITY_CONSOLIDATION_POLICY = IdentityPromotionPolicy(
+    policy_version="c12e_consolidation_v1",
+    min_depth_score=0.0,
+    min_novelty_score=0.0,
+    min_evidence_count=2,
+)
+
+
 @dataclass(frozen=True)
 class IdentityPromotionDecision:
     """Resultado puro da avaliacao R3a de um insight candidato ao nucleo identitario."""
