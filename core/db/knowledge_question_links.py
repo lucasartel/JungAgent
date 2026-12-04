@@ -47,6 +47,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from core.db.cognitive_ownership import is_globally_readable
 from core.db.cognitive_provenance import AUTHORIZED_AGGREGATE, INSTANCE_GLOBAL
+from core.db.db_lock import db_lock as _shared_db_lock
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +85,14 @@ _CREATE_TABLE = (
 
 @contextmanager
 def _db_lock(db: Any) -> Iterator[None]:
-    lock = getattr(db, "_lock", None)
-    if lock is None:
-        yield
-        return
-    with lock:
+    """Guarda compartilhada do banco, mesmo contrato de `knowledge_questions`.
+
+    Reentrante por thread via `core.db.db_lock`: o registro da questao chama
+    o rebuild da projecao DENTRO da secao guardada dele — a trava local que
+    pegava `db._lock` direto se travava nela mesma em banco so em memoria
+    (a guarda e o proprio `_lock` do objeto, um `threading.Lock` simples).
+    """
+    with _shared_db_lock(db):
         yield
 
 

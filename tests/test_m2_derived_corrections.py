@@ -4737,3 +4737,68 @@ def test_register_question_commit_waits_for_a_close_failure_rollback(
         row["question_state"],
         int(row["question_version"]),
     ) == ("sense_question", "active", 1)
+
+
+def _memory_db():
+    """Banco so em memoria com `threading.Lock` simples (contrato dos fixtures).
+
+    Sem arquivo, a guarda compartilhada e o proprio `_lock` do objeto
+    (`core.db.db_lock.guard_for`) — aqui uma trava NAO reentrante.
+    """
+    db = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db.conn = sqlite3.connect(":memory:", check_same_thread=False)
+    db.conn.row_factory = sqlite3.Row
+    db._lock = threading.Lock()
+    db.agent_instance = _INSTANCE_A
+    db._init_sqlite_schema()
+    return db
+
+
+def test_register_question_never_self_locks_on_a_memory_db():
+    """Registro termina num banco so em memoria: o rebuild entra na guarda.
+
+    O registro chama o rebuild da projecao de vinculos (`_refresh_question_links_
+    quietly`) DENTRO da secao guardada dele. Com a trava local dos links
+    (`core/db/knowledge_question_links._db_lock`) pegando `db._lock` direto, o
+    rebuild se travava dentro da propria guarda em banco so em memoria —
+    `threading.Lock` simples nao e reentrante — e o registro nunca terminava.
+    Participando da guarda compartilhada (reentrante por thread), o rebuild
+    roda na mesma secao e o registro conclui.
+    """
+    db = _memory_db()
+    rel = _register(db, "alice", instance=_INSTANCE_A)
+    db.conn.execute(
+        "INSERT INTO conversations"
+        " (user_id, user_name, user_input, ai_response, relation_id,"
+        "  agent_instance) VALUES (?, ?, ?, ?, ?, ?)",
+        ("alice", "alice", "pergunta", "resposta", rel, _INSTANCE_A),
+    )
+    db.conn.commit()
+    conv_id = int(db.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    outcome: dict = {}
+
+    def _register_question():
+        try:
+            outcome["registered"] = knowledge_questions.register_candidate_question(
+                db,
+                user_id="alice",
+                topic="memoria",
+                the_gap="O que a fonte sustenta sobre a pergunta de sentido?",
+                question_kind="sense_question",
+                source_kind="conversation",
+                relevance_justification="orienta a fronteira entre fonte e inferencia",
+                source_refs=[f"conversation#{conv_id}"],
+                relation_id=rel,
+            )
+        except BaseException as exc:  # noqa: BLE001 — a corrida nao pode sumir
+            outcome["error"] = exc
+
+    # daemon: um travamento nunca segura o processo de teste no fim.
+    worker = threading.Thread(target=_register_question, daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), (
+        "o registro travou dentro da propria guarda (rebuild dos vinculos)"
+    )
+    assert "error" not in outcome and outcome["registered"]["reused"] is False
