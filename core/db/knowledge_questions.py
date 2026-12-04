@@ -44,9 +44,10 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from core.db.cognitive_ownership import is_globally_readable
+from core.db.db_lock import db_lock as _shared_db_lock
 from core.db.cognitive_provenance import (
     AUTHORIZED_AGGREGATE,
     INSTANCE_GLOBAL,
@@ -54,6 +55,13 @@ from core.db.cognitive_provenance import (
     json_payload,
     normalize_source_refs,
     resolve_cognitive_origin,
+)
+# Ledger de correcoes: a `question.revise` troca MATERIAL decidido e avanca a
+# versao dele no impacto, na mesma transacao (revisao M2).
+from core.db.derived_correction_material import material_change_write
+from core.db.derived_corrections import (
+    TARGET_KIND_QUESTION,
+    ensure_schema as _ensure_correction_schema,
 )
 from core.db.knowledge_question_anchors import (
     BLOCKING_VERDICTS,
@@ -110,17 +118,43 @@ ALLOWED_TRANSITIONS: Dict[str, frozenset] = {
 
 # Verificacao de ancoras: ``core/db/knowledge_question_anchors.py``.
 
+# Material visivel de uma questao: o que a revisao decide. Trocar
+# ``question_state``, ``question_interpretation_json`` ou
+# ``relevance_justification`` muda o que o leitor ve da questao e volta a
+# exigir decisao no ledger de correcoes; motivo de transicao
+# (``question_state_reason``) e veredito de ancoras (``question_support_json``)
+# sao trilha/evidencia — troca-los sozinha nao reabre decisao nenhuma (mesmo
+# criterio de ``core.db.interiority_records.VOICE_MATERIAL_FIELDS``).
+QUESTION_MATERIAL_FIELDS: Sequence[str] = (
+    "question_state",
+    "question_interpretation_json",
+    "relevance_justification",
+)
+
+
+def question_material(row: Any) -> tuple:
+    """Material visivel da questao, em tupla comparavel.
+
+    ``None`` quando nao ha linha; para linhas, os campos de
+    ``QUESTION_MATERIAL_FIELDS`` na mesma ordem — a comparacao de
+    antes/depois da gravacao diz se o material mudou de fato para o leitor.
+    """
+    data = dict(row) if row is not None else {}
+    return tuple(data.get(field) for field in QUESTION_MATERIAL_FIELDS)
+
+
 _MAX_TRANSITION_ATTEMPTS = 3
 
 
 @contextmanager
 def _db_lock(db: Any) -> Iterator[None]:
-    """Lock do manager quando existe (mesmo contrato dos mixins)."""
-    lock = getattr(db, "_lock", None)
-    if lock is None:
-        yield
-        return
-    with lock:
+    """Lock do manager quando existe (mesmo contrato dos mixins).
+
+    Reentrante por thread via `core.db.db_lock`: secoes internas da mesma
+    thread participam da mesma guarda (leituras compostas como
+    `engines.interiority_context` nao re-adquirem um `_lock` simples).
+    """
+    with _shared_db_lock(db):
         yield
 
 
@@ -194,6 +228,15 @@ def register_candidate_question(
     sucesso); ``ValueError`` = erro de entrada, sem registro escrito;
     replay/recorrencia devolve ``reused=True`` sem tocar estado, versao,
     revisao nem ``importance_score``.
+
+    A atualizacao e o ``commit``/``rollback`` da questao INTEIROS rodam sob
+    a guarda compartilhada do banco (``core.db.db_lock``, exclusiva tambem
+    entre processos). Sem isso, o registro que chegava a esse trecho com um
+    ``finalize_elaboration`` em transacao na MESMA conexao confirmava o
+    fechamento pela metade — ``status`` novo commitado antes do
+    versionamento do impacto (e, no caminho de falha, o ``rollback`` do
+    fechamento ja nao tinha o que desfazer). Com a guarda, o ``commit`` do
+    registro espera o fechamento inteiro terminar.
     """
     kind = str(question_kind or "").strip().lower()
     if kind not in QUESTION_KINDS:
@@ -244,70 +287,71 @@ def register_candidate_question(
         # Politica recusou (gate C12g): falsa sucesso nenhum.
         return None
 
-    cursor = db.conn.cursor()
-    for _ in range(_MAX_TRANSITION_ATTEMPTS):
+    with _db_lock(db):
+        cursor = db.conn.cursor()
+        for _ in range(_MAX_TRANSITION_ATTEMPTS):
+            row = cursor.execute(
+                "SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            parent = dict(row)
+            if parent.get("question_kind") is not None:
+                # Recorrencia/replay: dedup ja mesclou ancoras; linha manda.
+                return _reused_result(gap_id, parent)
+            try:
+                cursor.execute(
+                    """
+                    UPDATE knowledge_gaps SET question_kind = ?,
+                        question_state = ?, question_version = 1,
+                        question_interpretation_json = ?, relevance_justification = ?,
+                        linked_unit_ids = ?, question_support_json = ?,
+                        question_state_reason = ?
+                    WHERE id = ? AND question_kind IS NULL
+                    """,
+                    (
+                        kind,
+                        state,
+                        json_payload(interpretation, {}),
+                        str(relevance_justification).strip(),
+                        json_payload(links, []),
+                        json_payload(support, {}),
+                        reason,
+                        gap_id,
+                    ),
+                )
+                updated = cursor.rowcount
+                if updated == 1:
+                    _append_revision(
+                        db, parent,
+                        version=1, state=state, change_kind="register",
+                        reason=None,
+                        snapshot=json_payload(interpretation, {}),
+                    )
+                db.conn.commit()
+            except sqlite3.Error:
+                db.conn.rollback()
+                logger.exception("falha ao registrar questao gap_id=%s", gap_id)
+                raise
+            if updated == 1:
+                # R1c: a projecao de vinculos nasce junto com o registro (a
+                # questao canonica ja esta commitada; falha aqui nunca propaga).
+                _refresh_question_links_quietly(db, gap_id)
+                return {
+                    "gap_id": gap_id,
+                    "reused": False,
+                    "question_kind": kind,
+                    "question_state": state,
+                    "question_version": 1,
+                    "reason": reason,
+                    "support": support,
+                }
+            # Outra conexao registrou antes: rele (replay, nunca regrava).
+        logger.warning("questao candidata sem CAS gap_id=%s — releitura", gap_id)
         row = cursor.execute(
             "SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)
         ).fetchone()
-        if row is None:
-            return None
-        parent = dict(row)
-        if parent.get("question_kind") is not None:
-            # Recorrencia/replay: dedup ja mesclou ancoras; linha manda.
-            return _reused_result(gap_id, parent)
-        try:
-            cursor.execute(
-                """
-                UPDATE knowledge_gaps SET question_kind = ?,
-                    question_state = ?, question_version = 1,
-                    question_interpretation_json = ?, relevance_justification = ?,
-                    linked_unit_ids = ?, question_support_json = ?,
-                    question_state_reason = ?
-                WHERE id = ? AND question_kind IS NULL
-                """,
-                (
-                    kind,
-                    state,
-                    json_payload(interpretation, {}),
-                    str(relevance_justification).strip(),
-                    json_payload(links, []),
-                    json_payload(support, {}),
-                    reason,
-                    gap_id,
-                ),
-            )
-            updated = cursor.rowcount
-            if updated == 1:
-                _append_revision(
-                    db, parent,
-                    version=1, state=state, change_kind="register",
-                    reason=None,
-                    snapshot=json_payload(interpretation, {}),
-                )
-            db.conn.commit()
-        except sqlite3.Error:
-            db.conn.rollback()
-            logger.exception("falha ao registrar questao gap_id=%s", gap_id)
-            raise
-        if updated == 1:
-            # R1c: a projecao de vinculos nasce junto com o registro (a
-            # questao canonica ja esta commitada; falha aqui nunca propaga).
-            _refresh_question_links_quietly(db, gap_id)
-            return {
-                "gap_id": gap_id,
-                "reused": False,
-                "question_kind": kind,
-                "question_state": state,
-                "question_version": 1,
-                "reason": reason,
-                "support": support,
-            }
-        # Outra conexao registrou antes: rele (replay, nunca regrava).
-    logger.warning("questao candidata sem CAS gap_id=%s — releitura", gap_id)
-    row = cursor.execute(
-        "SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)
-    ).fetchone()
-    return _reused_result(gap_id, dict(row)) if row is not None else None
+        return _reused_result(gap_id, dict(row)) if row is not None else None
 
 
 def transition_question_state(
@@ -329,6 +373,12 @@ def transition_question_state(
     ``active``. Valida escopo da instancia/Relation (fail-closed),
     exige Relation elegivel e, na reabertura de questao bloqueada,
     revalida as ancoras e atualiza o veredito de sustentacao.
+
+    A transicao troca o MATERIAL visivel da questao (``question_material``):
+    com impacto de correcao vivo sobre ela, a ``material_version`` avanca e o
+    ``retained`` volta a ``pending`` na MESMA transacao da gravacao — decisao
+    amarrada a versao antiga nunca libera material novo
+    (``core/db/derived_correction_material``).
     """
     target = str(new_state or "").strip().lower()
     if target not in QUESTION_STATES:
@@ -415,6 +465,16 @@ def transition_question_state(
                 if new_relevance is not None
                 else parent.get("relevance_justification")
             )
+            material_changed = question_material(parent) != question_material(
+                {
+                    "question_state": target,
+                    "question_interpretation_json": interpretation_value,
+                    "relevance_justification": relevance_value,
+                }
+            )
+            # Schema do ledger de correcoes sob a guarda e ANTES de qualquer
+            # escrita: o `ensure_schema` nunca roda no meio da transacao abaixo.
+            _ensure_correction_schema(db)
             cursor = db.conn.cursor()
             try:
                 cursor.execute(
@@ -453,6 +513,20 @@ def transition_question_state(
                         else (interpretation_value or "{}")
                     ),
                 )
+                if material_changed:
+                    # Material novo da questao exige decisao nova (revisao M2):
+                    # a decisao sobre o material ANTIGO — e sobre a versao
+                    # antiga dele — nao cobre o estado/interpretacao/
+                    # justificativa que a transicao gravou no lugar. A versao
+                    # do material AVANCA em todo impacto vivo (`pending`/
+                    # `retained`), o `retained` volta a `pending` e o pedido
+                    # reabre, na MESMA transacao da gravacao da questao. So uma
+                    # decisao amarrada a versao nova volta a liberar o material.
+                    material_change_write(
+                        db,
+                        record_kind=TARGET_KIND_QUESTION,
+                        record_id=int(gap_id),
+                    )
                 db.conn.commit()
             except sqlite3.Error:
                 db.conn.rollback()
@@ -593,6 +667,7 @@ def search_knowledge_questions(
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
     states: Optional[Any] = None,
+    exclude_ids: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Recupera questoes pertinentes alem da janela de recencia (R1c).
 
@@ -607,6 +682,10 @@ def search_knowledge_questions(
     vinculo como ativo: vinculo superado/em revisao nunca e apresentado
     como evidencia fresca. A selecao pontua TODA linha do escopo — nunca
     um pre-filtro por id — e o corte final e o ``limit`` do chamador.
+    ``exclude_ids`` retira linhas ANTES desse corte (ex.: material com
+    correcao/retratacao pendente): o teto interno nunca e gasto por registro
+    que a leitura vai descartar depois, entao questoes elegiveis de id
+    posterior continuam alcancaveis e o corte do chamador continua exato.
 
     Escopo fail-closed igual ao de ``list_candidate_questions``;
     ``states`` aceita subconjunto de ``QUESTION_STATES``.
@@ -634,6 +713,7 @@ def search_knowledge_questions(
         cursor = db.conn.cursor()
         state_marks = ",".join("?" * len(wanted_states))
         query_tokens = set(search_tokens(query_text)) if query_text else set()
+        excluded = {int(item) for item in (exclude_ids or ())}
         scored: List[Dict[str, Any]] = []
         offset = 0
         batch = 50
@@ -657,6 +737,10 @@ def search_knowledge_questions(
             rows = cursor.fetchall()
             for row in rows:
                 item = dict(row)
+                if int(item.get("id") or 0) in excluded:
+                    # Excluido ANTES do corte final: o limite nunca e gasto
+                    # por registro que a chamada vai descartar depois.
+                    continue
                 # F-5e: afirmacao global passa pelo contrato REAL; a
                 # recusa e exclusao na leitura, linha intacta.
                 if not is_globally_readable(item, agent_instance=scope["instance"]):

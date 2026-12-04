@@ -123,6 +123,11 @@ def _schema_db():
     from core.db import interiority_store
 
     interiority_store.ensure_schema(db)
+    # M2 (item 3): ledger de correcao/retratacao de material derivado
+    # (producers carimbados com a Relation; expurgo em core/db/erase.py).
+    from core.db import derived_corrections
+
+    derived_corrections.ensure_schema(db)
     from jung_memory_consolidation import MemoryConsolidator
 
     MemoryConsolidator._progress_table(db.conn)

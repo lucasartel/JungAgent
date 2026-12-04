@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
+from core.db.db_lock import db_lock
 
 logger = logging.getLogger(__name__)
 
@@ -183,44 +184,67 @@ def _now_iso() -> str:
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria as tabelas do circuito se faltarem. Aditivo; nunca recria banco."""
+    """Cria as tabelas do circuito se faltarem. Aditivo; nunca recria banco.
+
+    INTEIRA sob a guarda compartilhada do banco (`core.db.db_lock`, exclusiva
+    tambem entre processos): da verificacao de transacao ao `commit()`. A
+    verificacao FORA da guarda abria a janela que a revisao apontou: a chamada
+    passava pela verificacao com a conexao livre, `finalize_elaboration`
+    iniciava a transacao dele sob a guarda e o `commit()` daqui confirmava
+    essa transacao antes do versionamento do impacto (status novo visivel com
+    a decisao ainda na versao antiga). Chamadores sem guarda propria —
+    `experience_by_id`, `elaboration_by_key` — dependem desta secao.
+
+    E nunca no meio de transacao alheia (mesmo criterio de
+    `core/db/derived_corrections.ensure_schema`): com transacao aberta na
+    conexao, nada e criado nem commitado — o `commit()` daqui confirmaria a
+    transacao de outra operacao na mesma conexao (o fechamento da elaboracao,
+    `core/db/interiority_elaborations.finalize_elaboration`, segura a guarda e
+    a transacao dele nao pode ser confirmada por um leitor concorrente). O
+    schema de quem transaciona ja existe (ou a propria transacao o cria) e
+    DDL no meio dela desfaria junto num rollback.
+    """
     if not hasattr(db, "conn"):
         return
-    cursor = db.conn.cursor()
-    cursor.execute(_SCHEMA_STATEMENT)
-    cursor.execute(_EVENTS_STATEMENT)
-    cursor.execute(_ELABORATIONS_STATEMENT)
-    cursor.execute(_VOICES_STATEMENT)
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_scope ON "
-        "interiority_experiences(agent_instance, origin_relation_id, lifecycle_state)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_elaborations_scope ON "
-        "interiority_elaborations(agent_instance, origin_relation_id, status)"
-    )
-    # Migracao aditiva: bancos criados antes dos vereditos de ancora na
-    # elaboracao ganham as colunas sem recriar tabela.
-    columns = {
-        row[1] for row in cursor.execute("PRAGMA table_info(interiority_elaborations)")
-    }
-    if "anchor_support_json" not in columns:
+    with db_lock(db):
+        if getattr(db.conn, "in_transaction", False):
+            return
+        cursor = db.conn.cursor()
+        cursor.execute(_SCHEMA_STATEMENT)
+        cursor.execute(_EVENTS_STATEMENT)
+        cursor.execute(_ELABORATIONS_STATEMENT)
+        cursor.execute(_VOICES_STATEMENT)
         cursor.execute(
-            "ALTER TABLE interiority_elaborations"
-            " ADD COLUMN anchor_support_json TEXT NOT NULL DEFAULT '{}'"
+            "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_scope ON "
+            "interiority_experiences(agent_instance, origin_relation_id, lifecycle_state)"
         )
-    if "refusal_reason" not in columns:
         cursor.execute(
-            "ALTER TABLE interiority_elaborations ADD COLUMN refusal_reason TEXT"
+            "CREATE INDEX IF NOT EXISTS idx_interiority_elaborations_scope ON "
+            "interiority_elaborations(agent_instance, origin_relation_id, status)"
         )
-    # Migracao aditiva: elaboracoes criadas antes do assunto vinculado a
-    # chave ganham a coluna com o valor original vazio (pedido sem assunto).
-    if "subject" not in columns:
-        cursor.execute(
-            "ALTER TABLE interiority_elaborations"
-            " ADD COLUMN subject TEXT NOT NULL DEFAULT ''"
-        )
-    db.conn.commit()
+        # Migracao aditiva: bancos criados antes dos vereditos de ancora na
+        # elaboracao ganham as colunas sem recriar tabela.
+        columns = {
+            row[1]
+            for row in cursor.execute("PRAGMA table_info(interiority_elaborations)")
+        }
+        if "anchor_support_json" not in columns:
+            cursor.execute(
+                "ALTER TABLE interiority_elaborations"
+                " ADD COLUMN anchor_support_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        if "refusal_reason" not in columns:
+            cursor.execute(
+                "ALTER TABLE interiority_elaborations ADD COLUMN refusal_reason TEXT"
+            )
+        # Migracao aditiva: elaboracoes criadas antes do assunto vinculado a
+        # chave ganham a coluna com o valor original vazio (pedido sem assunto).
+        if "subject" not in columns:
+            cursor.execute(
+                "ALTER TABLE interiority_elaborations"
+                " ADD COLUMN subject TEXT NOT NULL DEFAULT ''"
+            )
+        db.conn.commit()
 
 
 def experience_item(row: Dict[str, Any]) -> Dict[str, Any]:

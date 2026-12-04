@@ -47,6 +47,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from core.db.cognitive_ownership import is_globally_readable
 from core.db.cognitive_provenance import AUTHORIZED_AGGREGATE, INSTANCE_GLOBAL
+from core.db.db_lock import db_lock as _shared_db_lock, db_write as _shared_db_write
 
 logger = logging.getLogger(__name__)
 
@@ -84,33 +85,57 @@ _CREATE_TABLE = (
 
 @contextmanager
 def _db_lock(db: Any) -> Iterator[None]:
-    lock = getattr(db, "_lock", None)
-    if lock is None:
-        yield
-        return
-    with lock:
+    """Guarda compartilhada do banco, mesmo contrato de `knowledge_questions`.
+
+    Reentrante por thread via `core.db.db_lock`: o registro da questao chama
+    o rebuild da projecao DENTRO da secao guardada dele — a trava local que
+    pegava `db._lock` direto se travava nela mesma em banco so em memoria
+    (a guarda e o proprio `_lock` do objeto, um `threading.Lock` simples).
+    """
+    with _shared_db_lock(db):
         yield
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria a projecao se faltar. Additive; nunca derruba schema."""
+    """Cria a projecao se faltar. Additive; nunca derruba schema.
+
+    INTEIRA sob a guarda compartilhada do banco (revisao do circuito): da
+    criacao do cursor ao ``commit()``, o mesmo criterio de
+    ``core/db/derived_corrections.ensure_schema``. Os chamadores —
+    ``rebuild_question_unit_links`` e ``refresh_question_links_for_unit`` —
+    chamam antes da guarda deles, e o ``commit()`` fora da guarda confirmava
+    a transacao de um fechamento de elaboracao na mesma conexao no MEIO do
+    fechamento: ``status`` novo commitado antes do versionamento do impacto e,
+    no caminho de falha, o ``rollback`` do fechamento sem o que desfazer. Sob
+    a guarda, fechamento e esta chamada disputam a mesma secao — o ``commit``
+    daqui nunca cai dentro da transacao de outra operacao.
+
+    E nunca no meio de transacao alheia (mesmo criterio de
+    ``core/db/derived_corrections.ensure_schema``): com transacao aberta na
+    conexao, nada e criado nem commitado — o ``commit()`` daqui confirmaria a
+    transacao de quem transaciona. O schema de quem transaciona ja existe (a
+    projecao nasce no init do schema) e a criacao espera a conexao livre.
+    """
     if not hasattr(db, "conn"):
         return
-    cursor = db.conn.cursor()
-    cursor.execute(_CREATE_TABLE)
-    cursor.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_question_unit_links "
-        "ON knowledge_question_unit_links(gap_id, unit_id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_scope "
-        "ON knowledge_question_unit_links(agent_instance, origin_relation_id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_unit "
-        "ON knowledge_question_unit_links(unit_id)"
-    )
-    db.conn.commit()
+    with _db_lock(db):
+        if getattr(db.conn, "in_transaction", False):
+            return
+        cursor = db.conn.cursor()
+        cursor.execute(_CREATE_TABLE)
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_question_unit_links "
+            "ON knowledge_question_unit_links(gap_id, unit_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_scope "
+            "ON knowledge_question_unit_links(agent_instance, origin_relation_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_question_unit_links_unit "
+            "ON knowledge_question_unit_links(unit_id)"
+        )
+        db.conn.commit()
 
 
 def _now_iso() -> str:
@@ -228,10 +253,24 @@ def rebuild_question_unit_links(
     estado do vinculo por unidade. Linha canonica nunca e alterada; ids
     que sairam do canonico tem a projecao removida. A primeira projecao
     carimba ``pinned_content_version``; replays preservam o carimbo.
+
+    Respeita a transacao do CHAMADOR (revisao do circuito): confirma ou
+    desfaz APENAS a transacao que a propria reconstrucao iniciou — secao
+    completa ``core.db.db_write``, o mesmo criterio da fila e do indice.
+    Com transacao ja aberta na conexao (chamador que transaciona — tambem
+    o registro da questao, que chama esta funcao DENTRO da secao guardada
+    dele), a projecao entra na transacao de quem transaciona e NADA e
+    confirmado aqui: o ``commit()`` incondicional que havia confirmava a
+    insercao anterior do chamador no MEIO da transacao dele e o
+    ``rollback`` posterior ja nao tinha o que desfazer. Quem transaciona
+    decide o fim — ``commit`` leva a projecao junto, ``rollback`` desfaz
+    tudo. Sem transacao aberta, a transacao que a primeira escrita abrir
+    e DESTA reconstrucao, e so ela e confirmada (ou desfeita, se a
+    reconstrucao falhar no meio) no fim da secao.
     """
     ensure_schema(db)
     stamp = now or _now_iso()
-    with _db_lock(db):
+    with _shared_db_write(db):
         cursor = db.conn.cursor()
         gap = cursor.execute(
             "SELECT id, question_kind, linked_unit_ids, agent_instance,"
@@ -315,7 +354,6 @@ def rebuild_question_unit_links(
                     (int(gap_id), unit_id),
                 )
                 removed += int(cursor.rowcount or 0)
-        db.conn.commit()
         return {"gap_id": int(gap_id), "links": len(wanted), "removed": removed, **counts}
 
 
@@ -327,7 +365,9 @@ def refresh_question_links_for_unit(
     Descoberta = linhas de projecao existentes + pre-filtro no canonico
     (``linked_unit_ids``), com o filtro real em Python — a busca lexica
     nunca decide escopo. Nunca propaga: falha vira log e o proximo evento
-    ou o rebuild por questao completa.
+    ou o rebuild por questao completa. Cada rebuild respeita a transacao
+    do chamador (``rebuild_question_unit_links``): com transacao aberta na
+    conexao, nada e confirmado aqui — quem transaciona decide o fim.
     """
     ensure_schema(db)
     with _db_lock(db):

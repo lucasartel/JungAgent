@@ -12,6 +12,12 @@ exponencial — mesmo vocabulario de ``consciousness_loop`` e mesmo molde de
 
 Nunca silencie exceções: ``drain`` loga cada falha com contexto e devolve
 contadores; falha de handler vira ``failed``/``exhausted`` com ``last_error``.
+
+Concorrência: toda escrita é uma seção COMPLETA sob a guarda compartilhada do
+banco (``core.db.db_write``) — o agendador drena em outra thread sobre
+``bot_state.db`` e um ``commit`` solto confirmava a transação de um fechamento
+de elaboração no meio dele. Com transação já aberta na conexão, nada é
+confirmado aqui.
 """
 from __future__ import annotations
 
@@ -20,6 +26,8 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from core.db.db_lock import db_lock, db_write
 
 logger = logging.getLogger(__name__)
 
@@ -57,40 +65,58 @@ def _iso(moment: datetime) -> str:
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria a fila se não existir. Additive; nunca derruba schema."""
+    """Cria a fila se não existir. Additive; nunca derruba schema.
+
+    INTEIRA sob a guarda compartilhada do banco (``core.db.db_lock``): da
+    criação do cursor ao ``commit()``. Os chamadores — o dreno da indexação
+    (``core/db/knowledge_unit_index``) e o agendador de ``main.py``, que drena
+    em OUTRA thread sobre ``bot_state.db`` — chamam sem guarda própria, e o
+    ``commit()`` fora da guarda confirmava a transação de um fechamento de
+    elaboração na mesma conexão no MEIO do fechamento: ``status`` novo
+    commitado antes do versionamento do impacto e, no caminho de falha, o
+    ``rollback`` do fechamento sem o que desfazer.
+
+    E nunca no meio de transação alheia (mesmo critério de
+    ``core/db/derived_corrections.ensure_schema``): com transação aberta na
+    conexão, nada é criado nem commitado — o ``commit()`` daqui confirmaria a
+    transação de quem transaciona.
+    """
     if not hasattr(db, "conn"):
         return
-    cursor = db.conn.cursor()
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS processing_queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            queue_kind TEXT NOT NULL,
-            dedupe_key TEXT NOT NULL,
-            payload_json TEXT NOT NULL DEFAULT '{}',
-            status TEXT NOT NULL DEFAULT 'pending',
-            retry_attempts INTEGER NOT NULL DEFAULT 0,
-            max_attempts INTEGER NOT NULL DEFAULT 5,
-            next_at TEXT,
-            last_error TEXT,
-            org_id TEXT,
-            agent_instance TEXT,
-            ownership_class TEXT NOT NULL DEFAULT 'instance_global',
-            origin_class TEXT,
-            origin_relation_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(queue_kind, dedupe_key)
+    with db_lock(db):
+        if getattr(db.conn, "in_transaction", False):
+            return
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS processing_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                queue_kind TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                next_at TEXT,
+                last_error TEXT,
+                org_id TEXT,
+                agent_instance TEXT,
+                ownership_class TEXT NOT NULL DEFAULT 'instance_global',
+                origin_class TEXT,
+                origin_relation_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(queue_kind, dedupe_key)
+            )
+            """
         )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_processing_queue_due
-        ON processing_queue(queue_kind, status, next_at)
-        """
-    )
-    db.conn.commit()
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_processing_queue_due
+            ON processing_queue(queue_kind, status, next_at)
+            """
+        )
+        db.conn.commit()
 
 
 def enqueue(
@@ -121,44 +147,48 @@ def enqueue(
         agent_instance = _worker_instance(db, None)
     moment = now or _utc_now()
     stamp = _iso(moment)
-    cursor = db.conn.cursor()
-    try:
-        cursor.execute(
-            """
-            INSERT OR IGNORE INTO processing_queue (
-                queue_kind, dedupe_key, payload_json, status, retry_attempts,
-                max_attempts, next_at, last_error, org_id, agent_instance,
-                ownership_class, origin_class, origin_relation_id,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(queue_kind),
-                str(dedupe_key),
-                json.dumps(payload or {}, ensure_ascii=False),
-                max(1, int(max_attempts)),
-                org_id,
-                agent_instance,
-                str(ownership_class),
-                origin_class,
-                origin_relation_id,
-                stamp,
-                stamp,
-            ),
-        )
-    except Exception as exc:
-        logger.warning(
-            "processing_queue.enqueue failed queue=%s key=%s error=%s",
-            queue_kind,
-            dedupe_key,
-            exc,
-        )
-        raise
-    if cursor.rowcount != 1:
-        db.conn.commit()
-        return None
-    db.conn.commit()
-    return int(cursor.lastrowid)
+    # Escrita COMPLETA sob a guarda compartilhada (`core.db.db_write`): a
+    # insercao e o `commit` nunca caem no meio da transacao de outra operacao
+    # na mesma conexao (o dreno roda em outra thread sobre `bot_state.db`), e
+    # com transacao ja aberta nada e confirmado aqui — a insercao entra na
+    # transacao de quem transaciona.
+    with db_write(db):
+        cursor = db.conn.cursor()
+        try:
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO processing_queue (
+                    queue_kind, dedupe_key, payload_json, status, retry_attempts,
+                    max_attempts, next_at, last_error, org_id, agent_instance,
+                    ownership_class, origin_class, origin_relation_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(queue_kind),
+                    str(dedupe_key),
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    max(1, int(max_attempts)),
+                    org_id,
+                    agent_instance,
+                    str(ownership_class),
+                    origin_class,
+                    origin_relation_id,
+                    stamp,
+                    stamp,
+                ),
+            )
+        except Exception as exc:
+            logger.warning(
+                "processing_queue.enqueue failed queue=%s key=%s error=%s",
+                queue_kind,
+                dedupe_key,
+                exc,
+            )
+            raise
+        if cursor.rowcount != 1:
+            return None
+        return int(cursor.lastrowid)
 
 
 def _due_rows(
@@ -203,26 +233,27 @@ def _reconcile_exhausted_running(
     para sempre: a seleção exige ``retry_attempts < max_attempts`` e nunca mais
     o alcança. ``exhausted`` é terminal e visível para revisão.
     """
-    cursor = db.conn.cursor()
-    cursor.execute(
-        """
-        UPDATE processing_queue
-        SET status = 'exhausted',
-            last_error = COALESCE(last_error, 'interrupted_attempts_exhausted'),
-            next_at = NULL,
-            updated_at = ?
-        WHERE queue_kind = ? AND agent_instance = ? AND status = 'running'
-          AND retry_attempts >= max_attempts
-          AND next_at IS NOT NULL AND julianday(next_at) <= julianday(?)
-        """,
-        (_iso(now), str(queue_kind), agent_instance, _iso(now)),
-    )
-    moved = cursor.rowcount
-    # Commit incondicional: o sqlite3 do Python inicia transacao em
-    # QUALQUER DML, inclusive um UPDATE sem correspondencia; deixá-la aberta
-    # segura o lock de escrita e derruba outras conexoes com
-    # "database is locked" ate o timeout.
-    db.conn.commit()
+    # Seccao COMPLETA sob a guarda compartilhada (`core.db.db_write`): o
+    # sqlite3 do Python inicia transacao em QUALQUER DML, inclusive um UPDATE
+    # sem correspondencia, e a secao a fecha mesmo sem match — sem deixá-la
+    # aberta segurando o lock de escrita nem confirmar a transacao alheia que
+    # esteja aberta na mesma conexao.
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            UPDATE processing_queue
+            SET status = 'exhausted',
+                last_error = COALESCE(last_error, 'interrupted_attempts_exhausted'),
+                next_at = NULL,
+                updated_at = ?
+            WHERE queue_kind = ? AND agent_instance = ? AND status = 'running'
+              AND retry_attempts >= max_attempts
+              AND next_at IS NOT NULL AND julianday(next_at) <= julianday(?)
+            """,
+            (_iso(now), str(queue_kind), agent_instance, _iso(now)),
+        )
+        moved = cursor.rowcount
     if moved:
         logger.warning(
             "processing_queue: %s item(ns) interrompido(s) sem tentativas "
@@ -264,26 +295,30 @@ def claim_due(
         db, queue_kind=queue_kind, agent_instance=instance, now=moment, limit=limit
     ):
         backoff = timedelta(minutes=DEFAULT_BACKOFF_MINUTES)
-        cursor = db.conn.cursor()
-        cursor.execute(
-            f"""
-            UPDATE processing_queue
-            SET status = 'running',
-                retry_attempts = retry_attempts + 1,
-                next_at = ?,
-                updated_at = ?
-            WHERE id = ? AND queue_kind = ? AND agent_instance = ?
-              AND status IN ({RECOVERABLE_STATUS_SQL})
-              AND retry_attempts < max_attempts
-              AND (next_at IS NULL OR julianday(next_at) <= julianday(?))
-            """,
-            (
-                _iso(moment + backoff), _iso(moment), item_id,
-                str(queue_kind), instance, _iso(moment),
-            ),
-        )
-        applied = cursor.rowcount == 1
-        db.conn.commit()  # fecha a transacao do UPDATE mesmo sem match
+        # Um claim por secao COMPLETA (`core.db.db_write`): o UPDATE e o
+        # `commit` juntos sob a guarda, e a secao fecha a transacao do UPDATE
+        # mesmo sem match. O claim nunca cai no meio da transacao de outra
+        # operacao na mesma conexao nem confirma uma transacao alheia aberta.
+        with db_write(db):
+            cursor = db.conn.cursor()
+            cursor.execute(
+                f"""
+                UPDATE processing_queue
+                SET status = 'running',
+                    retry_attempts = retry_attempts + 1,
+                    next_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND queue_kind = ? AND agent_instance = ?
+                  AND status IN ({RECOVERABLE_STATUS_SQL})
+                  AND retry_attempts < max_attempts
+                  AND (next_at IS NULL OR julianday(next_at) <= julianday(?))
+                """,
+                (
+                    _iso(moment + backoff), _iso(moment), item_id,
+                    str(queue_kind), instance, _iso(moment),
+                ),
+            )
+            applied = cursor.rowcount == 1
         if not applied:
             continue
         row = _fetch(db, item_id)
@@ -324,25 +359,31 @@ def _finalize(
       ``next_at`` venceu), a finalização antiga vira no-op;
     - o item precisa ainda estar ``running``. Sem isso, a MESMA tentativa
       poderia sobrescrever um destino terminal (``exhausted`` → ``done``).
+
+    A atualização e o ``commit`` são uma seção COMPLETA sob a guarda
+    compartilhada (``core.db.db_write``): a finalização nunca cai no meio da
+    transação de outra operação na mesma conexão e nunca confirma uma
+    transação alheia já aberta (o dreno roda em outra thread sobre
+    ``bot_state.db``).
     """
-    cursor = db.conn.cursor()
-    cursor.execute(
-        """
-        UPDATE processing_queue
-        SET status = ?, next_at = ?, last_error = ?, updated_at = ?
-        WHERE id = ? AND retry_attempts = ? AND status = 'running'
-        """,
-        (
-            status,
-            None,
-            last_error,
-            _iso(now),
-            int(item_id),
-            int(expected_attempt),
-        ),
-    )
-    applied = cursor.rowcount == 1
-    db.conn.commit()
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            UPDATE processing_queue
+            SET status = ?, next_at = ?, last_error = ?, updated_at = ?
+            WHERE id = ? AND retry_attempts = ? AND status = 'running'
+            """,
+            (
+                status,
+                None,
+                last_error,
+                _iso(now),
+                int(item_id),
+                int(expected_attempt),
+            ),
+        )
+        applied = cursor.rowcount == 1
     if not applied:
         logger.warning(
             "processing_queue: finalização obsoleta rejeitada item_id=%s "
@@ -443,17 +484,20 @@ def mark_failed(
     )
     next_at = None if exhausted else _iso(moment + timedelta(minutes=int(minutes)))
     status = "exhausted" if exhausted else "failed"
-    cursor = db.conn.cursor()
-    cursor.execute(
-        """
-        UPDATE processing_queue
-        SET status = ?, last_error = ?, next_at = ?, updated_at = ?
-        WHERE id = ? AND retry_attempts = ? AND status = 'running'
-        """,
-        (status, str(error)[:500], next_at, _iso(moment), int(item_id), int(expected_attempt)),
-    )
-    applied = cursor.rowcount == 1
-    db.conn.commit()
+    # Atualização e `commit` numa seção COMPLETA (`core.db.db_write`): mesma
+    # guarda da finalização, sem cair no meio da transação de outra operação
+    # na mesma conexão nem confirmar uma transação alheia já aberta.
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            UPDATE processing_queue
+            SET status = ?, last_error = ?, next_at = ?, updated_at = ?
+            WHERE id = ? AND retry_attempts = ? AND status = 'running'
+            """,
+            (status, str(error)[:500], next_at, _iso(moment), int(item_id), int(expected_attempt)),
+        )
+        applied = cursor.rowcount == 1
     if not applied:
         return {
             "status": "stale",

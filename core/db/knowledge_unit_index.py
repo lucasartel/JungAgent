@@ -27,6 +27,11 @@ sobreposicao de termos), sem rede, adaptador ou custo — ranker vetorial
 subcortes seguintes do R1c, com decisao de custo e gate do mantenedor.
 Nada de obra integral e devolvido: o atomo recuperado e a unidade.
 
+Concorrencia: toda escrita e uma seccao COMPLETA sob a guarda compartilhada do
+banco (`core.db.db_write`) — o agendador drena em outra thread sobre
+`bot_state.db` e um `commit` solto confirmava a transacao de um fechamento de
+elaboracao no meio dele. Com transacao ja aberta na conexao, nada e confirmado.
+
 Fora do escopo: efeito volitivo, prompt, envio, custo, politica sensivel
 ou migracao de producao.
 """
@@ -39,6 +44,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from core.db.db_lock import db_lock, db_write
 from core.db.knowledge_units import VALIDATED_EPISTEMIC, unit_scope_clause
 from core.db.processing_queue import (
     DEFAULT_BATCH_LIMIT,
@@ -71,17 +77,34 @@ _CREATE_TABLE = (
 
 
 def ensure_schema(db: Any) -> None:
-    """Cria projecao e fila se faltarem. Additive; nunca derruba schema."""
+    """Cria projecao e fila se faltarem. Additive; nunca derruba schema.
+
+    INTEIRA sob a guarda compartilhada do banco (``core.db.db_lock``): da
+    criacao do cursor ao ``commit()``, inclusive o ``ensure_schema`` da fila.
+    O dreno roda em OUTRA thread sobre ``bot_state.db`` (agendador de
+    ``main.py``) e um ``commit`` solto confirmava a transacao de um fechamento
+    de elaboracao na mesma conexao no MEIO do fechamento — ``status`` novo
+    commitado antes do versionamento do impacto e, no caminho de falha, o
+    ``rollback`` do fechamento sem o que desfazer.
+
+    E nunca no meio de transacao alheia (mesmo criterio de
+    ``core/db/derived_corrections.ensure_schema``): com transacao aberta na
+    conexao, nada e criado nem commitado — o ``commit()`` daqui confirmaria a
+    transacao de quem transaciona.
+    """
     if not hasattr(db, "conn"):
         return
-    ensure_queue_schema(db)
-    cursor = db.conn.cursor()
-    cursor.execute(_CREATE_TABLE)
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_unit_index_scope ON "
-        "knowledge_unit_index(agent_instance, origin_relation_id)"
-    )
-    db.conn.commit()
+    with db_lock(db):
+        if getattr(db.conn, "in_transaction", False):
+            return
+        ensure_queue_schema(db)
+        cursor = db.conn.cursor()
+        cursor.execute(_CREATE_TABLE)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_unit_index_scope ON "
+            "knowledge_unit_index(agent_instance, origin_relation_id)"
+        )
+        db.conn.commit()
 
 
 def _now_iso() -> str:
@@ -133,46 +156,56 @@ def _indexable(row: Optional[Dict[str, Any]]) -> bool:
 
 
 def remove_projection(db: Any, unit_id: int) -> int:
-    """Apaga a projecao da unidade (derivado nao sobrevive a saida de active)."""
-    cursor = db.conn.cursor()
-    cursor.execute(
-        "DELETE FROM knowledge_unit_index WHERE id = ?", (int(unit_id),)
-    )
-    removed = int(cursor.rowcount or 0)
-    # Commit incondicional: o DELETE ja abriu a transacao, com ou sem match.
-    db.conn.commit()
+    """Apaga a projecao da unidade (derivado nao sobrevive a saida de active).
+
+    DELETE e termino numa seccao COMPLETA (`core.db.db_write`): a secao fecha a
+    transacao do DELETE mesmo sem match, sem cair no meio da transacao de
+    outra operacao na mesma conexao nem confirmar uma transacao alheia aberta.
+    """
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            "DELETE FROM knowledge_unit_index WHERE id = ?", (int(unit_id),)
+        )
+        removed = int(cursor.rowcount or 0)
     return removed
 
 
 def _write_projection(db: Any, row: Dict[str, Any]) -> None:
-    """Grava (ou regrava) a projecao — upsert idempotente por ``unit_id``."""
-    cursor = db.conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO knowledge_unit_index (
-            id, agent_instance, unit_key, content_version,
-            ownership_class, origin_relation_id, search_text, indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            agent_instance = excluded.agent_instance,
-            unit_key = excluded.unit_key,
-            content_version = excluded.content_version,
-            ownership_class = excluded.ownership_class,
-            origin_relation_id = excluded.origin_relation_id,
-            search_text = excluded.search_text, indexed_at = excluded.indexed_at
-        """,
-        (
-            int(row["id"]),
-            str(row["agent_instance"]),
-            str(row["unit_key"]),
-            int(row["content_version"]),
-            str(row["ownership_class"]),
-            row.get("origin_relation_id"),
-            search_text(row.get("content")),
-            _now_iso(),
-        ),
-    )
-    db.conn.commit()
+    """Grava (ou regrava) a projecao — upsert idempotente por ``unit_id``.
+
+    Upsert e termino numa seccao COMPLETA (`core.db.db_write`): sob a guarda
+    compartilhada, sem cair no meio da transacao de outra operacao na mesma
+    conexao (o dreno roda em outra thread sobre ``bot_state.db``) e sem
+    confirmar uma transacao alheia ja aberta.
+    """
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO knowledge_unit_index (
+                id, agent_instance, unit_key, content_version,
+                ownership_class, origin_relation_id, search_text, indexed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                agent_instance = excluded.agent_instance,
+                unit_key = excluded.unit_key,
+                content_version = excluded.content_version,
+                ownership_class = excluded.ownership_class,
+                origin_relation_id = excluded.origin_relation_id,
+                search_text = excluded.search_text, indexed_at = excluded.indexed_at
+            """,
+            (
+                int(row["id"]),
+                str(row["agent_instance"]),
+                str(row["unit_key"]),
+                int(row["content_version"]),
+                str(row["ownership_class"]),
+                row.get("origin_relation_id"),
+                search_text(row.get("content")),
+                _now_iso(),
+            ),
+        )
 
 
 def _requeue_terminal(
@@ -185,24 +218,27 @@ def _requeue_terminal(
     volta a ``pending`` com tentativas zeradas. ``failed``/``running``/
     ``exhausted`` nao sao tocados: backoff e esgotamento sao da fila.
     """
-    cursor = db.conn.cursor()
+    # UPDATE e termino numa seccao COMPLETA (`core.db.db_write`): a secao
+    # fecha a transacao do UPDATE mesmo sem match, sob a guarda compartilhada
+    # e sem confirmar uma transacao alheia ja aberta na conexao.
     moment = now or datetime.now(timezone.utc)
-    cursor.execute(
-        """
-        UPDATE processing_queue
-        SET status = 'pending', retry_attempts = 0, next_at = NULL,
-            updated_at = ?
-        WHERE queue_kind = ? AND dedupe_key = ?
-          AND status IN ('done', 'skipped')
-        """,
-        (
-            moment.astimezone(timezone.utc).isoformat(),
-            QUEUE_KNOWLEDGE_UNIT_INDEX,
-            f"{int(row['id'])}:{int(row['content_version'])}",
-        ),
-    )
-    applied = cursor.rowcount == 1
-    db.conn.commit()  # transacao do UPDATE fecha aqui, com ou sem match
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            UPDATE processing_queue
+            SET status = 'pending', retry_attempts = 0, next_at = NULL,
+                updated_at = ?
+            WHERE queue_kind = ? AND dedupe_key = ?
+              AND status IN ('done', 'skipped')
+            """,
+            (
+                moment.astimezone(timezone.utc).isoformat(),
+                QUEUE_KNOWLEDGE_UNIT_INDEX,
+                f"{int(row['id'])}:{int(row['content_version'])}",
+            ),
+        )
+        applied = cursor.rowcount == 1
     if applied:
         logger.info(
             "knowledge_unit_index: item reaberto unit_id=%s", row["id"]
@@ -289,25 +325,30 @@ def apply_unit_index(db: Any, item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def reconcile_index(db: Any) -> int:
-    """Remove projecoes que a canonica nao sustenta mais (derivado sai)."""
+    """Remove projecoes que a canonica nao sustenta mais (derivado sai).
+
+    DELETE e termino numa seccao COMPLETA (`core.db.db_write`): a secao fecha a
+    transacao do DELETE mesmo sem match, sob a guarda compartilhada e sem
+    confirmar uma transacao alheia ja aberta na conexao.
+    """
     ensure_schema(db)
-    cursor = db.conn.cursor()
-    cursor.execute(
-        """
-        DELETE FROM knowledge_unit_index
-        WHERE NOT EXISTS (
-            SELECT 1 FROM knowledge_units u
-            WHERE u.id = knowledge_unit_index.id
-              AND u.agent_instance = knowledge_unit_index.agent_instance
-              AND u.status = 'active'
-              AND u.origin_quarantined = 0
-              AND TRIM(u.content) <> ''
-              AND u.content_version = knowledge_unit_index.content_version
+    with db_write(db):
+        cursor = db.conn.cursor()
+        cursor.execute(
+            """
+            DELETE FROM knowledge_unit_index
+            WHERE NOT EXISTS (
+                SELECT 1 FROM knowledge_units u
+                WHERE u.id = knowledge_unit_index.id
+                  AND u.agent_instance = knowledge_unit_index.agent_instance
+                  AND u.status = 'active'
+                  AND u.origin_quarantined = 0
+                  AND TRIM(u.content) <> ''
+                  AND u.content_version = knowledge_unit_index.content_version
+            )
+            """
         )
-        """
-    )
-    removed = int(cursor.rowcount or 0)
-    db.conn.commit()  # transacao do DELETE fecha aqui, com ou sem match
+        removed = int(cursor.rowcount or 0)
     if removed:
         logger.info(
             "knowledge_unit_index: %s projecao(oes) removida(s) por reconciliacao",

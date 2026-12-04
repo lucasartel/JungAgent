@@ -508,6 +508,21 @@ _ERASE_FIELDS: Dict[str, list] = {
         "source_refs_json",
         "provenance_json",
     ],
+    # M2 (item 3): pedido de correcao/retratacao de material derivado e a
+    # trilha de revisao dos impactos. O alegado (action/reason/referencias) e
+    # a decisao final (state/motivo) sao conteudo da Relation (mesmo criterio
+    # de `agent_identity_promotion_reviews`); escopo, papel, fonte imediata,
+    # classificadores, revisor e timestamps seguem audit-safe pelo padrao
+    # `preserved_field`.
+    "derived_corrections": [
+        "action",
+        "reason",
+        "source_refs_json",
+    ],
+    "derived_correction_impacts": [
+        "state",
+        "resolution_reason",
+    ],
 }
 
 

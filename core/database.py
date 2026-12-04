@@ -17,6 +17,7 @@ from core.config import Config
 from core.db.analysis_records import AnalysisRecordsDatabaseMixin
 from core.db.action_proposals import ActionProposalDatabaseMixin
 from core.db.context_builder import ContextBuilderDatabaseMixin
+from core.db.db_lock import guard_for as db_guard
 from core.db.fact_extraction import FactExtractionDatabaseMixin
 from core.db.facts import FactLookupDatabaseMixin
 from core.db.conversations import ConversationDatabaseMixin
@@ -107,6 +108,13 @@ class HybridDatabaseManager(
         self.conn = sqlite3.connect(Config.SQLITE_PATH, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout = 30000")
+        # Guarda UNICA do banco desde o nascimento (revisao M2, ponto 2):
+        # `self._lock` e a mesma guarda registrada por arquivo em
+        # `core.db.db_lock`. Sem isso, num segundo objeto sobre o mesmo banco
+        # a guarda registrada era diferente do proprio `_lock` e operacoes
+        # como `transaction`/`save_proactive_approach` commitavam sob
+        # `self._lock` no meio da transacao protegida pela guarda registrada.
+        self._lock = db_guard(self)
         self._init_sqlite_schema()
         
         # ===== mem0/Qdrant: produÃ§Ã£o =====
