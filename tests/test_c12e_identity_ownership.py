@@ -297,3 +297,65 @@ def test_c12e_rumination_bridge_preserves_admin_relation_origin(tmp_path):
         (claim_text,),
     ).fetchone()
     assert tuple(row) == ("instance_global", "relation_private", admin_relation)
+
+
+def test_c12e_promotion_review_trail_is_declared_in_the_ownership_contract():
+    """Revisão da PR #126: a trilha de revisão guarda conteúdo privado e
+    precisa estar declarada no contrato de propriedade cognitiva."""
+    from core.db.cognitive_ownership import (
+        OWNERSHIP_CONTRACTS,
+        validate_ownership_contracts,
+    )
+
+    assert validate_ownership_contracts() == ()
+    by_domain = {row.domain: row for row in OWNERSHIP_CONTRACTS}
+    assert "agent_identity_promotion_reviews" in by_domain["identity_core"].stores
+
+
+def test_c12e_review_trail_erases_with_relation_and_preserves_the_others(tmp_path):
+    """Revisão da PR #126: o conteúdo da trilha (claim, desfecho, motivo) é
+    redigido com a Relation alvo; a Relation vizinha fica intacta e o escopo
+    auditável (instancia, Relation, fonte) sobrevive à redação."""
+    from core.db.erase import erase_relation, verify_relation_erase
+
+    db = _db(tmp_path)
+    relation_a, relation_b, _ = _relations(db)
+    claim = "Eu valorizo sustentar uma escuta rigorosa e honesta nas interacoes."
+    extractor = AgentIdentityExtractor.__new__(AgentIdentityExtractor)
+    extractor.db = db
+
+    # Uma observação por Relation: trilha pendente em cada escopo.
+    assert extractor.store_extracted_identity(
+        {"conversation_id": "90", "participant_user_id": "user_a",
+         "nuclear": [{"type": "value", "content": claim, "certainty": 0.9}]}
+    ) is True
+    assert extractor.store_extracted_identity(
+        {"conversation_id": "91", "participant_user_id": "user_b",
+         "nuclear": [{"type": "value", "content": claim, "certainty": 0.9}]}
+    ) is True
+
+    counts = erase_relation(db.conn, relation_a)
+    assert counts.get("agent_identity_promotion_reviews") == 3, "content + decision + reason"
+
+    row_a = db.conn.execute(
+        """SELECT content, decision, reason, source_ref, agent_instance,
+                  origin_relation_id
+           FROM agent_identity_promotion_reviews
+           WHERE origin_relation_id = ?""",
+        (relation_a,),
+    ).fetchone()
+    assert row_a["content"] == "" and row_a["decision"] == "" and row_a["reason"] == ""
+    assert row_a["agent_instance"] == "instance_a"
+    assert row_a["source_ref"] == "conversation#90", "escopo auditável preservado"
+    assert verify_relation_erase(db.conn, relation_a) == {}, "rel-A fica limpa"
+
+    row_b = db.conn.execute(
+        """SELECT content, decision, reason
+           FROM agent_identity_promotion_reviews
+           WHERE origin_relation_id = ?""",
+        (relation_b,),
+    ).fetchone()
+    assert row_b["content"] == claim, "Relation vizinha intacta"
+    assert row_b["decision"] == "deferred"
+    assert row_b["reason"] == "insufficient_supporting_evidence"
+    assert verify_relation_erase(db.conn, relation_b), "vizinha segue com conteúdo"

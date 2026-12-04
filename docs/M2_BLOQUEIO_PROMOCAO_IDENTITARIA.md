@@ -43,15 +43,22 @@ existentes sao preservados.
    vem do LLM: sao as fontes distintas ja revisadas para o mesmo claim no
    mesmo escopo (`agent_identity_promotion_reviews`), as referencias da linha
    existente do nucleo e a conversa atual. Replays da mesma conversa contam
-   uma vez.
+   uma vez. So observacoes ELEGIVEIS contam (Revisao da PR #126): recusa por
+   falha do gate ou por certeza abaixo do piso falha antes do veredito e nunca
+   corrobora, e observacoes que o veredito nao reconheceu como alegacao
+   identitaria (texto incompleto, simbolo episodico, conceito de dominio)
+   tambem nao — uma recusa seguida de uma unica observacao valida mantem o
+   claim fora do nucleo (`evidence_count = 1`).
 3. **Trilha de revisao.** `agent_identity_promotion_reviews` e criada no schema
    canonico (`core/db/schema.py`) e garantida de novo, aditivamente, pelo
    proprio extrator (`_ensure_promotion_reviews`), no mesmo padrao das colunas
    de proveniencia. Cada observacao vira uma linha com o veredito e o motivo
    auditavel — inclusive recusas por piso de certeza
    (`extraction_certainty_below_floor`) e por falha do gate. Como carimba a
-   Relation, a trilha entra no inventario de expurgo (`core/db/erase.py`):
-   `content`, `decision` e `reason` sao redigidos com a Relation, o restante
+   Relation, a trilha entra no contrato de propriedade cognitiva
+   (`core/db/cognitive_ownership.py`, dominio `identity_core`) e no inventario
+   de expurgo (`core/db/erase.py`): `content`, `decision` e `reason` sao
+   redigidos com a Relation (as demais Relations ficam intactas), o restante
    segue audit-safe (`preserved_field`).
 4. **Reafirmacao.** Claim ja existente no mesmo escopo recebe a nova evidencia
    sem duplicar linha: `supporting_conversation_ids` cresce, `source_refs_json`
@@ -82,12 +89,13 @@ existentes sao preservados.
 
 ## Aceite local
 
-- `tests/test_c12e_identity_promotion_gate.py` (8), `tests/test_c12e_identity_ownership.py` (5),
+- `tests/test_c12e_identity_promotion_gate.py` (10), `tests/test_c12e_identity_ownership.py` (7),
   `tests/test_r3a_identity_promotion.py` (15), `tests/test_cognitive_ownership_contract.py` (6),
   `tests/test_c12t33_erase_relation.py` (14), `tests/test_database_schema.py` (2) e os acoplados a
   schema/expurgo (`test_c12c5_closing_audit`, `test_c12h_integrated_acceptance`,
   `test_admin_memory_detail_quarantine`, `test_c12g_relation_file_erase`,
   `test_c12c4_real_schema_flow`; 34) verdes, um arquivo por vez.
-  `git diff --check origin/main...HEAD` limpo.
+  Os novos testes de elegibilidade de evidencia falham sem a correcao
+  (checagem negativa executada); `git diff --check origin/main...HEAD` limpo.
 - Nenhuma chamada LLM, scheduler, Telegram, banco de producao, push ou custo
   foi acionada na validacao local; a suite completa roda na CI `test`.

@@ -21,6 +21,8 @@ from anthropic import Anthropic
 
 from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
 from core.db.cognitive_ownership import (
+    EPISTEMIC_HEURISTIC_PROMOTED,
+    EPISTEMIC_SUSTAINED_IDENTITY,
     IDENTITY_CONSOLIDATION_POLICY,
     assess_identity_promotion,
 )
@@ -45,6 +47,19 @@ PROMPT_RESIDUE_MARKERS = (
     "minhas respostas são compostas pelo meu estado atual de consciência",
     "facilitar a sua jornada de autoconhecimento",
     "formato previsível do chatgpt",
+)
+
+# Revisão da PR #126: só observações ELEGÍVEIS contam como evidência de um
+# claim. Recusa (gate indisponível) e extração abaixo do piso de certeza
+# falham ANTES do veredito e nem chegam a carregar classe epistêmica; texto
+# incompleto e classes epistêmicas não identitárias também nunca corrobora.
+# Elegível é a observação que o veredito reconheceu como alegação identitária
+# sustentada (ou já promovida) — o critério vale para toda observação já
+# revisada; a fonte atual entra sempre e é julgada pelo veredito logo abaixo.
+_EVIDENCE_ELIGIBLE_DECISIONS = ("deferred", "promoted", "reaffirmed")
+_EVIDENCE_ELIGIBLE_EPISTEMIC = (
+    EPISTEMIC_SUSTAINED_IDENTITY,
+    EPISTEMIC_HEURISTIC_PROMOTED,
 )
 
 
@@ -575,10 +590,12 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
     ) -> List[str]:
         """Fontes corroboradoras do claim, resolvidas no servidor.
 
-        Contam apenas observacoes ja revisadas desta mesma alegacao no MESMO
-        escopo (instancia + Relation), as referencias da linha existente do
-        nucleo e a fonte atual. Alegacoes de outra instancia ou Relation nunca
-        corroboram — sem oraculo de escopo.
+        Contam apenas observacoes ELEGIVEIS ja revisadas desta mesma alegacao
+        no MESMO escopo (instancia + Relation), as referencias da linha
+        existente do nucleo e a fonte atual. Recusas (gate indisponivel ou
+        certeza abaixo do piso) e observacoes que o veredito nao reconheceu
+        como alegacao identitaria nunca corrobora; alegacoes de outra
+        instancia ou Relation tambem nunca — sem oraculo de escopo.
         """
         refs: List[str] = []
         seen = set()
@@ -589,15 +606,25 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
                 seen.add(text)
                 refs.append(text)
 
+        decision_marks = ", ".join("?" for _ in _EVIDENCE_ELIGIBLE_DECISIONS)
+        epistemic_marks = ", ".join("?" for _ in _EVIDENCE_ELIGIBLE_EPISTEMIC)
         cursor.execute(
-            """
+            f"""
             SELECT source_ref FROM agent_identity_promotion_reviews
             WHERE agent_instance = ?
               AND content = ?
               AND COALESCE(origin_relation_id, '') = COALESCE(?, '')
+              AND decision IN ({decision_marks})
+              AND epistemic_status IN ({epistemic_marks})
             ORDER BY id ASC
             """,
-            (instance, content, relation_id),
+            (
+                instance,
+                content,
+                relation_id,
+                *_EVIDENCE_ELIGIBLE_DECISIONS,
+                *_EVIDENCE_ELIGIBLE_EPISTEMIC,
+            ),
         )
         for row in cursor.fetchall():
             _add(row[0])

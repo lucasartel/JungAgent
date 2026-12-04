@@ -326,3 +326,61 @@ def test_gate_failure_fails_closed_without_writing_nuclear(tmp_path, monkeypatch
         ("facet-a",),
     ).fetchone()
     assert facet["ownership_class"] == "relation_private"
+
+
+def test_gate_failure_refusal_is_not_evidence_for_a_single_valid_observation(tmp_path, monkeypatch):
+    """Revisão da PR #126: recusa por falha do gate não conta como evidência —
+    uma recusa seguida de UMA observação válida não promove o claim."""
+    db = _db(tmp_path)
+    db.register_agent_relation(
+        agent_instance="instance_a", participant_user_id="user_a",
+        consent_status="granted",
+    )
+    extractor = _extractor(db)
+
+    def _boom(**_kwargs):
+        raise RuntimeError("gate_offline")
+
+    with monkeypatch.context() as m:
+        m.setattr(agent_identity_extractor, "assess_identity_promotion", _boom)
+        assert extractor.store_extracted_identity(_nuclear_payload("800", "user_a", CLAIM)) is True
+    assert _reviews(db.conn, CLAIM)[-1]["reason"] == "promotion_gate_unavailable"
+
+    # A recusa não corrobora: UMA observação válida dá evidência 1, sem núcleo.
+    assert extractor.store_extracted_identity(_nuclear_payload("801", "user_a", CLAIM)) is True
+    assert _core_count(db.conn) == 0
+    single = _reviews(db.conn, CLAIM)[-1]
+    assert single["decision"] == "deferred"
+    assert single["reason"] == "insufficient_supporting_evidence"
+    assert single["evidence_count"] == 1
+
+    # Observações elegíveis seguem contando: a segunda válida promove.
+    assert extractor.store_extracted_identity(_nuclear_payload("802", "user_a", CLAIM)) is True
+    assert _core_count(db.conn) == 1
+    promoted = _reviews(db.conn, CLAIM)[-1]
+    assert promoted["decision"] == "promoted"
+    assert promoted["evidence_count"] == 2
+
+
+def test_below_floor_refusal_is_not_evidence_for_a_single_valid_observation(tmp_path):
+    """Revisão da PR #126: extração com certeza abaixo do piso é recusa e não
+    conta como evidência — uma recusa seguida de UMA observação válida não
+    promove o claim."""
+    db = _db(tmp_path)
+    db.register_agent_relation(
+        agent_instance="instance_a", participant_user_id="user_a",
+        consent_status="granted",
+    )
+    extractor = _extractor(db)
+
+    assert extractor.store_extracted_identity(
+        _nuclear_payload("810", "user_a", CLAIM, certainty=0.4)
+    ) is True
+    assert _reviews(db.conn, CLAIM)[-1]["reason"] == "extraction_certainty_below_floor"
+
+    assert extractor.store_extracted_identity(_nuclear_payload("811", "user_a", CLAIM)) is True
+    assert _core_count(db.conn) == 0
+    single = _reviews(db.conn, CLAIM)[-1]
+    assert single["decision"] == "deferred"
+    assert single["reason"] == "insufficient_supporting_evidence"
+    assert single["evidence_count"] == 1
