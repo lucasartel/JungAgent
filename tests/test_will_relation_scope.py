@@ -228,11 +228,15 @@ def test_relation_signals_are_isolated_and_global_summary_has_no_conversation_te
     assert state_a["message_signal_scores"]["saber"] > state_a["message_signal_scores"]["expressar"]
     assert state_b["message_signal_scores"]["expressar"] > state_b["message_signal_scores"]["saber"]
 
-    summary = will._aggregate_relation_message_signals(
-        db.conn.cursor(), agent_instance=TEST_INSTANCE, cycle_id="2026-09-03"
+    # Campo relacional agregado pelo agregado AUDITAVEL (M2): escopo
+    # validado no servidor, text-free e sem identificadores — nunca
+    # `source_relation_ids` cruzam para o campo global da vontade.
+    summary = will._global_will_aggregate_summary(
+        db, bound_instance=TEST_INSTANCE, cycle_id="2026-09-03"
     )
+    assert summary["available"] is True
     assert summary["relation_count"] == 2
-    assert set(summary["source_relation_ids"]) == {relation_a, relation_b}
+    assert "source_relation_ids" not in summary
     assert "segredo-da-relacao-b" not in json.dumps(summary, ensure_ascii=False)
 
 

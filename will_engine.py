@@ -175,85 +175,86 @@ def _aggregate_message_signals(
     }
 
 
-def _aggregate_relation_message_signals(
-    cursor: sqlite3.Cursor,
+def _global_will_aggregate_summary(
+    db_manager: Any,
     *,
-    agent_instance: str,
+    bound_instance: Optional[str] = None,
+    claimed_instance: Optional[str] = None,
     cycle_id: Optional[str] = None,
-    per_relation_limit: int = 10,
 ) -> Dict[str, Any]:
-    """Summarize relation signals without carrying conversation text into global WILL."""
-    columns = table_columns(cursor, "agent_will_message_signals")
-    required = {"agent_instance", "relation_id", "scope_kind"}
-    if not required.issubset(columns):
-        return {
-            "relation_count": 0,
-            "source_relation_ids": [],
-            "scores": {"saber": 0.34, "relacionar": 0.33, "expressar": 0.33},
-            "summary": "",
-        }
+    """Campo relacional agregado da vontade global pelo agregado AUDITAVEL.
 
-    query = """
-        SELECT relation_id, saber_delta, relacionar_delta, expressar_delta, created_at
-        FROM agent_will_message_signals
-        WHERE agent_instance = ?
-          AND scope_kind = ?
-          AND relation_id IS NOT NULL
+    M2 (`core/db/will_global_aggregation`): escopo resolvido e VALIDADO no
+    servidor pela interface interna privilegiada (este contexto e o
+    metabolismo global do servidor, sem participante), contribuicoes numericas
+    LIMITADAS e envelope text-free sem identificadores — nunca
+    ``source_relation_ids``, ``signal_summary`` ou ``user_id`` cruzam para o
+    campo global.
+
+    ``claimed_instance`` e CLAIM e nunca escolhe o tenancy: o agregado roda sob
+    o vinculo de servidor (``bound_instance`` / cadeia canonica) e um claim que
+    contradiz o vinculo responde ``agent_instance_authentication_mismatch`` —
+    o campo recusa em vez de agregar outra instancia. Falha ou recusa vira
+    ``available: False`` com motivo estavel (sempre um token da lista
+    permitida de ``core/db/aggregate_reasons``): nunca um agregado global
+    fabricado por substituicao silenciosa (o prompt fica sem o campo em vez de
+    receber uma media neutra) e nunca texto de excecao — que pode carregar
+    conteudo do banco — em ``reason`` ou no log.
     """
-    params: List[Any] = [agent_instance, RELATION_SCOPE]
-    if cycle_id:
-        query += " AND cycle_id = ?"
-        params.append(cycle_id)
-    query += " ORDER BY created_at DESC, id DESC"
+    from core.db.aggregate_reasons import stable_failure_reason, stable_reason
+    from core.db.will_global_aggregation import internal_will_global_aggregate_report
+    from engines.interiority_scope import authenticated_instance
+
     try:
-        cursor.execute(query, tuple(params))
-    except Exception:
-        return {
-            "relation_count": 0,
-            "source_relation_ids": [],
-            "scores": {"saber": 0.34, "relacionar": 0.33, "expressar": 0.33},
-            "summary": "",
-        }
-
-    grouped: Dict[str, List[Any]] = {}
-    for row in cursor.fetchall():
-        relation_id = str(row["relation_id"] or "")
-        if not relation_id:
-            continue
-        entries = grouped.setdefault(relation_id, [])
-        if len(entries) < per_relation_limit:
-            entries.append(row)
-
-    if not grouped:
-        return {
-            "relation_count": 0,
-            "source_relation_ids": [],
-            "scores": {"saber": 0.34, "relacionar": 0.33, "expressar": 0.33},
-            "summary": "",
-        }
-
-    relation_means = []
-    for rows in grouped.values():
-        relation_means.append(
-            {
-                will_name: sum(float(row[f"{will_name}_delta"] or 0.0) for row in rows) / len(rows)
-                for will_name in WILL_ORDER
-            }
+        instance = authenticated_instance(
+            db_manager, claimed=claimed_instance, bound=bound_instance
         )
-    averaged = {
-        will_name: sum(item[will_name] for item in relation_means) / len(relation_means)
-        for will_name in WILL_ORDER
-    }
-    scores = _normalize_scores_generic(averaged)
-    ranked = _rank_wills_generic(scores)
+        report = internal_will_global_aggregate_report(
+            db_manager, bound_instance=instance, cycle_id=cycle_id
+        )
+    except Exception as exc:
+        # Motivo SO da lista permitida (``core/db/aggregate_reasons``): o
+        # texto da excecao — que pode carregar conteudo do banco (ex.:
+        # ``ValueError`` de conversao de um valor textual) — nunca entra em
+        # ``reason`` nem no log.
+        reason = stable_failure_reason(exc, "will_global_aggregate_query_failed")
+        logger.warning(
+            "WillEngine: agregado de vontade global indisponivel reason=%s error=%s",
+            reason,
+            type(exc).__name__,
+        )
+        report = {"available": False, "reason": reason}
+    if not report.get("available"):
+        return {
+            "available": False,
+            # Repassa apenas motivo estavel da lista permitida: nada fora
+            # dela chega ao campo global.
+            "reason": stable_reason(
+                report.get("reason"), "will_global_aggregate_query_failed"
+            ),
+            "relation_count": None,
+            "signal_count": None,
+            "scores": None,
+            "summary": "",
+        }
+    counts = report.get("counts") or {}
+    relation_count = int(counts.get("relation_count") or 0)
+    summary = (
+        f"Campo relacional agregado de {relation_count} relacoes; "
+        f"direcao predominante: {_humanize_will_name(report.get('dominant_will'))}."
+        if relation_count
+        else ""
+    )
     return {
-        "relation_count": len(grouped),
-        "source_relation_ids": sorted(grouped),
-        "scores": scores,
-        "summary": (
-            f"Campo relacional agregado de {len(grouped)} relacoes; "
-            f"direcao predominante: {_humanize_will_name(ranked[0])}."
-        ),
+        "available": True,
+        "reason": None,
+        "relation_count": relation_count,
+        "signal_count": int(counts.get("signal_count") or 0),
+        "scores": report.get("scores"),
+        "dominant_will": report.get("dominant_will"),
+        "secondary_will": report.get("secondary_will"),
+        "constrained_will": report.get("constrained_will"),
+        "summary": summary,
     }
 
 
@@ -889,9 +890,10 @@ class WillEngine:
             scope=scope,
         )
         global_relation_signal_summary = (
-            _aggregate_relation_message_signals(
-                self.db.conn.cursor(),
-                agent_instance=str(scope.get("agent_instance") or self.agent_instance),
+            _global_will_aggregate_summary(
+                self.db,
+                bound_instance=str(self.agent_instance),
+                claimed_instance=str(scope.get("agent_instance") or self.agent_instance),
                 cycle_id=cycle_id,
             )
             if scope.get("scope_kind") == GLOBAL_SCOPE
@@ -983,9 +985,10 @@ class WillEngine:
                 "has_relational_state": 1 if relational else 0,
                 "message_signal_count": message_signal_summary.get("count", 0),
                 "global_relation_signal_count": (
-                    global_relation_signal_summary.get("relation_count", 0)
+                    global_relation_signal_summary.get("relation_count")
                     if global_relation_signal_summary
-                    else 0
+                    and global_relation_signal_summary.get("available")
+                    else None
                 ),
             },
         }

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.db.aggregate_reasons import stable_failure_reason
 from core.db.db_lock import db_lock, db_write
 
 logger = logging.getLogger(__name__)
@@ -817,11 +818,9 @@ def stats_report_for_scope(
             raise ValueError("relation_scope_column_missing")
         counts = stats_for_scope(db, scope, queue_kind)
     except Exception as exc:
-        reason = (
-            str(exc.args[0])
-            if isinstance(exc, ValueError) and exc.args
-            else "queue_stats_query_failed"
-        )
+        # Motivo SO da lista permitida: texto de excecao (que pode carregar
+        # conteudo do banco) nunca entra em ``reason`` nem no log.
+        reason = stable_failure_reason(exc, "queue_stats_query_failed")
         logger.warning(
             "processing_queue.stats_report indisponivel reason=%s error=%s",
             reason,
@@ -929,11 +928,9 @@ def stats_report(
             relation_id=relation_id,
         )
     except Exception as exc:
-        reason = (
-            str(exc.args[0])
-            if isinstance(exc, ValueError) and exc.args
-            else "queue_stats_query_failed"
-        )
+        # Motivo SO da lista permitida: texto de excecao (que pode carregar
+        # conteudo do banco) nunca entra em ``reason`` nem no log.
+        reason = stable_failure_reason(exc, "queue_stats_query_failed")
         logger.warning(
             "processing_queue.stats_report escopo recusado reason=%s error=%s",
             reason,

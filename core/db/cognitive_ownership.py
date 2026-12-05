@@ -175,7 +175,10 @@ OWNERSHIP_CONTRACTS: Tuple[CognitiveOwnershipContract, ...] = (
        "Bounded numeric Relation contributions and internal sources.", "Global WILL metabolism.",
        "Retain text-free time series.", "Instance internal; no raw text or recoverable quote.",
        AGGREGATE_ONLY, "Keep global history; do not attribute it to every admin Relation.", READY, "none",
-       "Aggregation is bounded and text-free."),
+       "Aggregation is bounded and text-free and now runs through the audited per-instance envelope"
+       " (core/db/will_global_aggregation.py): scope validated server-side in two separate interfaces,"
+       " no text and no identifiers, legacy never counted or exposed, failures refuse instead of"
+       " substituting a global aggregate; internal global time series still have no envelope of their own."),
     _c("availability_and_cadence", ("agent_availability_states", "agent_availability_consumptions", "agent_availability_decisions"),
        AUTHORIZED_AGGREGATE, AUTHORIZED_AGGREGATE,
        ("agent_instance", "scope_key", "relation_id_when_relational"),

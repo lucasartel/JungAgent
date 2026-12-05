@@ -19,6 +19,7 @@ servidor.
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
 import json
+import logging
 import sqlite3
 import sys
 import threading
@@ -421,3 +422,111 @@ def test_knowledge_unit_index_report_fails_closed_on_broken_read(tmp_path):
     assert "counts" not in report
     assert "projected" not in report
     _no_sentinels(report)
+
+
+# ---------------------------------------------------------------------------
+# Reason/log sem texto privado: so motivos estaveis de uma lista permitida
+# ---------------------------------------------------------------------------
+
+
+def test_resolver_errors_with_private_text_never_reach_reason_or_logs(
+    tmp_path, monkeypatch, caplog
+):
+    db = _db(tmp_path)
+
+    def _boom(*args, **kwargs):
+        raise ValueError(f"falha com {MARK_A}")
+
+    monkeypatch.setattr(pq, "resolve_stats_scope", _boom)
+    with caplog.at_level(logging.WARNING):
+        report = pq.stats_report(db, _QUEUE, participant_user_id="participante_a")
+    assert report["available"] is False
+    assert report["scope"] == "refused"
+    assert report["reason"] == "queue_stats_query_failed"
+    _no_sentinels(report)
+    assert MARK_A not in caplog.text
+
+    monkeypatch.setattr(kui, "resolve_stats_scope", _boom)
+    with caplog.at_level(logging.WARNING):
+        index = db.knowledge_unit_index_stats_report(
+            participant_user_id="participante_a"
+        )
+    assert index["available"] is False
+    assert index["scope"] == "refused"
+    assert index["reason"] == "queue_stats_query_failed"
+    _no_sentinels(index)
+    assert MARK_A not in caplog.text
+
+
+def test_eligibility_sentinel_never_echoes_db_text(tmp_path, caplog):
+    db = _db(tmp_path)
+    relation = db.register_agent_relation(
+        agent_instance=_INSTANCE_A,
+        participant_user_id="participante_e",
+        status="active",
+        consent_status="revoked",
+    )
+    # Valor PRIVADO gravado direto na linha do banco (dado invalido que a
+    # API de cadastro nem aceita): o sufixo da sentinela ecoa esse valor.
+    db.conn.execute(
+        "UPDATE agent_relations SET consent_status = ? WHERE relation_id = ?",
+        (f"revoked {MARK_A}", relation),
+    )
+    db.conn.commit()
+
+    # Sentinela de elegibilidade com valor PRIVADO gravado no banco: a base
+    # estavel preserva a sentinela autorizada e o sufixo derivado da linha
+    # (status/consentimento) nunca aparece em ``reason`` nem no log.
+    with caplog.at_level(logging.WARNING):
+        report = pq.stats_report(
+            db, _QUEUE, participant_user_id="participante_e", relation_id=relation
+        )
+    assert report["available"] is False
+    assert report["scope"] == "refused"
+    assert report["reason"] == "relation_not_eligible"
+    _no_sentinels(report)
+    assert MARK_A not in caplog.text
+
+
+def test_index_projection_failure_with_db_text_falls_back(
+    tmp_path, monkeypatch, caplog
+):
+    db = _db(tmp_path)
+    _seed_index(db, 1, _INSTANCE_A, MARK_INDEX)
+
+    def _healthy(*args, **kwargs):
+        return {
+            "aggregate_key": "knowledge_unit_index_stats",
+            "agent_instance": _INSTANCE_A,
+            "queue_kind": kui.QUEUE_KNOWLEDGE_UNIT_INDEX,
+            "scope": "instance",
+            "available": True,
+            "counts": {},
+        }
+
+    class _BrokenCursor:
+        def execute(self, *args, **kwargs):
+            raise ValueError(f"leitura com {MARK_INDEX}")
+
+    class _BrokenConn:
+        in_transaction = False
+
+        def cursor(self):
+            return _BrokenCursor()
+
+    monkeypatch.setattr(kui, "stats_report_for_scope", _healthy)
+    original = db.conn
+    db.conn = _BrokenConn()
+    try:
+        with caplog.at_level(logging.WARNING):
+            report = kui.knowledge_unit_index_report_for_scope(
+                db, kui.AggregateStatsScope(agent_instance=_INSTANCE_A)
+            )
+    finally:
+        db.conn = original
+
+    assert report["available"] is False
+    assert report["reason"] == "index_stats_query_failed"
+    assert "counts" not in report
+    _no_sentinels(report)
+    assert MARK_INDEX not in caplog.text
