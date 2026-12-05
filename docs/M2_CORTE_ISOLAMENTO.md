@@ -90,6 +90,11 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    declarada.
 5. **C12 remanescente**: agregados globais auditaveis por instancia, memoria
    historica do admin e inventario/expurgo de vetores (C12g) seguem abertos.
+   Agregados globais: **parcialmente coberto pelo corte
+   `docs/M2_AGREGADOS_GLOBAIS.md`** (primeiro agregado pendente —
+   estatisticas da fila/indexacao isoladas por instancia, com envelope
+   auditavel e legado em quarentena); os demais agregados globais seguem
+   abertos, como registra o documento do corte.
 
 Nenhum item acima e declarado aceito por este corte; a suíte completa roda na
 CI `test`.

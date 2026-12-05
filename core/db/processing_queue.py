@@ -581,17 +581,110 @@ def drain(
     return counts
 
 
-def stats(db: Any, queue_kind: Optional[str] = None) -> Dict[str, int]:
-    """Contagem por status — métrica de observabilidade da fila."""
+def stats(
+    db: Any,
+    queue_kind: Optional[str] = None,
+    *,
+    agent_instance: Optional[str] = None,
+) -> Dict[str, int]:
+    """Contagem por status DE UMA INSTÂNCIA — métrica de observabilidade da fila.
+
+    Agregado global auditável por instância (M2, item 5): a contagem nunca
+    cruza instâncias — o escopo é sempre a instância resolvida no servidor
+    (``_worker_instance``); o ``agent_instance`` do chamador vale como pedido,
+    nunca como prova de acesso. Linhas sem carimbo de instância (legado) ficam
+    FORA da conta (fail-closed) e aparecem apenas como ``legacy_unscoped`` no
+    envelope auditável de ``stats_report``.
+
+    A forma do retorno (``status -> contagem``) é a mesma de sempre; falha de
+    consulta propaga — nunca vira contagem global silenciosa.
+    """
     ensure_schema(db)
+    instance = _worker_instance(db, agent_instance)
     cursor = db.conn.cursor()
     if queue_kind:
         cursor.execute(
-            "SELECT status, COUNT(*) FROM processing_queue WHERE queue_kind = ? GROUP BY status",
-            (str(queue_kind),),
+            "SELECT status, COUNT(*) FROM processing_queue "
+            "WHERE queue_kind = ? AND agent_instance = ? GROUP BY status",
+            (str(queue_kind), instance),
         )
     else:
         cursor.execute(
-            "SELECT status, COUNT(*) FROM processing_queue GROUP BY status"
+            "SELECT status, COUNT(*) FROM processing_queue "
+            "WHERE agent_instance = ? GROUP BY status",
+            (instance,),
         )
     return {str(status): int(n) for status, n in cursor.fetchall()}
+
+
+QUEUE_STATS_AGGREGATE_KEY = "processing_queue_stats"
+
+
+def stats_report(
+    db: Any,
+    queue_kind: Optional[str] = None,
+    *,
+    agent_instance: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Envelope auditável do agregado de estatísticas da fila (M2, item 5).
+
+    Declara instância, recorte (``queue_kind``) e o tratamento do legado ao
+    lado das contagens, para que o agregado seja auditável por instância.
+    Somente metadados: nunca ``payload_json``, ``dedupe_key`` nem
+    ``last_error`` (campos que podem carregar texto privado). Linhas sem
+    carimbo de instância são contadas em ``legacy_unscoped``, fora das
+    contagens da instância, e nunca entram nelas.
+
+    Fail-closed: schema legado sem a coluna de escopo, ou falha de consulta,
+    devolvem ``available: False`` com motivo estável — nunca uma contagem
+    global silenciosa (falha não amplia acesso).
+    """
+    instance = _worker_instance(db, agent_instance)
+    base: Dict[str, Any] = {
+        "aggregate_key": QUEUE_STATS_AGGREGATE_KEY,
+        "agent_instance": instance,
+        "queue_kind": str(queue_kind) if queue_kind else None,
+        "scope": "instance",
+    }
+    try:
+        ensure_schema(db)
+        cursor = db.conn.cursor()
+        columns = {
+            row[1] for row in cursor.execute("PRAGMA table_info(processing_queue)")
+        }
+        if "agent_instance" not in columns:
+            raise ValueError("instance_scope_column_missing")
+        kind_sql = " AND queue_kind = ?" if queue_kind else ""
+        kind_params: Tuple[Any, ...] = (str(queue_kind),) if queue_kind else ()
+        cursor.execute(
+            "SELECT status, COUNT(*) FROM processing_queue "
+            f"WHERE agent_instance = ?{kind_sql} GROUP BY status",
+            (instance, *kind_params),
+        )
+        counts = {str(status): int(n) for status, n in cursor.fetchall()}
+        cursor.execute(
+            f"SELECT COUNT(*) FROM processing_queue WHERE agent_instance IS NULL{kind_sql}",
+            kind_params,
+        )
+        legacy_unscoped = int(cursor.fetchone()[0] or 0)
+    except Exception as exc:
+        reason = (
+            str(exc.args[0])
+            if isinstance(exc, ValueError) and exc.args
+            else "queue_stats_query_failed"
+        )
+        logger.warning(
+            "processing_queue.stats_report indisponivel reason=%s error=%s",
+            reason,
+            type(exc).__name__,
+        )
+        return {**base, "available": False, "reason": reason}
+    return {
+        **base,
+        "available": True,
+        "counts": counts,
+        "counts_total": sum(counts.values()),
+        "legacy_unscoped": legacy_unscoped,
+        "text_free": True,
+        "captured_at": _iso(_utc_now()),
+    }

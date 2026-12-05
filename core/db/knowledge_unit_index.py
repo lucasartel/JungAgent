@@ -52,6 +52,7 @@ from core.db.processing_queue import (
     enqueue as enqueue_queue,
     ensure_schema as ensure_queue_schema,
     stats as queue_stats,
+    stats_report as queue_stats_report,
 )
 
 logger = logging.getLogger(__name__)
@@ -449,14 +450,79 @@ class KnowledgeUnitIndexDatabaseMixin:
     ) -> Dict[str, int]:
         return run_knowledge_unit_index_drain(self, limit=limit, now=now)
 
-    def knowledge_unit_index_stats(self) -> Dict[str, Any]:
-        """Projecao materializada + contagens da fila (observabilidade)."""
+    def knowledge_unit_index_stats(
+        self, *, agent_instance: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Projecao materializada + contagens da fila POR INSTANCIA (observabilidade).
+
+        Agregado global auditavel por instancia (M2, item 5): projecao e fila
+        sao contadas sempre sob uma unica instancia resolvida no servidor
+        (``_unit_instance``); linhas sem carimbo de instancia nunca entram na
+        conta (fail-closed). A forma do retorno (``projected`` + status da
+        fila) e a mesma de sempre; falha de consulta propaga.
+        """
         ensure_schema(self)
+        instance = self._unit_instance() if agent_instance is None else str(agent_instance)
         cursor = self.conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM knowledge_unit_index")
+        cursor.execute(
+            "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?",
+            (instance,),
+        )
         projected = int(cursor.fetchone()[0])
         return {"projected": projected,
-                **queue_stats(self, QUEUE_KNOWLEDGE_UNIT_INDEX)}
+                **queue_stats(self, QUEUE_KNOWLEDGE_UNIT_INDEX, agent_instance=instance)}
+
+    def knowledge_unit_index_stats_report(
+        self, *, agent_instance: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Envelope auditavel (M2, item 5) da projecao + fila, por instancia.
+
+        Reusa o envelope de ``processing_queue.stats_report`` (somente
+        metadados, legado em ``legacy_unscoped``, fail-closed) e acrescenta a
+        contagem da projecao da MESMA instancia — nunca de outras instancias.
+        """
+        instance = self._unit_instance() if agent_instance is None else str(agent_instance)
+        report = dict(
+            queue_stats_report(
+                self, QUEUE_KNOWLEDGE_UNIT_INDEX, agent_instance=instance
+            )
+        )
+        report["aggregate_key"] = "knowledge_unit_index_stats"
+        if not report.get("available"):
+            return report
+        try:
+            ensure_schema(self)
+            cursor = self.conn.cursor()
+            columns = {
+                row[1] for row in cursor.execute("PRAGMA table_info(knowledge_unit_index)")
+            }
+            if "agent_instance" not in columns:
+                raise ValueError("instance_scope_column_missing")
+            cursor.execute(
+                "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?",
+                (instance,),
+            )
+            report["projected"] = int(cursor.fetchone()[0])
+        except Exception as exc:
+            reason = (
+                str(exc.args[0])
+                if isinstance(exc, ValueError) and exc.args
+                else "index_stats_query_failed"
+            )
+            logger.warning(
+                "knowledge_unit_index.stats_report indisponivel reason=%s error=%s",
+                reason,
+                type(exc).__name__,
+            )
+            return {
+                "aggregate_key": "knowledge_unit_index_stats",
+                "agent_instance": instance,
+                "queue_kind": QUEUE_KNOWLEDGE_UNIT_INDEX,
+                "scope": "instance",
+                "available": False,
+                "reason": reason,
+            }
+        return report
 
     def search_knowledge_units(
         self,
