@@ -81,7 +81,13 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    (instancia do agente + cadastro de Relation). O adaptador do hospedeiro
    (MCP/transporte) precisa provar a identidade do participante antes de
    chamar o circuito; sem isso, `participant_user_id` continua sendo
-   declaracao do chamador da camada acima.
+   declaracao do chamador da camada acima. **Parcialmente coberto pelo corte
+   `docs/M2_AUTENTICACAO_TRANSPORTE.md`** (fronteira fail-closed de credencial
+   por vinculo (instancia, Relation, participante), que recusa prova
+   ausente/nao confiavel e claims falsificados e audita as recusas); a
+   atestacao da identidade do participante pelo hospedeiro segue nao
+   comprovada e a integracao continua fechada — autenticacao efetiva nao
+   declarada.
 5. **C12 remanescente**: agregados globais auditaveis por instancia, memoria
    historica do admin e inventario/expurgo de vetores (C12g) seguem abertos.
 
