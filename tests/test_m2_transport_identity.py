@@ -450,6 +450,29 @@ def test_revocation_closes_access_persistently(scenario):
     assert revoke_transport_credential(db, issued["credential_id"]) is False
 
 
+def test_relation_erasure_closes_credential_access(scenario):
+    """Expurgo por Relation alcance a credencial: acesso fecha e nada volta."""
+    from core.db.erase import erase_relation, verify_relation_erase
+
+    db = scenario["db"]
+    issued_a = _issued(db, "alice", scenario["rel_a"])
+    issued_carol = _issued(db, "carol", scenario["rel_carol"])
+    assert admit_transport_request(db, credential=issued_a["secret"])
+
+    counts = erase_relation(db.conn, scenario["rel_a"])
+
+    # A credencial da Relation alvo morre com ela; a vizinha fica intacta.
+    assert counts.get("transport_credentials", 0) == 1
+    before = _snapshot(db)
+    with pytest.raises(ValueError) as exc:
+        admit_transport_request(db, credential=issued_a["secret"])
+    assert str(exc.value) == TRANSPORT_IDENTITY_UNPROVEN
+    assert _snapshot(db) == before
+    assert verify_relation_erase(db.conn, scenario["rel_a"]) == {}
+    identity = admit_transport_request(db, credential=issued_carol["secret"])
+    assert identity.relation_id == scenario["rel_carol"]
+
+
 # ---------------------------------------------------------------------------
 # Auditoria das recusas (contrato M0, Secao 6.4)
 # ---------------------------------------------------------------------------

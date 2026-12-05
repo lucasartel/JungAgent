@@ -96,12 +96,17 @@ _ERASE_CHILD_FIELDS: Dict[str, list] = {
 # do historico de revisoes das questoes e knowledge_question_unit_links
 # do vinculo versionado questao<->unidade). As linhas tombstone canonicas
 # permanecem em ``knowledge_units`` e ``knowledge_gaps``.
+#
+# M2 (item 4): credencial de transporte — ela e a propria capacidade de
+# acesso a Relation, entao a linha carimbada morre junto (expurgo fecha o
+# acesso; a admissao apos ele recusa por segredo desconhecido).
 _ERASE_DELETE_TABLES = (
     "symbolic_triples",
     "processing_queue",
     "knowledge_unit_index",
     "knowledge_gap_revisions",
     "knowledge_question_unit_links",
+    "transport_credentials",
 )
 
 # Revisao da PR #59 (Rodada 5, conferencia de produtores): conteudo
@@ -338,6 +343,11 @@ _ERASE_FIELDS: Dict[str, list] = {
     # classificadores de estado do vinculo para o inventario continuar
     # fechado (mesmo precedente de ``question_state``).
     "knowledge_question_unit_links": ["link_state", "stale_reason"],
+    # M2 (item 4): credencial de transporte — linha inteira apagada com a
+    # Relation (``_ERASE_DELETE_TABLES``); o mapa cobre o hash do segredo
+    # para o inventario de colunas sem decisao continuar fechado (mesmo
+    # precedente das projecoes apagadas). O segredo bruto nunca e gravado.
+    "transport_credentials": ["secret_hash"],
     "scholar_runs": [
         "topic",
         "history_excerpt",

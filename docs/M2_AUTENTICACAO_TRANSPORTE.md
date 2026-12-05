@@ -37,6 +37,7 @@ demonstrada**.
 | Emissao sob vinculo verificado | trio incompleto ou sem consistencia de cadastro nunca vira credencial (nada de segredo para ID inexistente, de outro participante ou de outra instancia) | `::test_issuance_requires_verified_registration_binding` |
 | Caminho feliz | a identidade admitida e a UNICA usada no circuito; o claim falsificado continua recusado na camada de dominio | `::test_admitted_identity_drives_the_circuit` |
 | Revogacao | fecha o acesso na hora e nao reativa nada (`revoked_at` permanente) | `::test_revocation_closes_access_persistently` |
+| Expurgo por Relation | a credencial carimbada com a Relation morre com ela no expurgo verificavel (`core/db/erase.py`): acesso fecha, Relation vizinha intacta, inventario de colunas fechado | `::test_relation_erasure_closes_credential_access`, inventario em `tests/test_c12t33_erase_relation.py` |
 
 ## 3. Mecanismo
 
