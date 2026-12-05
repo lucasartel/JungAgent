@@ -19,7 +19,7 @@ instancias e contavam linhas legadas sem carimbo.
 | Garantia | Como fica | Teste |
 |---|---|---|
 | Agregado sem cruzar instancias | `processing_queue.stats` passa a contar UMA instancia: o escopo e resolvido e VALIDADO no servidor (`resolve_stats_scope`, mesma cadeia de `core/db/relation_scope`) e o `agent_instance` do chamador vale como pedido — pedido que contradiz o vinculo confiavel e recusado (`agent_instance_authentication_mismatch`), mesmo com a instancia alegada existindo no banco; sem recorte de fila o escopo e o mesmo | `tests/test_m2_aggregate_stats_isolation.py` |
-| Autorizacao do agregado global | o total cross-Relation da instancia e do nivel OPERADOR, em DUAS interfaces separadas: a interface de participante (`stats`/`stats_report`/`knowledge_unit_index_stats*`) EXIGE identidade de participante e sem ela recusa com a sentinela canonica — a omissao de identidade nunca concede privilegios — e so concede o total ao admin decidido pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.ADMIN_USER_ID`), nunca por um `admin_user_id` de chamada (as superficies nem recebem o parametro); a interface interna PRIVILEGIADA (`internal_stats*`/`knowledge_unit_index_internal_stats*`), chamada do servidor, nao aceita contexto de participante. Uma Relation nunca le o total | `tests/test_m2_aggregate_stats_relations.py` |
+| Autorizacao do agregado global | o total cross-Relation da instancia e do nivel OPERADOR, em DUAS interfaces separadas: a interface de participante (`stats`/`stats_report`/`knowledge_unit_index_stats*`) EXIGE identidade de participante e sem ela recusa com a sentinela canonica — a omissao de identidade nunca concede privilegios — e so concede o total ao admin decidido pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.ADMIN_USER_ID`), nunca por um `admin_user_id` de chamada (as superficies nem recebem o parametro); a interface interna PRIVILEGIADA (`internal_stats*`/`knowledge_unit_index_internal_stats*`), chamada do servidor, nao aceita contexto de participante. Uma Relation nunca le o total — e o admin le o total mesmo com Relation propria ativa (so o claim explicito de Relation, sempre verificado, recorta) | `tests/test_m2_aggregate_stats_relations.py` |
 | Isolamento por Relation | o nivel RELATION exige Relation com posse VERIFICADA sob a instancia vinculada e conta apenas as linhas carimbadas com a propria Relation — nunca as de outra Relation, nunca as globais da instancia e nunca o legado; fila e projecao do espelho consultam o MESMO escopo validado | idem |
 | `legacy_unscoped` nunca exposto | a contagem de legado e GLOBAL do banco (linhas nao atributiveis, inclusive legado pre-tenancy de outras instancias em banco compartilhado) e NAO chega a nenhum escopo por instancia — nem ao interno privilegiado: a chave `legacy_unscoped` existe sempre vazia (`None`) e nunca e somada a nenhum escopo | `tests/test_m2_aggregate_stats_isolation.py` + `tests/test_m2_aggregate_stats_relations.py` |
 | Espelho de indexacao | `knowledge_unit_index_stats` conta projecao (`knowledge_unit_index`) e fila da MESMA instancia; instancia sem material devolve agregado vazio, nunca o dos vizinhos | idem |
@@ -59,7 +59,7 @@ validados no servidor (`core/db/processing_queue`):
 | Interface / nivel | Quem | O que le |
 |---|---|---|
 | `operator` — interface INTERNA PRIVILEGIADA (`resolve_internal_stats_scope`, `internal_stats*`, `knowledge_unit_index_internal_stats*`) | chamada do SERVIDOR, sem contexto de participante (a interface nem aceita `participant_user_id`/`relation_id`/`admin_user_id`) | total cross-Relation da instancia |
-| `operator` — interface de participante (`resolve_stats_scope`, `stats*`, `knowledge_unit_index_stats*`) | o ADMIN da instancia, decidido pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.ADMIN_USER_ID`) | total cross-Relation da instancia |
+| `operator` — interface de participante (`resolve_stats_scope`, `stats*`, `knowledge_unit_index_stats*`) | o ADMIN da instancia, decidido pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.ADMIN_USER_ID`) — **mesmo com Relation propria ativa** | total cross-Relation da instancia |
 | `relation` | participante com Relation de posse VERIFICADA sob a instancia vinculada | so as linhas carimbadas com a propria Relation |
 
 - **Duas interfaces, nunca um atalho da outra**: a interface de participante
@@ -73,6 +73,13 @@ validados no servidor (`core/db/processing_queue`):
   admin e o configurado da instalacao (`instance_config.ADMIN_USER_ID`), e o
   participante sem Relation que nao e o admin confiavel responde a MESMA
   sentinela da ausencia de Relation (sem oraculo de admin).
+- **Decisao de escopo: operador ANTES de Relation**: o admin confiavel le o
+  total da instancia MESMO tendo Relation propria ativa (ou inelegivel) — a
+  Relation do admin nunca rebaixa o operador ao recorte. So o claim EXPLICITO
+  de `relation_id`, sempre verificado pela mesma regra de posse (tambem
+  quando quem pede e o admin; sem oraculo de existencia), estreita para o
+  nivel `relation`; participante comum continua com a resolucao implicita da
+  propria Relation (ou recusa).
 - **Claim de instancia nunca escolhe o tenancy**: e conferido contra o
   vinculo confiavel do servidor
   (`engines.interiority_scope.bind_instance` + `authenticated_instance`, mesma

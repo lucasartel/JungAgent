@@ -657,7 +657,10 @@ def resolve_stats_scope(
        administrativa CONFiAVEL DO SERVIDOR (``_trusted_admin_user_id`` =
        ``instance_config.ADMIN_USER_ID``), nunca por um ``admin_user_id``
        informado na chamada — as superficies do agregado nem recebem esse
-       parametro. Uma Relation nunca le o total.
+       parametro. Uma Relation nunca le o total. A DECISAO DE ESCOPO escolhe
+       o nivel operador ANTES do nivel Relation: o admin com Relation propria
+       ativa (ou inelegivel) continua lendo o total da instancia, como
+       documentado — a Relation do admin nunca rebaixa o operador ao recorte.
     4. **Nivel Relation** (``level="relation"``) — claim de Relation com
        posse VERIFICADA sob a instancia validada (mesma verificacao de
        ``core/db/relation_scope``: fail-closed, sem oraculo de existencia).
@@ -666,9 +669,15 @@ def resolve_stats_scope(
        legado.
 
     ``participant_user_id`` sem ``relation_id`` resolve a Relation do
-    proprio participante (ou recusa); ``relation_id`` sem participante
-    recusa — sem participante nao ha posse a conferir. Participante sem
-    Relation resolvida e sem regra de legado tambem recusa: nunca o total.
+    proprio participante (ou recusa), EXCETO o admin confiavel, que sem
+    claim recebe o nivel operador mesmo com Relation propria. Um
+    ``relation_id`` EXPLICITO continua sendo claim sempre VERIFICADO (tambem
+    do admin): posse comprovada recorta a Relation pedida — o admin estreita
+    por pedido proprio, nunca por resolucao implicita — e claim de Relation
+    alheia, de outra instancia ou inexistente recusa com a sentinela canonica.
+    ``relation_id`` sem participante recusa — sem participante nao ha posse a
+    conferir. Participante sem Relation resolvida e sem regra de legado tambem
+    recusa: nunca o total.
     """
     from engines.interiority_scope import authenticated_instance, bind_instance
 
@@ -680,6 +689,16 @@ def resolve_stats_scope(
         # Omissao de identidade nunca concede privilegios: sem participante
         # nao ha posse a conferir, e o caminho interno e OUTRA interface.
         raise ValueError(SCOPE_REQUIRED)
+    admin = _trusted_admin_user_id()
+    if not claim and admin is not None and participant == admin:
+        # Nivel operador ANTES do nivel Relation: o admin decidido pela
+        # identidade administrativa CONFIAVEL DO SERVIDOR le o total da
+        # instancia mesmo tendo Relation propria ativa (ou inelegivel) — a
+        # regra documentada. Sem claim de Relation nao ha o que validar: a
+        # instancia ja veio conferida e a identidade comparada e a da
+        # configuracao do servidor, nunca um claim de chamada. So um claim
+        # EXPLICITO de relation_id segue para a verificacao de posse abaixo.
+        return AggregateStatsScope(agent_instance=instance)
     from core.db.relation_scope import resolve_relation_query_scope
 
     scope = resolve_relation_query_scope(
@@ -845,7 +864,10 @@ def stats(
     recebem recortes distintos: o nivel Relation conta so a propria Relation.
 
     Nao ha parametro de admin nesta superficie: o nivel operador so cabe ao
-    admin decidido pela identidade administrativa confiavel do servidor.
+    admin decidido pela identidade administrativa confiavel do servidor — e
+    cabe a ele MESMO tendo Relation propria ativa (sem claim explicito de
+    ``relation_id``, o admin le o total da instancia; o claim explicito,
+    sempre verificado, recorta a Relation pedida).
     Linhas sem carimbo de instancia (legado) ficam FORA da conta
     (fail-closed). A forma do retorno (``status -> contagem``) e a mesma de
     sempre; recusa de escopo e falha de consulta propagam — nunca viram
@@ -891,7 +913,9 @@ def stats_report(
 
     Superficie de PARTICIPANTE: mesmo escopo autorizado de ``stats`` (identidade
     de participante obrigatoria, claim de instancia validado contra o vinculo
-    do servidor; recorte de Relation verificado), declarado no envelope junto
+    do servidor; recorte de Relation verificado; admin confiavel do servidor
+    lendo o total da instancia mesmo com Relation propria ativa), declarado no
+    envelope junto
     das contagens. Recusa de escopo responde ``available: False`` com a
     sentinela canonica e ``scope: "refused"``, sem ecoar o claim como se fosse
     instancia validada e sem nenhuma contagem — a recusa e observavel, o dado

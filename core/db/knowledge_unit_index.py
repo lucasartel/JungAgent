@@ -551,7 +551,10 @@ class KnowledgeUnitIndexDatabaseMixin:
         (``ValueError("agent_instance_authentication_mismatch")``) e o nivel
         Relation conta apenas as linhas da propria Relation verificada.
         Nao ha parametro de admin: o nivel operador so cabe ao admin decidido
-        pela identidade administrativa confiavel do servidor. Linhas sem
+        pela identidade administrativa confiavel do servidor — mesmo com
+        Relation propria ativa (sem claim explicito de ``relation_id``, o
+        admin le o total da instancia; o claim explicito, sempre verificado,
+        recorta a Relation pedida). Linhas sem
         carimbo de instancia nunca entram na conta (fail-closed). A forma do
         retorno (``projected`` + status da fila) e a mesma de sempre;
         recusa de escopo e falha de consulta propagam.
@@ -591,7 +594,10 @@ class KnowledgeUnitIndexDatabaseMixin:
 
         Superficie de PARTICIPANTE: exige identidade de participante (sem
         identidade, ``available: False`` com a sentinela canonica e
-        ``scope: "refused"`` — nunca privilegio por omissao). Reusa o
+        ``scope: "refused"`` — nunca privilegio por omissao). Mesma regra de
+        escopo de ``knowledge_unit_index_stats``: o admin confiavel do
+        servidor le o total da instancia mesmo com Relation propria ativa
+        (claim explicito de Relation, sempre verificado, recorta). Reusa o
         envelope de ``processing_queue.stats_report_for_scope`` (somente
         metadados, ``legacy_unscoped`` sempre ``None``, fail-closed) e
         acrescenta a contagem da projecao do MESMO escopo validado — fila e

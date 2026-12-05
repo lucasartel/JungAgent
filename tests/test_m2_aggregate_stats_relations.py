@@ -7,7 +7,10 @@ instancia: quem pode ve-lo, e o que cada Relation enxerga, e definido aqui
 
 - interface de participante: EXIGE identidade de participante — a omissao de
   identidade nunca concede privilegios (recusa canonica); alem da Relation,
-  so o admin da instancia le o total cross-Relation, e o admin e decidido
+  so o admin da instancia le o total cross-Relation — MESMO com Relation
+  propria ativa (a decisao de escopo escolhe o nivel operador antes do nivel
+  Relation; so o claim EXPLICITO de Relation, sempre verificado, recorta) — e
+  o admin e decidido
   pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.
   ADMIN_USER_ID`) — as superficies do agregado nem recebem um
   `admin_user_id` de chamada;
@@ -58,6 +61,7 @@ _ADMIN = "admin-rel-1"
 
 MARK_ALICE = "SEGREDO_DA_RELACAO_DA_ALICE"
 MARK_BOB = "SEGREDO_DA_RELACAO_DO_BOB"
+MARK_ADMIN = "SEGREDO_DA_RELACAO_DO_ADMIN"
 MARK_GLOBAL = "SEGREDO_GLOBAL_DA_INSTANCIA"
 MARK_LEGACY = "SEGREDO_LEGADO_SEM_CARIMBO"
 MARK_INDEX = "SEGREDO_DA_PROJECAO_DE_INDEXACAO"
@@ -130,7 +134,7 @@ def _seed_index(db, unit_id, relation, search_marker):
 
 def _no_sentinels(payload):
     dump = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    for marker in (MARK_ALICE, MARK_BOB, MARK_GLOBAL, MARK_LEGACY, MARK_INDEX):
+    for marker in (MARK_ALICE, MARK_BOB, MARK_ADMIN, MARK_GLOBAL, MARK_LEGACY, MARK_INDEX):
         assert marker not in dump
     return dump
 
@@ -287,11 +291,14 @@ def test_ineligible_relation_is_refused_with_eligibility_sentinel(tmp_path):
 def test_trusted_admin_without_relation_reads_the_operator_aggregate(
     tmp_path, monkeypatch
 ):
-    """Admin decidido pela identidade administrativa CONFiAVEL do servidor."""
+    """Admin decidido pela identidade administrativa CONFiAVEL do servidor —
+    sem Relation propria, o total da instancia nas QUATRO superficies."""
     import instance_config
 
     db = _db(tmp_path)
-    _seed_relations(db)
+    alice, bob = _seed_relations(db)
+    for unit_id, relation in ((1, alice), (2, bob), (3, None)):
+        _seed_index(db, unit_id, relation, MARK_INDEX)
     monkeypatch.setattr(instance_config, "ADMIN_USER_ID", _ADMIN)
 
     stats = pq.stats(db, _QUEUE, participant_user_id=_ADMIN)
@@ -304,6 +311,113 @@ def test_trusted_admin_without_relation_reads_the_operator_aggregate(
     # Operador vinculado a UMA instancia nunca le a contagem global de
     # legado: chave explicitamente vazia, nunca o numero.
     assert report["legacy_unscoped"] is None
+    _no_sentinels(report)
+
+    assert db.knowledge_unit_index_stats(participant_user_id=_ADMIN) == {
+        "projected": 3
+    }
+    index_report = db.knowledge_unit_index_stats_report(participant_user_id=_ADMIN)
+    assert index_report["available"] is True
+    assert index_report["scope"] == "instance"
+    assert index_report["projected"] == 3
+    assert index_report["legacy_unscoped"] is None
+    _no_sentinels(index_report)
+
+
+def test_trusted_admin_with_active_relation_still_reads_the_instance_total(
+    tmp_path, monkeypatch
+):
+    """Correcao da revisao: a decisao de escopo escolhe o nivel operador ANTES
+    do nivel Relation. O admin configurado COM Relation propria ativa consulta
+    o TOTAL da instancia (a regra documentada) nas quatro superficies — nunca
+    apenas o recorte da propria Relation."""
+    import instance_config
+
+    db = _db(tmp_path)
+    alice, bob = _seed_relations(db)
+    admin_rel = _register(db, _ADMIN)
+    _enqueue(db, "adm1", relation=admin_rel, payload={"note": MARK_ADMIN})
+    for unit_id, relation in ((1, alice), (2, bob), (3, None), (4, admin_rel)):
+        _seed_index(db, unit_id, relation, MARK_INDEX)
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", _ADMIN)
+
+    # As quatro superficies: fila e projecao do total da instancia
+    # (a1 + b1 + b2 + g1 + adm1 = 5 pendentes; projecao 4).
+    assert pq.stats(db, _QUEUE, participant_user_id=_ADMIN) == {"pending": 5}
+
+    report = pq.stats_report(db, _QUEUE, participant_user_id=_ADMIN)
+    assert report["available"] is True
+    assert report["scope"] == "instance"
+    assert "relation_id" not in report
+    assert report["counts"] == {"pending": 5}
+    assert report["legacy_unscoped"] is None
+    _no_sentinels(report)
+
+    assert db.knowledge_unit_index_stats(participant_user_id=_ADMIN) == {
+        "projected": 4
+    }
+    index_report = db.knowledge_unit_index_stats_report(participant_user_id=_ADMIN)
+    assert index_report["available"] is True
+    assert index_report["scope"] == "instance"
+    assert "relation_id" not in index_report
+    assert index_report["projected"] == 4
+    assert index_report["legacy_unscoped"] is None
+    _no_sentinels(index_report)
+
+    # O recorte da Relation de terceiros continua intacto: quem nao e o
+    # admin confiavel segue so na propria Relation.
+    assert pq.stats(db, _QUEUE, participant_user_id="alice", relation_id=alice) == {
+        "pending": 1
+    }
+
+
+def test_admin_claims_stay_verified_on_every_surface(tmp_path, monkeypatch):
+    """A decisao de escopo NAO enfraquece a validacao de claims: o admin que
+    informa um ``relation_id`` explicito continua sob a verificacao de posse —
+    Relation alheia recusa com a sentinela canonica (sem oraculo) nas quatro
+    superficies, e o claim EXPLICITO da propria Relation estreita para o
+    recorte da Relation pedida (nunca e ignorado)."""
+    import instance_config
+
+    db = _db(tmp_path)
+    alice, _bob = _seed_relations(db)
+    admin_rel = _register(db, _ADMIN)
+    _enqueue(db, "adm1", relation=admin_rel, payload={"note": MARK_ADMIN})
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", _ADMIN)
+
+    # Claim da Relation ALHEIA: recusa canonica nas quatro superficies,
+    # identica a ausencia de Relation (sem oraculo de existencia).
+    with pytest.raises(ValueError) as exc:
+        pq.stats(db, _QUEUE, participant_user_id=_ADMIN, relation_id=alice)
+    assert str(exc.value) == _SCOPE_REQUIRED
+    with pytest.raises(ValueError) as exc:
+        db.knowledge_unit_index_stats(participant_user_id=_ADMIN, relation_id=alice)
+    assert str(exc.value) == _SCOPE_REQUIRED
+    for report in (
+        pq.stats_report(db, _QUEUE, participant_user_id=_ADMIN, relation_id=alice),
+        db.knowledge_unit_index_stats_report(
+            participant_user_id=_ADMIN, relation_id=alice
+        ),
+    ):
+        assert report["available"] is False
+        assert report["scope"] == "refused"
+        assert report["reason"] == _SCOPE_REQUIRED
+        assert "counts" not in report
+        assert "projected" not in report
+        _no_sentinels(report)
+
+    # Claim EXPLICITO e verificado da propria Relation: o admin ESTREITA para
+    # o recorte pedido (nunca a Relation implicita decide pelo operador).
+    assert pq.stats(db, _QUEUE, participant_user_id=_ADMIN, relation_id=admin_rel) == {
+        "pending": 1
+    }
+    report = pq.stats_report(
+        db, _QUEUE, participant_user_id=_ADMIN, relation_id=admin_rel
+    )
+    assert report["available"] is True
+    assert report["scope"] == "relation"
+    assert report["relation_id"] == admin_rel
+    assert report["counts"] == {"pending": 1}
     _no_sentinels(report)
 
 
