@@ -2,15 +2,26 @@
 
 O agregado de estatisticas da fila/indexacao e cross-Relation dentro de uma
 instancia: quem pode ve-lo, e o que cada Relation enxerga, e definido aqui
-(`core/db/processing_queue.resolve_stats_scope`):
+(`core/db/processing_queue.resolve_stats_scope`, interface de PARTICIPANTE, e
+`resolve_internal_stats_scope`, interface interna privilegiada):
 
-- nivel OPERADOR (total cross-Relation da instancia + `legacy_unscoped`):
-  chamada interna do servidor sem participante, ou o admin da instancia —
-  nunca uma Relation;
+- interface de participante: EXIGE identidade de participante — a omissao de
+  identidade nunca concede privilegios (recusa canonica); alem da Relation,
+  so o admin da instancia le o total cross-Relation, e o admin e decidido
+  pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.
+  ADMIN_USER_ID`) — as superficies do agregado nem recebem um
+  `admin_user_id` de chamada;
+- interface interna privilegiada (`internal_stats*` /
+  `knowledge_unit_index_internal_stats*`): chamada do servidor, sem
+  participante, e a unica que le o total sem contexto de participante — nao
+  aceita `participant_user_id`/`relation_id`/`admin_user_id`;
 - nivel RELATION: claim de Relation com posse VERIFICADA sob a instancia
   vinculada; o recorte conta apenas as linhas carimbadas com a propria
   Relation — nunca as de outra Relation, nunca as globais da instancia e
-  nunca o legado (contagem global do banco, so do operador);
+  nunca o legado;
+- `legacy_unscoped` (contagem global do banco, que pode incluir legado de
+  outras instancias em banco compartilhado) NUNCA e exposta: a chave existe
+  so como `None`, para todo escopo por instancia, inclusive o interno;
 - respostas de recusa UNIFORMES, sem oraculo de existencia de Relation alheia
   (`relation_scope_required_for_production`), e Relation inelegivel recusada
   com a sentinela canonica de elegibilidade.
@@ -153,9 +164,14 @@ def test_relation_view_counts_only_the_own_relation(tmp_path):
     }
     # Sem claim de Relation: a Relation do proprio participante resolve.
     assert pq.stats(db, _QUEUE, participant_user_id="alice") == {"pending": 1}
+    # Claim de instancia igual ao vinculo e aceito (o cliente pode ecoar).
+    assert pq.stats(
+        db, _QUEUE, agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=alice,
+    ) == {"pending": 1}
     # Inferencia impossivel: a visao da Alice e exatamente a dela — nada do
     # total, do global, do legado ou da Relation do Bob aparece nos numeros.
-    assert pq.stats(db, _QUEUE) == {"pending": 4}
+    assert pq.internal_stats(db, _QUEUE) == {"pending": 4}
 
 
 def test_relation_report_hides_other_relations_global_and_legacy(tmp_path):
@@ -168,16 +184,16 @@ def test_relation_report_hides_other_relations_global_and_legacy(tmp_path):
     assert report["relation_id"] == alice
     assert report["counts"] == {"pending": 1}
     assert report["counts_total"] == 1
-    # Contagem global de legado e metrica do OPERADOR: a Relation recebe a
-    # chave explicitamente vazia, nunca o numero.
+    # Contagem global de legado nunca e exposta: a chave explicitamente
+    # vazia para todo escopo por instancia, nunca o numero.
     assert report["legacy_unscoped"] is None
     _no_sentinels(report)
 
-    operator = pq.stats_report(db, _QUEUE)
+    operator = pq.internal_stats_report(db, _QUEUE)
     assert operator["scope"] == "instance"
     assert operator["counts"] == {"pending": 4}
     assert operator["counts_total"] == 4
-    assert operator["legacy_unscoped"] == 1
+    assert operator["legacy_unscoped"] is None
     _no_sentinels(operator)
 
 
@@ -268,23 +284,103 @@ def test_ineligible_relation_is_refused_with_eligibility_sentinel(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_admin_without_relation_reads_the_operator_aggregate(tmp_path):
+def test_trusted_admin_without_relation_reads_the_operator_aggregate(
+    tmp_path, monkeypatch
+):
+    """Admin decidido pela identidade administrativa CONFiAVEL do servidor."""
+    import instance_config
+
     db = _db(tmp_path)
     _seed_relations(db)
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", _ADMIN)
 
-    stats = pq.stats(
-        db, _QUEUE, participant_user_id=_ADMIN, admin_user_id=_ADMIN
-    )
+    stats = pq.stats(db, _QUEUE, participant_user_id=_ADMIN)
     assert stats == {"pending": 4}
 
-    report = pq.stats_report(
-        db, _QUEUE, participant_user_id=_ADMIN, admin_user_id=_ADMIN
-    )
+    report = pq.stats_report(db, _QUEUE, participant_user_id=_ADMIN)
     assert report["available"] is True
     assert report["scope"] == "instance"
     assert report["counts"] == {"pending": 4}
-    assert report["legacy_unscoped"] == 1
+    # Operador vinculado a UMA instancia nunca le a contagem global de
+    # legado: chave explicitamente vazia, nunca o numero.
+    assert report["legacy_unscoped"] is None
     _no_sentinels(report)
+
+
+def test_caller_supplied_admin_claim_never_decides_on_any_surface(tmp_path):
+    """Ataque da revisao: participante sem Relation informa o PROPRIO id nos
+    dois parametros (``participant_user_id`` e ``admin_user_id``). As quatro
+    superficies do agregado nem recebem um claim de admin — a identidade
+    administrativa e a do servidor — e o participante sem Relation continua
+    sem o agregado de operador em todas elas.
+    """
+    db = _db(tmp_path)
+    _seed_relations(db)
+
+    surfaces = (
+        lambda **kw: pq.stats(db, _QUEUE, **kw),
+        lambda **kw: pq.stats_report(db, _QUEUE, **kw),
+        lambda **kw: db.knowledge_unit_index_stats(**kw),
+        lambda **kw: db.knowledge_unit_index_stats_report(**kw),
+    )
+    for surface in surfaces:
+        for claim in ("carol", _ADMIN):
+            with pytest.raises(TypeError):
+                surface(participant_user_id="carol", admin_user_id=claim)
+
+    # Sem o claim, o mesmo participante segue sem privilegio nas quatro.
+    with pytest.raises(ValueError) as exc:
+        pq.stats(db, _QUEUE, participant_user_id="carol")
+    assert str(exc.value) == _SCOPE_REQUIRED
+    with pytest.raises(ValueError) as exc:
+        db.knowledge_unit_index_stats(participant_user_id="carol")
+    assert str(exc.value) == _SCOPE_REQUIRED
+    for report in (
+        pq.stats_report(db, _QUEUE, participant_user_id="carol"),
+        db.knowledge_unit_index_stats_report(participant_user_id="carol"),
+    ):
+        assert report["available"] is False
+        assert report["scope"] == "refused"
+        assert report["reason"] == _SCOPE_REQUIRED
+        assert "counts" not in report
+        assert "legacy_unscoped" not in report
+        _no_sentinels(report)
+
+
+def test_omitting_identity_never_grants_privileges_on_any_surface(tmp_path):
+    """Sem identidade nao ha privilegio: a interface de participante recusa
+    nas quatro superficies (sem oraculo) e so a interface interna
+    privilegiada — que nao aceita contexto de participante — le o total
+    cross-Relation da instancia.
+    """
+    db = _db(tmp_path)
+    _seed_relations(db)
+
+    with pytest.raises(ValueError) as exc:
+        pq.stats(db, _QUEUE)
+    assert str(exc.value) == _SCOPE_REQUIRED
+    with pytest.raises(ValueError) as exc:
+        db.knowledge_unit_index_stats()
+    assert str(exc.value) == _SCOPE_REQUIRED
+    for report in (
+        pq.stats_report(db, _QUEUE),
+        db.knowledge_unit_index_stats_report(),
+    ):
+        assert report["available"] is False
+        assert report["scope"] == "refused"
+        assert report["reason"] == _SCOPE_REQUIRED
+        assert "counts" not in report
+        _no_sentinels(report)
+
+    # A interface interna e outra, privilegiada — e nao recebe contexto de
+    # participante (a prova de chamada interna e estrutural).
+    assert pq.internal_stats(db, _QUEUE) == {"pending": 4}
+    assert pq.internal_stats_report(db, _QUEUE)["counts_total"] == 4
+    assert db.knowledge_unit_index_internal_stats() == {"projected": 0}
+    with pytest.raises(TypeError):
+        pq.internal_stats(db, _QUEUE, participant_user_id="carol")
+    with pytest.raises(TypeError):
+        db.knowledge_unit_index_internal_stats(participant_user_id="carol")
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +418,7 @@ def test_index_mirror_projects_and_counts_under_the_same_scope(tmp_path):
     assert db.knowledge_unit_index_stats(
         participant_user_id="bob", relation_id=bob
     ) == {"projected": 1, "pending": 2}
-    assert db.knowledge_unit_index_stats() == {"projected": 3, "pending": 3}
+    assert db.knowledge_unit_index_internal_stats() == {"projected": 3, "pending": 3}
 
     report = db.knowledge_unit_index_stats_report(
         participant_user_id="alice", relation_id=alice

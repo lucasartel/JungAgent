@@ -19,13 +19,13 @@ instancias e contavam linhas legadas sem carimbo.
 | Garantia | Como fica | Teste |
 |---|---|---|
 | Agregado sem cruzar instancias | `processing_queue.stats` passa a contar UMA instancia: o escopo e resolvido e VALIDADO no servidor (`resolve_stats_scope`, mesma cadeia de `core/db/relation_scope`) e o `agent_instance` do chamador vale como pedido — pedido que contradiz o vinculo confiavel e recusado (`agent_instance_authentication_mismatch`), mesmo com a instancia alegada existindo no banco; sem recorte de fila o escopo e o mesmo | `tests/test_m2_aggregate_stats_isolation.py` |
-| Autorizacao do agregado global | o total cross-Relation da instancia e do nivel OPERADOR: chamada interna do servidor (sem participante) ou o admin da instancia; uma Relation nunca le o total | `tests/test_m2_aggregate_stats_relations.py` |
+| Autorizacao do agregado global | o total cross-Relation da instancia e do nivel OPERADOR, em DUAS interfaces separadas: a interface de participante (`stats`/`stats_report`/`knowledge_unit_index_stats*`) EXIGE identidade de participante e sem ela recusa com a sentinela canonica — a omissao de identidade nunca concede privilegios — e so concede o total ao admin decidido pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.ADMIN_USER_ID`), nunca por um `admin_user_id` de chamada (as superficies nem recebem o parametro); a interface interna PRIVILEGIADA (`internal_stats*`/`knowledge_unit_index_internal_stats*`), chamada do servidor, nao aceita contexto de participante. Uma Relation nunca le o total | `tests/test_m2_aggregate_stats_relations.py` |
 | Isolamento por Relation | o nivel RELATION exige Relation com posse VERIFICADA sob a instancia vinculada e conta apenas as linhas carimbadas com a propria Relation — nunca as de outra Relation, nunca as globais da instancia e nunca o legado; fila e projecao do espelho consultam o MESMO escopo validado | idem |
-| `legacy_unscoped` so no operador | a contagem de legado e GLOBAL do banco (linhas nao atributiveis, inclusive legado pre-tenancy de outras instancias em banco compartilhado): visivel apenas no nivel operador; no nivel Relation a chave existe vazia (`None`) e nunca e somada a nenhum escopo | idem |
+| `legacy_unscoped` nunca exposto | a contagem de legado e GLOBAL do banco (linhas nao atributiveis, inclusive legado pre-tenancy de outras instancias em banco compartilhado) e NAO chega a nenhum escopo por instancia — nem ao interno privilegiado: a chave `legacy_unscoped` existe sempre vazia (`None`) e nunca e somada a nenhum escopo | `tests/test_m2_aggregate_stats_isolation.py` + `tests/test_m2_aggregate_stats_relations.py` |
 | Espelho de indexacao | `knowledge_unit_index_stats` conta projecao (`knowledge_unit_index`) e fila da MESMA instancia; instancia sem material devolve agregado vazio, nunca o dos vizinhos | idem |
-| Auditavel por instancia | `stats_report` / `knowledge_unit_index_stats_report` devolvem o envelope do agregado: `aggregate_key`, `agent_instance`, `queue_kind`, `scope` (`instance`/`relation`, com `relation_id` no recorte), `counts`, `counts_total`, `legacy_unscoped`, `text_free`, `captured_at` — so metadados, recomputados na leitura (contrato M0, Secao 5); recusa de escopo responde `available: False` com a sentinela canonica, `scope: "refused"` e sem ecoar o claim como instancia validada | idem |
+| Auditavel por instancia | `stats_report` / `knowledge_unit_index_stats_report` devolvem o envelope do agregado: `aggregate_key`, `agent_instance`, `queue_kind`, `scope` (`instance`/`relation`, com `relation_id` no recorte), `counts`, `counts_total`, `legacy_unscoped` (sempre `None`), `text_free`, `captured_at` — so metadados, recomputados na leitura (contrato M0, Secao 5); recusa de escopo responde `available: False` com a sentinela canonica, `scope: "refused"` e sem ecoar o claim como instancia validada | idem |
 | Sem conteudo privado | o envelope nunca le `payload_json`, `dedupe_key` nem `last_error` (campos que podem carregar texto privado); sentinelas de teste em todos eles nunca aparecem na saida (vazamento negativo) | idem |
-| Registros legados | linhas sem carimbo de instancia (NULL) ficam FORA das contagens de qualquer instancia (fail-closed) e aparecem apenas como `legacy_unscoped`, contadas mas nunca somadas ao escopo | idem |
+| Registros legados | linhas sem carimbo de instancia (NULL) ficam FORA das contagens de qualquer instancia (fail-closed) e nenhuma contagem global de legado e exposta neste agregado; o inventario de legado segue como trabalho proprio (C12g) | idem |
 | Falhas sem ampliar acesso | schema legado sem a coluna de escopo responde `available: False` (`instance_scope_column_missing`); falha de consulta responde `available: False` (`queue_stats_query_failed`) com log de contexto — nunca uma contagem global silenciosa; a superficie compativel propaga a excecao | idem |
 
 ## Mecanismo (por que e auditavel)
@@ -38,10 +38,13 @@ instancias e contavam linhas legadas sem carimbo.
    qual escopo, quando (`captured_at`) e como o legado foi tratado — e nada
    mais. `text_free: True` e uma afirmacao verificavel pelos testes, nao um
    rotulo.
-3. **Legado nunca e escopo**: linha sem carimbo de instancia nao e atribuivel
-   e nao herda instancia por inferencia (mesma regra de
-   `core/db/relation_scope.py`); ela e contada a parte, para a ausencia nunca
-   virar mentira de "zero".
+3. **Legado nunca e escopo nem exposicao**: linha sem carimbo de instancia nao
+   e atribuivel e nao herda instancia por inferencia (mesma regra de
+   `core/db/relation_scope.py`); ela nunca entra em nenhuma conta e a
+   contagem global de quarentena NAO e exposta por nenhum escopo por
+   instancia (o envelope declara `legacy_unscoped: None`) — para a ausencia
+   nunca virar mentira de "zero" nem a contagem virar oraculo de banco
+   compartilhado.
 4. **Falha e recusa, nao fallback**: o agregado e recomputado na leitura;
    quando a leitura nao pode garantir o escopo, a resposta e o recuso
    auditavel (`available: False` + motivo estavel), nunca a conta antiga
@@ -50,14 +53,26 @@ instancias e contavam linhas legadas sem carimbo.
 ## Autorizacao do agregado global (cross-Relation)
 
 O agregado conta linhas de TODAS as Relations da instancia — por isso a
-autorizacao tem dois niveis, resolvidos e validados no servidor
-(`core/db/processing_queue.resolve_stats_scope`):
+autorizacao tem dois niveis e DUAS interfaces separadas, resolvidos e
+validados no servidor (`core/db/processing_queue`):
 
-| Nivel | Quem | O que le |
+| Interface / nivel | Quem | O que le |
 |---|---|---|
-| `operator` | chamada interna do servidor (sem participante) ou o admin da instancia | total cross-Relation da instancia + `legacy_unscoped` |
+| `operator` — interface INTERNA PRIVILEGIADA (`resolve_internal_stats_scope`, `internal_stats*`, `knowledge_unit_index_internal_stats*`) | chamada do SERVIDOR, sem contexto de participante (a interface nem aceita `participant_user_id`/`relation_id`/`admin_user_id`) | total cross-Relation da instancia |
+| `operator` — interface de participante (`resolve_stats_scope`, `stats*`, `knowledge_unit_index_stats*`) | o ADMIN da instancia, decidido pela identidade administrativa CONFiAVEL DO SERVIDOR (`instance_config.ADMIN_USER_ID`) | total cross-Relation da instancia |
 | `relation` | participante com Relation de posse VERIFICADA sob a instancia vinculada | so as linhas carimbadas com a propria Relation |
 
+- **Duas interfaces, nunca um atalho da outra**: a interface de participante
+  RECEBE contexto de participante e exige identidade — omitir identidade
+  recusa com a sentinela canonica (`relation_scope_required_for_production`)
+  e nunca alcanca o total; a prova de chamada interna e estrutural (a
+  interface interna nao aceita contexto de participante).
+- **Identidade administrativa confiavel do servidor**: as superficies do
+  agregado nem recebem `admin_user_id` — o participante sem Relation que
+  informasse o proprio id como participante e como admin nao obtem nada; o
+  admin e o configurado da instalacao (`instance_config.ADMIN_USER_ID`), e o
+  participante sem Relation que nao e o admin confiavel responde a MESMA
+  sentinela da ausencia de Relation (sem oraculo de admin).
 - **Claim de instancia nunca escolhe o tenancy**: e conferido contra o
   vinculo confiavel do servidor
   (`engines.interiority_scope.bind_instance` + `authenticated_instance`, mesma
@@ -74,27 +89,35 @@ autorizacao tem dois niveis, resolvidos e validados no servidor
   o recorte de Relation nunca inclui as linhas globais da instancia
   (`origin_relation_id IS NULL`) nem o legado — uma Relation nao infera a
   atividade de outra.
-- **`legacy_unscoped` e contagem global do banco** (linhas sem instancia, nao
-  atributiveis — inclusive legado pre-tenancy de outras instancias em banco
-  compartilhado): so o operador a ve; no nivel Relation a chave e `None`, e
-  ela nunca e somada a nenhum escopo.
+- **`legacy_unscoped` nunca e exposta**: a contagem global do banco (linhas
+  sem instancia, nao atributiveis — inclusive legado pre-tenancy de outras
+  instancias em banco compartilhado) nao chega a nenhum escopo por
+  instancia, nem ao interno privilegiado — a chave existe sempre como
+  `None`, nunca e somada a nenhum escopo e o legado nunca entra nas
+  contagens.
 
 Nada disso autentica o principal: a identidade do participante continua sendo
 responsabilidade do adaptador do hospedeiro (contrato M0). Esta superficie e
 server-side — quem a expor a participantes DEVE passar
-`participant_user_id`/`relation_id` e recebe o recorte correto; a superficie
-sem participante e do operador da instancia.
+`participant_user_id`/`relation_id` e recebe o recorte correto (sem
+identidade, recusa); a chamada interna do servidor usa a interface interna
+privilegiada.
 
 ## Compatibilidade e trilha de revisao
 
 - Formas de retorno preservadas: `stats()` continua `status -> contagem`;
   `knowledge_unit_index_stats()` continua `projected` + status da fila.
   A mudanca e de escopo (o padrao deixa de cruzar instancias), nao de forma.
-- Parametros novos sao OPCIONAIS (`participant_user_id`, `relation_id`,
-  `admin_user_id`); chamadores internos sem claim seguem como antes. O
-  comportamento novo e deliberado: claim de instancia divergente do vinculo
-  passa a ser RECUSADO (antes o claim escolhia a instancia consultada), e
-  participante com Relation passa a receber so o proprio recorte.
+- Parametros `agent_instance`/`participant_user_id`/`relation_id` continuam
+  OPCIONAIS na forma, com comportamento novo e deliberado: claim de instancia
+  divergente do vinculo passa a ser RECUSADO (antes o claim escolhia a
+  instancia consultada), participante com Relation passa a receber so o
+  proprio recorte e a interface de participante SEM identidade recusa (antes
+  concedia o total cross-Relation). `admin_user_id` foi REMOVIDO das
+  superficies do agregado: o admin e o da configuracao do servidor.
+- Observadores internos existentes (testes R1a-2/R1c) foram ajustados para a
+  interface interna privilegiada (`internal_stats`,
+  `knowledge_unit_index_internal_stats`).
 - O vinculo validado vale para os agregados; os caminhos de executor da fila
   (`claim_due`/`drain`/`mark_*`, que usam `_worker_instance`) mantem o
   contrato proprio de executor e nao foram tocados.
@@ -103,8 +126,8 @@ sem participante e do operador da instancia.
 - Maquina de estados da fila (claim atomico, backoff, `last_error`,
   `exhausted`) e a trilha de revisao dos itens intocadas; apenas a
   observabilidade agregada foi escopada.
-- Chamadores existentes (`knowledge_unit_index_stats`, testes R1a-2/R1c)
-  seguem funcionando sem ajuste.
+- Nenhum outro chamador foi tocado: as superficies do agregado nao tem
+  chamadores fora dos testes.
 
 ## Limites remanescentes (M2 segue aberto)
 
@@ -134,19 +157,22 @@ CI `test`.
 
 ## Validacao deste corte
 
-- `tests/test_m2_aggregate_stats_isolation.py` (arquivo novo): 10 testes —
+- `tests/test_m2_aggregate_stats_isolation.py` (arquivo novo): 11 testes —
   isolamento por instancia, recusa do claim de instancia divergente em todas
   as superficies, envelope auditavel sem texto privado, vazamento negativo,
-  agregado vazio de instancia sem material, legado em quarentena contado fora
-  do escopo, schema legado fail-closed, falha de consulta observavel sem
-  fallback global e o espelho de indexacao com as mesmas garantias.
-- `tests/test_m2_aggregate_stats_relations.py` (arquivo novo): 9 testes —
+  agregado vazio de instancia sem material, legado fora de toda conta e de
+  toda exposicao (incluindo banco compartilhado por duas instancias), schema
+  legado fail-closed, falha de consulta observavel sem fallback global e o
+  espelho de indexacao com as mesmas garantias.
+- `tests/test_m2_aggregate_stats_relations.py` (arquivo novo): 11 testes —
   recorte da propria Relation, isolamento entre Relations distintas (sem
   inferencia por contagem), recusas uniformes sem oraculo de existencia
   (Relation alheia, inexistente, de outra instancia, sem participante),
-  Relation inelegivel, participante sem Relation fora do total, admin como
-  operador, `legacy_unscoped` so no operador e espelho de indexacao com
-  projecao e fila sob o MESMO escopo validado.
+  Relation inelegivel, participante sem Relation fora do total, admin
+  decidido pela identidade administrativa confiavel do servidor, claim de
+  admin de chamada inerte nas quatro superficies, omissao de identidade sem
+  privilegio nas quatro superficies (e interface interna separada) e espelho
+  de indexacao com projecao e fila sob o MESMO escopo validado.
 - Regressao dos modulos tocados, rodada separadamente:
   `tests/test_r1a2_processing_queue.py`, `tests/test_r1c_knowledge_unit_index.py`
   e `tests/test_remote_db_probe_processing_queue.py` — 62 passed.

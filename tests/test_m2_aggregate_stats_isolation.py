@@ -10,6 +10,11 @@ legadas nunca entram na conta)
 e entrega o envelope auditavel `stats_report` /
 `knowledge_unit_index_stats_report` — somente metadados, nunca `payload_json`,
 `dedupe_key` ou `last_error` (campos que podem carregar texto privado).
+Sem contexto de participante, as chamadas usam a interface interna
+PRIVILEGIADA (`internal_stats` / `knowledge_unit_index_internal_stats`),
+separada da interface de participante — que exige identidade, recusa sem ela
+e so concede o total ao admin da identidade administrativa confiavel do
+servidor.
 
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
@@ -38,6 +43,7 @@ _INSTANCE_A = "jung_agg_a"
 _INSTANCE_B = "jung_agg_b"
 _INSTANCE_C = "jung_agg_c"
 _QUEUE = "q_agg"
+_ADMIN = "admin-agg-1"
 
 # Sentinelas: texto privado em payload/dedupe_key/search_text jamais aparece
 # em nenhuma saida do agregado — qualquer cruzamento e falha de teste.
@@ -106,15 +112,13 @@ def test_stats_count_only_the_requested_instance(tmp_path):
     _enqueue(db, "a2", payload={"note": MARK_A})
     _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
 
-    # Cada chamada server-side so enxerga a instancia do PROPRIO vinculo.
-    assert pq.stats(db, _QUEUE) == {"pending": 2}
-    assert pq.stats(db_b, _QUEUE) == {"pending": 1}
+    # Cada chamada server-side so enxerga a instancia do PROPRIO vinculo
+    # (interface interna privilegiada; sem contexto de participante).
+    assert pq.internal_stats(db, _QUEUE) == {"pending": 2}
+    assert pq.internal_stats(db_b, _QUEUE) == {"pending": 1}
     # Sem recorte de fila: mesma separacao por instancia.
-    assert pq.stats(db) == {"pending": 2}
-    assert pq.stats(db_b) == {"pending": 1}
-    # Claim igual ao vinculo e aceito (o cliente pode ecoar a instancia).
-    assert pq.stats(db, _QUEUE, agent_instance=_INSTANCE_A) == {"pending": 2}
-    assert pq.stats(db_b, _QUEUE, agent_instance=_INSTANCE_B) == {"pending": 1}
+    assert pq.internal_stats(db) == {"pending": 2}
+    assert pq.internal_stats(db_b) == {"pending": 1}
 
 
 def test_instance_claim_of_another_instance_is_refused(tmp_path):
@@ -161,7 +165,7 @@ def test_report_declares_scope_and_never_carries_private_text(tmp_path):
     _enqueue(db, "dedupe-secreto-a", payload={"note": MARK_A})
     _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
 
-    report = pq.stats_report(db, _QUEUE)
+    report = pq.internal_stats_report(db, _QUEUE)
     assert report["available"] is True
     assert report["aggregate_key"] == "processing_queue_stats"
     assert report["agent_instance"] == _INSTANCE_A
@@ -169,11 +173,11 @@ def test_report_declares_scope_and_never_carries_private_text(tmp_path):
     assert report["scope"] == "instance"
     assert report["counts"] == {"pending": 1}
     assert report["counts_total"] == 1
-    assert report["legacy_unscoped"] == 0
+    assert report["legacy_unscoped"] is None
     assert report["text_free"] is True
     assert report["captured_at"]
 
-    other = pq.stats_report(_db(tmp_path, name="agg.db", instance=_INSTANCE_B), _QUEUE)
+    other = pq.internal_stats_report(_db(tmp_path, name="agg.db", instance=_INSTANCE_B), _QUEUE)
     assert other["counts"] == {"pending": 1}
     assert other["agent_instance"] == _INSTANCE_B
 
@@ -188,11 +192,11 @@ def test_report_of_an_empty_instance_stays_empty(tmp_path):
     _enqueue(db, "a1", payload={"note": MARK_A})
     _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
 
-    report = pq.stats_report(_db(tmp_path, name="agg.db", instance=_INSTANCE_C), _QUEUE)
+    report = pq.internal_stats_report(_db(tmp_path, name="agg.db", instance=_INSTANCE_C), _QUEUE)
     assert report["available"] is True
     assert report["counts"] == {}
     assert report["counts_total"] == 0
-    assert report["legacy_unscoped"] == 0
+    assert report["legacy_unscoped"] is None
     _no_sentinels(report)
 
 
@@ -201,7 +205,7 @@ def test_report_of_an_empty_instance_stays_empty(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_rows_never_enter_instance_counts_but_are_accounted(tmp_path):
+def test_legacy_rows_never_enter_counts_and_are_never_exposed(tmp_path):
     db = _db(tmp_path)
     db_b = _db(tmp_path, name="agg.db", instance=_INSTANCE_B)
     _enqueue(db, "a1", payload={"note": MARK_A})
@@ -209,14 +213,48 @@ def test_legacy_rows_never_enter_instance_counts_but_are_accounted(tmp_path):
     _legacy_row(db.conn, "legada-1", MARK_LEGACY)
 
     # Nenhuma instancia herda a linha legada (fail-closed).
-    assert pq.stats(db, _QUEUE) == {"pending": 1}
-    assert pq.stats(db_b, _QUEUE) == {"pending": 1}
+    assert pq.internal_stats(db, _QUEUE) == {"pending": 1}
+    assert pq.internal_stats(db_b, _QUEUE) == {"pending": 1}
 
-    report = pq.stats_report(db, _QUEUE)
+    report = pq.internal_stats_report(db, _QUEUE)
     assert report["counts"] == {"pending": 1}
-    # O legado e CONTADO como quarentena, nunca somado ao escopo da instancia.
-    assert report["legacy_unscoped"] == 1
+    assert report["counts_total"] == 1
+    # A contagem GLOBAL de legado nao e exposta a NENHUM escopo por
+    # instancia — nem ao interno privilegiado.
+    assert report["legacy_unscoped"] is None
     _no_sentinels(report)
+
+
+def test_legacy_unscoped_is_never_exposed_in_shared_database(tmp_path, monkeypatch):
+    """Banco compartilhado por A e B: a contagem global de legado (que
+    incluiria legado pre-tenancy de OUTRAS instancias) nao chega a nenhum
+    operador vinculado a apenas uma instancia — interno ou admin — e nunca
+    entra em nenhuma conta.
+    """
+    import instance_config
+
+    db = _db(tmp_path)
+    db_b = _db(tmp_path, name="agg.db", instance=_INSTANCE_B)
+    _enqueue(db, "a1", payload={"note": MARK_A})
+    _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
+    _legacy_row(db.conn, "legada-de-a", MARK_LEGACY)
+    _legacy_row(db.conn, "legada-de-b", MARK_LEGACY)
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", _ADMIN)
+
+    for report in (
+        pq.internal_stats_report(db, _QUEUE),
+        pq.internal_stats_report(db_b, _QUEUE),
+        pq.stats_report(db, _QUEUE, participant_user_id=_ADMIN),
+        pq.stats_report(db_b, _QUEUE, participant_user_id=_ADMIN),
+    ):
+        assert report["available"] is True
+        assert report["legacy_unscoped"] is None
+        assert report["counts_total"] == 1
+        assert report["counts"] == {"pending": 1}
+        _no_sentinels(report)
+
+    assert pq.internal_stats(db, _QUEUE) == {"pending": 1}
+    assert pq.internal_stats(db_b, _QUEUE) == {"pending": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +299,7 @@ def test_legacy_schema_without_instance_column_fails_closed(tmp_path):
     )
     db.conn.commit()
 
-    report = pq.stats_report(db, _QUEUE)
+    report = pq.internal_stats_report(db, _QUEUE)
     assert report["available"] is False
     assert report["reason"] == "instance_scope_column_missing"
     assert "counts" not in report
@@ -269,7 +307,7 @@ def test_legacy_schema_without_instance_column_fails_closed(tmp_path):
 
     # A superficie compativel propaga a falha — nunca degrada para global.
     with pytest.raises(sqlite3.OperationalError):
-        pq.stats(db, _QUEUE)
+        pq.internal_stats(db, _QUEUE)
 
 
 def test_query_failure_is_observable_and_never_falls_back_to_global(tmp_path):
@@ -284,7 +322,7 @@ def test_query_failure_is_observable_and_never_falls_back_to_global(tmp_path):
         conn = _BrokenConn()
         _lock = threading.Lock()
 
-    report = pq.stats_report(_BrokenDB(), _QUEUE)
+    report = pq.internal_stats_report(_BrokenDB(), _QUEUE)
     assert report["available"] is False
     assert report["reason"] == "queue_stats_query_failed"
     assert "counts" not in report
@@ -319,16 +357,16 @@ def test_knowledge_unit_index_stats_are_scoped_per_instance(tmp_path):
     _enqueue(db, "ia1", queue_kind=kui.QUEUE_KNOWLEDGE_UNIT_INDEX)
     _enqueue(db, "ib1", instance=_INSTANCE_B, queue_kind=kui.QUEUE_KNOWLEDGE_UNIT_INDEX)
 
-    stats = db.knowledge_unit_index_stats()
+    stats = db.knowledge_unit_index_internal_stats()
     assert stats["projected"] == 2
     assert stats == {"projected": 2, "pending": 1}
 
     db_b = _db(tmp_path, name="agg.db", instance=_INSTANCE_B)
-    other = db_b.knowledge_unit_index_stats()
+    other = db_b.knowledge_unit_index_internal_stats()
     assert other == {"projected": 1, "pending": 1}
 
     # Instancia sem material: agregado vazio, nunca o dos vizinhos.
-    empty = _db(tmp_path, name="agg.db", instance=_INSTANCE_C).knowledge_unit_index_stats()
+    empty = _db(tmp_path, name="agg.db", instance=_INSTANCE_C).knowledge_unit_index_internal_stats()
     assert empty == {"projected": 0}
 
 
@@ -337,7 +375,7 @@ def test_knowledge_unit_index_report_is_auditable_and_text_free(tmp_path):
     _seed_index(db, 1, _INSTANCE_A, MARK_INDEX)
     _enqueue(db, "ia1", queue_kind=kui.QUEUE_KNOWLEDGE_UNIT_INDEX)
 
-    report = db.knowledge_unit_index_stats_report()
+    report = db.knowledge_unit_index_internal_stats_report()
     assert report["available"] is True
     assert report["aggregate_key"] == "knowledge_unit_index_stats"
     assert report["agent_instance"] == _INSTANCE_A
@@ -346,9 +384,10 @@ def test_knowledge_unit_index_report_is_auditable_and_text_free(tmp_path):
     assert report["projected"] == 1
     assert report["counts"] == {"pending": 1}
     assert report["counts_total"] == 1
+    assert report["legacy_unscoped"] is None
     assert report["text_free"] is True
 
-    other = _db(tmp_path, name="agg.db", instance=_INSTANCE_C).knowledge_unit_index_stats_report()
+    other = _db(tmp_path, name="agg.db", instance=_INSTANCE_C).knowledge_unit_index_internal_stats_report()
     assert other["available"] is True
     assert other["projected"] == 0
     assert other["counts"] == {}
@@ -373,7 +412,7 @@ def test_knowledge_unit_index_report_fails_closed_on_broken_read(tmp_path):
     original = db.conn
     db.conn = _BrokenConn()
     try:
-        report = db.knowledge_unit_index_stats_report()
+        report = db.knowledge_unit_index_internal_stats_report()
     finally:
         db.conn = original
 

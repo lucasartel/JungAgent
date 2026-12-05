@@ -94,9 +94,12 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    `docs/M2_AGREGADOS_GLOBAIS.md`** (primeiro agregado pendente —
    estatisticas da fila/indexacao isoladas por instancia, com claim de
    instancia validado contra o vinculo do servidor, autorizacao em dois
-   niveis (operador cross-Relation vs recorte da propria Relation), envelope
-   auditavel e legado em quarentena); os demais agregados globais seguem
-   abertos, como registra o documento do corte.
+   niveis e DUAS interfaces separadas (interface interna privilegiada do
+   servidor vs interface de participante, com o admin decidido pela
+   identidade administrativa confiavel do servidor; recorte da propria
+   Relation), envelope auditavel e legado nunca contado nem exposto); os
+   demais agregados globais seguem abertos, como registra o documento do
+   corte.
 
 Nenhum item acima e declarado aceito por este corte; a suíte completa roda na
 CI `test`.

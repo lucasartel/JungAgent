@@ -245,7 +245,7 @@ def test_partial_failure_backs_off_and_recovers_on_next_round(
     assert third["done"] == 1
     assert _projection_ids(db) == {unit_a, unit_b}
 
-    stats = db.knowledge_unit_index_stats()
+    stats = db.knowledge_unit_index_internal_stats()
     assert stats["projected"] == 2
     assert stats.get("failed", 0) == 0
     assert stats.get("pending", 0) == 0

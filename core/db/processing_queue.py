@@ -609,15 +609,31 @@ class AggregateStatsScope:
         return "", ()
 
 
+SCOPE_REQUIRED = "relation_scope_required_for_production"
+
+
+def _trusted_admin_user_id() -> Optional[str]:
+    """Identidade administrativa CONFiAVEL do servidor (config da instalacao).
+
+    Nunca vem da chamada: e a identidade configurada da instancia
+    (``instance_config.ADMIN_USER_ID``). Indisponivel = sem admin
+    (fail-closed) — a regra legada nunca abre por claim do chamador.
+    """
+    try:
+        from instance_config import ADMIN_USER_ID
+    except ImportError:  # pragma: no cover - config ausente e fail-closed.
+        return None
+    return str(ADMIN_USER_ID)
+
+
 def resolve_stats_scope(
     db: Any,
     *,
     agent_instance: Optional[str] = None,
     participant_user_id: Optional[str] = None,
     relation_id: Optional[str] = None,
-    admin_user_id: Optional[str] = None,
 ) -> AggregateStatsScope:
-    """Escopo autorizado do agregado; o claim nunca escolhe o tenancy.
+    """Escopo autorizado do agregado sob CONTEXTO DE PARTICIPANTE (M2, item 5).
 
     Regra de autorizacao do agregado global (M2, item 5):
 
@@ -628,11 +644,21 @@ def resolve_stats_scope(
        ``core/db/relation_scope``). Claim de outra instancia recusa com
        ``agent_instance_authentication_mismatch``: a instancia alegada nunca
        e consultada, nem quando ela existe no banco.
-    2. **Nivel operador** (``level="operator"``) — total cross-Relation da
-       instancia (e a contagem de legado): chamada interna do servidor, sem
-       participante, ou o admin da instancia (regra legada de
-       ``resolve_relation_query_scope``). Uma Relation nunca le o total.
-    3. **Nivel Relation** (``level="relation"``) — claim de Relation com
+    2. **Participante obrigatorio** — esta interface RECEBE contexto de
+       participante e nada concede sem ele: sem participante nao ha posse a
+       conferir e o pedido recusa com a sentinela canonica
+       (``relation_scope_required_for_production``). A chamada interna do
+       servidor tem interface PROPRIA e privilegiada
+       (``resolve_internal_stats_scope`` / ``internal_stats*``), que nao
+       aceita contexto de participante: omitir identidade aqui nunca a
+       alcanca.
+    3. **Nivel operador** (``level="operator"``) — total cross-Relation da
+       instancia: so o ADMIN da instancia, decidido pela identidade
+       administrativa CONFiAVEL DO SERVIDOR (``_trusted_admin_user_id`` =
+       ``instance_config.ADMIN_USER_ID``), nunca por um ``admin_user_id``
+       informado na chamada — as superficies do agregado nem recebem esse
+       parametro. Uma Relation nunca le o total.
+    4. **Nivel Relation** (``level="relation"``) — claim de Relation com
        posse VERIFICADA sob a instancia validada (mesma verificacao de
        ``core/db/relation_scope``: fail-closed, sem oraculo de existencia).
        O recorte conta apenas as linhas carimbadas com a propria Relation:
@@ -650,9 +676,10 @@ def resolve_stats_scope(
     instance = authenticated_instance(db, claimed=agent_instance, bound=bound)
     claim = str(relation_id or "").strip()
     participant = str(participant_user_id or "").strip()
-    if not claim and not participant:
-        # Caminho interno do servidor (observabilidade da propria instancia).
-        return AggregateStatsScope(agent_instance=instance)
+    if not participant:
+        # Omissao de identidade nunca concede privilegios: sem participante
+        # nao ha posse a conferir, e o caminho interno e OUTRA interface.
+        raise ValueError(SCOPE_REQUIRED)
     from core.db.relation_scope import resolve_relation_query_scope
 
     scope = resolve_relation_query_scope(
@@ -660,7 +687,7 @@ def resolve_stats_scope(
         participant,
         relation_id=claim or None,
         agent_instance=instance,
-        admin_user_id=admin_user_id,
+        admin_user_id=_trusted_admin_user_id(),
         bound_instance=bound,
     )
     if not scope.allowed:
@@ -675,7 +702,31 @@ def resolve_stats_scope(
         return AggregateStatsScope(agent_instance=instance)
     # Fail-closed defensivo: participante sem Relation resolvida nunca cai
     # no total cross-Relation.
-    raise ValueError("relation_scope_required_for_production")
+    raise ValueError(SCOPE_REQUIRED)
+
+
+def resolve_internal_stats_scope(
+    db: Any, *, bound_instance: Optional[str] = None
+) -> AggregateStatsScope:
+    """Interface INTERNA PRIVILEGIADA do agregado (chamada do servidor).
+
+    Separada da interface que recebe contexto de participante
+    (``resolve_stats_scope``): esta funcao nao aceita NENHUM contexto de
+    participante — sem ``participant_user_id``, sem ``relation_id``, sem
+    ``admin_user_id``. A prova de chamada interna e estrutural: so codigo do
+    servidor alcanca o total cross-Relation da instancia sem participante;
+    quem tem contexto de participante usa a outra interface, que sem
+    identidade recusa e so concede o total ao admin decidido pela
+    identidade administrativa confiavel do servidor.
+
+    ``bound_instance`` e vinculo de servidor (``bind_instance``), nunca
+    claim de cliente.
+    """
+    from engines.interiority_scope import authenticated_instance, bind_instance
+
+    bound = bind_instance(db, bound_instance)
+    instance = authenticated_instance(db, claimed=None, bound=bound)
+    return AggregateStatsScope(agent_instance=instance)
 
 
 def stats_for_scope(
@@ -715,11 +766,13 @@ def stats_report_for_scope(
     (``queue_kind``) e o tratamento do legado ao lado das contagens. Somente
     metadados: nunca ``payload_json``, ``dedupe_key`` nem ``last_error``.
 
-    ``legacy_unscoped`` e contagem GLOBAL do banco (linhas sem instancia,
-    nao atributiveis — inclusive legado de outras instancias em banco
-    compartilhado): visivel apenas no nivel operador, e nunca somada a
-    nenhum escopo. No nivel Relation o campo existe como ``None``: a
-    Relation nao le contagem global.
+    ``legacy_unscoped`` e sempre ``None``: a contagem GLOBAL do banco (linhas
+    sem instancia, nao atributiveis — inclusive legado de outras instancias
+    em banco compartilhado) NAO e exposta por nenhum escopo por instancia,
+    nem pelo interno privilegiado — um operador vinculado a UMA instancia
+    nunca le contagem de legado que possa incluir a de outra. A chave fica
+    explicitamente vazia em todos os escopos e nunca e somada a nenhuma
+    conta; o legado tambem nunca entra nas contagens.
 
     Fail-closed: schema legado sem as colunas de escopo, ou falha de
     consulta, devolvem ``available: False`` com motivo estavel — nunca uma
@@ -744,15 +797,6 @@ def stats_report_for_scope(
         if scope.relation_id and "origin_relation_id" not in columns:
             raise ValueError("relation_scope_column_missing")
         counts = stats_for_scope(db, scope, queue_kind)
-        legacy_unscoped: Optional[int] = None
-        if not scope.relation_id:
-            kind_sql = " AND queue_kind = ?" if queue_kind else ""
-            kind_params: Tuple[Any, ...] = (str(queue_kind),) if queue_kind else ()
-            cursor.execute(
-                f"SELECT COUNT(*) FROM processing_queue WHERE agent_instance IS NULL{kind_sql}",
-                kind_params,
-            )
-            legacy_unscoped = int(cursor.fetchone()[0] or 0)
     except Exception as exc:
         reason = (
             str(exc.args[0])
@@ -770,7 +814,10 @@ def stats_report_for_scope(
         "available": True,
         "counts": counts,
         "counts_total": sum(counts.values()),
-        "legacy_unscoped": legacy_unscoped,
+        # Contagem global de legado NUNCA exposta por escopo por instancia
+        # (banco compartilhado incluiria legado de outras instancias): a
+        # chave fica explicitamente vazia para todos os niveis.
+        "legacy_unscoped": None,
         "text_free": True,
         "captured_at": _iso(_utc_now()),
     }
@@ -783,18 +830,22 @@ def stats(
     agent_instance: Optional[str] = None,
     participant_user_id: Optional[str] = None,
     relation_id: Optional[str] = None,
-    admin_user_id: Optional[str] = None,
 ) -> Dict[str, int]:
     """Contagem por status sob escopo AUTORIZADO (M2, item 5).
 
-    A contagem nunca cruza instancias e nunca cruza Relations sem
-    autorizacao: o escopo e resolvido e validado no servidor
-    (``resolve_stats_scope``) — o ``agent_instance`` do chamador vale como
-    pedido, e um pedido que contradiz o vinculo confiavel e recusado
-    (``ValueError("agent_instance_authentication_mismatch")``), mesmo
-    quando a instancia alegada existe no banco. Relacoes distintas recebem
-    recortes distintos: o nivel Relation conta so a propria Relation.
+    Superficie de PARTICIPANTE: exige identidade de participante e nunca
+    concede o total sem ela (sem participante, ``ValueError`` com a sentinela
+    canonica — a omissao de identidade nao concede privilegios; a chamada
+    interna do servidor usa ``internal_stats``). A contagem nunca cruza
+    instancias e nunca cruza Relations sem autorizacao: o escopo e resolvido
+    e validado no servidor (``resolve_stats_scope``) — o ``agent_instance``
+    do chamador vale como pedido, e um pedido que contradiz o vinculo
+    confiavel e recusado (``ValueError("agent_instance_authentication_mismatch")``),
+    mesmo quando a instancia alegada existe no banco. Relacoes distintas
+    recebem recortes distintos: o nivel Relation conta so a propria Relation.
 
+    Nao ha parametro de admin nesta superficie: o nivel operador so cabe ao
+    admin decidido pela identidade administrativa confiavel do servidor.
     Linhas sem carimbo de instancia (legado) ficam FORA da conta
     (fail-closed). A forma do retorno (``status -> contagem``) e a mesma de
     sempre; recusa de escopo e falha de consulta propagam — nunca viram
@@ -805,9 +856,27 @@ def stats(
         agent_instance=agent_instance,
         participant_user_id=participant_user_id,
         relation_id=relation_id,
-        admin_user_id=admin_user_id,
     )
     return stats_for_scope(db, scope, queue_kind)
+
+
+def internal_stats(
+    db: Any,
+    queue_kind: Optional[str] = None,
+    *,
+    bound_instance: Optional[str] = None,
+) -> Dict[str, int]:
+    """Contagem por status da interface INTERNA PRIVILEGIADA (M2, item 5).
+
+    Chamada do servidor (observabilidade da propria instancia), separada da
+    superficie de participante: nao aceita ``participant_user_id``,
+    ``relation_id`` nem ``admin_user_id`` — so codigo do servidor alcanca o
+    total cross-Relation sem participante (``resolve_internal_stats_scope``).
+    Linhas sem carimbo de instancia (legado) continuam FORA da conta.
+    """
+    return stats_for_scope(
+        db, resolve_internal_stats_scope(db, bound_instance=bound_instance), queue_kind
+    )
 
 
 def stats_report(
@@ -817,16 +886,16 @@ def stats_report(
     agent_instance: Optional[str] = None,
     participant_user_id: Optional[str] = None,
     relation_id: Optional[str] = None,
-    admin_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Envelope auditavel do agregado de estatisticas da fila (M2, item 5).
 
-    Mesmo escopo autorizado de ``stats`` (claim de instancia validado contra
-    o vinculo do servidor; recorte de Relation verificado), declarado no
-    envelope junto das contagens. Recusa de escopo responde
-    ``available: False`` com a sentinela canonica e ``scope: "refused"``,
-    sem ecoar o claim como se fosse instancia validada e sem nenhuma
-    contagem — a recusa e observavel, o dado nao.
+    Superficie de PARTICIPANTE: mesmo escopo autorizado de ``stats`` (identidade
+    de participante obrigatoria, claim de instancia validado contra o vinculo
+    do servidor; recorte de Relation verificado), declarado no envelope junto
+    das contagens. Recusa de escopo responde ``available: False`` com a
+    sentinela canonica e ``scope: "refused"``, sem ecoar o claim como se fosse
+    instancia validada e sem nenhuma contagem — a recusa e observavel, o dado
+    nao.
     """
     try:
         scope = resolve_stats_scope(
@@ -834,7 +903,6 @@ def stats_report(
             agent_instance=agent_instance,
             participant_user_id=participant_user_id,
             relation_id=relation_id,
-            admin_user_id=admin_user_id,
         )
     except Exception as exc:
         reason = (
@@ -857,3 +925,23 @@ def stats_report(
             "text_free": True,
         }
     return stats_report_for_scope(db, scope, queue_kind)
+
+
+def internal_stats_report(
+    db: Any,
+    queue_kind: Optional[str] = None,
+    *,
+    bound_instance: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Envelope auditavel do agregado da interface INTERNA PRIVILEGIADA.
+
+    Chamada do servidor (observabilidade da propria instancia), separada da
+    superficie de participante: nao aceita ``participant_user_id``,
+    ``relation_id`` nem ``admin_user_id``. Mesmo envelope de
+    ``stats_report_for_scope`` — inclusive ``legacy_unscoped`` sempre ``None``:
+    nem a interface interna le contagem global de legado de banco
+    compartilhado.
+    """
+    return stats_report_for_scope(
+        db, resolve_internal_stats_scope(db, bound_instance=bound_instance), queue_kind
+    )
