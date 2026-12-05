@@ -97,9 +97,13 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    niveis e DUAS interfaces separadas (interface interna privilegiada do
    servidor vs interface de participante, com o admin decidido pela
    identidade administrativa confiavel do servidor; recorte da propria
-   Relation), envelope auditavel e legado nunca contado nem exposto); os
-   demais agregados globais seguem abertos, como registra o documento do
-   corte.
+   Relation), envelope auditavel e legado nunca contado nem exposto) e
+   **pelo corte `docs/M2_VONTADE_GLOBAL.md`** (agregacao de vontade global:
+   contribuicoes
+   numericas limitadas das Relations sob escopo validado no servidor, duas
+   interfaces separadas, envelope text-free sem identificadores, legado nunca
+   contado nem exposto e falha como recusa observavel); os demais agregados
+   globais seguem abertos, como registra o documento do corte.
 
 Nenhum item acima e declarado aceito por este corte; a suíte completa roda na
 CI `test`.

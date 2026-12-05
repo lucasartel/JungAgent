@@ -139,11 +139,14 @@ privilegiada.
 ## Limites remanescentes (M2 segue aberto)
 
 1. **Demais agregados globais**: o campo relacional agregado / agregacao de
-   vontade global (`will_global_aggregation`, `aggregate_provenance` ainda so
-   declarada no mapa de ownership), contagens do cockpit
-   (`instance_dashboard`) e estatisticas de identidade legadas seguem sem
-   envelope auditavel por instancia. Este corte cobre apenas o PRIMEIRO
-   agregado pendente (fila/indexacao).
+   vontade global (`will_global_aggregation`, `aggregate_provenance`) esta
+   **coberto pelo corte `docs/M2_VONTADE_GLOBAL.md`** (contribuicoes
+   numericas limitadas das Relations sob escopo validado no servidor, duas
+   interfaces separadas, envelope text-free sem identificadores e legado
+   nunca contado nem exposto); contagens do cockpit (`instance_dashboard`) e
+   estatisticas de identidade legadas seguem sem envelope auditavel por
+   instancia. Este corte cobriu apenas o PRIMEIRO agregado pendente
+   (fila/indexacao).
 2. **Memoria historica do admin** (C12 remanescente): definir o tratamento
    sem reimportacao silenciosa para outros escopos; segue aberto.
 3. **Vetores** (C12g / I6 do contrato M0): inventario e expurgo de vetores
