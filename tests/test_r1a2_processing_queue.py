@@ -31,7 +31,7 @@ from core.db.processing_queue import (  # noqa: E402
     mark_done,
     mark_failed,
     mark_skipped,
-    stats,
+    internal_stats,
 )
 
 
@@ -109,7 +109,7 @@ class TestQueueCore:
         second = enqueue(db, queue_kind="q", dedupe_key="k1", payload={"a": 2})
         assert first is not None
         assert second is None
-        assert stats(db, "q") == {"pending": 1}
+        assert internal_stats(db, "q") == {"pending": 1}
 
     def test_claim_is_atomic_and_increments_attempts(self):
         db = _DB(_make_queue_db())
@@ -134,7 +134,7 @@ class TestQueueCore:
         assert counts == {"processed": 1, "done": 1, "failed": 0,
                           "exhausted": 0, "skipped": 0, "stale": 0}
         assert seen == ["k1"]
-        assert stats(db, "q") == {"done": 1}
+        assert internal_stats(db, "q") == {"done": 1}
 
     def test_drain_failure_backs_off_then_exhausts(self):
         db = _DB(_make_queue_db())
@@ -906,7 +906,7 @@ class TestP1SchedulerWithRealSchema:
         assert result["backfilled"]["work_task_attachments"] == 0
         assert result["backfilled"]["work_project_attachments"] == 1
         assert result["counts"]["failed"] == 1
-        stats_now = stats(db, QUEUE_ATTACHMENT_EXTRACTION)
+        stats_now = internal_stats(db, QUEUE_ATTACHMENT_EXTRACTION)
         assert stats_now.get("failed") == 1
 
 
@@ -995,7 +995,7 @@ class TestP1InterruptedAndSkip:
         drain(db, queue_kind="q", handler=lambda c, i: {"skip": True}, now=_now())
         # Dedupe: não nasce outro item para a mesma chave.
         assert enqueue(db, queue_kind="q", dedupe_key="k1") is None
-        assert stats(db, "q") == {"skipped": 1}
+        assert internal_stats(db, "q") == {"skipped": 1}
 
     def test_stale_executor_cannot_overwrite_newer_result(self):
         """P1-2: finalização de executor antigo é rejeitada."""

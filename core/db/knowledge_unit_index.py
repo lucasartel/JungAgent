@@ -48,10 +48,14 @@ from core.db.db_lock import db_lock, db_write
 from core.db.knowledge_units import VALIDATED_EPISTEMIC, unit_scope_clause
 from core.db.processing_queue import (
     DEFAULT_BATCH_LIMIT,
+    AggregateStatsScope,
     drain as drain_queue,
     enqueue as enqueue_queue,
     ensure_schema as ensure_queue_schema,
-    stats as queue_stats,
+    resolve_internal_stats_scope,
+    resolve_stats_scope,
+    stats_for_scope,
+    stats_report_for_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -438,6 +442,85 @@ def refresh_unit_index(
         return {"indexed": False, "error": type(exc).__name__}
 
 
+def knowledge_unit_index_counts_for_scope(
+    db: Any, scope: AggregateStatsScope
+) -> Dict[str, Any]:
+    """Projecao + fila sob o MESMO escopo JA VALIDADO (M2, item 5).
+
+    ``resolve_stats_scope`` (interface de participante) ou
+    ``resolve_internal_stats_scope`` (interface interna privilegiada)
+    resolvem o escopo antes; aqui so ha a conta — fila e projecao nunca
+    consultam instancias ou Relations diferentes entre si. Linhas sem
+    carimbo de instancia nunca entram (fail-closed).
+    """
+    ensure_schema(db)
+    extra, params = scope.where()
+    cursor = db.conn.cursor()
+    cursor.execute(
+        "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?" + extra,
+        (scope.agent_instance, *params),
+    )
+    projected = int(cursor.fetchone()[0])
+    return {
+        "projected": projected,
+        **stats_for_scope(db, scope, QUEUE_KNOWLEDGE_UNIT_INDEX),
+    }
+
+
+def knowledge_unit_index_report_for_scope(
+    db: Any, scope: AggregateStatsScope
+) -> Dict[str, Any]:
+    """Envelope auditavel da projecao + fila sob o escopo JA VALIDADO.
+
+    Reusa o envelope de ``processing_queue.stats_report_for_scope``
+    (somente metadados, ``legacy_unscoped`` sempre ``None`` — nem a interface
+    interna le contagem global de legado de banco compartilhado — e
+    fail-closed) e acrescenta a contagem da projecao do MESMO escopo
+    validado. Falha de consulta responde ``available: False`` com motivo
+    estavel, sem nenhuma contagem.
+    """
+    report = dict(stats_report_for_scope(db, scope, QUEUE_KNOWLEDGE_UNIT_INDEX))
+    report["aggregate_key"] = "knowledge_unit_index_stats"
+    if not report.get("available"):
+        return report
+    try:
+        ensure_schema(db)
+        cursor = db.conn.cursor()
+        columns = {
+            row[1] for row in cursor.execute("PRAGMA table_info(knowledge_unit_index)")
+        }
+        if "agent_instance" not in columns:
+            raise ValueError("instance_scope_column_missing")
+        if scope.relation_id and "origin_relation_id" not in columns:
+            raise ValueError("relation_scope_column_missing")
+        extra, params = scope.where()
+        cursor.execute(
+            "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?" + extra,
+            (scope.agent_instance, *params),
+        )
+        report["projected"] = int(cursor.fetchone()[0])
+    except Exception as exc:
+        reason = (
+            str(exc.args[0])
+            if isinstance(exc, ValueError) and exc.args
+            else "index_stats_query_failed"
+        )
+        logger.warning(
+            "knowledge_unit_index.stats_report indisponivel reason=%s error=%s",
+            reason,
+            type(exc).__name__,
+        )
+        return {
+            "aggregate_key": "knowledge_unit_index_stats",
+            "agent_instance": scope.agent_instance,
+            "queue_kind": QUEUE_KNOWLEDGE_UNIT_INDEX,
+            "scope": report.get("scope"),
+            "available": False,
+            "reason": reason,
+        }
+    return report
+
+
 class KnowledgeUnitIndexDatabaseMixin:
     """Fila de indexacao e leitura projetada das unidades (R1c-1)."""
 
@@ -449,14 +532,123 @@ class KnowledgeUnitIndexDatabaseMixin:
     ) -> Dict[str, int]:
         return run_knowledge_unit_index_drain(self, limit=limit, now=now)
 
-    def knowledge_unit_index_stats(self) -> Dict[str, Any]:
-        """Projecao materializada + contagens da fila (observabilidade)."""
-        ensure_schema(self)
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM knowledge_unit_index")
-        projected = int(cursor.fetchone()[0])
-        return {"projected": projected,
-                **queue_stats(self, QUEUE_KNOWLEDGE_UNIT_INDEX)}
+    def knowledge_unit_index_stats(
+        self,
+        *,
+        agent_instance: Optional[str] = None,
+        participant_user_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Projecao materializada + contagens da fila sob escopo AUTORIZADO.
+
+        Superficie de PARTICIPANTE (M2, item 5): exige identidade de
+        participante — sem ela o pedido recusa com a sentinela canonica (a
+        omissao de identidade nao concede privilegios; a chamada interna do
+        servidor usa ``knowledge_unit_index_internal_stats``). Projecao e
+        fila sao contadas sob o MESMO escopo validado no servidor
+        (``resolve_stats_scope``) — o claim de instancia que contradiz o
+        vinculo confiavel e recusado
+        (``ValueError("agent_instance_authentication_mismatch")``) e o nivel
+        Relation conta apenas as linhas da propria Relation verificada.
+        Nao ha parametro de admin: o nivel operador so cabe ao admin decidido
+        pela identidade administrativa confiavel do servidor — mesmo com
+        Relation propria ativa (sem claim explicito de ``relation_id``, o
+        admin le o total da instancia; o claim explicito, sempre verificado,
+        recorta a Relation pedida). Linhas sem
+        carimbo de instancia nunca entram na conta (fail-closed). A forma do
+        retorno (``projected`` + status da fila) e a mesma de sempre;
+        recusa de escopo e falha de consulta propagam.
+        """
+        scope = resolve_stats_scope(
+            self,
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+        )
+        return knowledge_unit_index_counts_for_scope(self, scope)
+
+    def knowledge_unit_index_internal_stats(
+        self, *, bound_instance: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Projecao + fila da interface INTERNA PRIVILEGIADA (M2, item 5).
+
+        Chamada do servidor (observabilidade da propria instancia), separada
+        da superficie de participante: nao aceita ``participant_user_id``,
+        ``relation_id`` nem ``admin_user_id`` — so codigo do servidor alcanca
+        o total cross-Relation sem participante. Mesma conta do escopo
+        validado (fila e projecao juntas); linhas sem carimbo de instancia
+        nunca entram.
+        """
+        return knowledge_unit_index_counts_for_scope(
+            self, resolve_internal_stats_scope(self, bound_instance=bound_instance)
+        )
+
+    def knowledge_unit_index_stats_report(
+        self,
+        *,
+        agent_instance: Optional[str] = None,
+        participant_user_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Envelope auditavel (M2, item 5) da projecao + fila, por escopo.
+
+        Superficie de PARTICIPANTE: exige identidade de participante (sem
+        identidade, ``available: False`` com a sentinela canonica e
+        ``scope: "refused"`` — nunca privilegio por omissao). Mesma regra de
+        escopo de ``knowledge_unit_index_stats``: o admin confiavel do
+        servidor le o total da instancia mesmo com Relation propria ativa
+        (claim explicito de Relation, sempre verificado, recorta). Reusa o
+        envelope de ``processing_queue.stats_report_for_scope`` (somente
+        metadados, ``legacy_unscoped`` sempre ``None``, fail-closed) e
+        acrescenta a contagem da projecao do MESMO escopo validado — fila e
+        projecao nunca consultam instancias ou Relations diferentes entre
+        si. Recusa de escopo responde ``available: False`` com a sentinela
+        canonica, sem ecoar o claim como instancia validada e sem nenhuma
+        contagem.
+        """
+        try:
+            scope = resolve_stats_scope(
+                self,
+                agent_instance=agent_instance,
+                participant_user_id=participant_user_id,
+                relation_id=relation_id,
+            )
+        except Exception as exc:
+            reason = (
+                str(exc.args[0])
+                if isinstance(exc, ValueError) and exc.args
+                else "queue_stats_query_failed"
+            )
+            logger.warning(
+                "knowledge_unit_index.stats_report escopo recusado reason=%s error=%s",
+                reason,
+                type(exc).__name__,
+            )
+            return {
+                "aggregate_key": "knowledge_unit_index_stats",
+                "agent_instance": None,
+                "queue_kind": QUEUE_KNOWLEDGE_UNIT_INDEX,
+                "scope": "refused",
+                "available": False,
+                "reason": reason,
+                "text_free": True,
+            }
+        return knowledge_unit_index_report_for_scope(self, scope)
+
+    def knowledge_unit_index_internal_stats_report(
+        self, *, bound_instance: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Envelope auditavel da interface INTERNA PRIVILEGIADA (M2, item 5).
+
+        Chamada do servidor (observabilidade da propria instancia), separada
+        da superficie de participante: nao aceita ``participant_user_id``,
+        ``relation_id`` nem ``admin_user_id``. Mesmo envelope — inclusive
+        ``legacy_unscoped`` sempre ``None``: nem a interface interna le
+        contagem global de legado de banco compartilhado.
+        """
+        return knowledge_unit_index_report_for_scope(
+            self, resolve_internal_stats_scope(self, bound_instance=bound_instance)
+        )
 
     def search_knowledge_units(
         self,
