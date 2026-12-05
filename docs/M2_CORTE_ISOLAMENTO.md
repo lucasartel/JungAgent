@@ -92,7 +92,9 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    historica do admin e inventario/expurgo de vetores (C12g) seguem abertos.
    Agregados globais: **parcialmente coberto pelo corte
    `docs/M2_AGREGADOS_GLOBAIS.md`** (primeiro agregado pendente —
-   estatisticas da fila/indexacao isoladas por instancia, com envelope
+   estatisticas da fila/indexacao isoladas por instancia, com claim de
+   instancia validado contra o vinculo do servidor, autorizacao em dois
+   niveis (operador cross-Relation vs recorte da propria Relation), envelope
    auditavel e legado em quarentena); os demais agregados globais seguem
    abertos, como registra o documento do corte.
 

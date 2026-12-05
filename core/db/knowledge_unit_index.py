@@ -51,8 +51,9 @@ from core.db.processing_queue import (
     drain as drain_queue,
     enqueue as enqueue_queue,
     ensure_schema as ensure_queue_schema,
-    stats as queue_stats,
-    stats_report as queue_stats_report,
+    resolve_stats_scope,
+    stats_for_scope,
+    stats_report_for_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -451,41 +452,93 @@ class KnowledgeUnitIndexDatabaseMixin:
         return run_knowledge_unit_index_drain(self, limit=limit, now=now)
 
     def knowledge_unit_index_stats(
-        self, *, agent_instance: Optional[str] = None
+        self,
+        *,
+        agent_instance: Optional[str] = None,
+        participant_user_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+        admin_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Projecao materializada + contagens da fila POR INSTANCIA (observabilidade).
+        """Projecao materializada + contagens da fila sob escopo AUTORIZADO.
 
         Agregado global auditavel por instancia (M2, item 5): projecao e fila
-        sao contadas sempre sob uma unica instancia resolvida no servidor
-        (``_unit_instance``); linhas sem carimbo de instancia nunca entram na
-        conta (fail-closed). A forma do retorno (``projected`` + status da
-        fila) e a mesma de sempre; falha de consulta propaga.
+        sao contadas sob o MESMO escopo validado no servidor
+        (``resolve_stats_scope``) — o claim de instancia que contradiz o
+        vinculo confiavel e recusado
+        (``ValueError("agent_instance_authentication_mismatch")``) e o nivel
+        Relation conta apenas as linhas da propria Relation verificada.
+        Linhas sem carimbo de instancia nunca entram na conta (fail-closed).
+        A forma do retorno (``projected`` + status da fila) e a mesma de
+        sempre; recusa de escopo e falha de consulta propagam.
         """
         ensure_schema(self)
-        instance = self._unit_instance() if agent_instance is None else str(agent_instance)
+        scope = resolve_stats_scope(
+            self,
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+            admin_user_id=admin_user_id,
+        )
+        extra, params = scope.where()
         cursor = self.conn.cursor()
         cursor.execute(
-            "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?",
-            (instance,),
+            "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?" + extra,
+            (scope.agent_instance, *params),
         )
         projected = int(cursor.fetchone()[0])
-        return {"projected": projected,
-                **queue_stats(self, QUEUE_KNOWLEDGE_UNIT_INDEX, agent_instance=instance)}
+        return {
+            "projected": projected,
+            **stats_for_scope(self, scope, QUEUE_KNOWLEDGE_UNIT_INDEX),
+        }
 
     def knowledge_unit_index_stats_report(
-        self, *, agent_instance: Optional[str] = None
+        self,
+        *,
+        agent_instance: Optional[str] = None,
+        participant_user_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+        admin_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Envelope auditavel (M2, item 5) da projecao + fila, por instancia.
+        """Envelope auditavel (M2, item 5) da projecao + fila, por escopo.
 
-        Reusa o envelope de ``processing_queue.stats_report`` (somente
-        metadados, legado em ``legacy_unscoped``, fail-closed) e acrescenta a
-        contagem da projecao da MESMA instancia — nunca de outras instancias.
+        Reusa o envelope de ``processing_queue.stats_report_for_scope``
+        (somente metadados, ``legacy_unscoped`` so no nivel operador,
+        fail-closed) e acrescenta a contagem da projecao do MESMO escopo
+        validado — fila e projecao nunca consultam instancias ou Relations
+        diferentes entre si. Recusa de escopo responde ``available: False``
+        com a sentinela canonica, sem ecoar o claim como instancia validada
+        e sem nenhuma contagem.
         """
-        instance = self._unit_instance() if agent_instance is None else str(agent_instance)
-        report = dict(
-            queue_stats_report(
-                self, QUEUE_KNOWLEDGE_UNIT_INDEX, agent_instance=instance
+        try:
+            scope = resolve_stats_scope(
+                self,
+                agent_instance=agent_instance,
+                participant_user_id=participant_user_id,
+                relation_id=relation_id,
+                admin_user_id=admin_user_id,
             )
+        except Exception as exc:
+            reason = (
+                str(exc.args[0])
+                if isinstance(exc, ValueError) and exc.args
+                else "queue_stats_query_failed"
+            )
+            logger.warning(
+                "knowledge_unit_index.stats_report escopo recusado reason=%s error=%s",
+                reason,
+                type(exc).__name__,
+            )
+            return {
+                "aggregate_key": "knowledge_unit_index_stats",
+                "agent_instance": None,
+                "queue_kind": QUEUE_KNOWLEDGE_UNIT_INDEX,
+                "scope": "refused",
+                "available": False,
+                "reason": reason,
+                "text_free": True,
+            }
+        report = dict(
+            stats_report_for_scope(self, scope, QUEUE_KNOWLEDGE_UNIT_INDEX)
         )
         report["aggregate_key"] = "knowledge_unit_index_stats"
         if not report.get("available"):
@@ -498,9 +551,12 @@ class KnowledgeUnitIndexDatabaseMixin:
             }
             if "agent_instance" not in columns:
                 raise ValueError("instance_scope_column_missing")
+            if scope.relation_id and "origin_relation_id" not in columns:
+                raise ValueError("relation_scope_column_missing")
+            extra, params = scope.where()
             cursor.execute(
-                "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?",
-                (instance,),
+                "SELECT COUNT(*) FROM knowledge_unit_index WHERE agent_instance = ?" + extra,
+                (scope.agent_instance, *params),
             )
             report["projected"] = int(cursor.fetchone()[0])
         except Exception as exc:
@@ -516,9 +572,9 @@ class KnowledgeUnitIndexDatabaseMixin:
             )
             return {
                 "aggregate_key": "knowledge_unit_index_stats",
-                "agent_instance": instance,
+                "agent_instance": scope.agent_instance,
                 "queue_kind": QUEUE_KNOWLEDGE_UNIT_INDEX,
-                "scope": "instance",
+                "scope": report.get("scope"),
                 "available": False,
                 "reason": reason,
             }

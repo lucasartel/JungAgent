@@ -4,7 +4,9 @@ O agregado de observabilidade da fila (`processing_queue.stats`) e o seu
 espelho de indexacao (`knowledge_unit_index_stats`) eram contagens GLOBAIS
 (`GROUP BY status` sem escopo de instancia): cruzavam instancias e contavam
 linhas legadas sem carimbo de instancia. Este corte isola o agregado por
-instancia (escopo resolvido no servidor; linhas legadas nunca entram na conta)
+instancia (escopo validado no servidor — o `agent_instance` do chamador vale
+como pedido e um pedido que contradiz o vinculo confiavel e recusado; linhas
+legadas nunca entram na conta)
 e entrega o envelope auditavel `stats_report` /
 `knowledge_unit_index_stats_report` — somente metadados, nunca `payload_json`,
 `dedupe_key` ou `last_error` (campos que podem carregar texto privado).
@@ -98,17 +100,60 @@ def _no_sentinels(payload):
 
 def test_stats_count_only_the_requested_instance(tmp_path):
     db = _db(tmp_path)
+    db_b = _db(tmp_path, name="agg.db", instance=_INSTANCE_B)
     # Duas instancias sobre o MESMO banco e a mesma fila (caso mais duro).
     _enqueue(db, "a1", payload={"note": MARK_A})
     _enqueue(db, "a2", payload={"note": MARK_A})
     _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
 
-    # Escopo padrao = instancia canonica do servidor, nunca o agregado global.
+    # Cada chamada server-side so enxerga a instancia do PROPRIO vinculo.
     assert pq.stats(db, _QUEUE) == {"pending": 2}
-    assert pq.stats(db, _QUEUE, agent_instance=_INSTANCE_B) == {"pending": 1}
+    assert pq.stats(db_b, _QUEUE) == {"pending": 1}
     # Sem recorte de fila: mesma separacao por instancia.
     assert pq.stats(db) == {"pending": 2}
-    assert pq.stats(db, agent_instance=_INSTANCE_B) == {"pending": 1}
+    assert pq.stats(db_b) == {"pending": 1}
+    # Claim igual ao vinculo e aceito (o cliente pode ecoar a instancia).
+    assert pq.stats(db, _QUEUE, agent_instance=_INSTANCE_A) == {"pending": 2}
+    assert pq.stats(db_b, _QUEUE, agent_instance=_INSTANCE_B) == {"pending": 1}
+
+
+def test_instance_claim_of_another_instance_is_refused(tmp_path):
+    """Vinculo A + pedido B: recusa seca em todas as superficies do agregado.
+
+    O claim nunca escolhe o tenancy — mesmo com a instancia B existindo e
+    tendo linhas no mesmo banco, a consulta e recusada antes de qualquer
+    contagem (``agent_instance_authentication_mismatch``).
+    """
+    db = _db(tmp_path)
+    _enqueue(db, "a1", payload={"note": MARK_A})
+    _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
+    _seed_index(db, 1, _INSTANCE_B, MARK_INDEX)
+
+    with pytest.raises(ValueError) as exc:
+        pq.stats(db, _QUEUE, agent_instance=_INSTANCE_B)
+    assert str(exc.value) == "agent_instance_authentication_mismatch"
+
+    report = pq.stats_report(db, _QUEUE, agent_instance=_INSTANCE_B)
+    assert report["available"] is False
+    assert report["scope"] == "refused"
+    assert report["reason"] == "agent_instance_authentication_mismatch"
+    assert report["agent_instance"] is None
+    assert "counts" not in report
+    assert "legacy_unscoped" not in report
+
+    with pytest.raises(ValueError) as exc:
+        db.knowledge_unit_index_stats(agent_instance=_INSTANCE_B)
+    assert str(exc.value) == "agent_instance_authentication_mismatch"
+
+    mirror = db.knowledge_unit_index_stats_report(agent_instance=_INSTANCE_B)
+    assert mirror["available"] is False
+    assert mirror["scope"] == "refused"
+    assert mirror["reason"] == "agent_instance_authentication_mismatch"
+    assert mirror["agent_instance"] is None
+    assert "counts" not in mirror
+    assert "projected" not in mirror
+    _no_sentinels(report)
+    _no_sentinels(mirror)
 
 
 def test_report_declares_scope_and_never_carries_private_text(tmp_path):
@@ -128,7 +173,7 @@ def test_report_declares_scope_and_never_carries_private_text(tmp_path):
     assert report["text_free"] is True
     assert report["captured_at"]
 
-    other = pq.stats_report(db, _QUEUE, agent_instance=_INSTANCE_B)
+    other = pq.stats_report(_db(tmp_path, name="agg.db", instance=_INSTANCE_B), _QUEUE)
     assert other["counts"] == {"pending": 1}
     assert other["agent_instance"] == _INSTANCE_B
 
@@ -143,7 +188,7 @@ def test_report_of_an_empty_instance_stays_empty(tmp_path):
     _enqueue(db, "a1", payload={"note": MARK_A})
     _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
 
-    report = pq.stats_report(db, _QUEUE, agent_instance=_INSTANCE_C)
+    report = pq.stats_report(_db(tmp_path, name="agg.db", instance=_INSTANCE_C), _QUEUE)
     assert report["available"] is True
     assert report["counts"] == {}
     assert report["counts_total"] == 0
@@ -158,13 +203,14 @@ def test_report_of_an_empty_instance_stays_empty(tmp_path):
 
 def test_legacy_rows_never_enter_instance_counts_but_are_accounted(tmp_path):
     db = _db(tmp_path)
+    db_b = _db(tmp_path, name="agg.db", instance=_INSTANCE_B)
     _enqueue(db, "a1", payload={"note": MARK_A})
     _enqueue(db, "b1", instance=_INSTANCE_B, payload={"note": MARK_B})
     _legacy_row(db.conn, "legada-1", MARK_LEGACY)
 
     # Nenhuma instancia herda a linha legada (fail-closed).
     assert pq.stats(db, _QUEUE) == {"pending": 1}
-    assert pq.stats(db, _QUEUE, agent_instance=_INSTANCE_B) == {"pending": 1}
+    assert pq.stats(db_b, _QUEUE) == {"pending": 1}
 
     report = pq.stats_report(db, _QUEUE)
     assert report["counts"] == {"pending": 1}
@@ -277,11 +323,12 @@ def test_knowledge_unit_index_stats_are_scoped_per_instance(tmp_path):
     assert stats["projected"] == 2
     assert stats == {"projected": 2, "pending": 1}
 
-    other = db.knowledge_unit_index_stats(agent_instance=_INSTANCE_B)
+    db_b = _db(tmp_path, name="agg.db", instance=_INSTANCE_B)
+    other = db_b.knowledge_unit_index_stats()
     assert other == {"projected": 1, "pending": 1}
 
     # Instancia sem material: agregado vazio, nunca o dos vizinhos.
-    empty = db.knowledge_unit_index_stats(agent_instance=_INSTANCE_C)
+    empty = _db(tmp_path, name="agg.db", instance=_INSTANCE_C).knowledge_unit_index_stats()
     assert empty == {"projected": 0}
 
 
@@ -301,7 +348,7 @@ def test_knowledge_unit_index_report_is_auditable_and_text_free(tmp_path):
     assert report["counts_total"] == 1
     assert report["text_free"] is True
 
-    other = db.knowledge_unit_index_stats_report(agent_instance=_INSTANCE_C)
+    other = _db(tmp_path, name="agg.db", instance=_INSTANCE_C).knowledge_unit_index_stats_report()
     assert other["available"] is True
     assert other["projected"] == 0
     assert other["counts"] == {}

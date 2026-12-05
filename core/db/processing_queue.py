@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -581,38 +582,122 @@ def drain(
     return counts
 
 
-def stats(
+# ---------------------------------------------------------------------------
+# Agregados globais auditaveis por instancia (M2, item 5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AggregateStatsScope:
+    """Escopo JA VALIDADO de um agregado global (M2, item 5).
+
+    ``level`` e ``operator`` (total cross-Relation da instancia) ou
+    ``relation`` (recorte da propria Relation). A instancia sempre veio
+    conferida contra o vinculo confiavel do servidor: aqui nao ha claim,
+    ha escopo resolvido — e quem consulta so enxerga o que esse escopo
+    autoriza.
+    """
+
+    agent_instance: str
+    level: str = "operator"
+    relation_id: Optional[str] = None
+
+    def where(self) -> Tuple[str, Tuple[Any, ...]]:
+        """Filtro SQL fail-closed do recorte de Relation (vazio no operador)."""
+        if self.relation_id:
+            return " AND origin_relation_id = ?", (str(self.relation_id),)
+        return "", ()
+
+
+def resolve_stats_scope(
     db: Any,
-    queue_kind: Optional[str] = None,
     *,
     agent_instance: Optional[str] = None,
-) -> Dict[str, int]:
-    """Contagem por status DE UMA INSTÂNCIA — métrica de observabilidade da fila.
+    participant_user_id: Optional[str] = None,
+    relation_id: Optional[str] = None,
+    admin_user_id: Optional[str] = None,
+) -> AggregateStatsScope:
+    """Escopo autorizado do agregado; o claim nunca escolhe o tenancy.
 
-    Agregado global auditável por instância (M2, item 5): a contagem nunca
-    cruza instâncias — o escopo é sempre a instância resolvida no servidor
-    (``_worker_instance``); o ``agent_instance`` do chamador vale como pedido,
-    nunca como prova de acesso. Linhas sem carimbo de instância (legado) ficam
-    FORA da conta (fail-closed) e aparecem apenas como ``legacy_unscoped`` no
-    envelope auditável de ``stats_report``.
+    Regra de autorizacao do agregado global (M2, item 5):
 
-    A forma do retorno (``status -> contagem``) é a mesma de sempre; falha de
-    consulta propaga — nunca vira contagem global silenciosa.
+    1. **Instancia validada** — o ``agent_instance`` recebido e CLAIM e so
+       resolve quando igual ao vinculo confiavel do servidor
+       (``engines.interiority_scope.bind_instance`` +
+       ``authenticated_instance``, mesma cadeia de
+       ``core/db/relation_scope``). Claim de outra instancia recusa com
+       ``agent_instance_authentication_mismatch``: a instancia alegada nunca
+       e consultada, nem quando ela existe no banco.
+    2. **Nivel operador** (``level="operator"``) — total cross-Relation da
+       instancia (e a contagem de legado): chamada interna do servidor, sem
+       participante, ou o admin da instancia (regra legada de
+       ``resolve_relation_query_scope``). Uma Relation nunca le o total.
+    3. **Nivel Relation** (``level="relation"``) — claim de Relation com
+       posse VERIFICADA sob a instancia validada (mesma verificacao de
+       ``core/db/relation_scope``: fail-closed, sem oraculo de existencia).
+       O recorte conta apenas as linhas carimbadas com a propria Relation:
+       nunca as de outra Relation, nunca as globais da instancia e nunca o
+       legado.
+
+    ``participant_user_id`` sem ``relation_id`` resolve a Relation do
+    proprio participante (ou recusa); ``relation_id`` sem participante
+    recusa — sem participante nao ha posse a conferir. Participante sem
+    Relation resolvida e sem regra de legado tambem recusa: nunca o total.
     """
+    from engines.interiority_scope import authenticated_instance, bind_instance
+
+    bound = bind_instance(db, None)
+    instance = authenticated_instance(db, claimed=agent_instance, bound=bound)
+    claim = str(relation_id or "").strip()
+    participant = str(participant_user_id or "").strip()
+    if not claim and not participant:
+        # Caminho interno do servidor (observabilidade da propria instancia).
+        return AggregateStatsScope(agent_instance=instance)
+    from core.db.relation_scope import resolve_relation_query_scope
+
+    scope = resolve_relation_query_scope(
+        db,
+        participant,
+        relation_id=claim or None,
+        agent_instance=instance,
+        admin_user_id=admin_user_id,
+        bound_instance=bound,
+    )
+    if not scope.allowed:
+        raise ValueError(str(scope.denied))
+    if scope.relation_id:
+        return AggregateStatsScope(
+            agent_instance=instance,
+            level="relation",
+            relation_id=str(scope.relation_id),
+        )
+    if scope.legacy_admin:
+        return AggregateStatsScope(agent_instance=instance)
+    # Fail-closed defensivo: participante sem Relation resolvida nunca cai
+    # no total cross-Relation.
+    raise ValueError("relation_scope_required_for_production")
+
+
+def stats_for_scope(
+    db: Any, scope: AggregateStatsScope, queue_kind: Optional[str] = None
+) -> Dict[str, int]:
+    """Contagem por status DENTRO do escopo ja validado (fila e projecao
+    consultam o MESMO escopo). Linhas sem carimbo de instancia nunca entram
+    (o filtro e sempre por ``agent_instance``)."""
     ensure_schema(db)
-    instance = _worker_instance(db, agent_instance)
+    extra, params = scope.where()
     cursor = db.conn.cursor()
     if queue_kind:
         cursor.execute(
             "SELECT status, COUNT(*) FROM processing_queue "
-            "WHERE queue_kind = ? AND agent_instance = ? GROUP BY status",
-            (str(queue_kind), instance),
+            f"WHERE agent_instance = ? AND queue_kind = ?{extra} GROUP BY status",
+            (scope.agent_instance, str(queue_kind), *params),
         )
     else:
         cursor.execute(
             "SELECT status, COUNT(*) FROM processing_queue "
-            "WHERE agent_instance = ? GROUP BY status",
-            (instance,),
+            f"WHERE agent_instance = ?{extra} GROUP BY status",
+            (scope.agent_instance, *params),
         )
     return {str(status): int(n) for status, n in cursor.fetchall()}
 
@@ -620,32 +705,34 @@ def stats(
 QUEUE_STATS_AGGREGATE_KEY = "processing_queue_stats"
 
 
-def stats_report(
-    db: Any,
-    queue_kind: Optional[str] = None,
-    *,
-    agent_instance: Optional[str] = None,
+def stats_report_for_scope(
+    db: Any, scope: AggregateStatsScope, queue_kind: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Envelope auditável do agregado de estatísticas da fila (M2, item 5).
+    """Envelope auditavel do agregado sob o escopo ja validado (M2, item 5).
 
-    Declara instância, recorte (``queue_kind``) e o tratamento do legado ao
-    lado das contagens, para que o agregado seja auditável por instância.
-    Somente metadados: nunca ``payload_json``, ``dedupe_key`` nem
-    ``last_error`` (campos que podem carregar texto privado). Linhas sem
-    carimbo de instância são contadas em ``legacy_unscoped``, fora das
-    contagens da instância, e nunca entram nelas.
+    Declara instancia, nivel (``scope``: ``instance``/``relation``),
+    ``relation_id`` quando e o recorte de uma Relation, recorte
+    (``queue_kind``) e o tratamento do legado ao lado das contagens. Somente
+    metadados: nunca ``payload_json``, ``dedupe_key`` nem ``last_error``.
 
-    Fail-closed: schema legado sem a coluna de escopo, ou falha de consulta,
-    devolvem ``available: False`` com motivo estável — nunca uma contagem
-    global silenciosa (falha não amplia acesso).
+    ``legacy_unscoped`` e contagem GLOBAL do banco (linhas sem instancia,
+    nao atributiveis — inclusive legado de outras instancias em banco
+    compartilhado): visivel apenas no nivel operador, e nunca somada a
+    nenhum escopo. No nivel Relation o campo existe como ``None``: a
+    Relation nao le contagem global.
+
+    Fail-closed: schema legado sem as colunas de escopo, ou falha de
+    consulta, devolvem ``available: False`` com motivo estavel — nunca uma
+    contagem global silenciosa.
     """
-    instance = _worker_instance(db, agent_instance)
     base: Dict[str, Any] = {
         "aggregate_key": QUEUE_STATS_AGGREGATE_KEY,
-        "agent_instance": instance,
+        "agent_instance": scope.agent_instance,
         "queue_kind": str(queue_kind) if queue_kind else None,
-        "scope": "instance",
+        "scope": "relation" if scope.relation_id else "instance",
     }
+    if scope.relation_id:
+        base["relation_id"] = str(scope.relation_id)
     try:
         ensure_schema(db)
         cursor = db.conn.cursor()
@@ -654,19 +741,18 @@ def stats_report(
         }
         if "agent_instance" not in columns:
             raise ValueError("instance_scope_column_missing")
-        kind_sql = " AND queue_kind = ?" if queue_kind else ""
-        kind_params: Tuple[Any, ...] = (str(queue_kind),) if queue_kind else ()
-        cursor.execute(
-            "SELECT status, COUNT(*) FROM processing_queue "
-            f"WHERE agent_instance = ?{kind_sql} GROUP BY status",
-            (instance, *kind_params),
-        )
-        counts = {str(status): int(n) for status, n in cursor.fetchall()}
-        cursor.execute(
-            f"SELECT COUNT(*) FROM processing_queue WHERE agent_instance IS NULL{kind_sql}",
-            kind_params,
-        )
-        legacy_unscoped = int(cursor.fetchone()[0] or 0)
+        if scope.relation_id and "origin_relation_id" not in columns:
+            raise ValueError("relation_scope_column_missing")
+        counts = stats_for_scope(db, scope, queue_kind)
+        legacy_unscoped: Optional[int] = None
+        if not scope.relation_id:
+            kind_sql = " AND queue_kind = ?" if queue_kind else ""
+            kind_params: Tuple[Any, ...] = (str(queue_kind),) if queue_kind else ()
+            cursor.execute(
+                f"SELECT COUNT(*) FROM processing_queue WHERE agent_instance IS NULL{kind_sql}",
+                kind_params,
+            )
+            legacy_unscoped = int(cursor.fetchone()[0] or 0)
     except Exception as exc:
         reason = (
             str(exc.args[0])
@@ -688,3 +774,86 @@ def stats_report(
         "text_free": True,
         "captured_at": _iso(_utc_now()),
     }
+
+
+def stats(
+    db: Any,
+    queue_kind: Optional[str] = None,
+    *,
+    agent_instance: Optional[str] = None,
+    participant_user_id: Optional[str] = None,
+    relation_id: Optional[str] = None,
+    admin_user_id: Optional[str] = None,
+) -> Dict[str, int]:
+    """Contagem por status sob escopo AUTORIZADO (M2, item 5).
+
+    A contagem nunca cruza instancias e nunca cruza Relations sem
+    autorizacao: o escopo e resolvido e validado no servidor
+    (``resolve_stats_scope``) — o ``agent_instance`` do chamador vale como
+    pedido, e um pedido que contradiz o vinculo confiavel e recusado
+    (``ValueError("agent_instance_authentication_mismatch")``), mesmo
+    quando a instancia alegada existe no banco. Relacoes distintas recebem
+    recortes distintos: o nivel Relation conta so a propria Relation.
+
+    Linhas sem carimbo de instancia (legado) ficam FORA da conta
+    (fail-closed). A forma do retorno (``status -> contagem``) e a mesma de
+    sempre; recusa de escopo e falha de consulta propagam — nunca viram
+    contagem global silenciosa.
+    """
+    scope = resolve_stats_scope(
+        db,
+        agent_instance=agent_instance,
+        participant_user_id=participant_user_id,
+        relation_id=relation_id,
+        admin_user_id=admin_user_id,
+    )
+    return stats_for_scope(db, scope, queue_kind)
+
+
+def stats_report(
+    db: Any,
+    queue_kind: Optional[str] = None,
+    *,
+    agent_instance: Optional[str] = None,
+    participant_user_id: Optional[str] = None,
+    relation_id: Optional[str] = None,
+    admin_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Envelope auditavel do agregado de estatisticas da fila (M2, item 5).
+
+    Mesmo escopo autorizado de ``stats`` (claim de instancia validado contra
+    o vinculo do servidor; recorte de Relation verificado), declarado no
+    envelope junto das contagens. Recusa de escopo responde
+    ``available: False`` com a sentinela canonica e ``scope: "refused"``,
+    sem ecoar o claim como se fosse instancia validada e sem nenhuma
+    contagem — a recusa e observavel, o dado nao.
+    """
+    try:
+        scope = resolve_stats_scope(
+            db,
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+            admin_user_id=admin_user_id,
+        )
+    except Exception as exc:
+        reason = (
+            str(exc.args[0])
+            if isinstance(exc, ValueError) and exc.args
+            else "queue_stats_query_failed"
+        )
+        logger.warning(
+            "processing_queue.stats_report escopo recusado reason=%s error=%s",
+            reason,
+            type(exc).__name__,
+        )
+        return {
+            "aggregate_key": QUEUE_STATS_AGGREGATE_KEY,
+            "agent_instance": None,
+            "queue_kind": str(queue_kind) if queue_kind else None,
+            "scope": "refused",
+            "available": False,
+            "reason": reason,
+            "text_free": True,
+        }
+    return stats_report_for_scope(db, scope, queue_kind)
