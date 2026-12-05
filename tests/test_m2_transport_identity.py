@@ -24,6 +24,10 @@ arquivo prova a fronteira de `engines/transport_identity.py`:
 * **Segredo opaco**: gerado server-side, devolvido uma unica vez e nunca
   persistido (so o hash SHA-256).
 
+Os testes de valores de claim (dado arbitrario do cliente nunca persistido nem
+logado) ficam em `test_m2_transport_identity_claims.py`; os helpers e a fixture
+`scenario` ficam em `m2_transport_identity_support.py`.
+
 A prova aqui e de CREDENCIAL: ela nao comprova a identidade humana por tras da
 conexao — capacidade do hospedeiro nao comprovada, integracao fechada
 (`docs/M2_AUTENTICACAO_TRANSPORTE.md`).
@@ -31,31 +35,25 @@ conexao — capacidade do hospedeiro nao comprovada, integracao fechada
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
 import hashlib
-import logging
-import sqlite3
-import sys
-import threading
 import uuid
 
 import pytest
 
-# `core/__init__` importa `core.embeddings` (`from openai import OpenAI`);
-# o stub do conftest nao traz o atributo. Mesmo padrao dos demais testes.
-if "openai" in sys.modules:
-    if not hasattr(sys.modules["openai"], "OpenAI"):
-        sys.modules["openai"].OpenAI = object
-else:
-    _oai = type(sys)("openai")
-    _oai.OpenAI = object
-    sys.modules["openai"] = _oai
-
-from core.database import HybridDatabaseManager  # noqa: E402
+# O modulo de suporte registra o stub de `openai` antes de qualquer import do
+# projeto; importe-o sempre em primeiro lugar.
+from tests.m2_transport_identity_support import (  # noqa: E402,F401
+    _INSTANCE_A,
+    _INSTANCE_B,
+    _denials,
+    _issued,
+    _snapshot,
+    scenario,
+)
 from core.db.transport_credentials import (  # noqa: E402
     credential_by_id,
     ensure_schema,
     secret_fingerprint,
 )
-from engines.interiority_circuit import InteriorityCircuit  # noqa: E402
 from engines.transport_identity import (  # noqa: E402
     INSTANCE_AUTH_MISMATCH,
     MAX_SECRET_CHARS,
@@ -67,94 +65,6 @@ from engines.transport_identity import (  # noqa: E402
     issue_transport_credential,
     revoke_transport_credential,
 )
-
-_INSTANCE_A = "jung_m2_a"
-_INSTANCE_B = "jung_m2_b"
-
-_CONTENT_TABLES = (
-    "interiority_experiences",
-    "interiority_elaborations",
-    "interiority_voices",
-    "knowledge_gaps",
-)
-
-
-def _db(tmp_path):
-    db = HybridDatabaseManager.__new__(HybridDatabaseManager)
-    db.conn = sqlite3.connect(str(tmp_path / "transport.db"), check_same_thread=False)
-    db.conn.row_factory = sqlite3.Row
-    db._lock = threading.Lock()
-    db.agent_instance = _INSTANCE_A
-    db._init_sqlite_schema()
-    return db
-
-
-def _register(db, participant, *, instance):
-    return db.register_agent_relation(
-        agent_instance=instance,
-        participant_user_id=participant,
-        status="active",
-        consent_status="granted",
-    )
-
-
-def _conversation(db, rel, *, instance, user):
-    db.conn.execute(
-        "INSERT INTO conversations"
-        " (user_id, user_name, user_input, ai_response, relation_id, agent_instance)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (user, user, "pergunta", "resposta", rel, instance),
-    )
-    db.conn.commit()
-    return int(db.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-
-
-def _generator(voice, payload):
-    return f"voz {voice} gerada no escopo admitido"
-
-
-def _snapshot(db):
-    return {
-        table: int(db.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        for table in _CONTENT_TABLES
-    }
-
-
-def _denials(db):
-    rows = db.conn.execute(
-        "SELECT * FROM transport_access_events WHERE outcome = 'denied'"
-        " ORDER BY id"
-    ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def _issued(db, participant, relation, *, instance=_INSTANCE_A, **kwargs):
-    return issue_transport_credential(
-        db,
-        agent_instance=instance,
-        participant_user_id=participant,
-        relation_id=relation,
-        **kwargs,
-    )
-
-
-@pytest.fixture()
-def scenario(tmp_path):
-    """Duas instancias no MESMO banco: alice nas duas, carol so na A."""
-    db = _db(tmp_path)
-    rel_a = _register(db, "alice", instance=_INSTANCE_A)
-    rel_b = _register(db, "alice", instance=_INSTANCE_B)
-    rel_carol = _register(db, "carol", instance=_INSTANCE_A)
-    conv_a = _conversation(db, rel_a, instance=_INSTANCE_A, user="alice")
-    circuit_a = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_A)
-    return {
-        "db": db,
-        "rel_a": rel_a,
-        "rel_b": rel_b,
-        "rel_carol": rel_carol,
-        "conv_a": conv_a,
-        "circuit_a": circuit_a,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -514,93 +424,3 @@ def test_denied_attempts_are_audited_without_secrets(scenario):
         values = [str(value) for value in row.values() if value is not None]
         assert all(fabricated != value for value in values)
         assert all(issued["secret"] != value for value in values)
-
-
-# ---------------------------------------------------------------------------
-# Claim e dado arbitrario do cliente: valor nunca persistido nem logado
-# ---------------------------------------------------------------------------
-
-_PRIVATE_NOTE = "nota privada do cliente: diario intimo, cpf 123.456.789-00"
-
-_TRAIL_TABLES = ("transport_access_events", "transport_credentials")
-_CLAIM_NAMES = ("claimed_instance", "claimed_participant", "claimed_relation_id")
-
-
-def _all_stored_values(db, tables):
-    values = []
-    for table in tables:
-        for row in db.conn.execute(f"SELECT * FROM {table}").fetchall():
-            values.extend(
-                str(value) for value in dict(row).values() if value is not None
-            )
-    return values
-
-
-def _assert_no_leak(db, caplog, payload, secret):
-    """Nenhum valor de claim no banco (coluna a coluna) nem nos logs."""
-    for stored in _all_stored_values(db, _TRAIL_TABLES):
-        assert payload not in stored
-        assert secret not in stored
-        assert _PRIVATE_NOTE not in stored
-    assert payload not in caplog.text
-    assert secret not in caplog.text
-    assert _PRIVATE_NOTE not in caplog.text
-
-
-@pytest.mark.parametrize(
-    "claim_name, sentinel",
-    [
-        ("claimed_instance", INSTANCE_AUTH_MISMATCH),
-        ("claimed_participant", SCOPE_REQUIRED),
-        ("claimed_relation_id", SCOPE_REQUIRED),
-    ],
-)
-def test_claim_values_are_never_persisted_or_logged(
-    scenario, caplog, claim_name, sentinel
-):
-    """O claim carrega o PROPRIO segredo e texto privado: trilha so a presenca."""
-    db = scenario["db"]
-    issued = _issued(db, "alice", scenario["rel_a"])
-    payload = f"{issued['secret']} {_PRIVATE_NOTE}"
-    caplog.set_level(logging.DEBUG)
-    before = _snapshot(db)
-    with pytest.raises(ValueError) as exc:
-        admit_transport_request(
-            db, credential=issued["secret"], **{claim_name: payload}
-        )
-    assert str(exc.value) == sentinel
-    assert _snapshot(db) == before
-    _assert_no_leak(db, caplog, payload, issued["secret"])
-
-    # Trilha de recusa preservada: sentinela, credential_id e presenca por
-    # claim (o ausente fica 0 — nunca valor).
-    denial = _denials(db)[-1]
-    assert denial["reason"] == sentinel
-    assert denial["credential_id"] == issued["credential_id"]
-    for name in _CLAIM_NAMES:
-        assert denial[f"{name}_present"] == (1 if name == claim_name else 0)
-
-
-def test_claim_payloads_without_proof_stay_out_of_trail_and_logs(scenario, caplog):
-    """Sem prova, claims com credencial/texto privado tambem nao vazam."""
-    db = scenario["db"]
-    issued = _issued(db, "alice", scenario["rel_a"])
-    payload = f"{issued['secret']} {_PRIVATE_NOTE}"
-    caplog.set_level(logging.DEBUG)
-    with pytest.raises(ValueError) as exc:
-        admit_transport_request(
-            db,
-            credential=None,
-            claimed_instance=payload,
-            claimed_participant=payload,
-            claimed_relation_id=payload,
-        )
-    assert str(exc.value) == TRANSPORT_IDENTITY_REQUIRED
-    _assert_no_leak(db, caplog, payload, issued["secret"])
-    denial = _denials(db)[-1]
-    assert denial["reason"] == TRANSPORT_IDENTITY_REQUIRED
-    assert (
-        denial["claimed_instance_present"],
-        denial["claimed_participant_present"],
-        denial["claimed_relation_id_present"],
-    ) == (1, 1, 1)
