@@ -27,6 +27,7 @@ Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
 import inspect
 import json
+import logging
 import sqlite3
 import sys
 import threading
@@ -719,3 +720,187 @@ def test_will_context_global_field_refuses_on_failure_instead_of_substituting(
     assert field["relation_count"] is None
     assert payload["source_summary"]["global_relation_signal_count"] is None
     _no_markers(field, alice)
+
+
+# ---------------------------------------------------------------------------
+# Reason/log sem texto privado: so motivos estaveis de uma lista permitida
+# ---------------------------------------------------------------------------
+
+
+def _no_markers_in_logs(caplog, *extra):
+    text = caplog.text
+    for marker in (*ALL_MARKERS, *extra):
+        assert marker not in text
+    return text
+
+
+def _raw_textual_signal(conn, *, user, relation, value, instance=_INSTANCE_A):
+    """Linha com valor TEXTUAL privado numa coluna numerica (dado invalido).
+
+    A conversao numerica levanta ``ValueError`` cuja mensagem ecoa o valor do
+    banco — o texto jamais pode aparecer em ``reason`` nem no log.
+    """
+    conn.execute(
+        """
+        INSERT INTO agent_will_message_signals (
+            user_id, conversation_id, cycle_id, phase, source,
+            saber_delta, relacionar_delta, expressar_delta,
+            dominant_signal, signal_summary, created_at,
+            agent_instance, relation_id, scope_kind
+        ) VALUES (?, 1, '2026-12-05', 'conversation', 'conversa',
+                  ?, 0.2, 0.1, 'saber', '', '2026-12-05T10:00:00+00:00',
+                  ?, ?, 'relation')
+        """,
+        (user, value, instance, relation),
+    )
+    conn.commit()
+
+
+def test_invalid_db_value_with_private_text_never_reaches_reason_or_logs(
+    tmp_path, caplog
+):
+    from core.db import aggregate_reasons as ar
+
+    db = _db(tmp_path)
+    alice = _register(db, "participante_a")
+    _raw_textual_signal(db.conn, user=USER_ALICE, relation=alice, value=MARK_ALICE)
+
+    with caplog.at_level(logging.WARNING):
+        report = wga.internal_will_global_aggregate_report(
+            db, bound_instance=_INSTANCE_A
+        )
+    assert report["available"] is False
+    assert report["reason"] == "will_global_aggregate_query_failed"
+    # O motivo e sempre um token da lista permitida — nunca texto da excecao.
+    assert report["reason"] in ar.STABLE_REASONS
+    assert "counts" not in report
+    assert "scores" not in report
+    _no_markers(report, alice)
+    assert "will_global_aggregate_query_failed" in caplog.text
+    _no_markers_in_logs(caplog, alice)
+
+    # O campo global do Will (chamador interno) segue a mesma regra.
+    caplog.clear()
+    engine = WillEngine(db)
+    payload = engine._build_source_payload(
+        user_id=USER_ALICE,
+        cycle_id="2026-12-05",
+        source_phase="will",
+        current_state={},
+        world_state={},
+        scope_kind="global",
+    )
+    field = payload["global_relation_signal_summary"]
+    assert field["available"] is False
+    assert field["reason"] == "will_global_aggregate_query_failed"
+    _no_markers(field, alice)
+    _no_markers_in_logs(caplog, alice)
+
+
+def test_resolver_errors_with_private_text_never_reach_reason_or_logs(
+    tmp_path, monkeypatch, caplog
+):
+    db = _db(tmp_path)
+    alice = _register(db, "participante_a")
+
+    def _boom(*args, **kwargs):
+        raise ValueError(f"claim invalido: {MARK_ALICE}")
+
+    monkeypatch.setattr(wga, "resolve_will_aggregate_scope", _boom)
+    with caplog.at_level(logging.WARNING):
+        report = wga.will_global_aggregate_report(
+            db, participant_user_id="participante_a", relation_id=alice
+        )
+    assert report["available"] is False
+    assert report["scope"] == "refused"
+    assert report["reason"] == "will_global_aggregate_query_failed"
+    _no_markers(report, alice)
+    _no_markers_in_logs(caplog, alice)
+
+    # Sentinela autorizada suja de texto privado tambem vira motivo de
+    # fallback: o texto da excecao nunca atravessa.
+    caplog.clear()
+
+    def _poisoned(*args, **kwargs):
+        raise ValueError(f"{_SCOPE_REQUIRED}: {MARK_ALICE}")
+
+    monkeypatch.setattr(wga, "resolve_will_aggregate_scope", _poisoned)
+    with caplog.at_level(logging.WARNING):
+        report = wga.will_global_aggregate_report(
+            db, participant_user_id="participante_a", relation_id=alice
+        )
+    assert report["available"] is False
+    assert report["reason"] == "will_global_aggregate_query_failed"
+    _no_markers(report, alice)
+    _no_markers_in_logs(caplog, alice)
+
+
+def test_authorized_sentinels_are_preserved_and_db_suffix_stays_out(
+    tmp_path, caplog
+):
+    db = _db(tmp_path)
+    dave = _register(db, "participante_d", consent_status="revoked")
+    # Valor PRIVADO gravado direto na linha do banco (dado invalido que a
+    # API de cadastro nem aceita): o sufixo da sentinela ecoa esse valor.
+    db.conn.execute(
+        "UPDATE agent_relations SET consent_status = ? WHERE relation_id = ?",
+        (f"revoked {MARK_ALICE}", dave),
+    )
+    db.conn.commit()
+    _signal(db.conn, user=USER_ALICE, relation=dave, marker=MARK_ALICE)
+
+    # Sentinela de elegibilidade com valor PRIVADO gravado no banco: a base
+    # estavel preserva a sentinela autorizada e o sufixo derivado da linha
+    # (status/consentimento) nunca e ecoado.
+    with caplog.at_level(logging.WARNING):
+        report = wga.will_global_aggregate_report(
+            db, participant_user_id="participante_d", relation_id=dave
+        )
+    assert report["available"] is False
+    assert report["reason"] == "relation_not_eligible"
+    _no_markers(report, dave)
+    _no_markers_in_logs(caplog, dave)
+
+
+def test_sentinel_reasons_pass_through_exactly(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    alice = _register(db, "participante_a")
+
+    for sentinel in (_SCOPE_REQUIRED, _INSTANCE_MISMATCH):
+        def _sentinel(*args, _token=sentinel, **kwargs):
+            raise ValueError(_token)
+
+        monkeypatch.setattr(wga, "resolve_will_aggregate_scope", _sentinel)
+        report = wga.will_global_aggregate_report(
+            db, participant_user_id="participante_a", relation_id=alice
+        )
+        assert report["available"] is False
+        assert report["reason"] == sentinel
+
+
+def test_stable_failure_reason_returns_only_allowlisted_tokens():
+    from core.db import aggregate_reasons as ar
+
+    fallback = "will_global_aggregate_query_failed"
+    # Token exato da lista permitida passa; nada mais.
+    assert ar.stable_failure_reason(ValueError(_SCOPE_REQUIRED), fallback) == _SCOPE_REQUIRED
+    assert ar.stable_failure_reason(ValueError(MARK_ALICE), fallback) == fallback
+    assert ar.stable_failure_reason(
+        ValueError(f"{_SCOPE_REQUIRED}: {MARK_ALICE}"), fallback
+    ) == fallback
+    assert ar.stable_failure_reason(RuntimeError(MARK_ALICE), fallback) == fallback
+    assert ar.stable_failure_reason(ValueError(), fallback) == fallback
+    assert ar.stable_failure_reason(ValueError(123), fallback) == fallback
+    # Familia de elegibilidade: so a base estavel; o sufixo derivado do
+    # banco (status/consentimento) nunca e devolvido.
+    assert ar.stable_failure_reason(
+        ValueError("relation_not_eligible:status=active,consent=granted"), fallback
+    ) == "relation_not_eligible"
+    assert ar.stable_failure_reason(
+        ValueError(f"relation_not_eligible:consent={MARK_ALICE}"), fallback
+    ) == "relation_not_eligible"
+    # Nome de familia parecido, sem os dois-pontos, nao e a sentinela.
+    assert ar.stable_reason(
+        "relation_not_eligible_for_consolidation", fallback
+    ) == fallback
+    assert ar.stable_reason(None, fallback) == fallback

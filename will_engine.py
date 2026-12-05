@@ -195,10 +195,13 @@ def _global_will_aggregate_summary(
     o vinculo de servidor (``bound_instance`` / cadeia canonica) e um claim que
     contradiz o vinculo responde ``agent_instance_authentication_mismatch`` —
     o campo recusa em vez de agregar outra instancia. Falha ou recusa vira
-    ``available: False`` com motivo estavel: nunca um agregado global fabricado
-    por substituicao silenciosa (o prompt fica sem o campo em vez de receber
-    uma media neutra).
+    ``available: False`` com motivo estavel (sempre um token da lista
+    permitida de ``core/db/aggregate_reasons``): nunca um agregado global
+    fabricado por substituicao silenciosa (o prompt fica sem o campo em vez de
+    receber uma media neutra) e nunca texto de excecao — que pode carregar
+    conteudo do banco — em ``reason`` ou no log.
     """
+    from core.db.aggregate_reasons import stable_failure_reason, stable_reason
     from core.db.will_global_aggregation import internal_will_global_aggregate_report
     from engines.interiority_scope import authenticated_instance
 
@@ -210,11 +213,11 @@ def _global_will_aggregate_summary(
             db_manager, bound_instance=instance, cycle_id=cycle_id
         )
     except Exception as exc:
-        reason = (
-            str(exc.args[0])
-            if isinstance(exc, ValueError) and exc.args
-            else "will_global_aggregate_query_failed"
-        )
+        # Motivo SO da lista permitida (``core/db/aggregate_reasons``): o
+        # texto da excecao — que pode carregar conteudo do banco (ex.:
+        # ``ValueError`` de conversao de um valor textual) — nunca entra em
+        # ``reason`` nem no log.
+        reason = stable_failure_reason(exc, "will_global_aggregate_query_failed")
         logger.warning(
             "WillEngine: agregado de vontade global indisponivel reason=%s error=%s",
             reason,
@@ -224,7 +227,11 @@ def _global_will_aggregate_summary(
     if not report.get("available"):
         return {
             "available": False,
-            "reason": report.get("reason"),
+            # Repassa apenas motivo estavel da lista permitida: nada fora
+            # dela chega ao campo global.
+            "reason": stable_reason(
+                report.get("reason"), "will_global_aggregate_query_failed"
+            ),
             "relation_count": None,
             "signal_count": None,
             "scores": None,

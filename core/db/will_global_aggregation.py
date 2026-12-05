@@ -38,7 +38,10 @@ Garantias (espelho do agregado de fila/indexacao de ``core/db/processing_queue``
 - **Falha e recusa, nunca substituicao silenciosa** — schema legado sem as
   colunas de escopo, ou falha de consulta, devolvem ``available: False`` com
   motivo estavel; o agregado e recomputado na leitura e nunca e substituido
-  por uma conta global ou por uma media neutra fabricada.
+  por uma conta global ou por uma media neutra fabricada. O motivo e sempre
+  um token da lista permitida (``core/db/aggregate_reasons``): texto de
+  excecao — que pode carregar conteudo do banco — nunca aparece em ``reason``
+  nem no log, e o log guarda so o motivo estavel e a classe do erro.
 
 Este modulo nao autentica o principal (contrato M0): quem expor a interface de
 participante DEVE passar ``participant_user_id``. Nada e persistido aqui —
@@ -52,6 +55,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
+from core.db.aggregate_reasons import stable_failure_reason
 from engines.will_scope import GLOBAL_SCOPE, RELATION_SCOPE, table_columns
 
 logger = logging.getLogger(__name__)
@@ -290,7 +294,10 @@ def will_global_aggregate_report_for_scope(
 
     Fail-closed: schema legado sem colunas de escopo, ou falha de consulta,
     devolvem ``available: False`` com motivo estavel — nunca um agregado
-    global silencioso, nunca uma media neutra no lugar do erro.
+    global silencioso, nunca uma media neutra no lugar do erro. O motivo vem
+    SEMPRE da lista permitida de ``core/db/aggregate_reasons``: texto de
+    excecao (que pode carregar conteudo do banco) nunca aparece em ``reason``
+    nem no log.
     """
     base: Dict[str, Any] = {
         "aggregate_key": WILL_GLOBAL_AGGREGATE_KEY,
@@ -306,11 +313,11 @@ def will_global_aggregate_report_for_scope(
             _internal_global_counts(db, scope) if scope.level == "operator" else None
         )
     except Exception as exc:
-        reason = (
-            str(exc.args[0])
-            if isinstance(exc, ValueError) and exc.args
-            else "will_global_aggregate_query_failed"
-        )
+        # Motivo SO da lista permitida (``core/db/aggregate_reasons``): o
+        # texto da excecao — que pode carregar conteudo do banco (ex.:
+        # ``ValueError`` de conversao de um valor textual) — nunca entra em
+        # ``reason`` nem no log.
+        reason = stable_failure_reason(exc, "will_global_aggregate_query_failed")
         logger.warning(
             "will_global_aggregation indisponivel reason=%s error=%s",
             reason,
@@ -374,11 +381,9 @@ def will_global_aggregate_report(
             relation_id=relation_id,
         )
     except Exception as exc:
-        reason = (
-            str(exc.args[0])
-            if isinstance(exc, ValueError) and exc.args
-            else "will_global_aggregate_query_failed"
-        )
+        # Mesma regra do envelope: so motivo estavel da lista permitida, sem
+        # ecoar texto de excecao (nem sufixo derivado de linha do banco).
+        reason = stable_failure_reason(exc, "will_global_aggregate_query_failed")
         logger.warning(
             "will_global_aggregation escopo recusado reason=%s error=%s",
             reason,

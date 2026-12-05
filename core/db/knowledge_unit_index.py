@@ -44,6 +44,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from core.db.aggregate_reasons import stable_failure_reason
 from core.db.db_lock import db_lock, db_write
 from core.db.knowledge_units import VALIDATED_EPISTEMIC, unit_scope_clause
 from core.db.processing_queue import (
@@ -500,11 +501,9 @@ def knowledge_unit_index_report_for_scope(
         )
         report["projected"] = int(cursor.fetchone()[0])
     except Exception as exc:
-        reason = (
-            str(exc.args[0])
-            if isinstance(exc, ValueError) and exc.args
-            else "index_stats_query_failed"
-        )
+        # Motivo SO da lista permitida: texto de excecao (que pode carregar
+        # conteudo do banco) nunca entra em ``reason`` nem no log.
+        reason = stable_failure_reason(exc, "index_stats_query_failed")
         logger.warning(
             "knowledge_unit_index.stats_report indisponivel reason=%s error=%s",
             reason,
@@ -614,11 +613,9 @@ class KnowledgeUnitIndexDatabaseMixin:
                 relation_id=relation_id,
             )
         except Exception as exc:
-            reason = (
-                str(exc.args[0])
-                if isinstance(exc, ValueError) and exc.args
-                else "queue_stats_query_failed"
-            )
+            # Motivo SO da lista permitida: texto de excecao (que pode
+            # carregar conteudo do banco) nunca entra em ``reason`` nem no log.
+            reason = stable_failure_reason(exc, "queue_stats_query_failed")
             logger.warning(
                 "knowledge_unit_index.stats_report escopo recusado reason=%s error=%s",
                 reason,
