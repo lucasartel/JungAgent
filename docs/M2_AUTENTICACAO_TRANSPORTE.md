@@ -32,7 +32,7 @@ demonstrada**.
 | IDs falsificados | claim de instancia que contradiz o vinculo responde `agent_instance_authentication_mismatch`; claim de participante/Relation responde `relation_scope_required_for_production` (sentinela canonica uniforme) | `::test_falsified_instance_claim_refused`, `::test_falsified_participant_and_relation_claims_refused` |
 | Isolamento entre instancias e relacoes | a credencial so admite o proprio vinculo: nunca instancia, Relation nem participante alheios (mesmo do mesmo participante em outra instancia) | `::test_credential_only_admits_its_own_binding`, `::test_instances_and_relations_never_cross` |
 | Vinculo vivo | a credencial caduca junto com o cadastro: Relation removida recusa credencial valida | `::test_credential_caducates_with_the_registration` |
-| Auditoria da recusa | toda recusa vira linha em `transport_access_events` (sentinela + claims truncados, sem segredo), exigencia da Secao 6.4 do contrato M0 | `::test_denied_attempts_are_audited_without_secrets` |
+| Auditoria da recusa | toda recusa vira linha em `transport_access_events` (sentinela + presenca dos claims, nunca valores, sem segredo), exigencia da Secao 6.4 do contrato M0 | `::test_denied_attempts_are_audited_without_secrets`, `::test_claim_values_are_never_persisted_or_logged` |
 | Segredo opaco | gerado server-side (`secrets.token_urlsafe(32)`), devolvido UMA vez na emissao; no banco so o hash SHA-256, nunca o bruto | `::test_secret_is_never_persisted_and_returned_once` |
 | Emissao sob vinculo verificado | trio incompleto ou sem consistencia de cadastro nunca vira credencial (nada de segredo para ID inexistente, de outro participante ou de outra instancia) | `::test_issuance_requires_verified_registration_binding` |
 | Caminho feliz | a identidade admitida e a UNICA usada no circuito; o claim falsificado continua recusado na camada de dominio | `::test_admitted_identity_drives_the_circuit` |
@@ -77,8 +77,10 @@ demonstrada**.
 (`require_eligible_relation`, opt-in/revogacao C12g) — esta fronteira
 autentica o vinculo, nao concede conteudo; proveniencia, idempotencia e
 trilha de revisao do circuito (M1/M2) permanecem como estao. Limites de
-payload (M0, incerteza I8): segredo 16–256 caracteres; claims auditados
-truncados em 128; nenhum texto privado em log nem na trilha.
+payload (M0, incerteza I8): segredo 16–256 caracteres; o claim de cliente so
+entra na trilha como PRESENCA (0/1) — o valor nunca e persistido nem logado,
+pois pode carregar o proprio segredo ou texto privado; nenhum texto privado em
+log nem na trilha.
 
 ## 4. Como o hospedeiro pode provar a identidade — investigacao
 

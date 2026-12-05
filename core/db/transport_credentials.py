@@ -11,11 +11,12 @@ consulta por hash, revogacao e a trilha auditavel de acessos negados. A
 admissao do pedido — recusa sem prova confiavel e de claims falsificados — e
 `engines/transport_identity.py`, a UNICA porta de entrada do transporte.
 
-A trilha de acesso guarda apenas o resultado, o motivo (sentinela) e os
-claims TRUNCADOS do pedido: nenhum segredo, nenhum conteudo privado (mestre,
-Secao 5.1: nada de texto privado em logs). Ela existe porque o contrato M0
-(Secao 6.4) exige que a tentativa de acesso com IDs alheios seja negada E
-auditada.
+A trilha de acesso guarda apenas o resultado, o motivo (sentinela) e a
+PRESENCA de cada claim do pedido — nunca o valor: o claim e dado arbitrario do
+cliente e pode conter o proprio segredo da credencial ou texto privado, mesmo
+truncado (mestre, Secao 5.1: nada de texto privado em logs). Ela existe porque
+o contrato M0 (Secao 6.4) exige que a tentativa de acesso com IDs alheios seja
+negada E auditada.
 
 Fora do escopo: politica de seguranca, transporte/autenticacao de rede do
 hospedeiro, emissao em producao e qualquer efeito externo.
@@ -34,9 +35,9 @@ logger = logging.getLogger(__name__)
 CREDENTIALS_TABLE = "transport_credentials"
 ACCESS_EVENTS_TABLE = "transport_access_events"
 
-# Limites de payload (contrato M0, incerteza I8): claim de cliente e dado nao
-# confiavel e entra truncado na trilha — nunca como vetor de escrita.
-MAX_CLAIM_CHARS = 128
+# Claim de cliente e dado nao confiavel: so a PRESENCA entra na trilha, nunca
+# o valor (contrato M0, incerteza I8) — nem truncado, pois um claim pode
+# carregar o proprio segredo ou texto privado nos primeiros caracteres.
 
 _CREDENTIALS_STATEMENT = (
     "CREATE TABLE IF NOT EXISTS transport_credentials ("
@@ -57,9 +58,9 @@ _ACCESS_EVENTS_STATEMENT = (
     " credential_id TEXT,"
     " outcome TEXT NOT NULL,"
     " reason TEXT NOT NULL,"
-    " claimed_instance TEXT,"
-    " claimed_participant TEXT,"
-    " claimed_relation_id TEXT,"
+    " claimed_instance_present INTEGER NOT NULL DEFAULT 0,"
+    " claimed_participant_present INTEGER NOT NULL DEFAULT 0,"
+    " claimed_relation_id_present INTEGER NOT NULL DEFAULT 0,"
     " created_at DATETIME NOT NULL)"
 )
 
@@ -73,7 +74,6 @@ _INDEX_STATEMENTS = (
 __all__ = [
     "ACCESS_EVENTS_TABLE",
     "CREDENTIALS_TABLE",
-    "MAX_CLAIM_CHARS",
     "credential_by_id",
     "credential_by_secret",
     "ensure_schema",
@@ -97,13 +97,6 @@ def secret_fingerprint(secret: str) -> str:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _truncate_claim(value: Any) -> Optional[str]:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    return text[:MAX_CLAIM_CHARS]
 
 
 def credential_item(row: Any) -> Optional[Dict[str, Any]]:
@@ -226,33 +219,35 @@ def record_access_event(
     outcome: str,
     reason: str,
     credential_id: Optional[str] = None,
-    claimed_instance: Optional[str] = None,
-    claimed_participant: Optional[str] = None,
-    claimed_relation_id: Optional[str] = None,
+    claimed_instance_present: bool = False,
+    claimed_participant_present: bool = False,
+    claimed_relation_id_present: bool = False,
 ) -> None:
     """Trilha auditavel de um acesso negado na fronteira de transporte.
 
-    So o resultado, a sentinela e os claims TRUNCADOS do pedido: nenhum
-    segredo, nenhum conteudo privado. Gravacao em secao completa `db_write`;
-    uma falha aqui nunca transforma a recusa em permissao — a excecao propaga
-    para o chamador logar com contexto (AGENTS.md: nada de excecao silenciosa),
-    e o pedido continua negado.
+    So o resultado, a sentinela e a PRESENCA de cada claim do pedido — nunca
+    os valores: o claim e dado arbitrario do cliente (pode conter o proprio
+    segredo ou texto privado) e esta funcao nem os aceita. Gravacao em secao
+    completa `db_write`; uma falha aqui nunca transforma a recusa em permissao
+    — a excecao propaga para o chamador logar com contexto (AGENTS.md: nada de
+    excecao silenciosa), e o pedido continua negado.
     """
     ensure_schema(db)
     with db_write(db):
         db.conn.execute(
             "INSERT INTO transport_access_events ("
             " credential_id, outcome, reason,"
-            " claimed_instance, claimed_participant, claimed_relation_id,"
+            " claimed_instance_present, claimed_participant_present,"
+            " claimed_relation_id_present,"
             " created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
-                _truncate_claim(credential_id),
+                str(credential_id or "").strip() or None,
                 str(outcome or "").strip() or "denied",
                 str(reason or "").strip(),
-                _truncate_claim(claimed_instance),
-                _truncate_claim(claimed_participant),
-                _truncate_claim(claimed_relation_id),
+                1 if claimed_instance_present else 0,
+                1 if claimed_participant_present else 0,
+                1 if claimed_relation_id_present else 0,
                 _now_iso(),
             ),
         )

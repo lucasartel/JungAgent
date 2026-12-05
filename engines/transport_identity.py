@@ -35,7 +35,9 @@ Ordem fail-closed de `admit_transport_request` (a unica porta de entrada):
    chamador chama o circuito (`identity.claims()`).
 
 Toda recusa vira linha auditavel (`core/db/transport_credentials.record_access_event`),
-com claims truncados e sem segredo (contrato M0, Secao 6.4). Nada mais e
+com a PRESENCA dos claims e sem segredo (contrato M0, Secao 6.4): o valor do
+claim e dado arbitrario do cliente — pode carregar o proprio segredo ou texto
+privado — e nunca e persistido nem logado. Nada mais e
 gravado por este modulo; o conteudo continua no circuito
 (`engines/interiority_circuit.py`).
 
@@ -241,7 +243,12 @@ def _record_denied(
     claimed_participant: Optional[str] = None,
     claimed_relation_id: Optional[str] = None,
 ) -> None:
-    """Audita a recusa (contrato M0, Secao 6.4); falha aqui nunca desbloqueia."""
+    """Audita a recusa (contrato M0, Secao 6.4); falha aqui nunca desbloqueia.
+
+    So a PRESENCA de cada claim desce para a trilha: o valor e dado arbitrario
+    do cliente (pode carregar o proprio segredo ou texto privado) e nunca e
+    persistido nem logado.
+    """
     from core.db.transport_credentials import record_access_event
 
     try:
@@ -250,9 +257,9 @@ def _record_denied(
             outcome="denied",
             reason=reason,
             credential_id=credential_id,
-            claimed_instance=claimed_instance,
-            claimed_participant=claimed_participant,
-            claimed_relation_id=claimed_relation_id,
+            claimed_instance_present=bool(claimed_instance),
+            claimed_participant_present=bool(claimed_participant),
+            claimed_relation_id_present=bool(claimed_relation_id),
         )
     except Exception:
         # A recusa continua recusa; a falha da trilha e logada com contexto
@@ -358,10 +365,11 @@ def admit_transport_request(
     # Claims do cliente contra o vinculo da credencial: IDs falsificados nunca
     # ampliam escopo, e a resposta e a sentinela canonica correspondente.
     if claim_instance and claim_instance != identity.agent_instance:
+        # O valor do claim nunca entra no log (pode conter o proprio segredo
+        # ou texto privado): a trilha e credential_id + sentinela.
         logger.warning(
-            "transport_identity: claim de instancia recusado claim=%s autenticada=%s",
-            claim_instance,
-            identity.agent_instance,
+            "transport_identity: claim de instancia recusado credential_id=%s",
+            identity.credential_id,
         )
         _record_denied(
             db,
