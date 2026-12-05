@@ -128,6 +128,11 @@ def _schema_db():
     from core.db import derived_corrections
 
     derived_corrections.ensure_schema(db)
+    # M2 (item 4): credenciais de transporte (produtoras carimbadas com a
+    # Relation; expurgo coberto por core/db/erase.py).
+    from core.db import transport_credentials
+
+    transport_credentials.ensure_schema(db)
     from jung_memory_consolidation import MemoryConsolidator
 
     MemoryConsolidator._progress_table(db.conn)

@@ -163,7 +163,10 @@ revisor, carimbos).
    cockpit/admin, probes e replay de escrita nao aplicam o bloqueio.
 4. **Autenticacao de transporte** (item 4 do M2): `participant_user_id`,
    `reviewer_id` e claims de Relation continuam alegacao do chamador ate o
-   adaptador do hospedeiro provar a identidade.
+   adaptador do hospedeiro provar a identidade. A fronteira fail-closed de
+   credencial por vinculo foi entregue em `docs/M2_AUTENTICACAO_TRANSPORTE.md`,
+   mas a atestacao da identidade do participante segue nao comprovada —
+   autenticacao efetiva nao declarada.
 5. **C12 remanescente** (item 5 do M2): agregados globais auditaveis por
    instancia, memoria historica do admin e inventario/expurgo de vetores.
 6. **Retencao/tombstone de longo prazo** dos pedidos reconciliados e
