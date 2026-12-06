@@ -80,12 +80,15 @@ OWNERSHIP_CONTRACTS: Tuple[CognitiveOwnershipContract, ...] = (
        "Facts, patterns, milestones and psychometrics carry instance and Relation scope; historical null rows remain quarantined."
        " (user_milestones is RETIRED by R1a-2/F-1: no producer, no consumer —"
        " contract kept so legacy rows still erase correctly.)"),
-    _c("semantic_memory", ("mem0/Qdrant relation:<relation_id>", "SQLite semantic fallback"),
+    _c("semantic_memory", ("mem0/Qdrant relation:<relation_id>", "SQLite semantic fallback",
+                           "mem0 local cache (history/messages, per instance)"),
        RELATION_PRIVATE, RELATION_PRIVATE, ("relation_namespace", "user_id_legacy_fallback"), _REL,
        "Conversation memory selected for semantic retrieval.", "Same-Relation prompt context.",
        "Explicit vector deletion and verification with the Relation.", "Same Relation only.",
        SAME_RELATION, "Quarantine old admin vectors until explicit reindexing.", PARTIAL, "C12g",
-       "Runtime retrieval fails closed by Relation; historical vectors still require deletion inventory."),
+       "Runtime retrieval fails closed by Relation; read-only inventory of vectors and mem0 local"
+       " caches delivered (docs/M2_DERIVACOES_VETORIAIS_CACHES.md). Historical vector purge, cache"
+       " erasure paths and legacy attribution remain open."),
     _c("relational_state", ("relational_state",), RELATION_PRIVATE, RELATION_PRIVATE,
        ("agent_instance", "user_id", "relation_id"), _REL,
        "Cadence, affect and themes in one relationship.", "Same-Relation stance and guidance.",

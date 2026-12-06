@@ -130,9 +130,16 @@ Notas (*verificadas* nos docstrings citados):
   `core/db/cognitive_ownership.py`).
 - Config por variaveis de ambiente (*verificado* em `mem0_memory_adapter.py`):
   `QDRANT_URL`, `QDRANT_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`,
-  `MEM0_LLM_MODEL`, `OPENAI_EMBEDDING_MODEL`, `OPENAI_EMBEDDING_BASE_URL`.
+  `MEM0_LLM_MODEL`, `OPENAI_EMBEDDING_MODEL`, `OPENAI_EMBEDDING_BASE_URL`,
+  `MEM0_HISTORY_DB_PATH` (caminho do cache local de historico do mem0).
+- Cache local do mem0 (`history`/`messages`, texto derivado privado):
+  `mem0_history.<instance>.db` por instancia, inventariado somente leitura por
+  `core/db/vector_cache_inventory.py`; o caminho padrao pre-corte
+  (`~/.mem0/history.db`) e legado reportado, nunca atribuido por inferencia.
 - Status no mapa de ownership: **PARTIAL** — a leitura falha fechada por
-  Relation, mas o inventario de delecao de vetores historicos continua aberto.
+  Relation e o inventario verificavel foi entregue
+  (`docs/M2_DERIVACOES_VETORIAIS_CACHES.md`); o expurgo de vetores historicos e
+  o caminho de exclusao dos caches continuam abertos.
 
 ### 4.3 Arquivos e volumes
 

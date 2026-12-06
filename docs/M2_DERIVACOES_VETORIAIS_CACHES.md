@@ -1,0 +1,143 @@
+# M2 — Corte revisavel: inventario e plano verificavel de revogacao e exclusao de derivacoes vetoriais e caches (item 5 / I6)
+
+**Status:** inventario **SOMENTE LEITURA** implementado e testado localmente;
+**nao declara aceite integral do M2** e **nao executa nem autoriza nenhum
+expurgo**. Base: `origin/main` apos as PRs #127-#130. Cobre a primeira lacuna
+comprovada do item 5 do `docs/M2_CORTE_ISOLAMENTO.md` — inventario/expurgo de
+vetores (C12g) e a incerteza **I6** do contrato M0
+(`docs/M0_CONTRATO_INTEGRACAO.md`): o inventario de delecao das derivacoes
+vetoriais e de caches do mem0, que ate aqui era `PARTIAL` sem produto
+verificavel.
+
+Nada aqui altera politica de seguranca ou controle de acesso, habilita
+execucao autonoma, envia mensagens ou toca producao. Nenhuma linha, vetor ou
+arquivo e apagado, movido ou alterado.
+
+## 1. Inventario: produtores, indices, caches, leitores e caminhos de exclusao
+
+| Familia | Produtores | Indices/caches | Leitores | Caminho de exclusao |
+|---|---|---|---|---|
+| Vetores mem0/Qdrant | `mem0_memory_adapter.add_exchange` -> `Memory.add` (extracao de memorias via `MEM0_LLM_MODEL`) | colecao Qdrant `jung_memories_<instance>`; namespace `relation:<relation_id>` (`mem0_memory_adapter.relation_namespace`) | `get_context`, `get_all_memories`, `core/db/semantic_memory.py` | `core/db/erase_vectors.erase_relation_vectors` (namespace exato, preflight + verificacao pos-apagagem) |
+| Chave pre-Relation (legado) | gravacoes anteriores ao corte de Relations | mesma colecao, chave crua do participante | leitura de compatibilidade do admin (mestre, checkpoint 01/12) | **nenhum** — reportada (`_legacy_report`), nunca apagada por inferencia |
+| Cache local do mem0 `history` | `SQLiteManager.add_history` do mem0 2.2.1 a cada ADD/UPDATE/DELETE de memoria — o evento DELETE **grava o texto apagado** (`memory/main.py`, `_delete_memory`) | SQLite local (antes `~/.mem0/history.db`; agora `mem0_history.<instance>.db`) | nenhum no repositorio (API `Memory.history`, fora do JungAgent) | **nenhum** (familia `cache` do envelope: `erase_path: None`) |
+| Cache local do mem0 `messages` | `SQLiteManager.save_messages` (ultimas 10 mensagens brutas por escopo de sessao) | mesmo SQLite local | o proprio mem0 (`get_last_messages` alimenta a extracao) | **nenhum** |
+| Cache de mundo | `world_consciousness.py:312-315` (`world_state_cache.<instance>.json`, `world_state_history.<instance>.jsonl`) | arquivos por instancia (contrato: redigir gatilho privado na exclusao) | `instance_dashboard.py:76`, `consciousness_loop.py:2331`, `engines/synthesis_action.py:148` | **nenhum** (mascarado neste corte; ver Secao 5) |
+| Projecao de indexacao R1c | `core/db/knowledge_unit_index.py` (fila `processing_queue`, `refresh_unit_index`) | tabela `knowledge_unit_index` | `search_knowledge_units` | `core/db/erase.py` (`_ERASE_DELETE_TABLES`: linha apagada com a Relation) |
+| Indice BM25 legado | `bm25_search._build_index` (cache em memoria `_cache` sobre `data/users/<user_id>/sessions`) | indice em memoria por `user_id` cru | nenhum no repositorio (modulo legado) | **nenhum** (sem invalidacao por revogacao/expurgo) |
+| Fallback semantico SQLite | `core/db/semantic_memory._fallback_keyword_search` | tabelas-fonte (nao derivadas) | `semantic_search` | expurgo das tabelas-fonte (`core/db/erase.py`) |
+
+O que este corte **nao** alcanca (ja identificado, sem mudanca): linhagem
+implicita por `source_refs`, unidades de conhecimento como derivados de
+correcao (`docs/M2_CORRECAO_DERIVACOES.md`, Secao 5) e leitores fora de
+`context.retrieve`.
+
+## 2. O que este corte entrega
+
+- **`core/db/vector_cache_inventory.py`** (somente leitura): envelope
+  auditavel text-free por escopo com as familias `vectors`, `cache`,
+  `legacy_cache`, o plano de exclusao `erasure` e `legacy_unscoped: None` em
+  todos os escopos. Duas superficies, a mesma cadeia validada dos agregados
+  (M2, item 5): `vector_cache_inventory` (participante —
+  `processing_queue.resolve_stats_scope`) e `internal_vector_cache_inventory`
+  (interna privilegiada — `resolve_internal_stats_scope`).
+- **Cache local por instancia** (`mem0_memory_adapter.history_cache_path` /
+  `legacy_history_cache_path`): o config do mem0 passa a declarar
+  `history_db_path` explicito — um arquivo `mem0_history.<instance>.db` por
+  instancia (override operacional `MEM0_HISTORY_DB_PATH`; mesmo diretorio dos
+  caches de mundo: `RAILWAY_VOLUME_MOUNT_PATH`/`/data`/`./data`). Antes o
+  mem0 usava `~/.mem0/history.db`, arquivo UNICO compartilhado por todas as
+  instancias, sem carimbo de escopo. O arquivo antigo **nao e movido nem
+  apagado**: vira legado reportado (`legacy_history_cache_path`).
+- **Separacao explicita inventario x expurgo**: o inventario nao chama
+  `delete`/`delete_all` nem qualquer escrita; o expurgo de vetores continua em
+  `core/db/erase_vectors.py`; para os caches NAO existe caminho de expurgo e o
+  envelope registra isso (`erasure.cache.status = pending_own_cut`,
+  `erasure.legacy_cache.status = not_erased_by_inference`).
+
+## 3. Garantias e testes (`tests/test_m2_vector_cache_inventory.py`, 11)
+
+| Garantia | Como fica | Teste |
+|---|---|---|
+| Inventario do escopo proprio com contagens | Relation conta o proprio namespace; instancia soma as Relations registradas | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache`, `test_instance_inventory_totals_vectors_and_counts_the_instance_cache` |
+| Isolamento por instancia e Relation | duas instancias e duas Relations no mesmo banco nunca cruzam contagens; cache local e um arquivo por instancia | `test_two_instances_never_cross_counts`, `test_cache_path_is_explicit_and_scoped_per_instance` |
+| Claim alheio/inexistente sem oraculo | sentinela canonica uniforme (`relation_scope_required_for_production`), sem nenhuma contagem consultada | `test_foreign_and_missing_relation_claims_refuse_uniformly` |
+| Revogacao recusa com sentinela de elegibilidade | `relation_not_eligible`, fail-closed | `test_ineligible_relation_is_refused_with_eligibility_sentinel` |
+| Falha de adaptador e recusa observavel, nunca zero | `unknown`/`unavailable`/`partial` com `count: None`; soma parcial nunca vira total | `test_adapter_failures_are_observable_refusals_never_zero` |
+| Falha de leitura de cache nunca e zero | ausencia de arquivo e a unica ausencia que vira zero (e prova); schema errado ou arquivo ilegivel viram `unavailable` | `test_cache_failures_are_observable_refusals_never_zero` |
+| Legado nunca atribuido por inferencia | `legacy_cache.attributed: None`, `action: quarantined_not_erased`, `legacy_unscoped: None` | `test_legacy_cache_is_reported_never_attributed_and_never_erased` |
+| Linhas de cache sem escopo nunca viram contagem de Relation | `cache_rows_not_relation_attributable` | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache` |
+| Envelope text-free | texto de memoria/mensagem e identidade de participante nunca aparecem | `test_envelope_never_carries_private_markers` |
+| Caminho de exclusao verificavel por familia | `erasure` fixo no envelope: so vetores tem caminho | `test_legacy_cache_is_reported_never_attributed_and_never_erased` |
+
+Validacao local deste corte: `tests/test_m2_vector_cache_inventory.py` (11) e
+`tests/test_cognitive_ownership_contract.py` (mapa de ownership tocado), um
+arquivo por vez. A suite completa roda na CI `test`.
+
+## 4. Plano verificavel de revogacao e exclusao
+
+Regra comum de todos os passos futuros: preflight de leitura ANTES de qualquer
+remocao, verificacao por contagem NOVA depois, `unknown`/`unavailable` nunca
+contam como limpo, legado nunca apagado por inferencia, e nenhum passo roda em
+producao sem decisao registrada do mantenedor.
+
+1. **Vetores por Relation** — caminho existe e e verificavel
+   (`erase_relation_vectors` + `vectors_are_clean`, orquestrados por
+   `scripts/erase_relation.py`). *Pendencia:* o expurgo da **chave legada** e a
+   **memoria historica do admin** (mestre, checkpoint 01/12: memorias sob a
+   chave historica do usuario e sob `relation:<id>`) exigem decisao registrada
+   do mantenedor e acesso ao Qdrant de producao — **nao executados** e nao
+   autorizados por este corte.
+2. **Cache local do mem0 (`history`/`messages`)** — sem caminho hoje. Plano
+   verificavel para o corte proprio:
+   - exclusao POR INSTANCIA do arquivo `mem0_history.<instance>.db`, com o
+     mesmo formato do expurgo de vetores (preflight -> remocao -> contagem
+     nova -> `unknown`/`unavailable` nunca limpo);
+   - exclusao POR RELATION **nao e possivel hoje sem inferencia**: o schema do
+     mem0 nao carimba Relation/instancia em `history` (so `memory_id`), e os
+     `memory_id`s deixam de ser atributiveis quando os pontos do Qdrant sao
+     apagados. Atribuicao exige registrar `memory_id -> namespace` no
+     nascimento da memoria (mudanca de escrita do adaptador, corte proprio);
+     ate la, a unica regra honesta e a do envelope: nunca atribuir.
+3. **Caches de mundo** (`world_state_cache.<instance>.json`,
+   `world_state_history.<instance>.jsonl`) — sem caminho de exclusao/redacao
+   hoje, embora o contrato (`core/db/cognitive_ownership.py`, familia
+   `knowledge_and_world`) mande redigir o gatilho privado na exclusao.
+   *Pendencia do corte proprio de caches*; fora do escopo deste corte, ja
+   identificados no inventario acima.
+4. **Indice BM25 legado** (`bm25_search._cache`, em memoria, chave por
+   `user_id` cru) — sem invalidacao por revogacao/expurgo; modulo legado sem
+   leitor no repositorio. Remocao/retirada do modulo e decisao de limpeza de
+   legado, junto com o item 2 do corte de caches.
+5. **Bloqueio de recuperacao enquanto ha reconciliacao pendente** —
+   **COMPROVADO** para o circuito M1: `correction.apply` bloqueia as derivacoes
+   (`core/db/derived_correction_*`) e `context.retrieve` nao entrega material
+   com impacto `pending`/`retracted` (PR #127,
+   `tests/test_m2_derived_corrections.py`, rodado na CI). Para as
+   **derivacoes vetoriais e caches o requisito esta ABERTO e sem desenho
+   possivel hoje**: nao ha linhagem fonte->vetor — `add_exchange` nao registra
+   o `memory_id` devolvido pelo mem0 e nao guarda chave de idempotencia por
+   origem —, entao nao ha o que bloquear POR FONTE. Proposta tecnica (nao
+   implementada, depende de aprovacao): (a) registrar no nascimento
+   `memory_id -> (relation, source_refs)` e negar recuperacao da memoria com
+   pedido de correcao/retratacao pendente; ou (b) o bloqueio coarse do
+   namespace da Relation enquanto houver pedido pendente nela. Qualquer uma
+   incide sobre o leitor `get_context`, ou seja, e alteracao de controle de
+   acesso: exige **aprovacao escrita do mantenedor** (AGENTS.md) antes de
+   implementar.
+
+## 5. O que permanece aberto (nao declarado aceito)
+
+1. **Expurgo em producao** (vetores legados, memoria historica do admin,
+   caches): nao executado; exige decisao registrada do mantenedor e acesso
+   externo. Este corte e somente leitura.
+2. **Caminho de exclusao dos caches** (mem0 local, mundo, indice BM25): corte
+   proprio, com o plano da Secao 4.
+3. **Bloqueio de recuperacao das derivacoes vetoriais** durante reconciliacao
+   pendente: sem linhagem fonte->vetor e com mudanca de controle de acesso;
+   proposta na Secao 4, aguardando aprovacao.
+4. **Migracao/reimportacao da memoria historica do admin**: segue em
+   quarentena logica; nenhuma linha, vetor ou arquivo e copiado entre escopos
+   (mestre, checkpoint 01/12).
+
+Nenhum item acima e declarado aceito por este corte; a suite completa roda na
+CI `test`.

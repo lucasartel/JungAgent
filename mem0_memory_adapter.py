@@ -129,11 +129,12 @@ def relation_namespace(relation_id) -> str:
     return f"relation:{relation_id}"
 
 
-def _default_collection_name() -> str:
-    configured = os.getenv("QDRANT_COLLECTION_NAME")
-    if configured:
-        return configured.strip()
+def _instance_slug() -> str:
+    """Segmento seguro da instancia para nomes de arquivo/colecao.
 
+    Mesma regra de ``world_consciousness`` (``world_state_cache.<slug>``), para
+    que os artefatos derivados por instancia sigam UM so vocabulario.
+    """
     try:
         from instance_config import AGENT_INSTANCE
     except Exception:
@@ -143,7 +144,59 @@ def _default_collection_name() -> str:
         char if char.isalnum() or char in ("_", "-") else "_"
         for char in str(AGENT_INSTANCE).strip()
     ).strip("_")
-    return f"jung_memories_{safe_instance or 'jung_v1'}"
+    return safe_instance or "jung_v1"
+
+
+def _default_collection_name() -> str:
+    configured = os.getenv("QDRANT_COLLECTION_NAME")
+    if configured:
+        return configured.strip()
+    return f"jung_memories_{_instance_slug()}"
+
+
+def _cache_dir() -> str:
+    """Diretorio dos caches derivados por instancia (mesma cadeia do mundo)."""
+    volume_dir = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    if volume_dir:
+        return volume_dir
+    if os.path.exists("/data"):
+        return "/data"
+    return "./data"
+
+
+def history_cache_path() -> str:
+    """Caminho EXPLICITO do cache local de historico do mem0, por instancia.
+
+    O mem0 grava num SQLite local duas familias derivadas do conteudo
+    privado: o ``history`` (texto de cada ADD/UPDATE/DELETE de memoria,
+    inclusive o texto APAGADO no evento DELETE) e o ``messages`` (ultimas
+    mensagens brutas por escopo de sessao). Sem caminho explicito o padrao do
+    mem0 e ``~/.mem0/history.db`` — arquivo UNICO compartilhado por todas as
+    instancias, sem carimbo de escopo, sem inventario e sem caminho de
+    exclusao. Este corte fixa um arquivo POR INSTANCIA (override operacional
+    em ``MEM0_HISTORY_DB_PATH``), para o inventario e o expurgo futuros
+    saberem onde olhar e para que a exclusao futura seja por instancia.
+
+    Nada e apagado aqui: so o caminho fica explicito. O arquivo antigo vira
+    legado reportado (``legacy_history_cache_path``), nunca movido nem
+    apagado por inferencia.
+    """
+    override = os.getenv("MEM0_HISTORY_DB_PATH")
+    if override:
+        return override
+    return os.path.join(_cache_dir(), f"mem0_history.{_instance_slug()}.db")
+
+
+def legacy_history_cache_path() -> str:
+    """Caminho padrao do mem0 (pre-corte): compartilhado e sem carimbo.
+
+    Reportado como legado pelo inventario — nunca atribuido a uma Relation ou
+    instancia por inferencia e nunca apagado sem decisao do mantenedor.
+    """
+    mem0_dir = os.environ.get("MEM0_DIR") or os.path.join(
+        os.path.expanduser("~"), ".mem0"
+    )
+    return os.path.join(mem0_dir, "history.db")
 
 
 def _build_mem0_config() -> dict:
@@ -204,7 +257,16 @@ def _build_mem0_config() -> dict:
     if embedding_base_url:
         embedder_config["openai_base_url"] = embedding_base_url
 
+    # Cache local do mem0 (history/messages): caminho EXPLICITO por instancia
+    # (ver ``history_cache_path``). O padrao do mem0 seria um arquivo unico
+    # compartilhado em ~/.mem0, sem escopo e sem caminho de exclusao.
+    cache_path = history_cache_path()
+    cache_parent = os.path.dirname(cache_path)
+    if cache_parent:
+        os.makedirs(cache_parent, exist_ok=True)
+
     return {
+        "history_db_path": cache_path,
         "vector_store": {
             "provider": "qdrant",
             "config": {

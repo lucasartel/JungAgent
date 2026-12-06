@@ -287,10 +287,17 @@ afirmadas.
   nem portabilidade.
 - **I5 — Consentimento LGPD para o middleware:** mapear `consent_given`/
   `agent_relations` para o contrato novo sem perder o minimo auditavel.
-- **I6 — Delecao de derivacoes vetoriais:** inventario de delecao de vetores
-  historicos do mem0/Qdrant ainda parcial (status `PARTIAL` no mapa de
-  ownership); requisito de bloqueio de recuperacao durante reconciliacao
-  pendente precisa de desenho em M2.
+- **I6 — Delecao de derivacoes vetoriais:** inventario SOMENTE LEITURA
+  entregue pelo corte `docs/M2_DERIVACOES_VETORIAIS_CACHES.md` (contagens por
+  Relation/instancia dos vetores mem0/Qdrant e dos caches locais do mem0,
+  envelope text-free, legado nunca atribuido por inferencia, plano de exclusao
+  por familia); o EXPURGO continua parcial (status `PARTIAL` no mapa de
+  ownership): vetores legados e memoria historica do admin exigem decisao
+  registrada do mantenedor e acesso externo, e os caches nao tem caminho de
+  exclusao. O bloqueio de recuperacao durante reconciliacao pendente esta
+  implementado para as derivacoes do circuito M1 (PR #127) e segue em desenho
+  para as derivacoes vetoriais (sem linhagem fonte->vetor; qualquer bloqueio
+  no leitor muda controle de acesso e exige aprovacao escrita).
 - **I7 — Licenca LGPL-3.0-only de `python-telegram-bot`** em eventual
   redistribuicao combinada; confirmar com o mantenedor antes de empacotar.
 - **I8 — Limites concretos de payload, retencao e custo:** valores numericos a
