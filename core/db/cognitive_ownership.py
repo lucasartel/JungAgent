@@ -87,8 +87,9 @@ OWNERSHIP_CONTRACTS: Tuple[CognitiveOwnershipContract, ...] = (
        "Explicit vector deletion and verification with the Relation.", "Same Relation only.",
        SAME_RELATION, "Quarantine old admin vectors until explicit reindexing.", PARTIAL, "C12g",
        "Runtime retrieval fails closed by Relation; read-only inventory of vectors and mem0 local"
-       " caches delivered (docs/M2_DERIVACOES_VETORIAIS_CACHES.md). Historical vector purge, cache"
-       " erasure paths and legacy attribution remain open."),
+       " caches delivered (docs/M2_DERIVACOES_VETORIAIS_CACHES.md). The per-instance mem0 history"
+       " runtime switch is opt-in (MEM0_HISTORY_DB_PER_INSTANCE, default off) and awaits maintainer"
+       " decision; historical vector purge, cache erasure paths and legacy attribution remain open."),
     _c("relational_state", ("relational_state",), RELATION_PRIVATE, RELATION_PRIVATE,
        ("agent_instance", "user_id", "relation_id"), _REL,
        "Cadence, affect and themes in one relationship.", "Same-Relation stance and guidance.",

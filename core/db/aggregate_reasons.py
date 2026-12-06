@@ -25,10 +25,13 @@ from typing import Any
 STABLE_REASONS = frozenset(
     {
         "agent_instance_authentication_mismatch",
+        "cache_path_binding_unverifiable",
+        "cache_rows_not_relation_attributable",
         "cache_schema_unexpected",
         "consent_gate_unavailable_for_relation_scope",
         "index_stats_query_failed",
         "instance_scope_column_missing",
+        "legacy_cache_shared_unscoped",
         "mem0_cache_query_failed",
         "processing_queue_item_missing",
         "queue_stats_query_failed",
@@ -40,6 +43,7 @@ STABLE_REASONS = frozenset(
         "relation_scope_column_missing",
         "relation_scope_required_for_production",
         "vector_cache_inventory_query_failed",
+        "vector_store_unavailable",
         "will_global_aggregate_query_failed",
     }
 )

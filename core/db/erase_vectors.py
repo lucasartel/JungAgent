@@ -138,6 +138,17 @@ def _phase(adapter: Any, configured: bool) -> str:
     return "ready"
 
 
+def storage_phase(adapter: Any, configured: Optional[bool] = None) -> str:
+    """Fase do armazenamento vetorial: ``unknown``/``unavailable``/``ready``.
+
+    A MESMA maquina de estados da contagem por Relation, exposta para
+    superficies que precisam saber se o ARMAZENAMENTO esta provado antes de
+    prometer qualquer zero: ausencia de Relations registradas nao e prova de
+    armazenamento vazio, e sem fase ``ready`` nenhum zero e apresentado.
+    """
+    return _phase(adapter, _is_configured(configured))
+
+
 def _scope_status(conn: Any, relation_id: Any) -> str:
     """Gate de escopo: a mesma resolução dos arquivos, antes de apagar.
 

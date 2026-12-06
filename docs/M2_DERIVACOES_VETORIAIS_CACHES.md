@@ -19,7 +19,7 @@ arquivo e apagado, movido ou alterado.
 |---|---|---|---|---|
 | Vetores mem0/Qdrant | `mem0_memory_adapter.add_exchange` -> `Memory.add` (extracao de memorias via `MEM0_LLM_MODEL`) | colecao Qdrant `jung_memories_<instance>`; namespace `relation:<relation_id>` (`mem0_memory_adapter.relation_namespace`) | `get_context`, `get_all_memories`, `core/db/semantic_memory.py` | `core/db/erase_vectors.erase_relation_vectors` (namespace exato, preflight + verificacao pos-apagagem) |
 | Chave pre-Relation (legado) | gravacoes anteriores ao corte de Relations | mesma colecao, chave crua do participante | leitura de compatibilidade do admin (mestre, checkpoint 01/12) | **nenhum** — reportada (`_legacy_report`), nunca apagada por inferencia |
-| Cache local do mem0 `history` | `SQLiteManager.add_history` do mem0 2.2.1 a cada ADD/UPDATE/DELETE de memoria — o evento DELETE **grava o texto apagado** (`memory/main.py`, `_delete_memory`) | SQLite local (antes `~/.mem0/history.db`; agora `mem0_history.<instance>.db`) | nenhum no repositorio (API `Memory.history`, fora do JungAgent) | **nenhum** (familia `cache` do envelope: `erase_path: None`) |
+| Cache local do mem0 `history` | `SQLiteManager.add_history` do mem0 2.2.1 a cada ADD/UPDATE/DELETE de memoria — o evento DELETE **grava o texto apagado** (`memory/main.py`, `_delete_memory`) | SQLite local (antes `~/.mem0/history.db`; alvo por instancia `mem0_history.<carimbo>.db`, ativo so com o opt-in `MEM0_HISTORY_DB_PER_INSTANCE`) | nenhum no repositorio (API `Memory.history`, fora do JungAgent) | **nenhum** (familia `cache` do envelope: `erase_path: None`) |
 | Cache local do mem0 `messages` | `SQLiteManager.save_messages` (ultimas 10 mensagens brutas por escopo de sessao) | mesmo SQLite local | o proprio mem0 (`get_last_messages` alimenta a extracao) | **nenhum** |
 | Cache de mundo | `world_consciousness.py:312-315` (`world_state_cache.<instance>.json`, `world_state_history.<instance>.jsonl`) | arquivos por instancia (contrato: redigir gatilho privado na exclusao) | `instance_dashboard.py:76`, `consciousness_loop.py:2331`, `engines/synthesis_action.py:148` | **nenhum** (mascarado neste corte; ver Secao 5) |
 | Projecao de indexacao R1c | `core/db/knowledge_unit_index.py` (fila `processing_queue`, `refresh_unit_index`) | tabela `knowledge_unit_index` | `search_knowledge_units` | `core/db/erase.py` (`_ERASE_DELETE_TABLES`: linha apagada com a Relation) |
@@ -40,38 +40,75 @@ correcao (`docs/M2_CORRECAO_DERIVACOES.md`, Secao 5) e leitores fora de
   (M2, item 5): `vector_cache_inventory` (participante —
   `processing_queue.resolve_stats_scope`) e `internal_vector_cache_inventory`
   (interna privilegiada — `resolve_internal_stats_scope`).
-- **Cache local por instancia** (`mem0_memory_adapter.history_cache_path` /
-  `legacy_history_cache_path`): o config do mem0 passa a declarar
-  `history_db_path` explicito — um arquivo `mem0_history.<instance>.db` por
-  instancia (override operacional `MEM0_HISTORY_DB_PATH`; mesmo diretorio dos
-  caches de mundo: `RAILWAY_VOLUME_MOUNT_PATH`/`/data`/`./data`). Antes o
-  mem0 usava `~/.mem0/history.db`, arquivo UNICO compartilhado por todas as
-  instancias, sem carimbo de escopo. O arquivo antigo **nao e movido nem
-  apagado**: vira legado reportado (`legacy_history_cache_path`).
+- **Cache local por instancia** (`mem0_memory_adapter.history_cache_path_for` /
+  `history_cache_binding` / `legacy_history_cache_path`): um arquivo
+  `mem0_history.<carimbo>.db` por instancia (carimbo LOSSLESS por
+  percent-encoding: nomes distintos nunca colidem e o nome decodifica de volta
+  a instancia — round-trip verificado; mesmo diretorio dos caches de mundo:
+  `RAILWAY_VOLUME_MOUNT_PATH`/`/data`/`./data`). As contagens do cache so sao
+  atribuidas com o **vinculo arquivo<->instancia provado** — o arquivo ativo e
+  o proprio arquivo carimbado da instancia VALIDADA (nunca o caminho da
+  configuracao global de outro processo). Override operacional
+  `MEM0_HISTORY_DB_PATH` pode apontar varias instancias ao mesmo arquivo: sem
+  dono provavel o inventario responde `unknown`/`cache_path_binding_unverifiable`
+  e **nunca atribui contagens**. Antes o mem0 usava `~/.mem0/history.db`,
+  arquivo UNICO compartilhado por todas as instancias, sem carimbo de escopo.
+  O arquivo antigo **nao e movido nem apagado**: vira legado reportado
+  (`legacy_history_cache_path`).
+- **Mudanca de runtime SEPARADA e opt-in** (`MEM0_HISTORY_DB_PER_INSTANCE`,
+  default OFF): trocar o arquivo ativo do mem0 **nao e somente leitura** —
+  tambem troca o historico de MENSAGENS que o mem0 le (tabelas
+  `history`/`messages`: `Memory.history`, o `get_last_messages` que alimenta a
+  extracao e o texto gravado em cada ADD/UPDATE/DELETE, inclusive o texto
+  apagado em DELETE); as linhas anteriores continuam no arquivo antigo e **nao
+  sao migradas**. O padrao preserva o comportamento existente (sem
+  `history_db_path` no config: o mem0 segue no proprio historico padrao dele) e
+  a decisao de virar o runtime e do mantenedor (testes de compatibilidade em
+  `test_mem0_history_runtime_switch_is_opt_in_and_preserves_existing_behavior`).
+- **Contagens sem escopo nunca expostas**: o legado compartilhado (arquivo
+  unico pre-corte, que pode conter linhas de OUTRA instancia) e reportado SEM
+  contagens em interface nenhuma — participante, admin ou interna
+  (`legacy_cache_shared_unscoped`): `attributed: None` sozinho nao ocultava as
+  contagens.
+- **Zero sem prova nunca e inventario completo**: sem Relations registradas o
+  estado e o da disponibilidade do armazenamento (`storage_phase` de
+  `erase_vectors`: `unknown`/`unavailable` com `count: None` fora da fase
+  `ready`) e o total por instancia cobre SOMENTE as Relations registradas
+  (`coverage: registered_relations`, `complete: False`).
+- **Falha de registro vira recusa, nunca excecao crua**: registro ausente ou
+  inacessivel responde o envelope de recusa (`available: False`) com
+  `registry_unavailable` nas duas interfaces.
 - **Separacao explicita inventario x expurgo**: o inventario nao chama
   `delete`/`delete_all` nem qualquer escrita; o expurgo de vetores continua em
   `core/db/erase_vectors.py`; para os caches NAO existe caminho de expurgo e o
   envelope registra isso (`erasure.cache.status = pending_own_cut`,
   `erasure.legacy_cache.status = not_erased_by_inference`).
 
-## 3. Garantias e testes (`tests/test_m2_vector_cache_inventory.py`, 11)
+## 3. Garantias e testes (`tests/test_m2_vector_cache_inventory.py`, 18)
 
 | Garantia | Como fica | Teste |
 |---|---|---|
-| Inventario do escopo proprio com contagens | Relation conta o proprio namespace; instancia soma as Relations registradas | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache`, `test_instance_inventory_totals_vectors_and_counts_the_instance_cache` |
-| Isolamento por instancia e Relation | duas instancias e duas Relations no mesmo banco nunca cruzam contagens; cache local e um arquivo por instancia | `test_two_instances_never_cross_counts`, `test_cache_path_is_explicit_and_scoped_per_instance` |
+| Inventario do escopo proprio com contagens | Relation conta o proprio namespace; instancia soma as Relations registradas (`coverage: registered_relations`, `complete: False`) | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache`, `test_instance_inventory_totals_vectors_and_counts_the_instance_cache` |
+| Isolamento por instancia e Relation | duas instancias e duas Relations no mesmo banco nunca cruzam contagens; cache local e um arquivo por instancia | `test_two_instances_never_cross_counts` |
+| Vinculo arquivo<->instancia verificavel | caminho derivado da instancia VALIDADA (nunca da config global do processo); carimbo lossless com round-trip | `test_cache_binding_is_scoped_to_the_validated_instance_not_global_config`, `test_cache_path_stamp_is_lossless_and_scoped_per_instance` |
+| Nomes distintos nunca colidem | `a/b` e `a_b` produzem arquivos distintos, cada um so le as linhas do dono | `test_distinct_instance_names_never_collide_in_cache_paths` |
+| Sem vinculo provado, estado `unknown` | override compartilhado nunca atribui contagens (`cache_path_binding_unverifiable`) | `test_shared_override_never_attributes_cache_counts` |
+| Contagens sem escopo nunca expostas | legado compartilhado (inclusive linhas de outra instancia) sem contagens em interface nenhuma (`legacy_cache_shared_unscoped`) | `test_legacy_counts_are_never_exposed_on_any_interface`, `test_legacy_cache_is_reported_never_attributed_and_never_erased` |
+| Registro ausente/inacessivel = recusa | envelope de recusa com `registry_unavailable` nas DUAS interfaces, nunca excecao crua | `test_registry_failures_are_refusal_envelopes_on_both_interfaces` |
+| Zero sem prova nunca e inventario completo | sem Relations registradas o estado e o do armazenamento (`unknown`/`unavailable`, `count: None` fora da fase `ready`) | `test_zero_relations_never_present_verified_zero_without_storage_proof` |
 | Claim alheio/inexistente sem oraculo | sentinela canonica uniforme (`relation_scope_required_for_production`), sem nenhuma contagem consultada | `test_foreign_and_missing_relation_claims_refuse_uniformly` |
 | Revogacao recusa com sentinela de elegibilidade | `relation_not_eligible`, fail-closed | `test_ineligible_relation_is_refused_with_eligibility_sentinel` |
 | Falha de adaptador e recusa observavel, nunca zero | `unknown`/`unavailable`/`partial` com `count: None`; soma parcial nunca vira total | `test_adapter_failures_are_observable_refusals_never_zero` |
 | Falha de leitura de cache nunca e zero | ausencia de arquivo e a unica ausencia que vira zero (e prova); schema errado ou arquivo ilegivel viram `unavailable` | `test_cache_failures_are_observable_refusals_never_zero` |
-| Legado nunca atribuido por inferencia | `legacy_cache.attributed: None`, `action: quarantined_not_erased`, `legacy_unscoped: None` | `test_legacy_cache_is_reported_never_attributed_and_never_erased` |
 | Linhas de cache sem escopo nunca viram contagem de Relation | `cache_rows_not_relation_attributable` | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache` |
+| Troca de arquivo ativo e opt-in separado | `MEM0_HISTORY_DB_PER_INSTANCE` default OFF preserva o comportamento existente (sem `history_db_path`); o efeito sobre o historico de mensagens do mem0 esta documentado | `test_mem0_history_runtime_switch_is_opt_in_and_preserves_existing_behavior` |
 | Envelope text-free | texto de memoria/mensagem e identidade de participante nunca aparecem | `test_envelope_never_carries_private_markers` |
 | Caminho de exclusao verificavel por familia | `erasure` fixo no envelope: so vetores tem caminho | `test_legacy_cache_is_reported_never_attributed_and_never_erased` |
 
-Validacao local deste corte: `tests/test_m2_vector_cache_inventory.py` (11) e
-`tests/test_cognitive_ownership_contract.py` (mapa de ownership tocado), um
-arquivo por vez. A suite completa roda na CI `test`.
+Validacao local deste corte: `tests/test_m2_vector_cache_inventory.py` (18) e
+os arquivos de teste dos demais modulos tocados (`cognitive_ownership`,
+`aggregate_reasons`, `erase_vectors`, `mem0_memory_adapter`), um arquivo por
+vez. A suite completa roda na CI `test`.
 
 ## 4. Plano verificavel de revogacao e exclusao
 
@@ -89,9 +126,11 @@ producao sem decisao registrada do mantenedor.
    autorizados por este corte.
 2. **Cache local do mem0 (`history`/`messages`)** — sem caminho hoje. Plano
    verificavel para o corte proprio:
-   - exclusao POR INSTANCIA do arquivo `mem0_history.<instance>.db`, com o
-     mesmo formato do expurgo de vetores (preflight -> remocao -> contagem
-     nova -> `unknown`/`unavailable` nunca limpo);
+   - exclusao POR INSTANCIA do arquivo carimbado `mem0_history.<carimbo>.db`
+     (vinculo arquivo<->instancia verificado antes de qualquer remocao; sem
+     vinculo provado — override compartilhado — nada e removido por
+     atribuicao), com o mesmo formato do expurgo de vetores (preflight ->
+     remocao -> contagem nova -> `unknown`/`unavailable` nunca limpo);
    - exclusao POR RELATION **nao e possivel hoje sem inferencia**: o schema do
      mem0 nao carimba Relation/instancia em `history` (so `memory_id`), e os
      `memory_id`s deixam de ser atributiveis quando os pontos do Qdrant sao
@@ -138,6 +177,12 @@ producao sem decisao registrada do mantenedor.
 4. **Migracao/reimportacao da memoria historica do admin**: segue em
    quarentena logica; nenhuma linha, vetor ou arquivo e copiado entre escopos
    (mestre, checkpoint 01/12).
+5. **Decisao do runtime de cache por instancia** (`MEM0_HISTORY_DB_PER_INSTANCE`):
+   a troca do arquivo ativo do mem0 nao e somente leitura — troca tambem o
+   historico de mensagens lido pelo mem0 (Secao 2) e nao migra as linhas
+   antigas. O opt-in esta separado e DESLIGADO por padrao (comportamento
+   existente preservado); ligar em producao e decisao registrada do
+   mantenedor.
 
 Nenhum item acima e declarado aceito por este corte; a suite completa roda na
 CI `test`.

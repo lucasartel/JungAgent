@@ -30,6 +30,7 @@ import os
 import inspect
 import logging
 import math
+import urllib.parse
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -164,27 +165,147 @@ def _cache_dir() -> str:
     return "./data"
 
 
-def history_cache_path() -> str:
-    """Caminho EXPLICITO do cache local de historico do mem0, por instancia.
+# Familia do cache de historico do mem0: ``mem0_history.<carimbo>.db``.
+_HISTORY_CACHE_PREFIX = "mem0_history."
+_HISTORY_CACHE_SUFFIX = ".db"
+# Limite conservador de componente de caminho em bytes (Linux/ext4: 255).
+_FILENAME_MAX_BYTES = 255
 
-    O mem0 grava num SQLite local duas familias derivadas do conteudo
-    privado: o ``history`` (texto de cada ADD/UPDATE/DELETE de memoria,
-    inclusive o texto APAGADO no evento DELETE) e o ``messages`` (ultimas
-    mensagens brutas por escopo de sessao). Sem caminho explicito o padrao do
-    mem0 e ``~/.mem0/history.db`` — arquivo UNICO compartilhado por todas as
-    instancias, sem carimbo de escopo, sem inventario e sem caminho de
-    exclusao. Este corte fixa um arquivo POR INSTANCIA (override operacional
-    em ``MEM0_HISTORY_DB_PATH``), para o inventario e o expurgo futuros
-    saberem onde olhar e para que a exclusao futura seja por instancia.
 
-    Nada e apagado aqui: so o caminho fica explicito. O arquivo antigo vira
-    legado reportado (``legacy_history_cache_path``), nunca movido nem
-    apagado por inferencia.
+def history_cache_stamp(instance: Any) -> Optional[str]:
+    """Carimbo LOSSLESS da instancia para o nome do arquivo de cache.
+
+    Percent-encoding (``urllib.parse.quote``) e INJETIVO: nomes distintos
+    produzem arquivos distintos — a normalizacao do ``_instance_slug`` colidia
+    (``a/b`` e ``a_b`` viravam o mesmo arquivo) e atribuia linhas de uma
+    instancia a outra. O carimbo decodifica de volta ao nome exato, entao o
+    vinculo arquivo<->instancia e verificavel por round-trip.
+
+    ``None`` quando o nome nao produz arquivo verificavel (vazio apos o corte
+    de espacos, ou acima do limite de bytes do filesystem): sem carimbo
+    verificavel nao ha atribuicao possivel.
+    """
+    text = str(instance or "").strip()
+    if not text:
+        return None
+    stamp = urllib.parse.quote(text, safe="")
+    filename = f"{_HISTORY_CACHE_PREFIX}{stamp}{_HISTORY_CACHE_SUFFIX}"
+    if len(filename.encode("utf-8")) > _FILENAME_MAX_BYTES:
+        return None
+    return stamp
+
+
+def history_cache_filename(instance: Any) -> Optional[str]:
+    """Nome do arquivo de cache carimbado da instancia (``None`` sem carimbo)."""
+    stamp = history_cache_stamp(instance)
+    if stamp is None:
+        return None
+    return f"{_HISTORY_CACHE_PREFIX}{stamp}{_HISTORY_CACHE_SUFFIX}"
+
+
+def history_cache_path_for(instance: Any) -> Optional[str]:
+    """Caminho do cache de historico CARIMBADO da instancia (sem override).
+
+    Um arquivo por instancia, no mesmo diretorio dos caches de mundo
+    (``RAILWAY_VOLUME_MOUNT_PATH``/``/data``/``./data``). ``None`` quando o
+    nome da instancia nao produz carimbo verificavel.
+    """
+    name = history_cache_filename(instance)
+    if name is None:
+        return None
+    return os.path.join(_cache_dir(), name)
+
+
+def history_cache_instance_of(path: Any) -> Optional[str]:
+    """Instancia carimbada no nome do arquivo — ``None`` se nao e provavel.
+
+    So devolve a instancia quando o nome do arquivo e EXATAMENTE o carimbo
+    dela (round-trip verificado: o nome decodificado reproduz o mesmo
+    carimbo). Qualquer outro nome nao prova dono e nunca rende atribuicao.
+    """
+    base = os.path.basename(str(path or ""))
+    if not (
+        base.startswith(_HISTORY_CACHE_PREFIX)
+        and base.endswith(_HISTORY_CACHE_SUFFIX)
+        and len(base) > len(_HISTORY_CACHE_PREFIX) + len(_HISTORY_CACHE_SUFFIX)
+    ):
+        return None
+    raw = base[len(_HISTORY_CACHE_PREFIX) : -len(_HISTORY_CACHE_SUFFIX)]
+    try:
+        instance = urllib.parse.unquote(raw, errors="strict")
+    except Exception:
+        return None
+    if not instance or history_cache_stamp(instance) != raw:
+        return None
+    return instance
+
+
+def history_cache_binding(instance: Any) -> Dict[str, Any]:
+    """Vinculo verificavel arquivo<->instancia do cache de historico ATIVO.
+
+    ``{"state": "bound", "path": ...}`` apenas quando o arquivo ativo da
+    instancia e o PROPRIO arquivo carimbado dela — o nome decodifica de volta
+    a instancia validada e nomes distintos nunca colidem. Qualquer duvida
+    responde ``{"state": "unknown", "reason":
+    "cache_path_binding_unverifiable"}`` e o inventario NUNCA atribui
+    contagens sem esse vinculo:
+
+    - override operacional ``MEM0_HISTORY_DB_PATH``: o mesmo arquivo pode ser
+      apontado por varias instancias (configuracao global compartilhada) e as
+      linhas dele nao sao atributiveis a nenhuma;
+    - nome sem carimbo verificavel (vazio, longo demais, ou que nao faz
+      round-trip).
+    """
+    if os.getenv("MEM0_HISTORY_DB_PATH"):
+        return {"state": "unknown", "reason": "cache_path_binding_unverifiable"}
+    path = history_cache_path_for(instance)
+    if path is None or history_cache_instance_of(path) != str(instance or "").strip():
+        return {"state": "unknown", "reason": "cache_path_binding_unverifiable"}
+    return {"state": "bound", "path": path}
+
+
+def history_per_instance_enabled() -> bool:
+    """Opt-in do runtime de cache de historico por instancia (default: OFF).
+
+    A troca do arquivo ativo do mem0 NAO e apenas de leitura: ela tambem troca
+    o historico de MENSAGENS que o mem0 le (tabelas ``history``/``messages`` —
+    ``Memory.history``, o ``get_last_messages`` que alimenta a extracao e o
+    texto gravado em cada ADD/UPDATE/DELETE, inclusive o texto apagado em
+    DELETE). As linhas anteriores continuam no arquivo antigo e NAO sao
+    migradas. Por isso a troca e opt-in e o padrao PRESERVA o comportamento
+    existente; ligar o runtime por instancia e decisao do mantenedor.
+    """
+    try:
+        from instance_config import env_flag
+
+        return env_flag("MEM0_HISTORY_DB_PER_INSTANCE", False)
+    except Exception:
+        raw = str(os.getenv("MEM0_HISTORY_DB_PER_INSTANCE") or "").strip().lower()
+        return raw in {"1", "true", "yes", "on"}
+
+
+def history_cache_path() -> Optional[str]:
+    """Caminho ATIVO do cache de historico do mem0 do processo em execucao.
+
+    Override operacional ``MEM0_HISTORY_DB_PATH`` tem precedencia (o operador
+    assume um arquivo compartilhado — e o inventario deixa de atribuir
+    contagens); sem override, o arquivo CARIMBADO da instancia configurada.
+    ``None`` quando nao ha caminho verificavel (nome sem carimbo): o runtime
+    entao preserva o padrao do mem0, nunca um arquivo sem dono verificavel.
+
+    O caminho so e usado quando ``history_per_instance_enabled()`` (ver
+    ``_build_mem0_config``): o inventario consulta o caminho pela instancia
+    VALIDADA (``history_cache_path_for``/``history_cache_binding``), nunca pela
+    configuracao global do processo.
     """
     override = os.getenv("MEM0_HISTORY_DB_PATH")
     if override:
         return override
-    return os.path.join(_cache_dir(), f"mem0_history.{_instance_slug()}.db")
+    try:
+        from instance_config import AGENT_INSTANCE
+    except Exception:
+        AGENT_INSTANCE = "jung_v1"
+    return history_cache_path_for(AGENT_INSTANCE)
 
 
 def legacy_history_cache_path() -> str:
@@ -257,16 +378,7 @@ def _build_mem0_config() -> dict:
     if embedding_base_url:
         embedder_config["openai_base_url"] = embedding_base_url
 
-    # Cache local do mem0 (history/messages): caminho EXPLICITO por instancia
-    # (ver ``history_cache_path``). O padrao do mem0 seria um arquivo unico
-    # compartilhado em ~/.mem0, sem escopo e sem caminho de exclusao.
-    cache_path = history_cache_path()
-    cache_parent = os.path.dirname(cache_path)
-    if cache_parent:
-        os.makedirs(cache_parent, exist_ok=True)
-
-    return {
-        "history_db_path": cache_path,
+    config = {
         "vector_store": {
             "provider": "qdrant",
             "config": {
@@ -288,6 +400,29 @@ def _build_mem0_config() -> dict:
             "config": embedder_config,
         },
     }
+
+    # Cache local do mem0 (history/messages): MUDANCA DE RUNTIME SEPARADA e
+    # opt-in (revisao do corte de inventario, ponto 5). Trocar o arquivo ativo
+    # NAO e somente leitura: tambem troca o historico de MENSAGENS que o mem0
+    # le (tabelas ``history``/``messages``) — as linhas anteriores continuam no
+    # arquivo antigo e NAO sao migradas. O padrao PRESERVA o comportamento
+    # existente (sem ``history_db_path``: o mem0 segue no proprio historico
+    # padrao dele); a troca so acontece com o opt-in explicito
+    # ``MEM0_HISTORY_DB_PER_INSTANCE`` e a decisao de virar o runtime e do
+    # mantenedor — fora deste corte de inventario (somente leitura).
+    if history_per_instance_enabled():
+        cache_path = history_cache_path()
+        if cache_path:
+            cache_parent = os.path.dirname(cache_path)
+            if cache_parent:
+                os.makedirs(cache_parent, exist_ok=True)
+            config["history_db_path"] = cache_path
+        else:
+            logger.warning(
+                "MEM0: instancia sem carimbo de cache verificavel; "
+                "historico segue no padrao do mem0"
+            )
+    return config
 
 
 class Mem0MemoryAdapter:
