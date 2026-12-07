@@ -32,10 +32,11 @@ exclusao mapeados em ``docs/M2_DERIVACOES_VETORIAIS_CACHES.md``):
   Nunca atribuido a escopo algum e nunca apagado por inferencia.
 
 Separacao inventario x expurgo: este modulo nao chama ``delete``,
-``delete_all`` nem qualquer escrita — o expurgo continua em
-``core/db/erase_vectors`` (vetores) e NAO EXISTE para os caches (familia
-``cache`` reporta ``erase_path: None`` / ``pending_own_cut``). Nenhuma delecao
-em producao e executada ou autorizada por aqui.
+``delete_all`` nem qualquer escrita — o expurgo vive em ``core/db/erase_vectors``
+(vetores por Relation) e em ``core/db/erase_history_cache`` (cache local do
+mem0 POR INSTANCIA, com vinculo e origem provados; a exclusao por Relation
+continua recusada, ``not_erased_by_inference``). Nenhuma delecao em producao e
+executada ou autorizada por aqui.
 
 Escopo: a mesma cadeia validada dos agregados (M2, item 5) —
 ``processing_queue.resolve_stats_scope`` para a superficie de PARTICIPANTE
@@ -191,9 +192,11 @@ LEGACY_STATE_NOT_REPORTED = "not_reported"
 
 # Plano de exclusao por familia, no proprio envelope (verificavel por teste).
 # ``erase_path`` ausente = familia SEM caminho de expurgo: nao e promessa de
-# limpeza, e a pendencia visivel.
+# limpeza, e a pendencia visivel. O caminho do cache e POR INSTANCIA (arquivo
+# carimbado com propriedade e origem provadas); a exclusao do cache POR
+# RELATION continua sem vinculo comprovavel e nunca acontece por inferencia.
 ERASURE_VECTORS = "core.db.erase_vectors.erase_relation_vectors"
-ERASURE_PENDING = "pending_own_cut"
+ERASURE_CACHE = "core.db.erase_history_cache.erase_instance_history_cache"
 ERASURE_BY_INFERENCE = "not_erased_by_inference"
 
 
@@ -201,7 +204,12 @@ def erasure_map() -> Dict[str, Dict[str, Optional[str]]]:
     """Plano verificavel de exclusao por familia — codigos fixos, sem texto."""
     return {
         "vectors": {"erase_path": ERASURE_VECTORS, "status": "available"},
-        "cache": {"erase_path": None, "status": ERASURE_PENDING},
+        "cache": {
+            "erase_path": ERASURE_CACHE,
+            "status": "available",
+            "scope": "instance",
+            "relation_scope": ERASURE_BY_INFERENCE,
+        },
         "legacy_cache": {"erase_path": None, "status": ERASURE_BY_INFERENCE},
     }
 

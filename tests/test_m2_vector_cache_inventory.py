@@ -1538,11 +1538,18 @@ def test_legacy_cache_is_reported_never_attributed_and_never_erased(
     assert internal["legacy_cache"]["state"] == vci.CACHE_VERIFIED
     assert internal["legacy_cache"]["history_rows"] is None
 
-    # Plano de exclusao verificavel: so vetores tem caminho; cache e legado
-    # continuam SEM caminho, com o motivo estavel no proprio envelope.
+    # Plano de exclusao verificavel: vetores por Relation e o cache local do
+    # mem0 POR INSTANCIA tem caminho; a exclusao do cache por Relation continua
+    # sem vinculo comprovavel (nunca por inferencia) e o legado segue SEM
+    # caminho, com o motivo estavel no proprio envelope.
     erasure = report["erasure"]
     assert erasure["vectors"]["erase_path"] == vci.ERASURE_VECTORS
-    assert erasure["cache"] == {"erase_path": None, "status": vci.ERASURE_PENDING}
+    assert erasure["cache"] == {
+        "erase_path": vci.ERASURE_CACHE,
+        "status": "available",
+        "scope": "instance",
+        "relation_scope": vci.ERASURE_BY_INFERENCE,
+    }
     assert erasure["legacy_cache"] == {
         "erase_path": None,
         "status": vci.ERASURE_BY_INFERENCE,
