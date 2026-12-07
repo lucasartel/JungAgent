@@ -30,8 +30,10 @@ import os
 import inspect
 import logging
 import math
+import sqlite3
 import stat
 import urllib.parse
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -171,6 +173,13 @@ _HISTORY_CACHE_PREFIX = "mem0_history."
 _HISTORY_CACHE_SUFFIX = ".db"
 # Limite conservador de componente de caminho em bytes (Linux/ext4: 255).
 _FILENAME_MAX_BYTES = 255
+# Marcador de CRIACAO do cache de historico: tabela gravada DENTRO do proprio
+# arquivo pela instancia dona, no momento em que o runtime opt-in cria o
+# arquivo. ``history``/``messages`` sao do mem0; esta tabela e do corte e
+# carimba a ORIGEM do arquivo (quem o criou). Sem ela, o conteudo do arquivo
+# nao tem dono verificavel — uma copia do cache de outra instancia tem o
+# mesmo formato, o mesmo nome possivel e nenhum rastro de quem a fez.
+_HISTORY_CACHE_MARKER_TABLE = "cache_origin_evidence"
 
 
 def history_cache_stamp(instance: Any) -> Optional[str]:
@@ -241,27 +250,132 @@ def history_cache_instance_of(path: Any) -> Optional[str]:
     return instance
 
 
-def history_cache_origin(path: Any) -> Dict[str, Any]:
-    """Prova de ORIGEM do arquivo de cache: arquivo comum, sem alias, dono unico.
+def _marker_instance(instance: Any) -> str:
+    """Nome de instancia usado no marcador de criacao (sem espacos laterais)."""
+    return str(instance or "").strip()
 
-    O nome carimbado prova como o caminho foi CONSTRUIDO, nao quem escreveu o
-    arquivo: um link simbolico para o cache de OUTRA instancia (ou um hardlink
-    / arquivo compartilhado por dois nomes) faria as contagens dela serem
-    atribuidas a esta instancia. A prova exigida aqui e de IDENTIDADE do
-    arquivo sob o nome:
 
-    - o nome final e um arquivo COMUM (``lstat``: nao link simbolico, nao
-      diretorio, nao fifo) — o conteudo lido e o do nome pedido;
-    - o inode tem UM unico nome (``st_nlink == 1``): o mesmo conteudo nao esta
-      registrado sob outro nome (nem de outra instancia).
+def _open_history_cache_ro(path: Any) -> sqlite3.Connection:
+    """Abre o cache de historico SOMENTE LEITURA (``mode=ro``), URI escapado.
 
-    Estados: ``verified`` (arquivo presente e sem alias), ``absent`` (sem
-    arquivo — nada la para atribuir) ou ``unknown`` com o motivo estavel
-    ``cache_origin_unverifiable`` (alias, tipo inesperado ou duvida). Limites
-    declarados: uma COPIA byte a byte e um bind mount nao sao distinguiveis
-    por filesystem — para esses a prova restante e a do nome (carimbo
-    lossless). Sem prova, nada e atribuido.
+    O carimbo lossless da instancia pode conter ``%`` (ex.: ``a%2Fb``) e o URI
+    do SQLite decodificaria outro arquivo — o caminho vai ESCAPADO. Nunca cria
+    arquivo: ``mode=ro`` falha em vez de criar.
     """
+    uri = "file:" + urllib.parse.quote(str(path), safe="/") + "?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+def history_cache_evidence(conn: Any, instance: Any) -> bool:
+    """O marcador de criacao DENTRO do arquivo declara exatamente ``instance``?
+
+    ``True`` somente com UMA linha de ``cache_origin_evidence`` cuja instancia
+    e a pedida. Tabela ausente, marcador ilegivel (arquivo que nao e o cache
+    registrado), de OUTRA instancia ou duplicado respondem ``False``: sem
+    evidencia de criacao, nada e atribuido. A leitura usa a conexao passada —
+    quem chama e responsavel por garantir que a conexao e a do arquivo que
+    esta sendo conferido (leitura pineada no inventario).
+    """
+    name = _marker_instance(instance)
+    if not name:
+        return False
+    try:
+        rows = conn.execute(
+            f"SELECT instance FROM {_HISTORY_CACHE_MARKER_TABLE}"
+        ).fetchall()
+    except Exception:
+        return False
+    return len(rows) == 1 and str(rows[0][0]) == name
+
+
+def history_cache_attest(path: Any, instance: Any) -> Dict[str, Any]:
+    """Registra a CRIACAO do cache da instancia (evidencia de origem no arquivo).
+
+    Chamado pelo runtime opt-in (``_build_mem0_config``) no momento em que o
+    arquivo de cache e CRIADO. Um arquivo ja existente NUNCA e adotado — ele
+    pode ser uma COPIA do cache de outra instancia (ou um renomeado) e adotar
+    seria atribuir linhas alheias a esta instancia — e responde ``skipped``.
+    Sem este registro o inventario nunca atribui contagens ao arquivo.
+
+    Estados: ``attested`` (arquivo criado agora e registrado para a
+    instancia), ``already_attested`` (o arquivo ja declara exatamente esta
+    instancia) ou ``skipped`` com motivo estavel (nome sem vinculo
+    verificavel, arquivo existente sem a declaracao desta instancia, falha de
+    escrita). Limites declarados: quem pode reescrever o CONTEUDO do arquivo
+    pode forjar o marcador — a prova e de que o arquivo e o mesmo criado pela
+    instancia, nao de autoria de cada linha.
+    """
+    name = _marker_instance(instance)
+    if not name or history_cache_instance_of(path) != name:
+        return {"state": "skipped", "reason": "cache_path_binding_unverifiable"}
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
+            conn = _open_history_cache_ro(path)
+        except Exception:
+            return {"state": "skipped", "reason": "cache_origin_unverifiable"}
+        try:
+            if history_cache_evidence(conn, name):
+                return {"state": "already_attested"}
+        finally:
+            conn.close()
+        return {"state": "skipped", "reason": "cache_origin_unverifiable"}
+    except Exception as exc:
+        logger.warning(
+            "mem0: falha ao criar cache de historico error_type=%s",
+            type(exc).__name__,
+        )
+        return {"state": "skipped", "reason": "cache_origin_unverifiable"}
+    os.close(fd)
+    try:
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {_HISTORY_CACHE_MARKER_TABLE} "
+                "(instance TEXT PRIMARY KEY, created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                f"INSERT OR REPLACE INTO {_HISTORY_CACHE_MARKER_TABLE} "
+                "(instance, created_at) VALUES (?, ?)",
+                (name, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning(
+            "mem0: falha ao registrar criacao do cache error_type=%s",
+            type(exc).__name__,
+        )
+        return {"state": "skipped", "reason": "cache_origin_unverifiable"}
+    return {"state": "attested"}
+
+
+def history_cache_origin(path: Any, instance: Any) -> Dict[str, Any]:
+    """Prova de ORIGEM do arquivo de cache: criacao REGISTRADA pela instancia.
+
+    O nome carimbado prova como o caminho foi construido e o ``lstat`` prova a
+    IDENTIDADE de filesystem do nome (arquivo comum, sem link simbolico, com um
+    unico nome) — nenhum dos dois prova quem escreveu o CONTEUDO: uma copia
+    byte a byte do cache de outra instancia sob o nome desta passaria nas duas
+    conferencias e atribuiria linhas alheias a ela. A prova de origem e o
+    marcador de criacao gravado dentro do arquivo pela instancia dona
+    (``history_cache_attest``/``history_cache_evidence``): so o arquivo que
+    declara exatamente esta instancia e ``verified``.
+
+    Copia do cache de outra instancia, arquivo renomeado, arquivo sem
+    marcador, marcador ilegivel ou de outra instancia respondem
+    ``unknown``/``cache_origin_unverifiable`` — sem prova, nada e atribuido.
+
+    Limites declarados: quem pode reescrever o conteudo do arquivo pode forjar
+    o marcador (a prova e de que o arquivo e o mesmo criado pela instancia,
+    nao de autoria de cada linha) e um bind mount continua indistinguivel.
+    Conferencia PONTUAL por caminho: a prova decisiva e reconferida na leitura
+    pineada do inventario (``attributed_cache_state``), sobre o MESMO arquivo
+    lido.
+    """
+    name = _marker_instance(instance)
     try:
         info = os.lstat(str(path))
     except FileNotFoundError:
@@ -273,9 +387,22 @@ def history_cache_origin(path: Any) -> Dict[str, Any]:
         )
         return {"state": "unknown", "reason": "cache_origin_unverifiable"}
     # ``lstat`` nao segue o link: um symlink cai fora de ``S_ISREG`` ja aqui.
-    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-        return {"state": "verified"}
-    return {"state": "unknown", "reason": "cache_origin_unverifiable"}
+    if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        return {"state": "unknown", "reason": "cache_origin_unverifiable"}
+    try:
+        conn = _open_history_cache_ro(path)
+    except Exception as exc:
+        logger.warning(
+            "mem0: marcador de origem do cache ilegivel error_type=%s",
+            type(exc).__name__,
+        )
+        return {"state": "unknown", "reason": "cache_origin_unverifiable"}
+    try:
+        if not history_cache_evidence(conn, name):
+            return {"state": "unknown", "reason": "cache_origin_unverifiable"}
+    finally:
+        conn.close()
+    return {"state": "verified"}
 
 
 def history_cache_binding(instance: Any) -> Dict[str, Any]:
@@ -285,25 +412,27 @@ def history_cache_binding(instance: Any) -> Dict[str, Any]:
     quando (a) o nome do arquivo e o PROPRIO carimbo lossless da instancia
     (round-trip verificado; nomes distintos nunca colidem) e (b) a ORIGEM do
     arquivo sob esse nome esta provada (``history_cache_origin``: arquivo
-    comum, sem link simbolico, sem inode compartilhado). Qualquer duvida
-    responde ``{"state": "unknown", "reason": ...}`` e o inventario NUNCA
-    atribui contagens sem esse vinculo:
+    comum sem alias E marcador de criacao da instancia dentro do arquivo).
+    Qualquer duvida responde ``{"state": "unknown", "reason": ...}`` e o
+    inventario NUNCA atribui contagens sem esse vinculo:
 
     - override operacional ``MEM0_HISTORY_DB_PATH``: o mesmo arquivo pode ser
       apontado por varias instancias (configuracao global compartilhada) e as
       linhas dele nao sao atributiveis a nenhuma;
     - nome sem carimbo verificavel (vazio, longo demais, ou que nao faz
       round-trip);
-    - arquivo com alias de filesystem (``cache_origin_unverifiable``): o nome
-      prova o caminho, mas nao o conteudo — um symlink ou hardlink para o
-      cache de outra instancia jamais rende contagem atribuida.
+    - arquivo sem a evidencia de criacao da instancia (copia do cache de outra
+      instancia, renomeado, arquivo pre-existente nunca adotado pelo runtime,
+      symlink ou inode compartilhado — ``cache_origin_unverifiable``): o nome
+      prova o caminho, a prova de criacao prova a origem, e sem as duas nada e
+      atribuido.
     """
     if os.getenv("MEM0_HISTORY_DB_PATH"):
         return {"state": "unknown", "reason": "cache_path_binding_unverifiable"}
     path = history_cache_path_for(instance)
-    if path is None or history_cache_instance_of(path) != str(instance or "").strip():
+    if path is None or history_cache_instance_of(path) != _marker_instance(instance):
         return {"state": "unknown", "reason": "cache_path_binding_unverifiable"}
-    origin = history_cache_origin(path)
+    origin = history_cache_origin(path, instance)
     if origin.get("state") == "unknown":
         return {
             "state": "unknown",
@@ -332,6 +461,15 @@ def history_per_instance_enabled() -> bool:
         return raw in {"1", "true", "yes", "on"}
 
 
+def configured_history_instance() -> str:
+    """Instancia configurada do processo (a mesma do carimbo e da collection)."""
+    try:
+        from instance_config import AGENT_INSTANCE
+    except Exception:
+        AGENT_INSTANCE = "jung_v1"
+    return str(AGENT_INSTANCE)
+
+
 def history_cache_path() -> Optional[str]:
     """Caminho ATIVO do cache de historico do mem0 do processo em execucao.
 
@@ -344,16 +482,13 @@ def history_cache_path() -> Optional[str]:
     O caminho so e usado quando ``history_per_instance_enabled()`` (ver
     ``_build_mem0_config``): o inventario consulta o caminho pela instancia
     VALIDADA (``history_cache_path_for``/``history_cache_binding``), nunca pela
-    configuracao global do processo.
+    configuracao global do processo. E o MESMO caminho que o ``_build_mem0_config``
+    usa — o modo de runtime do inventario reflete exatamente este valor.
     """
     override = os.getenv("MEM0_HISTORY_DB_PATH")
     if override:
         return override
-    try:
-        from instance_config import AGENT_INSTANCE
-    except Exception:
-        AGENT_INSTANCE = "jung_v1"
-    return history_cache_path_for(AGENT_INSTANCE)
+    return history_cache_path_for(configured_history_instance())
 
 
 def legacy_history_cache_path() -> str:
@@ -464,8 +599,26 @@ def _build_mem0_config() -> dict:
             cache_parent = os.path.dirname(cache_path)
             if cache_parent:
                 os.makedirs(cache_parent, exist_ok=True)
+            # Evidencia de CRIACAO (so no caminho carimbado por instancia, sem
+            # override compartilhado): o runtime registra o arquivo quando o
+            # CRIA. Arquivo pre-existente nunca e adotado — pode ser uma copia
+            # do cache de outra instancia — e fica sem atribuicao no inventario
+            # (``cache_origin_unverifiable``).
+            if not os.getenv("MEM0_HISTORY_DB_PATH"):
+                attestation = history_cache_attest(
+                    cache_path, configured_history_instance()
+                )
+                if attestation.get("state") == "skipped":
+                    logger.warning(
+                        "MEM0: cache de historico sem evidencia de origem "
+                        "(%s); contagens nao serao atribuidas",
+                        attestation.get("reason"),
+                    )
             config["history_db_path"] = cache_path
         else:
+            # Sem caminho por instancia verificavel a configuracao RECORRE ao
+            # cache COMPARTILHADO padrao do mem0 — o modo de runtime do
+            # inventario reflete esse caminho efetivo (nunca ``per_instance``).
             logger.warning(
                 "MEM0: instancia sem carimbo de cache verificavel; "
                 "historico segue no padrao do mem0"

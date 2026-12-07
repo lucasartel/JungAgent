@@ -59,16 +59,27 @@ Regras de verificabilidade (revisoes do corte):
   em ``mem0_memory_adapter``: carimbo lossless, round-trip verificado, nomes
   distintos nunca colidem). Override compartilhado ou nome sem carimbo
   verificavel respondem ``unknown`` com ``cache_path_binding_unverifiable``;
-- **origem do arquivo provada, nao so o nome** — o carimbo prova como o
-  caminho foi construido, nao quem escreveu o arquivo: um link simbolico para
-  o cache de OUTRA instancia (ou um inode compartilhado por dois nomes)
-  jamais rende contagem atribuida. ``history_cache_origin`` exige arquivo
-  comum sem alias (``lstat``: nao link, ``st_nlink == 1``) e a prova e
-  reconferida na leitura; sem ela, ``unknown``/``cache_origin_unverifiable``
-  sem contagens;
+- **origem do arquivo com EVIDENCIA DE CRIACAO, nao so o nome** — o carimbo
+  prova como o caminho foi construido e o ``lstat`` prova a identidade de
+  filesystem do nome; nenhum dos dois prova quem escreveu o conteudo (uma
+  copia byte a byte do cache de OUTRA instancia sob o nome desta passaria nos
+  dois). A prova de origem e o marcador de criacao gravado DENTRO do arquivo
+  pela instancia dona quando o runtime o cria (``history_cache_attest``/
+  ``history_cache_evidence``): copia, renomeado, arquivo sem marcador ou
+  marcador de outra instancia respondem ``unknown``/
+  ``cache_origin_unverifiable`` SEM contagens (``history_cache_origin``);
+- **leitura e prova vao do MESMO arquivo** — a atribuicao le contagens e
+  marcador pelo descritor pineado (``attributed_cache_state``: um unico
+  ``open``, leitura pelo proprio descritor, identidade reconferida apos a
+  leitura e o caminho precisa continuar apontando para o mesmo inode). Uma
+  substituicao do arquivo durante a leitura jamais passa despercebida: sem
+  essa prova, ``unknown``/``cache_origin_unverifiable`` sem contagens;
 - **cache ATIVO x arquivo HISTORICO nunca se confundem** — os campos de topo
   da secao ``cache`` descrevem o runtime (onde caem as linhas NOVAS:
-  ``runtime`` = ``per_instance``/``shared_default``/``shared_override``); o
+  ``runtime`` = ``per_instance``/``shared_default``/``shared_override``; o modo
+  reflete o caminho EFETIVAMENTE usado — opt-in ligado sem caminho por
+  instancia verificavel faz a configuracao recorrer ao padrao compartilhado do
+  mem0 e responde ``shared_default``, nunca ``per_instance``); o
   arquivo carimbado que nao e o ativo aparece so em ``historical_file`` com
   ``active: False``. Ausente ou antigo, ele continua sendo o arquivo
   historico e nunca e apresentado como inventario do runtime;
@@ -96,6 +107,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import stat
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -115,7 +127,9 @@ from core.db.erase_vectors import (
 )
 from mem0_memory_adapter import (
     history_cache_binding,
-    history_cache_origin,
+    history_cache_evidence,
+    history_cache_path,
+    history_cache_path_for,
     history_per_instance_enabled,
     legacy_history_cache_path,
 )
@@ -286,54 +300,179 @@ def _legacy_cache_section(*, probe: bool) -> Dict[str, Any]:
     return section
 
 
-def _runtime_mode() -> str:
+def _runtime_mode(instance: str) -> str:
     """Onde caem as linhas NOVAS do cache de historico HOJE (config do processo).
 
-    - ``per_instance``: opt-in ligado e SEM override — o arquivo carimbado da
-      instancia e o cache ATIVO dela;
+    O modo reflete o caminho EFETIVAMENTE usado pelo runtime — nunca declara
+    ``per_instance`` quando a configuracao recorreu ao cache compartilhado:
+
+    - ``per_instance``: opt-in ligado, SEM override, e com caminho por
+      instancia efetivo — o arquivo carimbado da instancia e o cache ATIVO
+      dela;
     - ``shared_override``: opt-in ligado com ``MEM0_HISTORY_DB_PATH`` — o
       operador apontou um arquivo compartilhado por varias instancias;
-    - ``shared_default``: opt-in desligado (default: o padrao do mem0,
-      compartilhado — e o override esta INERTE, porque o config do mem0 so o
-      usa com o opt-in ligado).
+    - ``shared_default``: o runtime cai no padrao COMPARTILHADO do mem0 (e o
+      override esta INERTE, porque o config do mem0 so o usa com o opt-in
+      ligado): opt-in desligado, ou opt-in ligado sem caminho por instancia
+      verificavel (instancia sem carimbo — o ``_build_mem0_config`` nao tem
+      ``history_db_path`` que usar e o mem0 segue no proprio historico padrao
+      dele).
     """
     if not history_per_instance_enabled():
         return RUNTIME_SHARED_DEFAULT
     if os.getenv("MEM0_HISTORY_DB_PATH"):
         return RUNTIME_SHARED_OVERRIDE
+    if history_cache_path() is None or history_cache_path_for(instance) is None:
+        return RUNTIME_SHARED_DEFAULT
     return RUNTIME_PER_INSTANCE
 
 
-def _attributed_cache(binding: Dict[str, Any]) -> Dict[str, Any]:
-    """Contagens do arquivo COM vinculo provado — origem reconferida na leitura.
+def _unknown_cache(reason: str = REASON_CACHE_ORIGIN_UNVERIFIABLE) -> Dict[str, Any]:
+    """Estado SEM atribuicao e SEM contagens — sem prova, nada e atribuido."""
+    return {
+        "state": CACHE_UNKNOWN,
+        "history_rows": None,
+        "messages_rows": None,
+        "attributed": None,
+        "reason": reason,
+    }
 
-    O nome prova o caminho e a prova de ORIGEM (``history_cache_origin``: sem
-    link simbolico, sem inode compartilhado) prova o conteudo. A prova e
-    reconferida DEPOIS da leitura: se o nome trocou de arquivo entre as duas
-    conferencias, nada e atribuido (``cache_origin_unverifiable``).
+
+def _pinned_cache_snapshot(fd: int, instance: str) -> Dict[str, Any]:
+    """Contagens + prova de origem lidas do MESMO arquivo pineado por ``fd``.
+
+    A leitura passa pelo PROPRIO descritor (``/proc/self/fd/<fd>``), nao pelo
+    caminho: uma substituicao do nome durante a leitura nao alcanca os numeros
+    lidos, e o marcador de criacao conferido e o do arquivo lido. Sem descritor
+    acessivel por nome nao ha como comprovar leitura==prova e a atribuicao e
+    RECUSADA (fail-closed).
     """
-    path = str(binding["path"])
-    section = mem0_cache_state(path)
-    if history_cache_origin(path).get("state") != binding.get("origin"):
+    fd_path = None
+    for candidate in (f"/proc/self/fd/{fd}", f"/dev/fd/{fd}"):
+        if os.path.lexists(candidate):
+            fd_path = candidate
+            break
+    if fd_path is None:
+        return _unknown_cache()
+    uri = "file:" + urllib.parse.quote(fd_path, safe="/") + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except Exception as exc:
+        logger.warning(
+            "vector_cache_inventory: cache ilegivel error_type=%s",
+            type(exc).__name__,
+        )
+        return _unknown_cache()
+    try:
+        cursor = conn.cursor()
+        # Prova de origem PRIMEIRO e no MESMO arquivo: sem o marcador de
+        # criacao da instancia (copia de outra instancia, renomeado, arquivo
+        # nunca registrado), nada e atribuido.
+        if not history_cache_evidence(conn, instance):
+            return _unknown_cache()
+        for table in ("history", "messages"):
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            )
+            if cursor.fetchone() is None:
+                raise ValueError(REASON_CACHE_SCHEMA)
+        history_rows = _count_rows(cursor, "history")
+        messages_rows = _count_rows(cursor, "messages")
+    except Exception as exc:
+        # A origem JA foi provada neste arquivo: a falha aqui e de LEITURA e
+        # segue observavel (``unavailable``), nunca zero. Redacao: so o tipo da
+        # excecao no log; o motivo e token estavel.
+        logger.warning(
+            "vector_cache_inventory: falha ao ler cache error_type=%s",
+            type(exc).__name__,
+        )
         return {
-            "state": CACHE_UNKNOWN,
+            "state": CACHE_UNAVAILABLE,
             "history_rows": None,
             "messages_rows": None,
-            "attributed": None,
-            "reason": REASON_CACHE_ORIGIN_UNVERIFIABLE,
+            "attributed": "instance",
+            "reason": stable_failure_reason(exc, REASON_MEM0_CACHE_FAILED),
         }
-    section["attributed"] = "instance"
-    return section
+    finally:
+        conn.close()
+    return {
+        "state": CACHE_VERIFIED,
+        "history_rows": history_rows,
+        "messages_rows": messages_rows,
+        "attributed": "instance",
+    }
 
 
-def _historical_cache_file(binding: Dict[str, Any]) -> Dict[str, Any]:
+def attributed_cache_state(path: str, instance: str) -> Dict[str, Any]:
+    """Contagens atribuidas SO com leitura pineada — leitura e prova do MESMO arquivo.
+
+    O arquivo e aberto UMA vez (``O_NOFOLLOW``: symlink ja cai fora) e o inode
+    fica pineado pelo descritor; a leitura (contagens e marcador de criacao)
+    passa pelo proprio descritor e o descritor e reconferido depois. O caminho
+    ainda precisa apontar para o MESMO inode ao final: uma substituicao do
+    arquivo entre verificacoes — ou durante a leitura — jamais passa
+    despercebida e responde ``unknown`` sem contagens.
+
+    Ausencia de arquivo e prova (``absent`` com zeros). Sem evidencia de
+    criacao da instancia, sem identidade estavel ou sem descritor acessivel:
+    ``unknown``/``cache_origin_unverifiable`` sem contagens. Falha de leitura
+    com origem provada: ``unavailable`` observavel, nunca zero.
+    """
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return {
+            "state": CACHE_ABSENT,
+            "history_rows": 0,
+            "messages_rows": 0,
+            "attributed": "instance",
+        }
+    except Exception as exc:
+        logger.warning(
+            "vector_cache_inventory: cache inacessivel error_type=%s",
+            type(exc).__name__,
+        )
+        return _unknown_cache()
+    try:
+        before = os.fstat(fd)
+        if not (stat.S_ISREG(before.st_mode) and before.st_nlink == 1):
+            return _unknown_cache()
+        snapshot = _pinned_cache_snapshot(fd, instance)
+        after = os.fstat(fd)
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+            return _unknown_cache()
+        try:
+            current = os.lstat(str(path))
+        except Exception:
+            return _unknown_cache()
+        if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+            return _unknown_cache()
+        return snapshot
+    finally:
+        os.close(fd)
+
+
+def _attributed_cache(binding: Dict[str, Any], instance: str) -> Dict[str, Any]:
+    """Contagens do arquivo COM vinculo e origem provados — na leitura pineada.
+
+    O nome prova o caminho (``history_cache_binding``), a evidencia de CRIACAO
+    dentro do arquivo prova a origem e a leitura pineada prova que leitura e
+    prova vao do MESMO arquivo. Qualquer duvida responde ``unknown`` sem
+    contagens: atribuir sem prova e atribuir linhas de OUTRA instancia.
+    """
+    return attributed_cache_state(str(binding["path"]), instance)
+
+
+def _historical_cache_file(binding: Dict[str, Any], instance: str) -> Dict[str, Any]:
     """Arquivo HISTORICO da instancia: proprio dela, mas NAO e o cache do runtime.
 
     Com o opt-in desligado (ou com override) o arquivo carimbado da instancia
     NAO recebe as linhas novas: ele e reportado AQUI, sempre marcado
     ``active: False``, e nunca substitui o inventario do runtime — que descreve
     onde as linhas novas caem. Ausente ou antigo, continua sendo so o arquivo
-    historico; sem vinculo provado, responde ``unknown`` sem contagens.
+    historico; sem vinculo e origem provados, responde ``unknown`` sem
+    contagens.
     """
     if binding.get("state") != "bound":
         return {
@@ -344,7 +483,7 @@ def _historical_cache_file(binding: Dict[str, Any]) -> Dict[str, Any]:
             "attributed": None,
             "reason": binding.get("reason", REASON_CACHE_BINDING_UNVERIFIABLE),
         }
-    section = _attributed_cache(binding)
+    section = _attributed_cache(binding, instance)
     section["active"] = False
     return section
 
@@ -360,13 +499,14 @@ def _cache_section(relation_id: Optional[str], instance: str) -> Dict[str, Any]:
     - ``per_instance``: o cache ativo e o PROPRIO arquivo carimbado da
       instancia validada e as contagens so aparecem com vinculo VERIFICAVEL
       arquivo<->instancia (``history_cache_binding``: carimbo lossless com
-      round-trip + prova de origem sem alias de filesystem);
+      round-trip + evidencia de CRIACAO registrada dentro do arquivo) e com a
+      leitura pineada (``attributed_cache_state``);
     - ``shared_default``/``shared_override``: o cache ativo e COMPARTILHADO —
       nada e atribuido a uma instancia (``cache_active_shared_unscoped``) e o
       arquivo carimbado dela so aparece como historico.
 
-    Sem vinculo provado o estado e ``unknown`` e as contagens sao ``None``:
-    sem prova, nada e atribuido.
+    Sem vinculo e origem provados o estado e ``unknown`` e as contagens sao
+    ``None``: sem prova, nada e atribuido.
     """
     if relation_id:
         return {
@@ -376,7 +516,7 @@ def _cache_section(relation_id: Optional[str], instance: str) -> Dict[str, Any]:
             "attributed": None,
             "reason": REASON_CACHE_NOT_RELATION_ATTRIBUTABLE,
         }
-    runtime = _runtime_mode()
+    runtime = _runtime_mode(instance)
     binding = history_cache_binding(instance)
     if runtime == RUNTIME_PER_INSTANCE:
         if binding.get("state") != "bound":
@@ -389,7 +529,7 @@ def _cache_section(relation_id: Optional[str], instance: str) -> Dict[str, Any]:
                 "reason": binding.get("reason", REASON_CACHE_BINDING_UNVERIFIABLE),
                 "historical_file": None,
             }
-        section = _attributed_cache(binding)
+        section = _attributed_cache(binding, instance)
         section["runtime"] = runtime
         section["historical_file"] = None
         return section
@@ -400,7 +540,7 @@ def _cache_section(relation_id: Optional[str], instance: str) -> Dict[str, Any]:
         "attributed": None,
         "runtime": runtime,
         "reason": REASON_CACHE_ACTIVE_SHARED,
-        "historical_file": _historical_cache_file(binding),
+        "historical_file": _historical_cache_file(binding, instance),
     }
 
 

@@ -48,26 +48,44 @@ correcao (`docs/M2_CORRECAO_DERIVACOES.md`, Secao 5) e leitores fora de
   `RAILWAY_VOLUME_MOUNT_PATH`/`/data`/`./data`). As contagens do cache so sao
   atribuidas com o **vinculo arquivo<->instancia provado** — o arquivo ativo e
   o proprio arquivo carimbado da instancia VALIDADA (nunca o caminho da
-  configuracao global de outro processo) — e com a **origem do arquivo
-  provada** (`history_cache_origin`): o nome prova como o caminho foi
-  construido, nao quem escreveu o arquivo — um link simbolico para o cache de
-  OUTRA instancia (ou um inode compartilhado por dois nomes) responde
-  `unknown`/`cache_origin_unverifiable` e **nunca atribui contagens**; a prova
-  e reconferida no momento da leitura. Override operacional
-  `MEM0_HISTORY_DB_PATH` pode apontar varias instancias ao mesmo arquivo: sem
-  dono provavel o inventario responde `unknown`/`cache_path_binding_unverifiable`
+  configuracao global de outro processo) — e com a **origem do arquivo com
+  EVIDENCIA DE CRIACAO** (`history_cache_origin`): o nome prova como o caminho
+  foi construido e o `lstat` prova a identidade do nome (arquivo comum, sem
+  link, um so nome), mas **nenhum dos dois prova quem escreveu o conteudo** —
+  uma copia byte a byte do cache de OUTRA instancia sob o nome desta passaria
+  nas duas conferencias e atribuiria linhas alheias a ela (reproduzido na
+  revisao). A prova de origem e o **marcador de criacao gravado DENTRO do
+  arquivo** pela instancia dona no momento em que o runtime o cria
+  (`history_cache_attest`/`history_cache_evidence`, tabela
+  `cache_origin_evidence`): copia do cache de outra instancia, arquivo
+  renomeado, arquivo pre-existente nunca adotado, symlink, inode compartilhado
+  ou marcador ilegivel respondem `unknown`/`cache_origin_unverifiable` e
+  **nunca atribui contagens**. A leitura e a prova vao do **mesmo arquivo**
+  (`attributed_cache_state`: descritor pineado, `O_NOFOLLOW`, leitura pelo
+  proprio descritor, identidade reconferida apos a leitura e o caminho
+  precisando continuar apontando para o mesmo inode): uma substituicao do
+  arquivo durante a leitura tambem responde `unknown` sem contagens. *Limites
+  declarados:* quem pode reescrever o conteudo do arquivo pode forjar o
+  marcador (a prova e de que o arquivo e o mesmo criado pela instancia, nao de
+  autoria de cada linha) e um bind mount continua indistinguivel. Override
+  operacional `MEM0_HISTORY_DB_PATH` pode apontar varias instancias ao mesmo
+  arquivo: sem dono provavel o inventario responde `unknown`/`cache_path_binding_unverifiable`
   e **nunca atribui contagens**. Antes o mem0 usava `~/.mem0/history.db`,
   arquivo UNICO compartilhado por todas as instancias, sem carimbo de escopo.
   O arquivo antigo **nao e movido nem apagado**: vira legado reportado
   (`legacy_history_cache_path`).
 - **Cache ATIVO x arquivo HISTORICO, nunca confundidos**: os campos de topo da
   secao `cache` descrevem o runtime (`runtime`: `per_instance` com o opt-in
-  ligado e sem override, `shared_default` com o opt-in desligado — o padrao do
-  mem0, onde as linhas novas caem hoje — e `shared_override` com
-  `MEM0_HISTORY_DB_PATH`); o arquivo carimbado da instancia que **nao** e o
-  ativo aparece so em `historical_file`, sempre com `active: False`. Ausente ou
-  antigo, ele continua sendo apenas o arquivo historico e **nunca e apresentado
-  como inventario do runtime** (revisao do corte).
+  ligado, sem override e com caminho por instancia efetivo; `shared_default`
+  quando o runtime cai no padrao compartilhado do mem0 — opt-in desligado OU
+  opt-in ligado com instancia sem caminho verificavel, onde a configuracao
+  nao tem `history_db_path` que usar; `shared_override` com
+  `MEM0_HISTORY_DB_PATH`). **O modo reflete o caminho efetivamente usado**: o
+  inventario nunca informa `per_instance` quando a configuracao recorreu ao
+  cache compartilhado (revisao). O arquivo carimbado da instancia que **nao**
+  e o ativo aparece so em `historical_file`, sempre com `active: False`.
+  Ausente ou antigo, ele continua sendo apenas o arquivo historico e **nunca e
+  apresentado como inventario do runtime** (revisao do corte).
 - **Mudanca de runtime SEPARADA e opt-in** (`MEM0_HISTORY_DB_PER_INSTANCE`,
   default OFF): trocar o arquivo ativo do mem0 **nao e somente leitura** —
   tambem troca o historico de MENSAGENS que o mem0 le (tabelas
@@ -105,14 +123,16 @@ correcao (`docs/M2_CORRECAO_DERIVACOES.md`, Secao 5) e leitores fora de
   envelope registra isso (`erasure.cache.status = pending_own_cut`,
   `erasure.legacy_cache.status = not_erased_by_inference`).
 
-## 3. Garantias e testes (`tests/test_m2_vector_cache_inventory.py`, 25)
+## 3. Garantias e testes (`tests/test_m2_vector_cache_inventory.py`, 30)
 
 | Garantia | Como fica | Teste |
 |---|---|---|
 | Inventario do escopo proprio com contagens | Relation conta o proprio namespace; instancia soma as Relations registradas (`coverage: registered_relations`, `complete: False`) | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache`, `test_instance_inventory_totals_vectors_and_counts_the_instance_cache` |
 | Isolamento por instancia e Relation | duas instancias e duas Relations no mesmo banco nunca cruzam contagens; cache local e um arquivo por instancia | `test_two_instances_never_cross_counts` |
 | Vinculo arquivo<->instancia verificavel | caminho derivado da instancia VALIDADA (nunca da config global do processo); carimbo lossless com round-trip | `test_cache_binding_is_scoped_to_the_validated_instance_not_global_config`, `test_cache_path_stamp_is_lossless_and_scoped_per_instance` |
-| Origem do arquivo provada, nao so o nome | link simbolico para o cache de outra instancia e inode compartilhado por dois nomes nunca rendem contagem atribuida (`cache_origin_unverifiable`); nao-arquivo tambem nao prova origem | `test_cache_origin_rejects_symlink_to_another_instance_cache`, `test_cache_origin_rejects_file_shared_by_two_names`, `test_cache_origin_requires_a_plain_file` |
+| Origem do arquivo com evidencia de criacao, nao so o nome | nome e `lstat` nao provam quem escreveu o conteudo: copia do cache de outra instancia, arquivo renomeado e arquivo sem marcador respondem `unknown` SEM contagens (`cache_origin_unverifiable`) — so o marcador de criacao gravado dentro do arquivo pela instancia dona (`history_cache_attest`) prova origem; link simbolico, inode compartilhado e nao-arquivo tambem nunca atribuem | `test_cache_copy_of_another_instance_is_never_attributed`, `test_renamed_cache_file_is_never_attributed_to_its_new_name`, `test_cache_without_creation_evidence_is_never_attributed`, `test_cache_origin_rejects_symlink_to_another_instance_cache`, `test_cache_origin_rejects_file_shared_by_two_names`, `test_cache_origin_requires_a_plain_file` |
+| Leitura e prova do MESMO arquivo | atribuicao por descritor pineado (leitura pelo proprio descritor, identidade reconferida apos a leitura): substituicao do arquivo durante a leitura responde `unknown` sem contagens | `test_substitution_during_read_refuses_attribution` |
+| Modo de runtime reflete o caminho efetivo | opt-in ligado com instancia sem caminho verificavel faz a config recorrer ao padrao compartilhado do mem0: `shared_default`, nunca `per_instance` | `test_runtime_mode_reflects_the_effective_shared_fallback` |
 | Cache ATIVO x arquivo HISTORICO | os campos de topo sao o runtime (`runtime`); o arquivo carimbado nao ativo so aparece em `historical_file` (`active: False`), inclusive quando ausente; os dois modos e a troca entre eles estao cobertos | `test_cache_section_separates_active_cache_from_historical_file`, `test_absent_historical_file_is_never_the_runtime_inventory` |
 | Nomes distintos nunca colidem | `a/b` e `a_b` produzem arquivos distintos, cada um so le as linhas do dono | `test_distinct_instance_names_never_collide_in_cache_paths` |
 | Sem vinculo provado, estado `unknown` | override compartilhado nunca atribui contagens (`cache_path_binding_unverifiable`) | `test_shared_override_never_attributes_cache_counts` |
@@ -124,13 +144,13 @@ correcao (`docs/M2_CORRECAO_DERIVACOES.md`, Secao 5) e leitores fora de
 | Claim alheio/inexistente sem oraculo | sentinela canonica uniforme (`relation_scope_required_for_production`), sem nenhuma contagem consultada | `test_foreign_and_missing_relation_claims_refuse_uniformly` |
 | Revogacao recusa com sentinela de elegibilidade | `relation_not_eligible`, fail-closed | `test_ineligible_relation_is_refused_with_eligibility_sentinel` |
 | Falha de adaptador e recusa observavel, nunca zero | `unknown`/`unavailable`/`partial` com `count: None`; soma parcial nunca vira total | `test_adapter_failures_are_observable_refusals_never_zero` |
-| Falha de leitura de cache nunca e zero | ausencia de arquivo e a unica ausencia que vira zero (e prova); schema errado ou arquivo ilegivel viram `unavailable` | `test_cache_failures_are_observable_refusals_never_zero` |
+| Falha de leitura de cache nunca e zero | ausencia de arquivo e a unica ausencia que vira zero (e prova); sem evidencia de criacao legivel o estado e `unknown` SEM contagens e, com origem provada, schema errado vira `unavailable` observavel | `test_cache_failures_are_observable_refusals_never_zero` |
 | Linhas de cache sem escopo nunca viram contagem de Relation | `cache_rows_not_relation_attributable` | `test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache` |
 | Troca de arquivo ativo e opt-in separado | `MEM0_HISTORY_DB_PER_INSTANCE` default OFF preserva o comportamento existente (sem `history_db_path`); o efeito sobre o historico de mensagens do mem0 esta documentado | `test_mem0_history_runtime_switch_is_opt_in_and_preserves_existing_behavior` |
 | Envelope text-free | texto de memoria/mensagem e identidade de participante nunca aparecem | `test_envelope_never_carries_private_markers` |
 | Caminho de exclusao verificavel por familia | `erasure` fixo no envelope: so vetores tem caminho | `test_legacy_cache_is_reported_never_attributed_and_never_erased` |
 
-Validacao local: `tests/test_m2_vector_cache_inventory.py` (25) e os arquivos
+Validacao local: `tests/test_m2_vector_cache_inventory.py` (30) e os arquivos
 de teste dos modulos tocados (`erase_vectors`, `mem0_memory_adapter`:
 `test_erase_relation_cli`, `test_c12g_relation_vectors`,
 `test_c12g_vector_scope_gate`, `test_mem0_namespace_count`,
@@ -155,8 +175,9 @@ producao sem decisao registrada do mantenedor.
    verificavel para o corte proprio:
    - exclusao POR INSTANCIA do arquivo carimbado `mem0_history.<carimbo>.db`
      (vinculo arquivo<->instancia **e origem do arquivo** verificados antes de
-     qualquer remocao — sem link simbolico, sem inode compartilhado; sem
-     vinculo provado — override compartilhado, alias de filesystem — nada e
+     qualquer remocao — evidencia de criacao registrada dentro do arquivo, sem
+     link simbolico, sem inode compartilhado; sem vinculo provado — override
+     compartilhado, alias de filesystem, copia/rename sem marcador — nada e
      removido por atribuicao), com o mesmo formato do expurgo de vetores
      (preflight -> remocao -> contagem nova -> `unknown`/`unavailable` nunca
      limpo);

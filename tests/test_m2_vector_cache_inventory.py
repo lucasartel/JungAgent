@@ -17,15 +17,21 @@ Garantias pinadas aqui:
   carimbado da instancia validada rende contagens atribuidas; override
   compartilhado, nomes que colidam e caminhos sem carimbo nunca atribuem
   (``cache_path_binding_unverifiable``);
-- ORIGEM do arquivo provada, nao so o nome: link simbolico para o cache de
-  outra instancia e inode compartilhado por dois nomes nunca rendem contagem
-  atribuida (``cache_origin_unverifiable``) — o carimbo prova o caminho, a
-  prova de origem prova o conteudo;
+- ORIGEM do arquivo com EVIDENCIA DE CRIACAO, nao so o nome: o carimbo prova
+  o caminho e o ``lstat`` prova a identidade do nome, mas NENHUM dos dois
+  prova quem escreveu o conteudo — copia byte a byte do cache de outra
+  instancia, arquivo renomeado e arquivo sem marcador nunca rendem contagem
+  atribuida (``cache_origin_unverifiable``); so o marcador de criacao gravado
+  dentro do arquivo pela instancia dona (``history_cache_attest``) prova
+  origem, e a leitura pineada prova que leitura e prova vao do MESMO arquivo
+  (substituicao durante a leitura e recusada);
 - cache ATIVO x arquivo HISTORICO nunca se confundem: os campos de topo da
   secao ``cache`` sao o runtime (``runtime``: ``per_instance`` /
-  ``shared_default`` / ``shared_override``) e o arquivo carimbado que nao e o
-  ativo aparece so em ``historical_file`` com ``active: False`` — ausente ou
-  antigo, nunca e apresentado como inventario do runtime;
+  ``shared_default`` / ``shared_override``, sempre o do caminho EFETIVAMENTE
+  usado — opt-in ligado sem caminho por instancia e ``shared_default``) e o
+  arquivo carimbado que nao e o ativo aparece so em ``historical_file`` com
+  ``active: False`` — ausente ou antigo, nunca e apresentado como inventario
+  do runtime;
 - linhas de cache sem carimbo de escopo NUNCA sao atribuidas a uma Relation
   (recusa ``cache_rows_not_relation_attributable``) — atribuir seria
   inferencia;
@@ -135,8 +141,20 @@ def _register(db, participant, *, instance=_INSTANCE_A, **overrides):
     )
 
 
-def _make_cache(path, history_texts=(), message_texts=()):
-    """Cache local do mem0 com o schema real (history/messages) e marcadores."""
+def _make_cache(path, history_texts=(), message_texts=(), instance=None):
+    """Cache local do mem0 com o schema real (history/messages) e marcadores.
+
+    Com ``instance``, o arquivo e CRIADO pelo caminho do runtime
+    (``history_cache_attest``): o marcador de criacao dentro do arquivo e a
+    evidencia de origem que o inventario exige para atribuir contagens. Sem
+    ``instance`` o arquivo nasce SEM evidencia (copia/remanescente): ele nunca
+    rende contagem atribuida.
+    """
+    if instance is not None:
+        from mem0_memory_adapter import history_cache_attest
+
+        attestation = history_cache_attest(path, instance)
+        assert attestation["state"] == "attested", attestation
     conn = sqlite3.connect(str(path))
     conn.execute(
         "CREATE TABLE history (id TEXT PRIMARY KEY, memory_id TEXT,"
@@ -204,7 +222,7 @@ def test_relation_inventory_counts_own_vectors_and_never_attributes_the_cache(
     tmp_path, monkeypatch
 ):
     _cache_env(monkeypatch, tmp_path)
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [MARK_MESSAGE])
+    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [MARK_MESSAGE], instance=_INSTANCE_A)
     db = _db(tmp_path)
     alice = _register(db, "alice")
     bob = _register(db, "bob")
@@ -240,7 +258,10 @@ def test_instance_inventory_totals_vectors_and_counts_the_instance_cache(
     tmp_path, monkeypatch
 ):
     legacy_path = _cache_env(monkeypatch, tmp_path)
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE])
+    _make_cache(
+        _stamped(_INSTANCE_A), [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE],
+        instance=_INSTANCE_A,
+    )
     _make_cache(legacy_path, [MARK_MEMORY], [])
     db = _db(tmp_path)
     alice = _register(db, "alice")
@@ -299,7 +320,7 @@ def test_trusted_admin_operator_reads_the_instance_inventory(tmp_path, monkeypat
     # Com o opt-in LIGADO o arquivo carimbado e o cache ATIVO da instancia e o
     # admin confiavel le as contagens dele (vinculo provado).
     monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [])
+    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [], instance=_INSTANCE_A)
     db = _db(tmp_path)
     alice = _register(db, "alice")
     bob = _register(db, "bob")
@@ -326,7 +347,7 @@ def test_two_instances_never_cross_counts(tmp_path, monkeypatch):
     # Opt-in ligado: o arquivo carimbado e o cache ATIVO de cada instancia.
     monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     cache_a = _stamped(_INSTANCE_A)
-    _make_cache(cache_a, [MARK_MEMORY], [])
+    _make_cache(cache_a, [MARK_MEMORY], [], instance=_INSTANCE_A)
     db = _db(tmp_path)
     alice = _register(db, "alice", instance=_INSTANCE_A)
     mallory = _register(db, "mallory", instance=_INSTANCE_B)
@@ -340,7 +361,7 @@ def test_two_instances_never_cross_counts(tmp_path, monkeypatch):
 
     cache_b = _stamped(_INSTANCE_B)
     assert cache_a != cache_b
-    _make_cache(cache_b, [MARK_MEMORY, MARK_MEMORY], [])
+    _make_cache(cache_b, [MARK_MEMORY, MARK_MEMORY], [], instance=_INSTANCE_B)
     db_b = _db(tmp_path, name="cache_b.db", instance=_INSTANCE_B)
     mallory_b = _register(db_b, "mallory", instance=_INSTANCE_B)
     adapter_b = FakeAdapter({mallory_b: 7})
@@ -371,8 +392,10 @@ def test_cache_binding_is_scoped_to_the_validated_instance_not_global_config(
     _cache_env(monkeypatch, tmp_path)
     # Config global do processo aponta para OUTRA instancia.
     monkeypatch.setattr(instance_config, "AGENT_INSTANCE", _INSTANCE_B)
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [])
-    _make_cache(_stamped(_INSTANCE_B), [MARK_MEMORY, MARK_MEMORY], [])
+    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [], instance=_INSTANCE_A)
+    _make_cache(
+        _stamped(_INSTANCE_B), [MARK_MEMORY, MARK_MEMORY], [], instance=_INSTANCE_B
+    )
 
     binding = history_cache_binding(_INSTANCE_A)
     assert binding == {
@@ -418,8 +441,10 @@ def test_distinct_instance_names_never_collide_in_cache_paths(tmp_path, monkeypa
 
     # Cada instancia so le as linhas do PROPRIO arquivo, mesmo com os nomes
     # vizinhos que a normalizacao antiga colidia.
-    _make_cache(history_cache_path_for("a/b"), [MARK_MEMORY], [])
-    _make_cache(history_cache_path_for("a_b"), [MARK_MEMORY, MARK_MEMORY], [])
+    _make_cache(history_cache_path_for("a/b"), [MARK_MEMORY], [], instance="a/b")
+    _make_cache(
+        history_cache_path_for("a_b"), [MARK_MEMORY, MARK_MEMORY], [], instance="a_b"
+    )
     monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     for name, expected in (("a/b", 1), ("a_b", 2)):
         assert history_cache_binding(name)["origin"] == "verified"
@@ -486,11 +511,11 @@ def test_cache_origin_rejects_symlink_to_another_instance_cache(tmp_path, monkey
     _cache_env(monkeypatch, tmp_path)
     monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     foreign = Path(_stamped(_INSTANCE_B))
-    _make_cache(foreign, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2)
+    _make_cache(foreign, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2, instance=_INSTANCE_B)
     own = Path(_stamped(_INSTANCE_A))
     own.symlink_to(foreign)
 
-    assert history_cache_origin(str(own)) == {
+    assert history_cache_origin(str(own), _INSTANCE_A) == {
         "state": "unknown",
         "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
     }
@@ -527,7 +552,7 @@ def test_cache_origin_rejects_file_shared_by_two_names(tmp_path, monkeypatch):
     _cache_env(monkeypatch, tmp_path)
     monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     foreign = _stamped(_INSTANCE_B)
-    _make_cache(foreign, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2)
+    _make_cache(foreign, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2, instance=_INSTANCE_B)
     _os.link(foreign, _stamped(_INSTANCE_A))
 
     for instance in (_INSTANCE_A, _INSTANCE_B):
@@ -554,7 +579,7 @@ def test_cache_origin_requires_a_plain_file(tmp_path, monkeypatch):
     _cache_env(monkeypatch, tmp_path)
     Path(_stamped(_INSTANCE_A)).mkdir()
 
-    assert history_cache_origin(_stamped(_INSTANCE_A)) == {
+    assert history_cache_origin(_stamped(_INSTANCE_A), _INSTANCE_A) == {
         "state": "unknown",
         "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
     }
@@ -562,6 +587,171 @@ def test_cache_origin_requires_a_plain_file(tmp_path, monkeypatch):
         "state": "unknown",
         "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
     }
+
+
+# ---------------------------------------------------------------------------
+# Origem com EVIDENCIA DE CRIACAO: copia e renomeado nunca atribuem (revisao)
+# ---------------------------------------------------------------------------
+
+
+def test_cache_copy_of_another_instance_is_never_attributed(tmp_path, monkeypatch):
+    """Copia byte a byte do cache de B sob o nome de A nunca conta para A.
+
+    O nome prova o caminho e o ``lstat`` prova a identidade do nome — nenhum
+    dos dois prova quem escreveu o conteudo. So o marcador de criacao DENTRO do
+    arquivo prova a origem: a copia carrega o marcador de B e responde
+    ``unknown`` SEM contagens para A (revisao: atribuicao por copia).
+    """
+    import shutil
+
+    from mem0_memory_adapter import history_cache_binding
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    cache_b = _stamped(_INSTANCE_B)
+    _make_cache(cache_b, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2, instance=_INSTANCE_B)
+    cache_a = _stamped(_INSTANCE_A)
+    shutil.copyfile(cache_b, cache_a)
+
+    # A copia nao prova origem: nada e atribuido a A.
+    assert history_cache_binding(_INSTANCE_A) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    # O dono REAL do arquivo continua com as contagens dele.
+    assert history_cache_binding(_INSTANCE_B) == {
+        "state": "bound",
+        "path": cache_b,
+        "origin": "verified",
+    }
+
+    db = _db(tmp_path)
+    _register(db, "alice")
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["state"] == vci.CACHE_UNKNOWN
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+    _no_markers(report)
+
+
+def test_renamed_cache_file_is_never_attributed_to_its_new_name(tmp_path, monkeypatch):
+    """Arquivo renomeado para o nome de outra instancia nao herda contagens.
+
+    O marcador de criacao viaja com o CONTEUDO: o arquivo renomeado continua
+    declarando a instancia original e o nome novo nao recebe nada — nem as
+    contagens dele, nem estado de ``verified`` (revisao: atribuicao por
+    renomear).
+    """
+    import os as _os
+
+    from mem0_memory_adapter import history_cache_binding
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    cache_b = _stamped(_INSTANCE_B)
+    _make_cache(cache_b, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2, instance=_INSTANCE_B)
+    cache_a = _stamped(_INSTANCE_A)
+    _os.replace(cache_b, cache_a)  # renomeado: cache de B sob o nome de A
+
+    assert history_cache_binding(_INSTANCE_A) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    # O arquivo de B sumiu do nome dele: ausencia, nunca contagem alheia.
+    assert history_cache_binding(_INSTANCE_B) == {
+        "state": "bound",
+        "path": cache_b,
+        "origin": "absent",
+    }
+
+    db = _db(tmp_path)
+    _register(db, "alice")
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["state"] == vci.CACHE_UNKNOWN
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+    _no_markers(report)
+
+
+def test_cache_without_creation_evidence_is_never_attributed(tmp_path, monkeypatch):
+    """Arquivo SEM marcador de criacao nao tem dono verificavel.
+
+    Um cache pre-existente nunca e ADOTADO pelo runtime (pode ser copia do
+    cache de outra instancia): sem a evidencia registrada na criacao, o
+    inventario responde ``unknown`` SEM contagens.
+    """
+    from mem0_memory_adapter import history_cache_attest, history_cache_binding
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    cache_path = _stamped(_INSTANCE_A)
+    _make_cache(cache_path, [MARK_MEMORY], [MARK_MESSAGE])  # sem marcador
+
+    # O runtime nunca adota arquivo pre-existente sem a declaracao dele.
+    assert history_cache_attest(cache_path, _INSTANCE_A) == {
+        "state": "skipped",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    assert history_cache_binding(_INSTANCE_A) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+
+    db = _db(tmp_path)
+    _register(db, "alice")
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["state"] == vci.CACHE_UNKNOWN
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+    _no_markers(report)
+
+
+def test_substitution_during_read_refuses_attribution(tmp_path, monkeypatch):
+    """Substituicao do arquivo durante a leitura nunca passa despercebida.
+
+    Leitura e prova vao do MESMO arquivo (descritor pineado): se o nome troca
+    de arquivo entre a abertura e o fim da conferencia, a atribuicao e
+    RECUSADA — nada e atribuido ao arquivo novo e nada ao antigo (revisao: a
+    conferencia anterior comparava so o estado textual, nao a identidade).
+    """
+    import os as _os
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    cache_path = _stamped(_INSTANCE_A)
+    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
+    replacement = tmp_path / "replacement.db"
+    _make_cache(replacement, [MARK_MEMORY] * 9, [])
+
+    real_snapshot = vci._pinned_cache_snapshot
+
+    def swap_then_read(fd, instance):
+        # Substituicao DURANTE a leitura: o descritor continua no arquivo
+        # antigo, o caminho ja aponta para outro.
+        _os.replace(str(replacement), cache_path)
+        return real_snapshot(fd, instance)
+
+    monkeypatch.setattr(vci, "_pinned_cache_snapshot", swap_then_read)
+
+    db = _db(tmp_path)
+    _register(db, "alice")
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["state"] == vci.CACHE_UNKNOWN
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+    _no_markers(report)
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +770,10 @@ def test_cache_section_separates_active_cache_from_historical_file(
     MESMO arquivo, e so o papel ativo rende contagem no topo da secao.
     """
     legacy_path = _cache_env(monkeypatch, tmp_path)
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE])
+    _make_cache(
+        _stamped(_INSTANCE_A), [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE],
+        instance=_INSTANCE_A,
+    )
     _make_cache(legacy_path, [MARK_MEMORY], [])
     db = _db(tmp_path)
     _register(db, "alice")
@@ -1057,17 +1250,37 @@ def test_cache_failures_are_observable_refusals_never_zero(tmp_path, monkeypatch
     assert state["messages_rows"] is None
     assert state["reason"] == vci.REASON_MEM0_CACHE_FAILED
 
-    # O envelope de instancia herda a recusa observavel, nunca inventario
-    # vazio apresentado como sucesso. Com o opt-in ligado o arquivo carimbado
-    # e o cache ATIVO da instancia.
+    # No ENVELOPE, arquivo ilegivel nao tem nem a evidencia de criacao
+    # legivel: estado ``unknown`` SEM contagens e SEM atribuicao — nunca zero,
+    # nunca inventario vazio apresentado como sucesso.
     monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     report = vci.internal_vector_cache_inventory(
         db, FakeAdapter({}), configured=True
     )
     assert report["available"] is True
+    assert report["cache"]["state"] == vci.CACHE_UNKNOWN
+    assert report["cache"]["history_rows"] is None
+    assert report["cache"]["messages_rows"] is None
+    assert report["cache"]["attributed"] is None
+    assert report["cache"]["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+
+    # Com ORIGEM provada (marcador de criacao da instancia) e schema quebrado,
+    # a falha de LEITURA continua observavel (``unavailable``) e atribuida ao
+    # dono provado — nunca zero.
+    import os as _os
+
+    from mem0_memory_adapter import history_cache_attest
+
+    _os.remove(cache_path)
+    assert history_cache_attest(cache_path, _INSTANCE_A) == {"state": "attested"}
+    report = vci.internal_vector_cache_inventory(
+        db, FakeAdapter({}), configured=True
+    )
     assert report["cache"]["state"] == vci.CACHE_UNAVAILABLE
     assert report["cache"]["history_rows"] is None
+    assert report["cache"]["messages_rows"] is None
     assert report["cache"]["attributed"] == "instance"
+    assert report["cache"]["reason"] == vci.REASON_CACHE_SCHEMA
     # O legado segue sem contagens mesmo quando a propria leitura falha.
     assert report["legacy_cache"]["history_rows"] is None
     assert legacy_path.name == "history.db"
@@ -1153,6 +1366,15 @@ def test_mem0_history_runtime_switch_is_opt_in_and_preserves_existing_behavior(
     # de mensagens lido pelo mem0 (efeito documentado do opt-in).
     monkeypatch.setenv("MEM0_DIR", str(tmp_path / "mem0dir"))
     assert config["history_db_path"] != legacy_history_cache_path()
+    # O runtime registra a CRIACAO do arquivo: a evidencia de origem que o
+    # inventario exige para atribuir contagens nasce com o arquivo.
+    from mem0_memory_adapter import history_cache_binding
+
+    assert history_cache_binding("jung_cache_x") == {
+        "state": "bound",
+        "path": expected,
+        "origin": "verified",
+    }
 
     # Override operacional so tem efeito com o opt-in ligado.
     monkeypatch.setenv("MEM0_HISTORY_DB_PATH", str(tmp_path / "shared.db"))
@@ -1160,11 +1382,57 @@ def test_mem0_history_runtime_switch_is_opt_in_and_preserves_existing_behavior(
     assert config["history_db_path"] == str(tmp_path / "shared.db")
 
 
+def test_runtime_mode_reflects_the_effective_shared_fallback(tmp_path, monkeypatch):
+    """Opt-in ligado sem caminho por instancia: o modo e o do caminho efetivo.
+
+    Com nome de instancia sem carimbo verificavel o ``_build_mem0_config``
+    recorre ao cache COMPARTILHADO padrao do mem0 (sem ``history_db_path``) e o
+    inventario nunca pode informar ``per_instance``: o modo reflete o caminho
+    efetivamente usado (revisao).
+    """
+    import instance_config
+
+    from mem0_memory_adapter import _build_mem0_config, history_cache_path
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "x" * 400)
+    monkeypatch.setenv("QDRANT_URL", "https://qdrant.test")
+    monkeypatch.setenv("QDRANT_API_KEY", "k")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+
+    # A configuracao nao tem caminho por instancia e recorre ao padrao do mem0.
+    assert history_cache_path() is None
+    config = _build_mem0_config()
+    assert "history_db_path" not in config
+
+    db = _db(tmp_path, instance="x" * 400)
+    _register(db, "alice", instance="x" * 400)
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    # O modo reflete o caminho efetivo: shared_default, nunca per_instance.
+    assert cache["runtime"] == vci.RUNTIME_SHARED_DEFAULT
+    assert cache["state"] == vci.CACHE_UNSCOPED
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ACTIVE_SHARED
+    historical = cache["historical_file"]
+    assert historical["active"] is False
+    assert historical["state"] == vci.CACHE_UNKNOWN
+    assert historical["history_rows"] is None
+    assert historical["messages_rows"] is None
+    assert historical["reason"] == vci.REASON_CACHE_BINDING_UNVERIFIABLE
+    # Nenhum arquivo de cache nasce para instancia sem carimbo verificavel.
+    assert list(tmp_path.glob("mem0_history.*")) == []
+    assert vci._runtime_mode("x" * 400) == vci.RUNTIME_SHARED_DEFAULT
+
+
 def test_legacy_cache_is_reported_never_attributed_and_never_erased(
     tmp_path, monkeypatch
 ):
     legacy_path = _cache_env(monkeypatch, tmp_path)
-    _make_cache(_stamped(_INSTANCE_A), [], [])
+    _make_cache(_stamped(_INSTANCE_A), [], [], instance=_INSTANCE_A)
     _make_cache(legacy_path, [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE])
     db = _db(tmp_path)
     alice = _register(db, "alice")
@@ -1212,7 +1480,7 @@ def test_envelope_never_carries_private_markers(tmp_path, monkeypatch):
     """Text-free: conteudo de memoria/mensagem e identidade de participante
     fora do envelope — so codigos, contagens e carimbos de escopo."""
     legacy_path = _cache_env(monkeypatch, tmp_path)
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [MARK_MESSAGE])
+    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [MARK_MESSAGE], instance=_INSTANCE_A)
     _make_cache(legacy_path, [MARK_MEMORY], [MARK_MESSAGE])
     db = _db(tmp_path)
     alice = _register(db, "alice")
