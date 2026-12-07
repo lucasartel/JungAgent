@@ -103,7 +103,17 @@ afirmado) e a escrita recusa com a sentinela auditavel.
    numericas limitadas das Relations sob escopo validado no servidor, duas
    interfaces separadas, envelope text-free sem identificadores, legado nunca
    contado nem exposto e falha como recusa observavel); os demais agregados
-   globais seguem abertos, como registra o documento do corte.
+   globais seguem abertos, como registra o documento do corte. Inventario de
+   vetores e caches: **parcialmente coberto pelo corte
+   `docs/M2_DERIVACOES_VETORIAIS_CACHES.md`** (inventario SOMENTE LEITURA das
+   derivacoes vetoriais mem0/Qdrant e dos caches locais do mem0 por Relation e
+   instancia, com envelope text-free, legado nunca atribuido por inferencia e
+   plano verificavel de exclusao por familia); o EXPURGO segue aberto —
+   vetores legados e memoria historica do admin exigem decisao registrada do
+   mantenedor e acesso externo, os caches continuam sem caminho de exclusao e o
+   bloqueio de recuperacao das derivacoes vetoriais durante reconciliacao
+   pendente depende de linhagem fonte->vetor e de aprovacao (ver o documento do
+   corte).
 
 Nenhum item acima e declarado aceito por este corte; a suíte completa roda na
 CI `test`.

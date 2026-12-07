@@ -87,6 +87,17 @@ REASON_QDRANT_URL_ABSENT = "qdrant_url_absent"
 # Motivo quando a mensagem que bloqueou a leitura NAO e codigo proprio.
 REASON_CAPABILITY_UNPROVEN = "capability_unproven"
 
+# Motivos da disponibilidade do armazenamento: acesso nunca e presumido de
+# configuracao — a sondagem de leitura prova, ou o estado nao e ``ready``.
+REASON_STORAGE_ACCESS_UNPROVEN = "storage_access_unproven"
+REASON_VECTOR_STORE_UNAVAILABLE = "vector_store_unavailable"
+
+# Namespace RESERVADO de sondagem de acesso ao armazenamento: nunca e chave de
+# participante nem de Relation e o resultado da leitura e DESCARTADO — so
+# interessa se a leitura acontece (mesmo truque do ``health_check`` do
+# adaptador, que usa ``__health_check__``).
+STORAGE_PROBE_NAMESPACE = "__vector_store_probe__"
+
 # Codigos PRODUZIDOS POR ESTE SISTEMA: o unico texto que pode aparecer em
 # ``detail`` (unavailable) ou ``reason`` (unknown). Mensagem de rede, auth ou
 # provedor pode conter URL, credencial ou dado do provedor, entao NAO entra no
@@ -131,11 +142,69 @@ def _is_configured(explicit: Optional[bool]) -> bool:
 
 
 def _phase(adapter: Any, configured: bool) -> str:
+    """Pre-condicao barata da leitura por Relation (sem rede).
+
+    Nao prova acesso: no caminho por Relation a PROVA e a propria consulta do
+    namespace (que responde ou falha vira ``unavailable``). Quem precisa da
+    disponibilidade do armazenamento com prova usa ``storage_probe``.
+    """
     if not configured:
         return STATE_UNKNOWN
     if adapter is None:
         return STATE_UNAVAILABLE
     return "ready"
+
+
+def storage_probe(adapter: Any, configured: Optional[bool] = None) -> Dict[str, Any]:
+    """Disponibilidade do armazenamento COM prova de acesso (leitura real).
+
+    URL configurada + objeto adaptador NAO comprovam acesso ao Qdrant —
+    ``ready`` so com uma leitura que responde (``storage_phase``). Estados:
+
+    - ``ready``: leitura real respondeu (o resultado e descartado);
+    - ``unknown``/``qdrant_url_absent``: sem URL configurada;
+    - ``unknown``/``storage_access_unproven``: adaptador sem leitura
+      implementada — acesso nao comprovado, nunca ``ready``;
+    - ``unknown``/``capability_unproven``: leitura instalada sem capacidade
+      (``NamespaceReadUnsupported``);
+    - ``unavailable``/``vector_store_unavailable``: a leitura FALHOU (rede,
+      auth, provedor) — so o tipo do erro vai junto, nunca a mensagem.
+    """
+    if not _is_configured(configured):
+        return {"state": STATE_UNKNOWN, "reason": REASON_QDRANT_URL_ABSENT}
+    if adapter is None:
+        return {"state": STATE_UNAVAILABLE, "reason": REASON_VECTOR_STORE_UNAVAILABLE}
+    read = getattr(adapter, "namespace_state", None)
+    if not callable(read):
+        return {"state": STATE_UNKNOWN, "reason": REASON_STORAGE_ACCESS_UNPROVEN}
+    try:
+        read(STORAGE_PROBE_NAMESPACE)
+    except NamespaceReadUnsupported:
+        return {"state": STATE_UNKNOWN, "reason": REASON_CAPABILITY_UNPROVEN}
+    except Exception as exc:
+        logger.warning(
+            "erase_vectors: sondagem de armazenamento falhou error_type=%s",
+            type(exc).__name__,
+        )
+        return {
+            "state": STATE_UNAVAILABLE,
+            "reason": REASON_VECTOR_STORE_UNAVAILABLE,
+            "error": type(exc).__name__,
+        }
+    return {"state": "ready"}
+
+
+def storage_phase(adapter: Any, configured: Optional[bool] = None) -> str:
+    """Fase do armazenamento vetorial: ``unknown``/``unavailable``/``ready``.
+
+    ``ready`` exige PROVA DE ACESSO (leitura real na sondagem
+    ``storage_probe``): URL configurada e objeto adaptador nao bastam, porque
+    nao comprovam que o Qdrant responde. Exposta para superficies que precisam
+    saber se o ARMAZENAMENTO esta provado antes de prometer qualquer zero:
+    ausencia de Relations registradas nao e prova de armazenamento vazio, e
+    sem fase ``ready`` nenhum zero e apresentado.
+    """
+    return storage_probe(adapter, configured)["state"]
 
 
 def _scope_status(conn: Any, relation_id: Any) -> str:
