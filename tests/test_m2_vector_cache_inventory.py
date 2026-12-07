@@ -17,6 +17,15 @@ Garantias pinadas aqui:
   carimbado da instancia validada rende contagens atribuidas; override
   compartilhado, nomes que colidam e caminhos sem carimbo nunca atribuem
   (``cache_path_binding_unverifiable``);
+- ORIGEM do arquivo provada, nao so o nome: link simbolico para o cache de
+  outra instancia e inode compartilhado por dois nomes nunca rendem contagem
+  atribuida (``cache_origin_unverifiable``) — o carimbo prova o caminho, a
+  prova de origem prova o conteudo;
+- cache ATIVO x arquivo HISTORICO nunca se confundem: os campos de topo da
+  secao ``cache`` sao o runtime (``runtime``: ``per_instance`` /
+  ``shared_default`` / ``shared_override``) e o arquivo carimbado que nao e o
+  ativo aparece so em ``historical_file`` com ``active: False`` — ausente ou
+  antigo, nunca e apresentado como inventario do runtime;
 - linhas de cache sem carimbo de escopo NUNCA sao atribuidas a uma Relation
   (recusa ``cache_rows_not_relation_attributable``) — atribuir seria
   inferencia;
@@ -25,10 +34,15 @@ Garantias pinadas aqui:
   contagens em interface nenhuma (``legacy_cache_shared_unscoped``), sempre
   ``attributed: None``/``legacy_unscoped: None`` e acao
   ``quarantined_not_erased``: nunca atribuido, nunca apagado;
+- o legado tambem nao e ORACULO para participantes: a interface de
+  participante responde estado UNIFORME (``not_reported``) e nem consulta o
+  arquivo compartilhado — ausente, valido ou invalido, mesma resposta; o
+  estado segue so na interface interna;
 - zero sem prova nunca e inventario completo: sem Relations registradas o
-  estado e o da DISPONIBILIDADE do armazenamento (``unknown``/``unavailable``
-  com ``count: None`` fora da fase ``ready``) e o total por instancia cobre so
-  as Relations registradas (``coverage``/``complete: False``);
+  estado e o da DISPONIBILIDADE do armazenamento, agora COM prova de acesso
+  (leitura real de sondagem: URL configurada + objeto adaptador nao bastam —
+  adaptador presente e inacessivel nunca e ``ready``) e o total por instancia
+  cobre so as Relations registradas (``coverage``/``complete: False``);
 - registro ausente ou inacessivel vira envelope de RECUSA nas duas interfaces
   (``registry_unavailable``), nunca excecao crua;
 - falha de adaptador ou de leitura de cache e recusa OBSERVAVEL
@@ -44,9 +58,11 @@ Offline: SQLite temporario, adaptador falso, sem mem0, Qdrant, rede ou
 producao. Nenhuma delecao e exercitada porque nenhuma existe neste modulo.
 """
 import json
+import os
 import sqlite3
 import sys
 import threading
+from pathlib import Path
 
 # `core/__init__` importa `core.embeddings` (`from openai import OpenAI`);
 # o stub do conftest nao traz o atributo. Mesmo padrao dos demais testes.
@@ -71,7 +87,12 @@ MARK_MESSAGE = "SEGREDO_DE_MENSAGEM_DO_CACHE"
 
 
 class FakeAdapter:
-    """Adaptador de vetores falso: contagem por Relation, falha injetavel."""
+    """Adaptador de vetores falso: contagem por Relation, falha injetavel.
+
+    ``namespace_state`` implementa a leitura generica usada pela SONDA de
+    acesso ao armazenamento (``erase_vectors.storage_probe``): o resultado e
+    descartado, so a resposta conta como prova de acesso.
+    """
 
     def __init__(self, counts):
         self.counts = dict(counts)
@@ -84,6 +105,14 @@ class FakeAdapter:
         if isinstance(value, BaseException):
             raise value
         return {"count": int(value), "truncated": False, "limit": 100}
+
+    def namespace_state(self, namespace):
+        key = str(namespace)
+        self.calls.append(key)
+        value = self.counts.get(key)
+        if isinstance(value, BaseException):
+            raise value
+        return {"count": int(value or 0), "truncated": False, "limit": 100}
 
 
 def _db(tmp_path, name="cache.db", instance=_INSTANCE_A):
@@ -234,15 +263,25 @@ def test_instance_inventory_totals_vectors_and_counts_the_instance_cache(
         alice,
         bob,
     }
-    assert report["cache"]["state"] == vci.CACHE_VERIFIED
-    assert report["cache"]["history_rows"] == 2
-    assert report["cache"]["messages_rows"] == 1
-    assert report["cache"]["attributed"] == "instance"
-    # Comportamento de runtime preservado por padrao: as linhas novas caem no
-    # padrao compartilhado do mem0 (reportado so como legado, sem contagens).
-    assert report["cache"]["runtime"] == "shared_default"
+    # Comportamento de runtime preservado por padrao (opt-in desligado): as
+    # linhas novas caem no padrao COMPARTILHADO do mem0, entao o cache ATIVO nao
+    # e atribuivel e o arquivo carimbado da instancia aparece SO como historico
+    # (``active: False``) — nunca como inventario do runtime.
+    cache = report["cache"]
+    assert cache["runtime"] == vci.RUNTIME_SHARED_DEFAULT
+    assert cache["state"] == vci.CACHE_UNSCOPED
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ACTIVE_SHARED
+    historical = cache["historical_file"]
+    assert historical["active"] is False
+    assert historical["state"] == vci.CACHE_VERIFIED
+    assert historical["history_rows"] == 2
+    assert historical["messages_rows"] == 1
+    assert historical["attributed"] == "instance"
     # O legado e reportado SEM contagens (arquivo compartilhado, sem escopo),
-    # nunca atribuido e nunca apagado.
+    # nunca atribuido e nunca apagado; so a interface interna le o estado.
     assert report["legacy_cache"]["state"] == vci.CACHE_VERIFIED
     assert report["legacy_cache"]["history_rows"] is None
     assert report["legacy_cache"]["messages_rows"] is None
@@ -257,6 +296,9 @@ def test_trusted_admin_operator_reads_the_instance_inventory(tmp_path, monkeypat
     import instance_config
 
     _cache_env(monkeypatch, tmp_path)
+    # Com o opt-in LIGADO o arquivo carimbado e o cache ATIVO da instancia e o
+    # admin confiavel le as contagens dele (vinculo provado).
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [])
     db = _db(tmp_path)
     alice = _register(db, "alice")
@@ -270,6 +312,9 @@ def test_trusted_admin_operator_reads_the_instance_inventory(tmp_path, monkeypat
     assert report["available"] is True
     assert report["scope"] == "instance"
     assert report["vectors"]["count"] == 8
+    assert report["cache"]["runtime"] == vci.RUNTIME_PER_INSTANCE
+    assert report["cache"]["historical_file"] is None
+    assert report["cache"]["history_rows"] == 1
     assert report["cache"]["attributed"] == "instance"
     assert report["legacy_unscoped"] is None
     _no_markers(report)
@@ -278,6 +323,8 @@ def test_trusted_admin_operator_reads_the_instance_inventory(tmp_path, monkeypat
 def test_two_instances_never_cross_counts(tmp_path, monkeypatch):
     """Isolamento por instancia: mesmo banco, caches e contagens separados."""
     legacy_a = _cache_env(monkeypatch, tmp_path)
+    # Opt-in ligado: o arquivo carimbado e o cache ATIVO de cada instancia.
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     cache_a = _stamped(_INSTANCE_A)
     _make_cache(cache_a, [MARK_MEMORY], [])
     db = _db(tmp_path)
@@ -328,13 +375,18 @@ def test_cache_binding_is_scoped_to_the_validated_instance_not_global_config(
     _make_cache(_stamped(_INSTANCE_B), [MARK_MEMORY, MARK_MEMORY], [])
 
     binding = history_cache_binding(_INSTANCE_A)
-    assert binding == {"state": "bound", "path": _stamped(_INSTANCE_A)}
+    assert binding == {
+        "state": "bound",
+        "path": _stamped(_INSTANCE_A),
+        "origin": "verified",
+    }
     # O caminho ATIVO do runtime segue a config global (uma instancia por
     # processo); o inventario nunca e atribuido a ela por engano.
     assert history_cache_path() == _stamped(_INSTANCE_B)
 
     db = _db(tmp_path, instance=_INSTANCE_A)
     _register(db, "alice", instance=_INSTANCE_A)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
     assert report["agent_instance"] == _INSTANCE_A
     assert report["cache"]["history_rows"] == 1
@@ -354,16 +406,23 @@ def test_distinct_instance_names_never_collide_in_cache_paths(tmp_path, monkeypa
     for name in ("a/b", "a_b"):
         path = history_cache_path_for(name)
         assert path
-        # Round-trip: o arquivo decodifica de volta para o DONO exato.
+        # Round-trip: o arquivo decodifica de volta para o DONO exato. Sem
+        # arquivo ainda, a prova de origem e a de ausencia (``absent``).
         assert history_cache_instance_of(path) == name
-        assert history_cache_binding(name) == {"state": "bound", "path": path}
+        assert history_cache_binding(name) == {
+            "state": "bound",
+            "path": path,
+            "origin": "absent",
+        }
     assert history_cache_path_for("a/b") != history_cache_path_for("a_b")
 
     # Cada instancia so le as linhas do PROPRIO arquivo, mesmo com os nomes
     # vizinhos que a normalizacao antiga colidia.
     _make_cache(history_cache_path_for("a/b"), [MARK_MEMORY], [])
     _make_cache(history_cache_path_for("a_b"), [MARK_MEMORY, MARK_MEMORY], [])
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     for name, expected in (("a/b", 1), ("a_b", 2)):
+        assert history_cache_binding(name)["origin"] == "verified"
         db = _db(tmp_path, name=f"colide_{expected}.db", instance=name)
         _register(db, "alice", instance=name)
         report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
@@ -381,6 +440,8 @@ def test_shared_override_never_attributes_cache_counts(tmp_path, monkeypatch):
     from mem0_memory_adapter import history_cache_binding
 
     _cache_env(monkeypatch, tmp_path)
+    # Opt-in ligado + override: o arquivo ATIVO e o compartilhado do operador.
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     shared = tmp_path / "shared.db"
     monkeypatch.setenv("MEM0_HISTORY_DB_PATH", str(shared))
     _make_cache(shared, [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE])
@@ -394,12 +455,199 @@ def test_shared_override_never_attributes_cache_counts(tmp_path, monkeypatch):
         _register(db, "alice", instance=instance)
         report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
         cache = report["cache"]
+        # Cache ATIVO compartilhado: nada e atribuido a uma instancia, e o
+        # arquivo carimbado dela (que o override deslocou) so aparece como
+        # historico SEM contagens — vinculo quebrado, nada e atribuido.
+        assert cache["runtime"] == vci.RUNTIME_SHARED_OVERRIDE
+        assert cache["state"] == vci.CACHE_UNSCOPED
+        assert cache["history_rows"] is None
+        assert cache["messages_rows"] is None
+        assert cache["attributed"] is None
+        assert cache["reason"] == vci.REASON_CACHE_ACTIVE_SHARED
+        historical = cache["historical_file"]
+        assert historical["active"] is False
+        assert historical["state"] == vci.CACHE_UNKNOWN
+        assert historical["history_rows"] is None
+        assert historical["messages_rows"] is None
+        assert historical["attributed"] is None
+        assert historical["reason"] == vci.REASON_CACHE_BINDING_UNVERIFIABLE
+        _no_markers(report)
+
+
+def test_cache_origin_rejects_symlink_to_another_instance_cache(tmp_path, monkeypatch):
+    """Link simbolico para o cache de OUTRA instancia nunca rende contagem.
+
+    O nome carimbado prova como o caminho foi construido, nao quem escreveu o
+    arquivo: um symlink faria as contagens da outra instancia serem atribuidas
+    a esta (revisao do corte — prova de ORIGEM, nao so de nome).
+    """
+    from mem0_memory_adapter import history_cache_binding, history_cache_origin
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    foreign = Path(_stamped(_INSTANCE_B))
+    _make_cache(foreign, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2)
+    own = Path(_stamped(_INSTANCE_A))
+    own.symlink_to(foreign)
+
+    assert history_cache_origin(str(own)) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    assert history_cache_binding(_INSTANCE_A) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    # O dono REAL do arquivo continua com as contagens dele.
+    assert history_cache_binding(_INSTANCE_B)["origin"] == "verified"
+
+    db = _db(tmp_path)
+    _register(db, "alice")
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["state"] == vci.CACHE_UNKNOWN
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+    _no_markers(report)
+
+
+def test_cache_origin_rejects_file_shared_by_two_names(tmp_path, monkeypatch):
+    """Arquivo COMPARTILHADO (mesmo inode sob dois nomes) nao tem dono unico.
+
+    Hardlink do cache de outra instancia sob o nome carimbado desta: as
+    contagens sao de ambas as identidades, logo NINGUEM as recebe — fail-closed
+    nas duas instancias.
+    """
+    import os as _os
+
+    from mem0_memory_adapter import history_cache_binding
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    foreign = _stamped(_INSTANCE_B)
+    _make_cache(foreign, [MARK_MEMORY] * 4, [MARK_MESSAGE] * 2)
+    _os.link(foreign, _stamped(_INSTANCE_A))
+
+    for instance in (_INSTANCE_A, _INSTANCE_B):
+        assert history_cache_binding(instance) == {
+            "state": "unknown",
+            "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+        }
+        db = _db(tmp_path, name=f"share_{instance}.db", instance=instance)
+        _register(db, "alice", instance=instance)
+        report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+        cache = report["cache"]
         assert cache["state"] == vci.CACHE_UNKNOWN
         assert cache["history_rows"] is None
         assert cache["messages_rows"] is None
         assert cache["attributed"] is None
-        assert cache["reason"] == vci.REASON_CACHE_BINDING_UNVERIFIABLE
+        assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
         _no_markers(report)
+
+
+def test_cache_origin_requires_a_plain_file(tmp_path, monkeypatch):
+    """Nao-arquivo sob o nome carimbado (diretorio) tambem nao prova origem."""
+    from mem0_memory_adapter import history_cache_binding, history_cache_origin
+
+    _cache_env(monkeypatch, tmp_path)
+    Path(_stamped(_INSTANCE_A)).mkdir()
+
+    assert history_cache_origin(_stamped(_INSTANCE_A)) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    assert history_cache_binding(_INSTANCE_A) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cache ATIVO x arquivo HISTORICO: nunca se confundem (revisao, ponto 2)
+# ---------------------------------------------------------------------------
+
+
+def test_cache_section_separates_active_cache_from_historical_file(
+    tmp_path, monkeypatch
+):
+    """Os dois modos do runtime e a troca entre eles.
+
+    Opt-in DESLIGADO: o cache ATIVO e o compartilhado do mem0 e o arquivo
+    carimbado da instancia e HISTORICO — nunca o inventario do runtime. Opt-in
+    LIGADO: o arquivo carimbado vira o cache ATIVO. A troca muda o papel do
+    MESMO arquivo, e so o papel ativo rende contagem no topo da secao.
+    """
+    legacy_path = _cache_env(monkeypatch, tmp_path)
+    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY, MARK_MEMORY], [MARK_MESSAGE])
+    _make_cache(legacy_path, [MARK_MEMORY], [])
+    db = _db(tmp_path)
+    _register(db, "alice")
+    adapter = FakeAdapter({})
+
+    # Opt-in desligado: cache ativo compartilhado, arquivo carimbado historico.
+    report = vci.internal_vector_cache_inventory(db, adapter, configured=True)
+    cache = report["cache"]
+    assert cache["runtime"] == vci.RUNTIME_SHARED_DEFAULT
+    assert cache["state"] == vci.CACHE_UNSCOPED
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ACTIVE_SHARED
+    historical = cache["historical_file"]
+    assert historical["active"] is False
+    assert historical["state"] == vci.CACHE_VERIFIED
+    assert historical["history_rows"] == 2
+    assert historical["messages_rows"] == 1
+    assert historical["attributed"] == "instance"
+
+    # Troca de modo: com o opt-in o MESMO arquivo vira o cache ATIVO.
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    report = vci.internal_vector_cache_inventory(db, adapter, configured=True)
+    cache = report["cache"]
+    assert cache["runtime"] == vci.RUNTIME_PER_INSTANCE
+    assert cache["historical_file"] is None
+    assert cache["state"] == vci.CACHE_VERIFIED
+    assert cache["history_rows"] == 2
+    assert cache["messages_rows"] == 1
+    assert cache["attributed"] == "instance"
+
+    # E volta: o arquivo deixa de ser o runtime e volta a ser historico.
+    monkeypatch.delenv("MEM0_HISTORY_DB_PER_INSTANCE")
+    report = vci.internal_vector_cache_inventory(db, adapter, configured=True)
+    cache = report["cache"]
+    assert cache["runtime"] == vci.RUNTIME_SHARED_DEFAULT
+    assert cache["history_rows"] is None
+    assert cache["historical_file"]["active"] is False
+    assert cache["historical_file"]["history_rows"] == 2
+    _no_markers(report)
+
+
+def test_absent_historical_file_is_never_the_runtime_inventory(tmp_path, monkeypatch):
+    """Arquivo carimbado AUSENTE nunca e o inventario do runtime (revisao).
+
+    Com o opt-in desligado as linhas novas caem no compartilhado: reportar o
+    arquivo ausente como ``absent``/zero do cache da instancia seria inventario
+    falso do runtime. O zero pertence ao arquivo HISTORICO, la marcado.
+    """
+    _cache_env(monkeypatch, tmp_path)
+    db = _db(tmp_path)
+    _register(db, "alice")
+
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["runtime"] == vci.RUNTIME_SHARED_DEFAULT
+    assert cache["state"] == vci.CACHE_UNSCOPED
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ACTIVE_SHARED
+    historical = cache["historical_file"]
+    assert historical["active"] is False
+    assert historical["state"] == vci.CACHE_ABSENT
+    assert historical["history_rows"] == 0
+    assert historical["messages_rows"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +690,87 @@ def test_legacy_counts_are_never_exposed_on_any_interface(tmp_path, monkeypatch)
         assert legacy["reason"] == vci.REASON_LEGACY_SHARED_UNSCOPED
         assert report["legacy_unscoped"] is None
         _no_markers(report)
+
+
+def test_participant_interface_never_consults_the_shared_legacy_file(
+    tmp_path, monkeypatch
+):
+    """Legado sem oraculo para participantes (revisao, ponto 4).
+
+    Presenca e estado do arquivo compartilhado (que pode conter dados de OUTRA
+    instancia) nao sao revelados na interface de participante: arquivo ausente,
+    valido e invalido respondem o MESMO estado uniforme, e o arquivo nem e
+    consultado (spy em ``mem0_cache_state``). O estado segue observavel so na
+    interface interna privilegiada, para o plano de exclusao.
+    """
+    import instance_config
+
+    legacy_path = _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", _ADMIN)
+    db = _db(tmp_path)
+    alice = _register(db, "alice")
+    adapter = FakeAdapter({alice: 1})
+
+    def participant_envelopes():
+        return (
+            vci.vector_cache_inventory(
+                db,
+                adapter,
+                participant_user_id="alice",
+                relation_id=alice,
+                configured=True,
+            ),
+            vci.vector_cache_inventory(
+                db, adapter, participant_user_id=_ADMIN, configured=True
+            ),
+        )
+
+    uniform = {
+        "state": vci.LEGACY_STATE_NOT_REPORTED,
+        "history_rows": None,
+        "messages_rows": None,
+        "attributed": None,
+        "action": "quarantined_not_erased",
+        "reason": vci.REASON_LEGACY_SHARED_UNSCOPED,
+    }
+    seen = []
+    # 1) arquivo AUSENTE; 2) arquivo VALIDO com linhas alheias; 3) INVALIDO.
+    assert not legacy_path.exists()
+    seen.append(participant_envelopes())
+    _make_cache(legacy_path, [MARK_MEMORY] * 7, [MARK_MESSAGE] * 3)
+    seen.append(participant_envelopes())
+    with open(legacy_path, "wb") as handle:
+        handle.write(b"nao-sqlite " * 10)
+    seen.append(participant_envelopes())
+
+    for relation_report, admin_report in seen:
+        assert relation_report["legacy_cache"] == uniform
+        assert admin_report["legacy_cache"] == uniform
+        _no_markers(relation_report)
+        _no_markers(admin_report)
+    # Tres estados DISTINTOS do arquivo => mesma resposta: ele nao e consultado.
+    assert seen[0][0]["legacy_cache"] == seen[1][0]["legacy_cache"]
+    assert seen[1][0]["legacy_cache"] == seen[2][0]["legacy_cache"]
+
+    # Prova direta de nao-consulta: qualquer leitura do arquivo compartilhado
+    # pela interface de participante falha o teste.
+    real_state = vci.mem0_cache_state
+
+    def spy(path):
+        if str(path) == str(legacy_path):
+            raise AssertionError("participante nao pode consultar o legado")
+        return real_state(path)
+
+    monkeypatch.setattr(vci, "mem0_cache_state", spy)
+    relation_report, admin_report = participant_envelopes()
+    assert relation_report["legacy_cache"] == uniform
+    assert admin_report["legacy_cache"] == uniform
+
+    # A interface INTERNA privilegiada segue observando o estado (quarentena).
+    monkeypatch.setattr(vci, "mem0_cache_state", real_state)
+    internal = vci.internal_vector_cache_inventory(db, adapter, configured=True)
+    assert internal["legacy_cache"]["state"] == vci.CACHE_UNAVAILABLE
+    assert internal["legacy_cache"]["history_rows"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -598,8 +927,8 @@ def test_zero_relations_never_present_verified_zero_without_storage_proof(
 
     A ausencia de Relations e DISTINTA da disponibilidade do armazenamento:
     fora da fase ``ready`` o estado e o do armazenamento e o zero nunca e
-    prometido; com armazenamento provado o zero cobre so o recorte registrado,
-    nunca o inventario completo.
+    prometido; com armazenamento PROVADO (leitura real de sondagem) o zero
+    cobre so o recorte registrado, nunca o inventario completo.
     """
     _cache_env(monkeypatch, tmp_path)
     db = _db(tmp_path)  # nenhuma Relation registrada
@@ -619,14 +948,84 @@ def test_zero_relations_never_present_verified_zero_without_storage_proof(
     assert report["vectors"]["reason"] == vci.REASON_VECTOR_STORE_UNAVAILABLE
     assert report["vectors"]["relations_inventoried"] == 0
 
-    # Armazenamento provado: zero do recorte REGISTRADO (vazio), com o recorte
-    # declarado — nunca inventario completo.
+    # Armazenamento PROVADO por leitura real: zero do recorte REGISTRADO
+    # (vazio), com o recorte declarado — nunca inventario completo.
     report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
     assert report["vectors"]["state"] == vci.STATE_VERIFIED
     assert report["vectors"]["count"] == 0
     assert report["vectors"]["relations_inventoried"] == 0
     assert report["vectors"]["coverage"] == vci.COVERAGE_REGISTERED_RELATIONS
     assert report["vectors"]["complete"] is False
+
+
+def test_storage_ready_requires_a_real_read_not_configuration(tmp_path, monkeypatch):
+    """URL configurada + objeto adaptador nao comprovam acesso (revisao, ponto 3).
+
+    Adaptador PRESENTE mas INACESSIVEL nunca e ``ready`` e nunca rende zero
+    verificado; adaptador sem leitura implementada e acesso NAO COMPROVADO.
+    """
+    from core.db.erase_vectors import (
+        REASON_CAPABILITY_UNPROVEN,
+        NamespaceReadUnsupported,
+        storage_phase,
+    )
+
+    _cache_env(monkeypatch, tmp_path)
+    db = _db(tmp_path)  # nenhuma Relation registrada
+
+    class UnreachableAdapter:
+        """Adaptador presente, mas o armazenamento nao responde."""
+
+        def namespace_state(self, namespace):
+            raise ConnectionError("qdrant fora do ar")
+
+        def relation_state(self, relation_id):
+            raise ConnectionError("qdrant fora do ar")
+
+    class UnreadableAdapter:
+        """Adaptador sem a capacidade de leitura instalada."""
+
+        def relation_state(self, relation_id):
+            return {"count": 0, "truncated": False, "limit": 100}
+
+    class UnsupportedReadAdapter:
+        """Leitura instalada sem capacidade (sem opt-in de expiradas)."""
+
+        def namespace_state(self, namespace):
+            raise NamespaceReadUnsupported("sem show_expired")
+
+    # Presente mas INACESSIVEL: indisponivel, com o tipo do erro — nunca
+    # ``ready``, nunca zero.
+    report = vci.internal_vector_cache_inventory(
+        db, UnreachableAdapter(), configured=True
+    )
+    assert report["vectors"]["state"] == vci.STATE_UNAVAILABLE
+    assert report["vectors"]["count"] is None
+    assert report["vectors"]["reason"] == vci.REASON_VECTOR_STORE_UNAVAILABLE
+    assert report["vectors"]["error"] == "ConnectionError"
+    _no_markers(report)
+
+    # Sem leitura implementada: acesso nao comprovado, nunca ``ready``.
+    report = vci.internal_vector_cache_inventory(db, UnreadableAdapter(), configured=True)
+    assert report["vectors"]["state"] == vci.STATE_UNKNOWN
+    assert report["vectors"]["count"] is None
+    assert report["vectors"]["reason"] == vci.REASON_STORAGE_ACCESS_UNPROVEN
+
+    # Capacidade de leitura nao comprovada na API instalada: ``unknown``.
+    report = vci.internal_vector_cache_inventory(
+        db, UnsupportedReadAdapter(), configured=True
+    )
+    assert report["vectors"]["state"] == vci.STATE_UNKNOWN
+    assert report["vectors"]["count"] is None
+    assert report["vectors"]["reason"] == REASON_CAPABILITY_UNPROVEN
+
+    # A mesma maquina de estados exposta em ``storage_phase``.
+    assert storage_phase(FakeAdapter({}), True) == "ready"
+    assert storage_phase(UnreachableAdapter(), True) == vci.STATE_UNAVAILABLE
+    assert storage_phase(UnreadableAdapter(), True) == vci.STATE_UNKNOWN
+    assert storage_phase(UnsupportedReadAdapter(), True) == vci.STATE_UNKNOWN
+    assert storage_phase(None, True) == vci.STATE_UNAVAILABLE
+    assert storage_phase(FakeAdapter({}), False) == vci.STATE_UNKNOWN
 
 
 def test_cache_failures_are_observable_refusals_never_zero(tmp_path, monkeypatch):
@@ -659,7 +1058,9 @@ def test_cache_failures_are_observable_refusals_never_zero(tmp_path, monkeypatch
     assert state["reason"] == vci.REASON_MEM0_CACHE_FAILED
 
     # O envelope de instancia herda a recusa observavel, nunca inventario
-    # vazio apresentado como sucesso.
+    # vazio apresentado como sucesso. Com o opt-in ligado o arquivo carimbado
+    # e o cache ATIVO da instancia.
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
     report = vci.internal_vector_cache_inventory(
         db, FakeAdapter({}), configured=True
     )
@@ -773,7 +1174,9 @@ def test_legacy_cache_is_reported_never_attributed_and_never_erased(
         participant_user_id="alice", relation_id=alice, configured=True,
     )
     legacy = report["legacy_cache"]
-    assert legacy["state"] == vci.CACHE_VERIFIED
+    # Na interface de PARTICIPANTE o estado e uniforme: o arquivo compartilhado
+    # nao e oraculo de presenca/estado (revisao do corte).
+    assert legacy["state"] == vci.LEGACY_STATE_NOT_REPORTED
     # SEMPRE sem contagens: o arquivo e compartilhado e as contagens sao sem
     # escopo (podem ser de outra instancia) — nunca reportadas, nunca somadas.
     assert legacy["history_rows"] is None
@@ -784,6 +1187,14 @@ def test_legacy_cache_is_reported_never_attributed_and_never_erased(
     assert legacy["action"] == "quarantined_not_erased"
     assert legacy["reason"] == vci.REASON_LEGACY_SHARED_UNSCOPED
     assert report["legacy_unscoped"] is None
+
+    # O estado da quarentena segue observavel na interface interna (so estado:
+    # conteudo nenhum, em interface nenhuma).
+    internal = vci.internal_vector_cache_inventory(
+        db, FakeAdapter({alice: 1}), configured=True
+    )
+    assert internal["legacy_cache"]["state"] == vci.CACHE_VERIFIED
+    assert internal["legacy_cache"]["history_rows"] is None
 
     # Plano de exclusao verificavel: so vetores tem caminho; cache e legado
     # continuam SEM caminho, com o motivo estavel no proprio envelope.

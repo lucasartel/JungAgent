@@ -25,8 +25,11 @@ exclusao mapeados em ``docs/M2_DERIVACOES_VETORIAIS_CACHES.md``):
   compartilhado por todas as instancias: reportado SEMPRE ``attributed:
   None`` / ``legacy_unscoped: None`` e SEM contagens — as contagens dele sao
   sem escopo (podem incluir linhas de outra instancia) e nunca sao expostas
-  em interface nenhuma (``legacy_cache_shared_unscoped``). Nunca atribuido a
-  escopo algum e nunca apagado por inferencia.
+  em interface nenhuma (``legacy_cache_shared_unscoped``). Alem das contagens,
+  a interface de PARTICIPANTE tambem nao revela presenca nem estado do
+  arquivo (o estado e uniforme ``not_reported`` e o arquivo nem e consultado):
+  so a interface interna privilegiada le o estado, para o plano de exclusao.
+  Nunca atribuido a escopo algum e nunca apagado por inferencia.
 
 Separacao inventario x expurgo: este modulo nao chama ``delete``,
 ``delete_all`` nem qualquer escrita — o expurgo continua em
@@ -48,21 +51,42 @@ mensagem de excecao. Recusa de escopo responde ``available: False`` com
 ``scope: "refused"`` e a sentinela canonica, sem nenhuma contagem e sem
 oraculo de existencia de Relation alheia.
 
-Regras de verificabilidade (revisao do corte):
+Regras de verificabilidade (revisoes do corte):
 
 - **vinculo arquivo<->instancia provado ou estado desconhecido** — as
-  contagens do cache por instancia so sao atribuidas quando o arquivo ativo
-  e o PROPRIO arquivo carimbado da instancia validada (``history_cache_binding``
+  contagens do cache por instancia so sao atribuidas quando o arquivo e o
+  PROPRIO arquivo carimbado da instancia validada (``history_cache_binding``
   em ``mem0_memory_adapter``: carimbo lossless, round-trip verificado, nomes
   distintos nunca colidem). Override compartilhado ou nome sem carimbo
   verificavel respondem ``unknown`` com ``cache_path_binding_unverifiable``;
+- **origem do arquivo provada, nao so o nome** — o carimbo prova como o
+  caminho foi construido, nao quem escreveu o arquivo: um link simbolico para
+  o cache de OUTRA instancia (ou um inode compartilhado por dois nomes)
+  jamais rende contagem atribuida. ``history_cache_origin`` exige arquivo
+  comum sem alias (``lstat``: nao link, ``st_nlink == 1``) e a prova e
+  reconferida na leitura; sem ela, ``unknown``/``cache_origin_unverifiable``
+  sem contagens;
+- **cache ATIVO x arquivo HISTORICO nunca se confundem** — os campos de topo
+  da secao ``cache`` descrevem o runtime (onde caem as linhas NOVAS:
+  ``runtime`` = ``per_instance``/``shared_default``/``shared_override``); o
+  arquivo carimbado que nao e o ativo aparece so em ``historical_file`` com
+  ``active: False``. Ausente ou antigo, ele continua sendo o arquivo
+  historico e nunca e apresentado como inventario do runtime;
 - **contagens sem escopo nunca expostas** — legado compartilhado nunca rende
-  contagem em interface de participante ou instancia;
+  contagem em interface de participante ou instancia, e o cache ativo
+  compartilhado (``shared_default``/``shared_override``) responde
+  ``unscoped``/``cache_active_shared_unscoped`` sem contagens;
+- **legado sem oraculo na interface de participante** — presenca e estado do
+  arquivo compartilhado nao sao revelados la (estado uniforme
+  ``not_reported``, arquivo nem consultado); o estado segue so na interface
+  interna privilegiada;
 - **zero sem prova nunca e inventario completo** — sem Relations registradas a
-  disponibilidade do armazenamento e apurada a parte (``storage_phase`` de
-  ``erase_vectors``) e, sem fase ``ready``, o estado e o do armazenamento com
-  ``count: None``; o total por instancia cobre SOMENTE as Relations
-  registradas (``coverage: registered_relations``, ``complete: False``);
+  disponibilidade do armazenamento e apurada a parte, COM prova de acesso
+  (``storage_probe``/``storage_phase`` de ``erase_vectors``: URL configurada e
+  objeto adaptador nao comprovam que o Qdrant responde — so a leitura real) e,
+  sem fase ``ready``, o estado e o do armazenamento com ``count: None``; o
+  total por instancia cobre SOMENTE as Relations registradas (``coverage:
+  registered_relations``, ``complete: False``);
 - **falha de registro vira recusa, nunca excecao crua** — registro ausente ou
   inacessivel responde o envelope de recusa com ``registry_unavailable`` nas
   duas interfaces.
@@ -70,6 +94,7 @@ Regras de verificabilidade (revisao do corte):
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import urllib.parse
 from datetime import datetime, timezone
@@ -79,14 +104,18 @@ from typing import Any, Dict, List, Optional
 from core.db.aggregate_reasons import stable_failure_reason
 from core.db.erase_vectors import (
     REASON_QDRANT_URL_ABSENT,
+    REASON_STORAGE_ACCESS_UNPROVEN,
+    REASON_VECTOR_STORE_UNAVAILABLE,
     STATE_UNKNOWN,
     STATE_UNAVAILABLE,
     STATE_VERIFIED,
     inventory_relation_vectors,
+    storage_probe,
     storage_phase,
 )
 from mem0_memory_adapter import (
     history_cache_binding,
+    history_cache_origin,
     history_per_instance_enabled,
     legacy_history_cache_path,
 )
@@ -101,6 +130,19 @@ CACHE_VERIFIED = "verified"
 CACHE_UNAVAILABLE = "unavailable"
 # Sem vinculo arquivo<->instancia provado: contagem NUNCA e atribuida.
 CACHE_UNKNOWN = "unknown"
+# Linhas sem carimbo de escopo (cache da Relation ou cache ativo compartilhado):
+# nunca atribuidas a dono algum.
+CACHE_UNSCOPED = "unscoped"
+
+# Onde caem as linhas NOVAS do cache de historico HOJE (config do processo):
+# ``per_instance`` (opt-in ligado, arquivo carimbado e o ATIVO da instancia),
+# ``shared_default`` (opt-in desligado: padrao do mem0, compartilhado) e
+# ``shared_override`` (opt-in ligado com ``MEM0_HISTORY_DB_PATH``: arquivo
+# compartilhado escolhido pelo operador). So ``per_instance`` tem cache ativo
+# atribuivel; nos demais o arquivo carimbado da instancia e HISTORICO.
+RUNTIME_PER_INSTANCE = "per_instance"
+RUNTIME_SHARED_DEFAULT = "shared_default"
+RUNTIME_SHARED_OVERRIDE = "shared_override"
 
 # Motivos estaveis proprios (nunca texto de excecao).
 REASON_INVENTORY_FAILED = "vector_cache_inventory_query_failed"
@@ -109,8 +151,9 @@ REASON_CACHE_SCHEMA = "cache_schema_unexpected"
 REASON_REGISTRY_UNAVAILABLE = "registry_unavailable"
 REASON_CACHE_NOT_RELATION_ATTRIBUTABLE = "cache_rows_not_relation_attributable"
 REASON_CACHE_BINDING_UNVERIFIABLE = "cache_path_binding_unverifiable"
+REASON_CACHE_ORIGIN_UNVERIFIABLE = "cache_origin_unverifiable"
+REASON_CACHE_ACTIVE_SHARED = "cache_active_shared_unscoped"
 REASON_LEGACY_SHARED_UNSCOPED = "legacy_cache_shared_unscoped"
-REASON_VECTOR_STORE_UNAVAILABLE = "vector_store_unavailable"
 
 # Cobertura do total de vetores por instancia: SOMENTE as Relations
 # registradas em ``agent_relations``. Namespaces sem Relation registrada estao
@@ -121,6 +164,12 @@ COVERAGE_REGISTERED_RELATIONS = "registered_relations"
 # Estado agregado das contagens de vetores quando alguma Relation nao foi
 # verificada: a soma parcial NUNCA e apresentada como total.
 STATE_PARTIAL = "partial"
+
+# Estado do cache legado na interface de PARTICIPANTE: UNIFORME e sem consultar
+# o arquivo compartilhado — presenca/estado dele revela que existe derivacao de
+# OUTRA instancia e vira oraculo. So a interface interna privilegiada le o
+# estado (para o plano de exclusao); conteudo nenhum, em interface nenhuma.
+LEGACY_STATE_NOT_REPORTED = "not_reported"
 
 # Plano de exclusao por familia, no proprio envelope (verificavel por teste).
 # ``erase_path`` ausente = familia SEM caminho de expurgo: nao e promessa de
@@ -204,70 +253,155 @@ def mem0_cache_state(path: str) -> Dict[str, Any]:
     }
 
 
-def _legacy_cache_section() -> Dict[str, Any]:
+def _legacy_cache_section(*, probe: bool) -> Dict[str, Any]:
     """Cache pre-corte: reportado SEM contagens, nunca atribuido, nunca apagado.
 
     O arquivo legado e UNICO e compartilhado por todas as instancias: as
     contagens dele sao SEM ESCOPO (podem incluir linhas de outra instancia) e
     NUNCA sao expostas — nem na interface de participante (inclusive de uma
     Relation), nem na interna privilegiada. ``attributed: None`` sozinho nao
-    ocultava as contagens (revisao do corte). O ESTADO (presenca do arquivo em
-    quarentena) segue reportado, para o plano de exclusao; o conteudo jamais.
+    ocultava as contagens (revisao anterior).
+
+    Alem das contagens, a interface de PARTICIPANTE tambem nao revela presenca
+    nem estado do arquivo (seria oraculo de derivacao alheia): la o estado e
+    UNIFORME — ``not_reported`` — e o arquivo nem e consultado, exista ou nao,
+    esteja valido ou nao. O ESTADO (presenca do arquivo em quarentena) segue
+    reportado so na interface interna privilegiada, para o plano de exclusao;
+    o conteudo jamais.
     """
-    probe = mem0_cache_state(legacy_history_cache_path())
     section: Dict[str, Any] = {
-        "state": probe.get("state"),
         "history_rows": None,
         "messages_rows": None,
         "attributed": None,
         "action": "quarantined_not_erased",
+        "reason": REASON_LEGACY_SHARED_UNSCOPED,
     }
-    if probe.get("state") == CACHE_UNAVAILABLE and probe.get("reason"):
-        section["reason"] = probe["reason"]
-    else:
-        section["reason"] = REASON_LEGACY_SHARED_UNSCOPED
+    if not probe:
+        section["state"] = LEGACY_STATE_NOT_REPORTED
+        return section
+    state = mem0_cache_state(legacy_history_cache_path())
+    section["state"] = state.get("state")
+    if state.get("state") == CACHE_UNAVAILABLE and state.get("reason"):
+        section["reason"] = state["reason"]
+    return section
+
+
+def _runtime_mode() -> str:
+    """Onde caem as linhas NOVAS do cache de historico HOJE (config do processo).
+
+    - ``per_instance``: opt-in ligado e SEM override — o arquivo carimbado da
+      instancia e o cache ATIVO dela;
+    - ``shared_override``: opt-in ligado com ``MEM0_HISTORY_DB_PATH`` — o
+      operador apontou um arquivo compartilhado por varias instancias;
+    - ``shared_default``: opt-in desligado (default: o padrao do mem0,
+      compartilhado — e o override esta INERTE, porque o config do mem0 so o
+      usa com o opt-in ligado).
+    """
+    if not history_per_instance_enabled():
+        return RUNTIME_SHARED_DEFAULT
+    if os.getenv("MEM0_HISTORY_DB_PATH"):
+        return RUNTIME_SHARED_OVERRIDE
+    return RUNTIME_PER_INSTANCE
+
+
+def _attributed_cache(binding: Dict[str, Any]) -> Dict[str, Any]:
+    """Contagens do arquivo COM vinculo provado — origem reconferida na leitura.
+
+    O nome prova o caminho e a prova de ORIGEM (``history_cache_origin``: sem
+    link simbolico, sem inode compartilhado) prova o conteudo. A prova e
+    reconferida DEPOIS da leitura: se o nome trocou de arquivo entre as duas
+    conferencias, nada e atribuido (``cache_origin_unverifiable``).
+    """
+    path = str(binding["path"])
+    section = mem0_cache_state(path)
+    if history_cache_origin(path).get("state") != binding.get("origin"):
+        return {
+            "state": CACHE_UNKNOWN,
+            "history_rows": None,
+            "messages_rows": None,
+            "attributed": None,
+            "reason": REASON_CACHE_ORIGIN_UNVERIFIABLE,
+        }
+    section["attributed"] = "instance"
+    return section
+
+
+def _historical_cache_file(binding: Dict[str, Any]) -> Dict[str, Any]:
+    """Arquivo HISTORICO da instancia: proprio dela, mas NAO e o cache do runtime.
+
+    Com o opt-in desligado (ou com override) o arquivo carimbado da instancia
+    NAO recebe as linhas novas: ele e reportado AQUI, sempre marcado
+    ``active: False``, e nunca substitui o inventario do runtime — que descreve
+    onde as linhas novas caem. Ausente ou antigo, continua sendo so o arquivo
+    historico; sem vinculo provado, responde ``unknown`` sem contagens.
+    """
+    if binding.get("state") != "bound":
+        return {
+            "active": False,
+            "state": CACHE_UNKNOWN,
+            "history_rows": None,
+            "messages_rows": None,
+            "attributed": None,
+            "reason": binding.get("reason", REASON_CACHE_BINDING_UNVERIFIABLE),
+        }
+    section = _attributed_cache(binding)
+    section["active"] = False
     return section
 
 
 def _cache_section(relation_id: Optional[str], instance: str) -> Dict[str, Any]:
     """Cache local por escopo. A Relation NUNCA herda contagem por inferencia.
 
-    No nivel instancia as contagens so aparecem com vinculo VERIFICAVEL
-    arquivo<->instancia (``history_cache_binding``): o arquivo ativo e o
-    PROPRIO arquivo carimbado da instancia validada — nunca o caminho da
-    configuracao global de outro processo, nunca um override compartilhado,
-    nunca um nome que colida com o de outra instancia. Sem vinculo provado o
-    estado e ``unknown`` e as contagens sao ``None``: sem prova, nada e
-    atribuido.
+    No nivel instancia os campos de topo descrevem o cache ATIVO (onde caem as
+    linhas NOVAS da instancia, ``runtime``) e o arquivo carimbado que NAO e o
+    ativo aparece a parte, em ``historical_file`` com ``active: False`` — os
+    dois nunca se confundem (revisao do corte):
 
-    ``runtime`` diz onde as linhas NOVAS da instancia caem HOJE
-    (``per_instance`` com o opt-in ligado; ``shared_default`` enquanto o
-    comportamento existente esta preservado — o padrao do mem0, compartilhado
-    e reportado so como legado).
+    - ``per_instance``: o cache ativo e o PROPRIO arquivo carimbado da
+      instancia validada e as contagens so aparecem com vinculo VERIFICAVEL
+      arquivo<->instancia (``history_cache_binding``: carimbo lossless com
+      round-trip + prova de origem sem alias de filesystem);
+    - ``shared_default``/``shared_override``: o cache ativo e COMPARTILHADO —
+      nada e atribuido a uma instancia (``cache_active_shared_unscoped``) e o
+      arquivo carimbado dela so aparece como historico.
+
+    Sem vinculo provado o estado e ``unknown`` e as contagens sao ``None``:
+    sem prova, nada e atribuido.
     """
     if relation_id:
         return {
-            "state": "unscoped",
+            "state": CACHE_UNSCOPED,
             "history_rows": None,
             "messages_rows": None,
             "attributed": None,
             "reason": REASON_CACHE_NOT_RELATION_ATTRIBUTABLE,
         }
+    runtime = _runtime_mode()
     binding = history_cache_binding(instance)
-    if binding.get("state") != "bound":
-        return {
-            "state": CACHE_UNKNOWN,
-            "history_rows": None,
-            "messages_rows": None,
-            "attributed": None,
-            "reason": REASON_CACHE_BINDING_UNVERIFIABLE,
-        }
-    section = mem0_cache_state(str(binding["path"]))
-    section["attributed"] = "instance"
-    section["runtime"] = (
-        "per_instance" if history_per_instance_enabled() else "shared_default"
-    )
-    return section
+    if runtime == RUNTIME_PER_INSTANCE:
+        if binding.get("state") != "bound":
+            return {
+                "state": CACHE_UNKNOWN,
+                "history_rows": None,
+                "messages_rows": None,
+                "attributed": None,
+                "runtime": runtime,
+                "reason": binding.get("reason", REASON_CACHE_BINDING_UNVERIFIABLE),
+                "historical_file": None,
+            }
+        section = _attributed_cache(binding)
+        section["runtime"] = runtime
+        section["historical_file"] = None
+        return section
+    return {
+        "state": CACHE_UNSCOPED,
+        "history_rows": None,
+        "messages_rows": None,
+        "attributed": None,
+        "runtime": runtime,
+        "reason": REASON_CACHE_ACTIVE_SHARED,
+        "historical_file": _historical_cache_file(binding),
+    }
 
 
 def _vector_section(
@@ -313,32 +447,25 @@ def _vector_section(
     if not relation_ids:
         # Ausencia de Relations REGISTRADAS nao e prova de armazenamento vazio
         # e nao rende inventario completo: nada foi verificado. A
-        # disponibilidade do armazenamento e apurada a parte (mesma maquina de
-        # estados fail-closed) e, sem fase ``ready``, nenhum zero e
-        # prometido — o estado e o do armazenamento, com ``count: None``.
-        phase = storage_phase(adapter, configured)
-        if phase == "ready":
-            state: str = STATE_VERIFIED
-            count: Optional[int] = 0
-            reason: Optional[str] = None
-        elif phase == STATE_UNKNOWN:
-            state, count, reason = STATE_UNKNOWN, None, REASON_QDRANT_URL_ABSENT
-        else:
-            state, count, reason = (
-                STATE_UNAVAILABLE,
-                None,
-                REASON_VECTOR_STORE_UNAVAILABLE,
-            )
+        # disponibilidade do armazenamento e apurada a parte, COM PROVA DE
+        # ACESSO (``storage_probe`` de ``erase_vectors``: URL configurada e
+        # objeto adaptador nao comprovam que o Qdrant responde — so a leitura
+        # real prova) e, sem fase ``ready``, nenhum zero e prometido: o estado
+        # e o do armazenamento, com ``count: None``.
+        probe = storage_probe(adapter, configured)
+        ready = probe.get("state") == "ready"
         section: Dict[str, Any] = {
-            "state": state,
-            "count": count,
+            "state": STATE_VERIFIED if ready else probe.get("state"),
+            "count": 0 if ready else None,
             "relations_inventoried": 0,
             "relations": [],
             "coverage": COVERAGE_REGISTERED_RELATIONS,
             "complete": False,
         }
-        if reason:
-            section["reason"] = reason
+        if probe.get("reason"):
+            section["reason"] = probe["reason"]
+        if probe.get("error"):
+            section["error"] = probe["error"]
         return section
     for rid in relation_ids:
         report = inventory_relation_vectors(rid, adapter, configured=configured)
@@ -405,9 +532,15 @@ def inventory_for_scope(
     scope: Any,
     *,
     configured: Optional[bool] = None,
+    legacy_probe: bool = True,
 ) -> Dict[str, Any]:
     """Envelope do inventario sob o escopo JA VALIDADO (mesmo contrato dos
-    agregados: ``AggregateStatsScope``). Nenhuma escrita em nenhum caminho."""
+    agregados: ``AggregateStatsScope``). Nenhuma escrita em nenhum caminho.
+
+    ``legacy_probe=False`` na interface de PARTICIPANTE: a secao do cache
+    legado e uniforme e o arquivo compartilhado nem e consultado (presenca e
+    estado dele sao oraculo de derivacao alheia).
+    """
     instance = str(scope.agent_instance)
     relation_id = str(scope.relation_id) if scope.relation_id else None
     envelope: Dict[str, Any] = {
@@ -422,7 +555,7 @@ def inventory_for_scope(
         db, relation_id, adapter, instance=instance, configured=configured
     )
     envelope["cache"] = _cache_section(relation_id, instance)
-    envelope["legacy_cache"] = _legacy_cache_section()
+    envelope["legacy_cache"] = _legacy_cache_section(probe=legacy_probe)
     envelope["erasure"] = erasure_map()
     # Contagem global de legado NUNCA exposta por escopo por instancia (pode
     # incluir legado de outra instancia em banco/arquivo compartilhado).
@@ -444,7 +577,7 @@ def _refusal(reason: str) -> Dict[str, Any]:
 
 
 def _inventory_or_refusal(
-    db: Any, adapter: Any, scope: Any, *, configured: Optional[bool]
+    db: Any, adapter: Any, scope: Any, *, configured: Optional[bool], legacy_probe: bool
 ) -> Dict[str, Any]:
     """Envelope do inventario ou a recusa PROMETIDA — nunca excecao crua.
 
@@ -454,7 +587,9 @@ def _inventory_or_refusal(
     corte) e nenhum inventario pela metade e apresentado como sucesso.
     """
     try:
-        return inventory_for_scope(db, adapter, scope, configured=configured)
+        return inventory_for_scope(
+            db, adapter, scope, configured=configured, legacy_probe=legacy_probe
+        )
     except Exception as exc:
         reason = stable_failure_reason(exc, REASON_INVENTORY_FAILED)
         logger.warning(
@@ -507,7 +642,11 @@ def vector_cache_inventory(
             type(exc).__name__,
         )
         return _refusal(reason)
-    return _inventory_or_refusal(db, adapter, scope, configured=configured)
+    # Interface de PARTICIPANTE: o arquivo legado compartilhado nem e consultado
+    # (estado uniforme — ver ``_legacy_cache_section``).
+    return _inventory_or_refusal(
+        db, adapter, scope, configured=configured, legacy_probe=False
+    )
 
 
 def internal_vector_cache_inventory(
@@ -537,4 +676,8 @@ def internal_vector_cache_inventory(
             type(exc).__name__,
         )
         return _refusal(reason)
-    return _inventory_or_refusal(db, adapter, scope, configured=configured)
+    # Interface INTERNA privilegiada: o estado do legado em quarentena segue
+    # observavel para o plano de exclusao (conteudo nunca, em interface nenhuma).
+    return _inventory_or_refusal(
+        db, adapter, scope, configured=configured, legacy_probe=True
+    )

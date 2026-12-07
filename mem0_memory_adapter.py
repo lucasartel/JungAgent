@@ -30,6 +30,7 @@ import os
 import inspect
 import logging
 import math
+import stat
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
@@ -240,28 +241,75 @@ def history_cache_instance_of(path: Any) -> Optional[str]:
     return instance
 
 
-def history_cache_binding(instance: Any) -> Dict[str, Any]:
-    """Vinculo verificavel arquivo<->instancia do cache de historico ATIVO.
+def history_cache_origin(path: Any) -> Dict[str, Any]:
+    """Prova de ORIGEM do arquivo de cache: arquivo comum, sem alias, dono unico.
 
-    ``{"state": "bound", "path": ...}`` apenas quando o arquivo ativo da
-    instancia e o PROPRIO arquivo carimbado dela — o nome decodifica de volta
-    a instancia validada e nomes distintos nunca colidem. Qualquer duvida
-    responde ``{"state": "unknown", "reason":
-    "cache_path_binding_unverifiable"}`` e o inventario NUNCA atribui
-    contagens sem esse vinculo:
+    O nome carimbado prova como o caminho foi CONSTRUIDO, nao quem escreveu o
+    arquivo: um link simbolico para o cache de OUTRA instancia (ou um hardlink
+    / arquivo compartilhado por dois nomes) faria as contagens dela serem
+    atribuidas a esta instancia. A prova exigida aqui e de IDENTIDADE do
+    arquivo sob o nome:
+
+    - o nome final e um arquivo COMUM (``lstat``: nao link simbolico, nao
+      diretorio, nao fifo) — o conteudo lido e o do nome pedido;
+    - o inode tem UM unico nome (``st_nlink == 1``): o mesmo conteudo nao esta
+      registrado sob outro nome (nem de outra instancia).
+
+    Estados: ``verified`` (arquivo presente e sem alias), ``absent`` (sem
+    arquivo — nada la para atribuir) ou ``unknown`` com o motivo estavel
+    ``cache_origin_unverifiable`` (alias, tipo inesperado ou duvida). Limites
+    declarados: uma COPIA byte a byte e um bind mount nao sao distinguiveis
+    por filesystem — para esses a prova restante e a do nome (carimbo
+    lossless). Sem prova, nada e atribuido.
+    """
+    try:
+        info = os.lstat(str(path))
+    except FileNotFoundError:
+        return {"state": "absent"}
+    except Exception as exc:
+        logger.warning(
+            "mem0: prova de origem do cache indisponivel error_type=%s",
+            type(exc).__name__,
+        )
+        return {"state": "unknown", "reason": "cache_origin_unverifiable"}
+    # ``lstat`` nao segue o link: um symlink cai fora de ``S_ISREG`` ja aqui.
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return {"state": "verified"}
+    return {"state": "unknown", "reason": "cache_origin_unverifiable"}
+
+
+def history_cache_binding(instance: Any) -> Dict[str, Any]:
+    """Vinculo verificavel arquivo<->instancia do cache de historico da instancia.
+
+    ``{"state": "bound", "path": ..., "origin": "verified"|"absent"}`` apenas
+    quando (a) o nome do arquivo e o PROPRIO carimbo lossless da instancia
+    (round-trip verificado; nomes distintos nunca colidem) e (b) a ORIGEM do
+    arquivo sob esse nome esta provada (``history_cache_origin``: arquivo
+    comum, sem link simbolico, sem inode compartilhado). Qualquer duvida
+    responde ``{"state": "unknown", "reason": ...}`` e o inventario NUNCA
+    atribui contagens sem esse vinculo:
 
     - override operacional ``MEM0_HISTORY_DB_PATH``: o mesmo arquivo pode ser
       apontado por varias instancias (configuracao global compartilhada) e as
       linhas dele nao sao atributiveis a nenhuma;
     - nome sem carimbo verificavel (vazio, longo demais, ou que nao faz
-      round-trip).
+      round-trip);
+    - arquivo com alias de filesystem (``cache_origin_unverifiable``): o nome
+      prova o caminho, mas nao o conteudo — um symlink ou hardlink para o
+      cache de outra instancia jamais rende contagem atribuida.
     """
     if os.getenv("MEM0_HISTORY_DB_PATH"):
         return {"state": "unknown", "reason": "cache_path_binding_unverifiable"}
     path = history_cache_path_for(instance)
     if path is None or history_cache_instance_of(path) != str(instance or "").strip():
         return {"state": "unknown", "reason": "cache_path_binding_unverifiable"}
-    return {"state": "bound", "path": path}
+    origin = history_cache_origin(path)
+    if origin.get("state") == "unknown":
+        return {
+            "state": "unknown",
+            "reason": origin.get("reason", "cache_origin_unverifiable"),
+        }
+    return {"state": "bound", "path": path, "origin": origin["state"]}
 
 
 def history_per_instance_enabled() -> bool:
