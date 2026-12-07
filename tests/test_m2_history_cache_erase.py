@@ -1,10 +1,12 @@
-"""M2 — exclusao verificavel do cache local do mem0 POR INSTANCIA.
+"""M2 — exclusao verificavel do cache local do mem0 POR INSTANCIA: contrato.
 
 Corte proprio do plano da Secao 4 (item 2) de
 ``docs/M2_DERIVACOES_VETORIAIS_CACHES.md``: o caminho de exclusao do arquivo
 carimbado ``mem0_history.<carimbo>.db``, no mesmo formato do expurgo de vetores
 (preflight -> remocao -> contagem nova, ``unknown``/``unavailable`` nunca
-limpo). Garantias pinadas aqui:
+limpo). Garantias pinadas AQUI (contrato de escopo e relatorio; corridas de
+nome em ``tests/test_m2_history_cache_erase_races.py`` e inatividade do SQLite
+em ``tests/test_m2_history_cache_erase_quiescence.py``):
 
 - o alvo e SEMPRE o arquivo da instancia com propriedade e identidade
   comprovadas (marcador de criacao dentro do arquivo + identidade de inode
@@ -14,13 +16,9 @@ limpo). Garantias pinadas aqui:
   outra nem o legado compartilhado;
 - caminhos compartilhados (override ``MEM0_HISTORY_DB_PATH``) e o legado
   (``history.db``) sao RECUSADOS explicitamente;
-- substituicao do arquivo antes da remocao e detectada: nada alheio e removido
-  e o arquivo trocado e restaurado no caminho (nunca atribuido por engano);
-- falha de remocao responde ``unavailable`` observavel e restaura o arquivo;
-  recriacao apos a remocao entra na contagem NOVA e nunca vira limpeza
-  comprovada — ``history_cache_is_clean`` so aceita ausencia/contagens
-  verificadas e zeradas;
 - contagem de preflight ilegivel nunca e convertida em zero (vai ``None``);
+- ``history_cache_is_clean`` exige inatividade do SQLite COMPROVADA
+  (``inactivity == "proven"``) alem de ausencia/contagens novas zeradas;
 - exclusao POR RELATION nao existe e nunca e inferida
   (``erase_relation_history_cache`` recusa sempre, sem tocar arquivo algum);
 - o opt-in de runtime (``MEM0_HISTORY_DB_PER_INSTANCE``) permanece como esta —
@@ -34,103 +32,21 @@ verificavel, nao decisao de expurgo.
 import json
 import os
 import shutil
-import sqlite3
-import sys
 
-# `core/__init__` importa `core.embeddings` (`from openai import OpenAI`);
-# o stub do conftest nao traz o atributo. Mesmo padrao dos demais testes.
-if "openai" in sys.modules:
-    if not hasattr(sys.modules["openai"], "OpenAI"):
-        sys.modules["openai"].OpenAI = object
-else:
-    _oai = type(sys)("openai")
-    _oai.OpenAI = object
-    sys.modules["openai"] = _oai
+from tests.m2_history_cache_erase_support import (  # noqa: E402
+    INSTANCE_A,
+    INSTANCE_B,
+    MARK_MEMORY,
+    MARK_MESSAGE,
+    cache_env,
+    make_cache,
+    rows,
+    stamped,
+)
 
 from core.db import erase_history_cache as ehc  # noqa: E402
 from core.db import vector_cache_inventory as vci  # noqa: E402
-from mem0_memory_adapter import (  # noqa: E402
-    history_cache_attest,
-    history_per_instance_enabled,
-)
-
-_INSTANCE_A = "jung_cache_a"
-_INSTANCE_B = "jung_cache_b"
-
-MARK_MEMORY = "SEGREDO_DE_MEMORIA_DO_CACHE"
-MARK_MESSAGE = "SEGREDO_DE_MENSAGEM_DO_CACHE"
-
-
-def _make_cache(path, history_texts=(), message_texts=(), instance=None):
-    """Cache local do mem0 com o schema real (history/messages) e marcadores.
-
-    Com ``instance``, o arquivo e CRIADO pelo caminho do runtime
-    (``history_cache_attest``): o marcador de criacao dentro do arquivo e a
-    evidencia de origem exigida para qualquer atribuicao/remocao. Sem
-    ``instance`` o arquivo nasce SEM evidencia (copia/remanescente): ele nunca
-    rende atribuicao e nunca e alvo de remocao.
-    """
-    if instance is not None:
-        attestation = history_cache_attest(path, instance)
-        assert attestation["state"] == "attested", attestation
-    conn = sqlite3.connect(str(path))
-    conn.execute(
-        "CREATE TABLE history (id TEXT PRIMARY KEY, memory_id TEXT,"
-        " old_memory TEXT, new_memory TEXT, event TEXT, created_at DATETIME,"
-        " updated_at DATETIME, is_deleted INTEGER, actor_id TEXT, role TEXT)"
-    )
-    conn.execute(
-        "CREATE TABLE messages (id TEXT PRIMARY KEY, session_scope TEXT,"
-        " role TEXT, content TEXT, name TEXT, created_at DATETIME)"
-    )
-    for index, text in enumerate(history_texts):
-        conn.execute(
-            "INSERT INTO history (id, memory_id, old_memory, new_memory, event,"
-            " created_at, is_deleted) VALUES (?, ?, ?, ?, 'ADD', '2026-12-07', 0)",
-            (f"h{index}", f"m{index}", None, text),
-        )
-    for index, text in enumerate(message_texts):
-        conn.execute(
-            "INSERT INTO messages (id, session_scope, role, content, created_at)"
-            " VALUES (?, 'scope', 'user', ?, '2026-12-07')",
-            (f"m{index}", text),
-        )
-    conn.commit()
-    conn.close()
-
-
-def _cache_env(monkeypatch, tmp_path, *, legacy_dir=None):
-    """Fixa os diretorios de cache: arquivo CARIMBADO por instancia + legado.
-
-    SEM override ``MEM0_HISTORY_DB_PATH`` (o override compartilhado e recusado
-    pelo expurgo e tem teste proprio). O opt-in de runtime por instancia fica
-    desligado por padrao aqui.
-    """
-    monkeypatch.delenv("MEM0_HISTORY_DB_PATH", raising=False)
-    monkeypatch.delenv("MEM0_HISTORY_DB_PER_INSTANCE", raising=False)
-    monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", str(tmp_path))
-    legacy = legacy_dir or (tmp_path / "legacy_mem0")
-    legacy.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("MEM0_DIR", str(legacy))
-    return legacy / "history.db"
-
-
-def _stamped(instance):
-    """Caminho carimbado da instancia (a MESMA derivacao do adaptador)."""
-    from mem0_memory_adapter import history_cache_path_for
-
-    path = history_cache_path_for(instance)
-    assert path, "instancia deve produzir carimbo verificavel"
-    return path
-
-
-def _rows(path, table):
-    """Contagem direta de uma tabela do arquivo (conferencia do teste)."""
-    conn = sqlite3.connect(str(path))
-    try:
-        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-    finally:
-        conn.close()
+from mem0_memory_adapter import history_per_instance_enabled  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -141,13 +57,13 @@ def _rows(path, table):
 def test_erase_removes_only_the_proven_instance_cache_and_rechecks_absence(
     tmp_path, monkeypatch
 ):
-    legacy_path = _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
-    _make_cache(_stamped(_INSTANCE_B), [MARK_MEMORY] * 5, [], instance=_INSTANCE_B)
-    _make_cache(legacy_path, [MARK_MEMORY], [MARK_MESSAGE])
+    legacy_path = cache_env(monkeypatch, tmp_path)
+    cache_path = stamped(INSTANCE_A)
+    make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=INSTANCE_A)
+    make_cache(stamped(INSTANCE_B), [MARK_MEMORY] * 5, [], instance=INSTANCE_B)
+    make_cache(legacy_path, [MARK_MEMORY], [MARK_MESSAGE])
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
 
     assert report["state"] == "absent"
     assert report["scope"] == ehc.SCOPE_RESOLVED
@@ -155,6 +71,9 @@ def test_erase_removes_only_the_proven_instance_cache_and_rechecks_absence(
     # Contagens NOVAS apos a remocao: o arquivo da instancia nao existe mais.
     assert report["history_rows"] == 0
     assert report["messages_rows"] == 0
+    # Inatividade COMPROVADA tambem na prova final — sem WAL/descritor aberto.
+    assert report["inactivity"] == ehc.INACTIVITY_PROVEN
+    assert report["auxiliary"] == []
     # Preflight reporta o que existia ANTES da remocao — leitura real, nunca
     # inferida.
     assert report["preflight"] == {
@@ -165,26 +84,26 @@ def test_erase_removes_only_the_proven_instance_cache_and_rechecks_absence(
     assert ehc.history_cache_is_clean(report) is True
     assert not os.path.lexists(cache_path)
     # Alheio intocado: cache da outra instancia e legado seguem com as linhas.
-    assert _rows(_stamped(_INSTANCE_B), "history") == 5
-    assert _rows(legacy_path, "history") == 1
-    assert _rows(legacy_path, "messages") == 1
+    assert rows(stamped(INSTANCE_B), "history") == 5
+    assert rows(legacy_path, "history") == 1
+    assert rows(legacy_path, "messages") == 1
 
 
 def test_two_instances_are_erased_independently_without_crossing(tmp_path, monkeypatch):
-    _cache_env(monkeypatch, tmp_path)
-    path_a = _stamped(_INSTANCE_A)
-    path_b = _stamped(_INSTANCE_B)
-    _make_cache(path_a, [MARK_MEMORY], [MARK_MESSAGE] * 2, instance=_INSTANCE_A)
-    _make_cache(path_b, [MARK_MEMORY] * 3, [MARK_MESSAGE] * 4, instance=_INSTANCE_B)
+    cache_env(monkeypatch, tmp_path)
+    path_a = stamped(INSTANCE_A)
+    path_b = stamped(INSTANCE_B)
+    make_cache(path_a, [MARK_MEMORY], [MARK_MESSAGE] * 2, instance=INSTANCE_A)
+    make_cache(path_b, [MARK_MEMORY] * 3, [MARK_MESSAGE] * 4, instance=INSTANCE_B)
 
-    report_a = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report_a = ehc.erase_instance_history_cache(INSTANCE_A)
     assert report_a["deleted"] is True
     assert report_a["history_rows"] == 0
     # O cache de B nao entra no relatorio de A e nao e tocado.
-    assert _rows(path_b, "history") == 3
-    assert _rows(path_b, "messages") == 4
+    assert rows(path_b, "history") == 3
+    assert rows(path_b, "messages") == 4
 
-    report_b = ehc.erase_instance_history_cache(_INSTANCE_B)
+    report_b = ehc.erase_instance_history_cache(INSTANCE_B)
     assert report_b["preflight"] == {
         "state": "verified",
         "history_rows": 3,
@@ -202,12 +121,12 @@ def test_two_instances_are_erased_independently_without_crossing(tmp_path, monke
 
 
 def test_erase_refuses_shared_override_and_touches_nothing(tmp_path, monkeypatch):
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
+    cache_env(monkeypatch, tmp_path)
+    cache_path = stamped(INSTANCE_A)
+    make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=INSTANCE_A)
     monkeypatch.setenv("MEM0_HISTORY_DB_PATH", str(tmp_path / "shared.db"))
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
 
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_BINDING_UNVERIFIABLE
@@ -215,7 +134,7 @@ def test_erase_refuses_shared_override_and_touches_nothing(tmp_path, monkeypatch
     assert report["history_rows"] is None
     assert report["messages_rows"] is None
     assert ehc.history_cache_is_clean(report) is False
-    assert _rows(cache_path, "history") == 2
+    assert rows(cache_path, "history") == 2
 
 
 def test_erase_refuses_the_shared_legacy_cache_guard(tmp_path, monkeypatch):
@@ -225,26 +144,26 @@ def test_erase_refuses_the_shared_legacy_cache_guard(tmp_path, monkeypatch):
     responde recusa mesmo que um caminho derivado venha a alcanca-lo — o
     comportamento de nunca tocar o legado tambem e coberto pelo caminho feliz.
     """
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY], [MARK_MESSAGE], instance=_INSTANCE_A)
+    cache_env(monkeypatch, tmp_path)
+    cache_path = stamped(INSTANCE_A)
+    make_cache(cache_path, [MARK_MEMORY], [MARK_MESSAGE], instance=INSTANCE_A)
     monkeypatch.setattr(ehc, "legacy_history_cache_path", lambda: cache_path)
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
 
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_LEGACY_SHARED
     assert report["deleted"] is False
     assert ehc.history_cache_is_clean(report) is False
-    assert _rows(cache_path, "history") == 1
+    assert rows(cache_path, "history") == 1
 
 
 def test_erase_refuses_cache_without_creation_evidence(tmp_path, monkeypatch):
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 4, [MARK_MESSAGE])
+    cache_env(monkeypatch, tmp_path)
+    cache_path = stamped(INSTANCE_A)
+    make_cache(cache_path, [MARK_MEMORY] * 4, [MARK_MESSAGE])
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
 
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_ORIGIN_UNVERIFIABLE
@@ -252,219 +171,84 @@ def test_erase_refuses_cache_without_creation_evidence(tmp_path, monkeypatch):
     assert report["history_rows"] is None
     assert report["messages_rows"] is None
     assert ehc.history_cache_is_clean(report) is False
-    assert _rows(cache_path, "history") == 4
+    assert rows(cache_path, "history") == 4
 
 
 def test_erase_refuses_foreign_cache_copied_to_the_instance_name(
     tmp_path, monkeypatch
 ):
     """Copia byte a byte do cache de OUTRA instancia nunca e removida."""
-    _cache_env(monkeypatch, tmp_path)
-    path_a = _stamped(_INSTANCE_A)
-    path_b = _stamped(_INSTANCE_B)
-    _make_cache(path_b, [MARK_MEMORY] * 3, [MARK_MESSAGE], instance=_INSTANCE_B)
+    cache_env(monkeypatch, tmp_path)
+    path_a = stamped(INSTANCE_A)
+    path_b = stamped(INSTANCE_B)
+    make_cache(path_b, [MARK_MEMORY] * 3, [MARK_MESSAGE], instance=INSTANCE_B)
     shutil.copyfile(path_b, path_a)
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
 
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_ORIGIN_UNVERIFIABLE
     assert report["deleted"] is False
     assert ehc.history_cache_is_clean(report) is False
     # Nem a copia nem o original sao tocados.
-    assert _rows(path_a, "history") == 3
-    assert _rows(path_b, "history") == 3
+    assert rows(path_a, "history") == 3
+    assert rows(path_b, "history") == 3
 
 
 def test_erase_refuses_renamed_foreign_cache_at_the_instance_name(
     tmp_path, monkeypatch
 ):
     """Arquivo renomeado para o nome da instancia continua sendo de outra."""
-    _cache_env(monkeypatch, tmp_path)
-    path_a = _stamped(_INSTANCE_A)
-    path_b = _stamped(_INSTANCE_B)
-    _make_cache(path_b, [MARK_MEMORY] * 3, [MARK_MESSAGE], instance=_INSTANCE_B)
+    cache_env(monkeypatch, tmp_path)
+    path_a = stamped(INSTANCE_A)
+    path_b = stamped(INSTANCE_B)
+    make_cache(path_b, [MARK_MEMORY] * 3, [MARK_MESSAGE], instance=INSTANCE_B)
     os.replace(path_b, path_a)
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
 
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_ORIGIN_UNVERIFIABLE
     assert report["deleted"] is False
     assert ehc.history_cache_is_clean(report) is False
-    assert _rows(path_a, "history") == 3
+    assert rows(path_a, "history") == 3
 
 
 def test_erase_refuses_symlink_and_shared_inode(tmp_path, monkeypatch):
-    _cache_env(monkeypatch, tmp_path)
+    cache_env(monkeypatch, tmp_path)
     # Symlink no nome carimbado: nunca e arquivo comum do alvo.
     real = tmp_path / "real_cache.db"
-    _make_cache(real, [MARK_MEMORY] * 2, [])
-    cache_path = _stamped(_INSTANCE_A)
+    make_cache(real, [MARK_MEMORY] * 2, [])
+    cache_path = stamped(INSTANCE_A)
     os.symlink(str(real), cache_path)
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_ORIGIN_UNVERIFIABLE
     assert report["deleted"] is False
     assert ehc.history_cache_is_clean(report) is False
     assert os.path.islink(cache_path)
-    assert _rows(real, "history") == 2
+    assert rows(real, "history") == 2
 
     # Inode compartilhado por dois nomes (hardlink): sem dono exclusivo.
     os.unlink(cache_path)
-    own = _stamped(_INSTANCE_B)
-    _make_cache(own, [MARK_MEMORY] * 5, [], instance=_INSTANCE_B)
+    own = stamped(INSTANCE_B)
+    make_cache(own, [MARK_MEMORY] * 5, [], instance=INSTANCE_B)
     alias = tmp_path / "alias.db"
     os.link(own, alias)
 
-    report = ehc.erase_instance_history_cache(_INSTANCE_B)
+    report = ehc.erase_instance_history_cache(INSTANCE_B)
     assert report["state"] == "unknown"
     assert report["scope"] == ehc.SCOPE_ORIGIN_UNVERIFIABLE
     assert report["deleted"] is False
     assert ehc.history_cache_is_clean(report) is False
-    assert _rows(own, "history") == 5
-    assert _rows(alias, "history") == 5
+    assert rows(own, "history") == 5
+    assert rows(alias, "history") == 5
 
 
 # ---------------------------------------------------------------------------
-# Substituicao de arquivo, falhas e recriacao: nunca limpeza comprovada
+# Veredito de limpeza: inatividade comprovada + contagens novas zeradas
 # ---------------------------------------------------------------------------
-
-
-def test_substitution_before_removal_is_refused_and_the_swapped_file_survives(
-    tmp_path, monkeypatch
-):
-    """Troca do arquivo entre o preflight e a remocao nunca apaga o alheio.
-
-    A remocao move o nome para um nome unico e confere a IDENTIDADE do arquivo
-    movido antes do unlink: com o caminho ja trocado, a identidade nao bate, a
-    remocao e recusada e o arquivo trocado e restaurado no caminho.
-    """
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
-    replacement = tmp_path / "foreign_cache.db"
-    _make_cache(replacement, [MARK_MEMORY] * 9, [])
-
-    real_snapshot = vci._pinned_cache_snapshot
-    swapped = {"done": False}
-
-    def swap_then_snapshot(fd, instance):
-        result = real_snapshot(fd, instance)
-        if not swapped["done"]:
-            swapped["done"] = True
-            os.replace(str(replacement), cache_path)
-        return result
-
-    monkeypatch.setattr(vci, "_pinned_cache_snapshot", swap_then_snapshot)
-
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
-
-    assert swapped["done"] is True
-    assert report["state"] == "unknown"
-    assert report["scope"] == ehc.SCOPE_ORIGIN_UNVERIFIABLE
-    assert report["deleted"] is False
-    assert ehc.history_cache_is_clean(report) is False
-    # O preflight era o do arquivo VERIFICADO (antes da troca) e o arquivo
-    # trocado (alheio) foi restaurado no caminho, nunca removido.
-    assert report["preflight"] == {
-        "state": "verified",
-        "history_rows": 2,
-        "messages_rows": 1,
-    }
-    assert _rows(cache_path, "history") == 9
-
-
-def test_removal_failure_is_unavailable_never_clean_and_restores_the_file(
-    tmp_path, monkeypatch
-):
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
-
-    real_unlink = os.unlink
-    failed = {"done": False}
-
-    def failing_unlink(target, *args, **kwargs):
-        if ".erase-" in str(target) and not failed["done"]:
-            failed["done"] = True
-            raise OSError("remocao recusada pelo sistema de arquivos")
-        return real_unlink(target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "unlink", failing_unlink)
-
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
-
-    assert failed["done"] is True
-    assert report["state"] == "unavailable"
-    assert report["scope"] == ehc.SCOPE_RESOLVED
-    assert report["deleted"] is False
-    # So o TIPO da excecao vai para o relatorio; a contagem nova nao existe e
-    # nunca e zero.
-    assert report["error"] == "OSError"
-    assert report["history_rows"] is None
-    assert report["messages_rows"] is None
-    assert ehc.history_cache_is_clean(report) is False
-    # O arquivo foi restaurado no caminho: nada foi perdido.
-    assert _rows(cache_path, "history") == 2
-    assert _rows(cache_path, "messages") == 1
-
-
-def test_recreation_after_removal_is_reported_and_never_clean(tmp_path, monkeypatch):
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
-
-    real_unlink = os.unlink
-    recreated = {"done": False}
-
-    def unlink_then_recreate(target, *args, **kwargs):
-        result = real_unlink(target, *args, **kwargs)
-        if ".erase-" in str(target) and not recreated["done"]:
-            recreated["done"] = True
-            _make_cache(cache_path, [MARK_MEMORY], [MARK_MESSAGE], instance=_INSTANCE_A)
-        return result
-
-    monkeypatch.setattr(os, "unlink", unlink_then_recreate)
-
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
-
-    assert recreated["done"] is True
-    assert report["deleted"] is True
-    # A remocao aconteceu, mas o arquivo foi recriado: a contagem NOVA e o
-    # estado real — resultado incerto nunca e limpeza comprovada.
-    assert report["state"] == "verified"
-    assert report["history_rows"] == 1
-    assert report["messages_rows"] == 1
-    assert ehc.history_cache_is_clean(report) is False
-
-
-def test_marker_only_cache_is_erased_without_inventing_preflight_counts(
-    tmp_path, monkeypatch
-):
-    """Arquivo recem-criado pelo runtime, so com o marcador de origem.
-
-    A contagem do preflight e ilegivel (sem tabelas ``history``/``messages``) e
-    vai ``None`` — nunca zero; a origem provada permite a remocao e a limpeza e
-    comprovada pela AUSENCIA nova verificada.
-    """
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    assert history_cache_attest(cache_path, _INSTANCE_A) == {"state": "attested"}
-
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
-
-    assert report["preflight"] == {
-        "state": "unavailable",
-        "history_rows": None,
-        "messages_rows": None,
-    }
-    assert report["deleted"] is True
-    assert report["state"] == "absent"
-    assert report["history_rows"] == 0
-    assert report["messages_rows"] == 0
-    assert ehc.history_cache_is_clean(report) is True
 
 
 def test_unknown_unavailable_and_partial_reports_are_never_clean():
@@ -474,6 +258,7 @@ def test_unknown_unavailable_and_partial_reports_are_never_clean():
         "deleted": True,
         "history_rows": 0,
         "messages_rows": 0,
+        "inactivity": ehc.INACTIVITY_PROVEN,
     }
     assert ehc.history_cache_is_clean(base) is True
     assert ehc.history_cache_is_clean(dict(base, state="verified")) is True
@@ -490,6 +275,13 @@ def test_unknown_unavailable_and_partial_reports_are_never_clean():
         dict(base, messages_rows="0"),
         dict(base, scope=ehc.SCOPE_ORIGIN_UNVERIFIABLE),
         dict(base, deleted=False, state="verified"),
+        # Inatividade do SQLite nunca e presumida: sem prova nao ha limpeza.
+        dict(base, inactivity=ehc.INACTIVITY_UNPROVEN),
+        dict(base, inactivity=ehc.INACTIVITY_UNVERIFIABLE),
+        dict(base, inactivity=None),
+        {key: value for key, value in base.items() if key != "inactivity"},
+        # Auxiliar presente e linha possivel fora do arquivo principal.
+        dict(base, auxiliary=["-wal"]),
     ):
         assert ehc.history_cache_is_clean(broken) is False, broken
     assert ehc.history_cache_is_clean(None) is False
@@ -502,9 +294,9 @@ def test_unknown_unavailable_and_partial_reports_are_never_clean():
 
 
 def test_relation_scoped_erasure_never_infers_deletion(tmp_path, monkeypatch):
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=_INSTANCE_A)
+    cache_env(monkeypatch, tmp_path)
+    cache_path = stamped(INSTANCE_A)
+    make_cache(cache_path, [MARK_MEMORY] * 2, [MARK_MESSAGE], instance=INSTANCE_A)
 
     report = ehc.erase_relation_history_cache("rel-123")
 
@@ -517,8 +309,8 @@ def test_relation_scoped_erasure_never_infers_deletion(tmp_path, monkeypatch):
     assert report["messages_rows"] is None
     assert ehc.history_cache_is_clean(report) is False
     # Nenhum arquivo e tocado — nem o da instancia, nem alheio algum.
-    assert _rows(cache_path, "history") == 2
-    assert _rows(cache_path, "messages") == 1
+    assert rows(cache_path, "history") == 2
+    assert rows(cache_path, "messages") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -529,12 +321,12 @@ def test_relation_scoped_erasure_never_infers_deletion(tmp_path, monkeypatch):
 def test_erase_preserves_the_opt_in_default_and_reports_runtime_mode(
     tmp_path, monkeypatch
 ):
-    _cache_env(monkeypatch, tmp_path)
-    cache_path = _stamped(_INSTANCE_A)
-    _make_cache(cache_path, [MARK_MEMORY], [MARK_MESSAGE], instance=_INSTANCE_A)
+    cache_env(monkeypatch, tmp_path)
+    cache_path = stamped(INSTANCE_A)
+    make_cache(cache_path, [MARK_MEMORY], [MARK_MESSAGE], instance=INSTANCE_A)
 
     assert history_per_instance_enabled() is False
-    report = ehc.erase_instance_history_cache(_INSTANCE_A)
+    report = ehc.erase_instance_history_cache(INSTANCE_A)
     # O expurgo nao liga o runtime por instancia e reporta o modo REAL.
     assert history_per_instance_enabled() is False
     assert "MEM0_HISTORY_DB_PER_INSTANCE" not in os.environ
@@ -546,12 +338,12 @@ def test_erase_preserves_the_opt_in_default_and_reports_runtime_mode(
 def test_erase_envelope_is_text_free(tmp_path, monkeypatch):
     """Text-free: conteudo de memoria/mensagem e identidade de participante
     fora do envelope — so codigos, contagens e o carimbo de escopo."""
-    _cache_env(monkeypatch, tmp_path)
-    _make_cache(_stamped(_INSTANCE_A), [MARK_MEMORY], [MARK_MESSAGE], instance=_INSTANCE_A)
+    cache_env(monkeypatch, tmp_path)
+    make_cache(stamped(INSTANCE_A), [MARK_MEMORY], [MARK_MESSAGE], instance=INSTANCE_A)
 
     reports = [
-        ehc.erase_instance_history_cache(_INSTANCE_A),
-        ehc.erase_instance_history_cache(_INSTANCE_B),
+        ehc.erase_instance_history_cache(INSTANCE_A),
+        ehc.erase_instance_history_cache(INSTANCE_B),
         ehc.erase_relation_history_cache("rel-1"),
     ]
     for report in reports:

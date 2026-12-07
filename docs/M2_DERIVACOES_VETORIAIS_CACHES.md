@@ -182,8 +182,10 @@ producao sem decisao registrada do mantenedor.
    autorizados por este corte.
 2. **Cache local do mem0 (`history`/`messages`)** — o caminho POR INSTANCIA
    agora EXISTE e e verificavel (`core/db/erase_history_cache.py`:
-   `erase_instance_history_cache` + `history_cache_is_clean`,
-   `tests/test_m2_history_cache_erase.py`): exclusao do arquivo carimbado
+   `erase_instance_history_cache` + `history_cache_is_clean`, com a prova de
+   inatividade em `core/db/erase_history_cache_quiescence.py` e a mecanica de
+   nomes sem sobrescrita em `core/db/erase_history_cache_removal.py`;
+   `tests/test_m2_history_cache_erase*.py`): exclusao do arquivo carimbado
    `mem0_history.<carimbo>.db` (vinculo arquivo<->instancia **e origem do
    arquivo** verificados antes de qualquer remocao — evidencia de criacao
    registrada dentro do arquivo, sem link simbolico, sem inode compartilhado;
@@ -193,6 +195,19 @@ producao sem decisao registrada do mantenedor.
    caminho), com o mesmo formato do expurgo de vetores
    (preflight -> remocao -> contagem nova -> `unknown`/`unavailable` nunca
    limpo; falha de remocao restaura o arquivo e nunca e limpeza comprovada).
+   **Inatividade COMPROVADA do SQLite e exigida**: ausencia do arquivo
+   principal nunca comprova limpeza em uso (WAL guarda linhas commitadas e a
+   conexao aberta segue lendo o inode removido) — antes de remover e na prova
+   final vale a condicao verificavel (nenhum descritor aberto sobre o arquivo,
+   varredura de `/proc`, e nenhum auxiliar `-wal`/`-shm`/`-journal`); sem essa
+   prova a operacao e recusada ou responde estado incerto, nunca limpeza.
+   Auxiliares sao tratados com seguranca: so o que nao pode guardar linhas
+   (`-shm`, indice do WAL, e `-wal`/`-journal` vazios) e removido junto com
+   identidade conferida; auxiliar com conteudo ou fora do formato (link,
+   diretorio, inode compartilhado) bloqueia a operacao e nada e apagado por
+   inferencia. Nomes de destino nunca sao sobrescritos: a captura reserva o
+   nome proprio com `O_EXCL` e a restauracao usa link duro (ambos atomicos e
+   recusados com destino ocupado).
    A exclusao POR RELATION **nao e possivel hoje sem inferencia**: o schema do
    mem0 nao carimba Relation/instancia em `history` (so `memory_id`), e os
    `memory_id`s deixam de ser atributiveis quando os pontos do Qdrant sao
