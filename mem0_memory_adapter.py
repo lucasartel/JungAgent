@@ -179,6 +179,10 @@ _FILENAME_MAX_BYTES = 255
 # carimba a ORIGEM do arquivo (quem o criou). Sem ela, o conteudo do arquivo
 # nao tem dono verificavel — uma copia do cache de outra instancia tem o
 # mesmo formato, o mesmo nome possivel e nenhum rastro de quem a fez.
+# A gravacao e feita pelo MESMO descritor que criou o arquivo
+# (``_write_history_cache_marker``): entre a criacao e a gravacao nao ha
+# reabertura do caminho — uma troca do arquivo nesse intervalo nunca joga o
+# marcador dentro de um cache alheio.
 _HISTORY_CACHE_MARKER_TABLE = "cache_origin_evidence"
 
 
@@ -266,6 +270,21 @@ def _open_history_cache_ro(path: Any) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True)
 
 
+def history_cache_fd_link(fd: Any) -> Optional[str]:
+    """Caminho que resolve para o MESMO arquivo do descritor ``fd``, se existir.
+
+    ``/proc/self/fd/<fd>`` (ou ``/dev/fd/<fd>``) abre o MESMO arquivo do
+    descritor — mesmo renomeado ou ja removido do caminho — e e o unico jeito
+    de comprovar que leitura/gravacao e o arquivo criado. ``None`` quando o
+    descritor nao e acessivel por nome: sem esse elo a prova e impossivel e
+    quem chama RECUSA a atribuicao (fail-closed).
+    """
+    for candidate in (f"/proc/self/fd/{fd}", f"/dev/fd/{fd}"):
+        if os.path.lexists(candidate):
+            return candidate
+    return None
+
+
 def history_cache_evidence(conn: Any, instance: Any) -> bool:
     """O marcador de criacao DENTRO do arquivo declara exatamente ``instance``?
 
@@ -288,6 +307,49 @@ def history_cache_evidence(conn: Any, instance: Any) -> bool:
     return len(rows) == 1 and str(rows[0][0]) == name
 
 
+def _write_history_cache_marker(fd: int, name: str) -> bool:
+    """Grava o marcador de criacao no MESMO arquivo criado, pelo descritor.
+
+    A gravacao passa pelo PROPRIO descritor (``history_cache_fd_link``), nunca
+    reabrindo o caminho: a substituicao do arquivo entre a criacao e a gravacao
+    nao alcanca o marcador, que so pode cair no arquivo que esta funcao
+    registra. O marcador e reconferido no proprio arquivo antes do retorno.
+    Sem descritor acessivel por nome, criacao==gravacao e incomprovavel e a
+    gravacao e recusada (fail-closed): sem prova, nada e atribuido.
+    """
+    fd_path = history_cache_fd_link(fd)
+    if fd_path is None:
+        return False
+    uri = "file:" + urllib.parse.quote(fd_path, safe="/") + "?mode=rw"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            # Journal em memoria: o lado do descritor nao tem diretorio para o
+            # arquivo "-journal" e esta e uma gravacao unica e pequena.
+            conn.execute("PRAGMA journal_mode=MEMORY")
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {_HISTORY_CACHE_MARKER_TABLE} "
+                "(instance TEXT PRIMARY KEY, created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                f"INSERT OR REPLACE INTO {_HISTORY_CACHE_MARKER_TABLE} "
+                "(instance, created_at) VALUES (?, ?)",
+                (name, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+            if not history_cache_evidence(conn, name):
+                return False
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning(
+            "mem0: falha ao registrar criacao do cache error_type=%s",
+            type(exc).__name__,
+        )
+        return False
+    return True
+
+
 def history_cache_attest(path: Any, instance: Any) -> Dict[str, Any]:
     """Registra a CRIACAO do cache da instancia (evidencia de origem no arquivo).
 
@@ -297,13 +359,23 @@ def history_cache_attest(path: Any, instance: Any) -> Dict[str, Any]:
     seria atribuir linhas alheias a esta instancia — e responde ``skipped``.
     Sem este registro o inventario nunca atribui contagens ao arquivo.
 
+    Criacao e gravacao do marcador sao o MESMO arquivo: o marcador e gravado
+    pelo PROPRIO descritor que criou o arquivo (``_write_history_cache_marker``),
+    nunca reabrindo o caminho — a troca do arquivo entre a criacao e a gravacao
+    nao joga o marcador dentro de um cache alheio. Ao final, o caminho ainda
+    precisa nomear ESSE arquivo (mesmo inode, arquivo comum, um so nome) e a
+    gravacao e conferida no proprio arquivo; sem essa prova a atribuicao e
+    RECUSADA (``skipped``/``cache_origin_unverifiable``) e o inventario responde
+    ``unknown`` sem contagens.
+
     Estados: ``attested`` (arquivo criado agora e registrado para a
     instancia), ``already_attested`` (o arquivo ja declara exatamente esta
     instancia) ou ``skipped`` com motivo estavel (nome sem vinculo
-    verificavel, arquivo existente sem a declaracao desta instancia, falha de
-    escrita). Limites declarados: quem pode reescrever o CONTEUDO do arquivo
-    pode forjar o marcador — a prova e de que o arquivo e o mesmo criado pela
-    instancia, nao de autoria de cada linha.
+    verificavel, arquivo existente sem a declaracao desta instancia, criacao e
+    gravacao nao comprovadamente o mesmo arquivo, falha de escrita). Limites
+    declarados: quem pode reescrever o CONTEUDO do arquivo pode forjar o
+    marcador — a prova e de que o arquivo e o mesmo criado pela instancia,
+    nao de autoria de cada linha.
     """
     name = _marker_instance(instance)
     if not name or history_cache_instance_of(path) != name:
@@ -327,28 +399,32 @@ def history_cache_attest(path: Any, instance: Any) -> Dict[str, Any]:
             type(exc).__name__,
         )
         return {"state": "skipped", "reason": "cache_origin_unverifiable"}
-    os.close(fd)
     try:
-        conn = sqlite3.connect(str(path))
-        try:
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {_HISTORY_CACHE_MARKER_TABLE} "
-                "(instance TEXT PRIMARY KEY, created_at TEXT NOT NULL)"
-            )
-            conn.execute(
-                f"INSERT OR REPLACE INTO {_HISTORY_CACHE_MARKER_TABLE} "
-                "(instance, created_at) VALUES (?, ?)",
-                (name, datetime.now(timezone.utc).isoformat()),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        created = os.fstat(fd)
+        if not (
+            stat.S_ISREG(created.st_mode)
+            and created.st_nlink == 1
+            and _write_history_cache_marker(fd, name)
+        ):
+            return {"state": "skipped", "reason": "cache_origin_unverifiable"}
+        # A gravacao foi pelo descritor que criou o arquivo; falta provar que o
+        # caminho ainda nomeia ESSE arquivo — trocado no intervalo, o caminho
+        # guarda outro cache e a atribuicao e recusada.
+        current = os.lstat(str(path))
+        if not (
+            stat.S_ISREG(current.st_mode)
+            and current.st_nlink == 1
+            and (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino)
+        ):
+            return {"state": "skipped", "reason": "cache_origin_unverifiable"}
     except Exception as exc:
         logger.warning(
             "mem0: falha ao registrar criacao do cache error_type=%s",
             type(exc).__name__,
         )
         return {"state": "skipped", "reason": "cache_origin_unverifiable"}
+    finally:
+        os.close(fd)
     return {"state": "attested"}
 
 
@@ -360,8 +436,9 @@ def history_cache_origin(path: Any, instance: Any) -> Dict[str, Any]:
     unico nome) — nenhum dos dois prova quem escreveu o CONTEUDO: uma copia
     byte a byte do cache de outra instancia sob o nome desta passaria nas duas
     conferencias e atribuiria linhas alheias a ela. A prova de origem e o
-    marcador de criacao gravado dentro do arquivo pela instancia dona
-    (``history_cache_attest``/``history_cache_evidence``): so o arquivo que
+    marcador de criacao gravado dentro do arquivo pela instancia dona, pelo
+    MESMO descritor que o criou (``history_cache_attest``/
+    ``history_cache_evidence``): so o arquivo que
     declara exatamente esta instancia e ``verified``.
 
     Copia do cache de outra instancia, arquivo renomeado, arquivo sem

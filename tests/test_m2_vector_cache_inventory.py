@@ -23,8 +23,10 @@ Garantias pinadas aqui:
   instancia, arquivo renomeado e arquivo sem marcador nunca rendem contagem
   atribuida (``cache_origin_unverifiable``); so o marcador de criacao gravado
   dentro do arquivo pela instancia dona (``history_cache_attest``) prova
-  origem, e a leitura pineada prova que leitura e prova vao do MESMO arquivo
-  (substituicao durante a leitura e recusada);
+  origem, e a gravacao vai pelo PROPRIO descritor que criou o arquivo (a
+  substituicao entre a criacao e a gravacao nunca alcanca outro cache e
+  recusa a atribuicao); a leitura pineada prova que leitura e prova vao do
+  MESMO arquivo (substituicao durante a leitura e recusada);
 - cache ATIVO x arquivo HISTORICO nunca se confundem: os campos de topo da
   secao ``cache`` sao o runtime (``runtime``: ``per_instance`` /
   ``shared_default`` / ``shared_override``, sempre o do caminho EFETIVAMENTE
@@ -698,6 +700,78 @@ def test_cache_without_creation_evidence_is_never_attributed(tmp_path, monkeypat
         "state": "skipped",
         "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
     }
+    assert history_cache_binding(_INSTANCE_A) == {
+        "state": "unknown",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+
+    db = _db(tmp_path)
+    _register(db, "alice")
+    report = vci.internal_vector_cache_inventory(db, FakeAdapter({}), configured=True)
+    cache = report["cache"]
+    assert cache["state"] == vci.CACHE_UNKNOWN
+    assert cache["history_rows"] is None
+    assert cache["messages_rows"] is None
+    assert cache["attributed"] is None
+    assert cache["reason"] == vci.REASON_CACHE_ORIGIN_UNVERIFIABLE
+    _no_markers(report)
+
+
+def test_substitution_between_creation_and_marker_refuses_attribution(
+    tmp_path, monkeypatch
+):
+    """Troca do arquivo ENTRE a criacao e a gravacao do marcador nunca atribui.
+
+    Criacao e gravacao do marcador sao o MESMO arquivo (a gravacao vai pelo
+    PROPRIO descritor que criou o arquivo, nunca reabrindo o caminho): com o
+    arquivo trocado nesse intervalo, o marcador so alcanca o arquivo criado e
+    o cache alheio trocado no caminho fica SEM a declaracao desta instancia —
+    atribuicao RECUSADA (nunca ``attested``), vinculo ``unknown`` e inventario
+    SEM contagens (revisao: o marcador era gravado num caminho reaberto e podia
+    cair em cache alheio, atribuindo linhas de outra instancia a esta).
+    """
+    import os as _os
+
+    from mem0_memory_adapter import (
+        history_cache_attest,
+        history_cache_binding,
+        history_cache_evidence,
+    )
+
+    _cache_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEM0_HISTORY_DB_PER_INSTANCE", "1")
+    cache_path = _stamped(_INSTANCE_A)
+    # Cache alheio pronto para tomar o lugar do arquivo criado: UMA linha de
+    # OUTRA instancia e sem a declaracao desta (o caso reproduzido na revisao).
+    replacement = tmp_path / "foreign_cache.db"
+    _make_cache(replacement, [MARK_MEMORY], [MARK_MESSAGE])
+
+    real_connect = sqlite3.connect
+    swapped = {"done": False}
+
+    def swap_then_connect(*args, **kwargs):
+        # Substituicao no INTERVALO entre a criacao e a gravacao do marcador:
+        # quando a gravacao abre o banco, o caminho ja e o cache alheio.
+        if not swapped["done"]:
+            swapped["done"] = True
+            _os.replace(str(replacement), cache_path)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", swap_then_connect)
+
+    # Criacao e gravacao nao comprovadas no mesmo arquivo do caminho:
+    # atribuicao RECUSADA, nunca ``attested``.
+    assert history_cache_attest(cache_path, _INSTANCE_A) == {
+        "state": "skipped",
+        "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,
+    }
+    assert swapped["done"] is True
+    # O marcador nunca alcanca o cache alheio trocado no caminho.
+    conn = sqlite3.connect(str(cache_path))
+    try:
+        assert history_cache_evidence(conn, _INSTANCE_A) is False
+    finally:
+        conn.close()
     assert history_cache_binding(_INSTANCE_A) == {
         "state": "unknown",
         "reason": vci.REASON_CACHE_ORIGIN_UNVERIFIABLE,

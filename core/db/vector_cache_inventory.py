@@ -65,7 +65,10 @@ Regras de verificabilidade (revisoes do corte):
   copia byte a byte do cache de OUTRA instancia sob o nome desta passaria nos
   dois). A prova de origem e o marcador de criacao gravado DENTRO do arquivo
   pela instancia dona quando o runtime o cria (``history_cache_attest``/
-  ``history_cache_evidence``): copia, renomeado, arquivo sem marcador ou
+  ``history_cache_evidence``), pelo MESMO descritor que criou o arquivo — a
+  troca do arquivo entre a criacao e a gravacao nunca joga o marcador dentro
+  de um cache alheio e responde ``skipped``/``cache_origin_unverifiable``:
+  copia, renomeado, arquivo sem marcador ou
   marcador de outra instancia respondem ``unknown``/
   ``cache_origin_unverifiable`` SEM contagens (``history_cache_origin``);
 - **leitura e prova vao do MESMO arquivo** — a atribuicao le contagens e
@@ -128,6 +131,7 @@ from core.db.erase_vectors import (
 from mem0_memory_adapter import (
     history_cache_binding,
     history_cache_evidence,
+    history_cache_fd_link,
     history_cache_path,
     history_cache_path_for,
     history_per_instance_enabled,
@@ -347,11 +351,7 @@ def _pinned_cache_snapshot(fd: int, instance: str) -> Dict[str, Any]:
     acessivel por nome nao ha como comprovar leitura==prova e a atribuicao e
     RECUSADA (fail-closed).
     """
-    fd_path = None
-    for candidate in (f"/proc/self/fd/{fd}", f"/dev/fd/{fd}"):
-        if os.path.lexists(candidate):
-            fd_path = candidate
-            break
+    fd_path = history_cache_fd_link(fd)
     if fd_path is None:
         return _unknown_cache()
     uri = "file:" + urllib.parse.quote(fd_path, safe="/") + "?mode=ro"
