@@ -2335,81 +2335,12 @@ class AgentIdentityContextBuilder:
         return "\n".join(lines)
 
     def get_identity_stats(self) -> Dict:
-        cursor = self.db.conn.cursor()
-        stats = {}
+        from core.db.cockpit_identity_aggregates import identity_stats
 
-        try:
-            cursor.execute(
-                """
-                SELECT COUNT(*), AVG(certainty), AVG(stability_score)
-                FROM agent_identity_core
-                WHERE agent_instance = ? AND is_current = 1
-                """,
-                (self.agent_instance,),
-            )
-            row = cursor.fetchone()
-            stats["nuclear_count"] = row[0]
-            stats["nuclear_avg_certainty"] = row[1] or 0.0
-            stats["nuclear_avg_stability"] = row[2] or 0.0
-
-            cursor.execute(
-                """
-                SELECT COUNT(*), AVG(tension_level)
-                FROM agent_identity_contradictions
-                WHERE agent_instance = ? AND status IN ('unresolved', 'integrating')
-                """,
-                (self.agent_instance,),
-            )
-            row = cursor.fetchone()
-            stats["contradictions_active"] = row[0]
-            stats["contradictions_avg_tension"] = row[1] or 0.0
-
-            cursor.execute(
-                """
-                SELECT self_type, COUNT(*)
-                FROM agent_possible_selves
-                WHERE agent_instance = ? AND status = 'active'
-                GROUP BY self_type
-                """,
-                (self.agent_instance,),
-            )
-            stats["possible_selves_by_type"] = {row[0]: row[1] for row in cursor.fetchall()}
-
-            cursor.execute(
-                """
-                SELECT COUNT(*)
-                FROM agent_narrative_chapters
-                WHERE agent_instance = ?
-                """,
-                (self.agent_instance,),
-            )
-            stats["narrative_chapters_total"] = cursor.fetchone()[0]
-
-            cursor.execute(
-                """
-                SELECT COUNT(*)
-                FROM agent_relational_identity
-                WHERE agent_instance = ? AND is_current = 1
-                """,
-                (self.agent_instance,),
-            )
-            stats["relational_identities"] = cursor.fetchone()[0]
-
-            cursor.execute(
-                """
-                SELECT agency_type, COUNT(*)
-                FROM agent_agency_memory
-                WHERE agent_instance = ?
-                GROUP BY agency_type
-                """,
-                (self.agent_instance,),
-            )
-            stats["agency_by_type"] = {row[0]: row[1] for row in cursor.fetchall()}
-
-            return stats
-        except Exception as exc:
-            logger.error(f"Erro ao obter estatísticas de identidade: {exc}")
-            return {"error": str(exc)}
+        aggregate = identity_stats(self.db)
+        if not aggregate.get("available"):
+            return {"aggregate": aggregate}
+        return {**aggregate["counts"], "aggregate": aggregate}
 
 
     def build_context_summary_for_llm_v2(

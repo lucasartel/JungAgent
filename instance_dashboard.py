@@ -29,18 +29,9 @@ def _fetch_all(db, query: str, params: tuple = ()) -> List[Dict[str, Any]]:
     return [dict(row) for row in cursor.fetchall()]
 
 
-def _count(db, table: str, where: str = "", params: tuple = ()) -> int:
-    cursor = db.conn.cursor()
-    cursor.execute(f"SELECT COUNT(*) AS count FROM {table} {where}", params)
-    row = cursor.fetchone()
-    return int(row["count"] if row else 0)
-
-
-def _safe_count(db, table: str, where: str = "", params: tuple = ()) -> int:
-    try:
-        return _count(db, table, where, params)
-    except Exception:
-        return 0
+def _cockpit_aggregate(db):
+    from core.db.cockpit_identity_aggregates import cockpit_stats
+    return cockpit_stats(db)
 
 
 def _truncate(value: str | None, limit: int = 260) -> str:
@@ -111,18 +102,25 @@ def get_latest_loop_state(db) -> Optional[Dict[str, Any]]:
 
 
 def get_latest_artifacts(db, limit: int = 12) -> List[Dict[str, Any]]:
-    return _fetch_all(
-        db,
-        """
+    try:
+        return _fetch_all(
+            db,
+            """
         SELECT id, user_id, cycle_id, title, summary, image_prompt, image_url,
                provider, status, critique_summary, evaluation_model, created_at
         FROM agent_hobby_artifacts
-        WHERE user_id = ?
+        WHERE user_id = ? AND agent_instance = ?
         ORDER BY created_at DESC, id DESC
         LIMIT ?
         """,
-        (ADMIN_USER_ID, limit),
-    )
+        (ADMIN_USER_ID, AGENT_INSTANCE, limit),
+        )
+    except Exception as exc:
+        from core.db.aggregate_reasons import stable_failure_reason
+        reason = stable_failure_reason(exc, "cockpit_identity_aggregate_query_failed")
+        import logging
+        logging.getLogger(__name__).warning("cockpit_artifact_read_unavailable reason=%s error=%s", reason, type(exc).__name__)
+        return []
 
 
 def get_latest_artifact(db) -> Optional[Dict[str, Any]]:
@@ -132,30 +130,38 @@ def get_latest_artifact(db) -> Optional[Dict[str, Any]]:
 
 def get_art_dashboard_payload(db) -> Dict[str, Any]:
     world_state = _safe_world_state()
+    aggregate = _cockpit_aggregate(db)
     artifacts = get_latest_artifacts(db, limit=18)
     latest = artifacts[0] if artifacts else None
-    provider_counts = _fetch_all(
+    try:
+        provider_counts = _fetch_all(
         db,
         """
         SELECT COALESCE(provider, 'unknown') AS provider, COUNT(*) AS count
         FROM agent_hobby_artifacts
-        WHERE user_id = ?
+        WHERE user_id = ? AND agent_instance = ?
         GROUP BY COALESCE(provider, 'unknown')
         ORDER BY count DESC
         """,
-        (ADMIN_USER_ID,),
-    )
-    status_counts = _fetch_all(
+        (ADMIN_USER_ID, AGENT_INSTANCE),
+        )
+        status_counts = _fetch_all(
         db,
         """
         SELECT COALESCE(status, 'unknown') AS status, COUNT(*) AS count
         FROM agent_hobby_artifacts
-        WHERE user_id = ?
+        WHERE user_id = ? AND agent_instance = ?
         GROUP BY COALESCE(status, 'unknown')
         ORDER BY count DESC
         """,
-        (ADMIN_USER_ID,),
-    )
+        (ADMIN_USER_ID, AGENT_INSTANCE),
+        )
+    except Exception as exc:
+        from core.db.aggregate_reasons import stable_failure_reason
+        reason = stable_failure_reason(exc, "cockpit_identity_aggregate_query_failed")
+        import logging
+        logging.getLogger(__name__).warning("cockpit_artifact_breakdown_unavailable reason=%s error=%s", reason, type(exc).__name__)
+        provider_counts = status_counts = []
     loop_state = get_latest_loop_state(db) or {}
 
     return {
@@ -163,7 +169,8 @@ def get_art_dashboard_payload(db) -> Dict[str, Any]:
         "admin_user_id": ADMIN_USER_ID,
         "latest_artifact": latest,
         "artifacts": artifacts,
-        "artifact_count": _safe_count(db, "agent_hobby_artifacts", "WHERE user_id = ?", (ADMIN_USER_ID,)),
+        "artifact_count": aggregate.get("counts", {}).get("artifact_count", 0),
+        "cockpit_aggregate": aggregate,
         "provider_counts": provider_counts,
         "status_counts": status_counts,
         "hobby_seeds": (world_state.get("hobby_seeds") or [])[:6],
@@ -192,8 +199,10 @@ def get_latest_rumination_delivery_snapshot(db) -> Dict[str, Any]:
     relief_state = rumination_raw.get("delivery_relief_state") or {}
 
     delivered_id = int(metrics.get("delivered_insight_id") or 0)
-    ready_insights = _safe_count(db, "rumination_insights", "WHERE user_id = ? AND status = 'ready'", (ADMIN_USER_ID,))
-    delivered_total = _safe_count(db, "rumination_insights", "WHERE user_id = ? AND status = 'delivered'", (ADMIN_USER_ID,))
+    aggregate = _cockpit_aggregate(db)
+    counts = aggregate.get("counts", {})
+    ready_insights = counts.get("rumination_ready_insights", 0)
+    delivered_total = counts.get("rumination_delivered_insights", 0)
 
     if delivered_id:
         headline = f"Latest rumination delivery reached the admin as insight {delivered_id}."
@@ -216,6 +225,7 @@ def get_latest_rumination_delivery_snapshot(db) -> Dict[str, Any]:
         "warnings": warnings,
         "errors": errors,
         "expressar_pressure_after_relief": relief_state.get("expressar_pressure"),
+        "aggregate": aggregate,
     }
 
 
@@ -268,6 +278,8 @@ def get_latest_loop_failure_snapshot(db) -> Dict[str, Any]:
 
 
 def build_instance_cockpit_payload(db) -> Dict[str, Any]:
+    aggregate = _cockpit_aggregate(db)
+    counts = aggregate.get("counts", {})
     setup = build_instance_setup_payload(db)
     settings_service = get_instance_settings_service(db)
     loop_state = get_latest_loop_state(db)
@@ -320,20 +332,15 @@ def build_instance_cockpit_payload(db) -> Dict[str, Any]:
     )
 
     work_snapshot = {
-        "pending_briefs": _safe_count(db, "work_briefs", "WHERE status IN ('new', 'parsed', 'queued')"),
-        "pending_tickets": _safe_count(db, "work_approval_tickets", "WHERE status = 'pending'"),
-        "artifacts": _safe_count(db, "work_artifacts"),
+        "pending_briefs": counts.get("work_pending_briefs", 0),
+        "pending_tickets": counts.get("work_pending_tickets", 0),
+        "artifacts": counts.get("work_artifacts", 0),
     }
 
     rumination_snapshot = {
-        "fragments": _safe_count(db, "rumination_fragments", "WHERE user_id = ?", (ADMIN_USER_ID,)),
-        "open_tensions": _safe_count(
-            db,
-            "rumination_tensions",
-            "WHERE user_id = ? AND COALESCE(status, 'open') != 'resolved'",
-            (ADMIN_USER_ID,),
-        ),
-        "insights": _safe_count(db, "rumination_insights", "WHERE user_id = ?", (ADMIN_USER_ID,)),
+        "fragments": counts.get("rumination_fragments", 0),
+        "open_tensions": counts.get("rumination_open_tensions", 0),
+        "insights": counts.get("rumination_insights", 0),
     }
     rumination_delivery = get_latest_rumination_delivery_snapshot(db)
     loop_failure = get_latest_loop_failure_snapshot(db)
@@ -378,7 +385,8 @@ def build_instance_cockpit_payload(db) -> Dict[str, Any]:
         "latest_insight": latest_insight,
         "world_state": world_state,
         "latest_artifact": latest_artifact,
-        "artifact_count": _safe_count(db, "agent_hobby_artifacts", "WHERE user_id = ?", (ADMIN_USER_ID,)),
+        "artifact_count": counts.get("artifact_count", 0),
+        "cockpit_aggregate": aggregate,
         "work_snapshot": work_snapshot,
         "rumination_snapshot": rumination_snapshot,
         "rumination_delivery": rumination_delivery,

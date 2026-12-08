@@ -70,11 +70,14 @@ async def get_agent_identity_stats(
         }
 
     except Exception as e:
-        logger.error(f"Erro ao obter estatísticas de identidade: {e}")
-        return {
-            "success": False,
-            "error": str(e)
-        }
+        from core.db.aggregate_reasons import stable_failure_reason
+        reason = stable_failure_reason(e, "cockpit_identity_aggregate_query_failed")
+        logger.warning("identity_stats_unavailable reason=%s error=%s", reason, type(e).__name__)
+        return {"success": True, "stats": {"aggregate": {
+            "available": False, "aggregate_key": "identity_stats", "agent_instance": None,
+            "scope": "refused", "counts": {}, "legacy_unscoped": None,
+            "text_free": True, "reason": reason,
+        }}}
 
 
 @router.get("/context")
