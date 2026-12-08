@@ -1,9 +1,10 @@
 # M2 — Corte revisavel: inventario e plano verificavel de revogacao e exclusao de derivacoes vetoriais e caches (item 5 / I6)
 
-**Status:** inventario **SOMENTE LEITURA** implementado e testado localmente e
-o **caminho verificavel de exclusao POR INSTANCIA do cache local do mem0**
-entregue em corte proprio (`core/db/erase_history_cache.py`,
-`tests/test_m2_history_cache_erase.py`) — **nao declara aceite integral do M2**
+**Status:** inventario **SOMENTE LEITURA** implementado; caminhos verificaveis
+de exclusao por instancia do cache local do mem0 e dos caches de mundo, com
+redacao seletiva do conteudo privado, entregues em cortes proprios. O indice
+BM25 legado sem leitor local foi aposentado. Este documento **nao declara
+aceite integral do M2**
 e **nao executa nem autoriza nenhum expurgo em producao**. Base: `origin/main`
 apos as PRs #127-#130. Cobre a primeira lacuna
 comprovada do item 5 do `docs/M2_CORTE_ISOLAMENTO.md` — inventario/expurgo de
@@ -13,9 +14,8 @@ vetoriais e de caches do mem0, que ate aqui era `PARTIAL` sem produto
 verificavel.
 
 Nada aqui altera politica de seguranca ou controle de acesso, habilita
-execucao autonoma, envia mensagens ou toca producao. A exclusao do cache so
-acontece quando o mantenedor invoca o caminho verificavel com decisao
-registrada; nenhum expurgo roda por conta propria.
+execucao autonoma, envia mensagens ou toca producao. Os caminhos de expurgo
+sao operacoes explicitas e verificaveis; nenhum expurgo roda por conta propria.
 
 ## 1. Inventario: produtores, indices, caches, leitores e caminhos de exclusao
 
@@ -25,9 +25,9 @@ registrada; nenhum expurgo roda por conta propria.
 | Chave pre-Relation (legado) | gravacoes anteriores ao corte de Relations | mesma colecao, chave crua do participante | leitura de compatibilidade do admin (mestre, checkpoint 01/12) | **nenhum** — reportada (`_legacy_report`), nunca apagada por inferencia |
 | Cache local do mem0 `history` | `SQLiteManager.add_history` do mem0 2.2.1 a cada ADD/UPDATE/DELETE de memoria — o evento DELETE **grava o texto apagado** (`memory/main.py`, `_delete_memory`) | SQLite local (antes `~/.mem0/history.db`; alvo por instancia `mem0_history.<carimbo>.db`, ativo so com o opt-in `MEM0_HISTORY_DB_PER_INSTANCE`) | nenhum no repositorio (API `Memory.history`, fora do JungAgent) | `core/db/erase_history_cache.erase_instance_history_cache` (arquivo carimbado da instancia, preflight + remocao por identidade + contagem nova; por Relation: `not_erased_by_inference`) |
 | Cache local do mem0 `messages` | `SQLiteManager.save_messages` (ultimas 10 mensagens brutas por escopo de sessao) | mesmo SQLite local | o proprio mem0 (`get_last_messages` alimenta a extracao) | mesmo caminho da linha acima (o arquivo carimbado e removido inteiro) |
-| Cache de mundo | `world_consciousness.py:312-315` (`world_state_cache.<instance>.json`, `world_state_history.<instance>.jsonl`) | arquivos por instancia (contrato: redigir gatilho privado na exclusao) | `instance_dashboard.py:76`, `consciousness_loop.py:2331`, `engines/synthesis_action.py:148` | **nenhum** (mascarado neste corte; ver Secao 5) |
+| Cache de mundo | `world_consciousness.py:312-315` (`world_state_cache.<instance>.json`, `world_state_history.<instance>.jsonl`) | arquivos por instancia; payload e registros JSONL precisam provar `agent_instance` | `instance_dashboard.py:76`, `consciousness_loop.py:2331`, `engines/synthesis_action.py:148` | `core/db/erase_world_cache.erase_instance_world_cache` e `redact_instance_world_cache` (preflight, identidade regular sem link compartilhado, operacao e verificacao nova) |
 | Projecao de indexacao R1c | `core/db/knowledge_unit_index.py` (fila `processing_queue`, `refresh_unit_index`) | tabela `knowledge_unit_index` | `search_knowledge_units` | `core/db/erase.py` (`_ERASE_DELETE_TABLES`: linha apagada com a Relation) |
-| Indice BM25 legado | `bm25_search._build_index` (cache em memoria `_cache` sobre `data/users/<user_id>/sessions`) | indice em memoria por `user_id` cru | nenhum no repositorio (modulo legado) | **nenhum** (sem invalidacao por revogacao/expurgo) |
+| Indice BM25 legado | `bm25_search.py` | stub de compatibilidade inerte, sem cache ou índice | nenhum no repositorio; `rg` confirmou ausência de importadores/chamadores | aposentado; busca retorna vazio sem reter dados |
 | Fallback semantico SQLite | `core/db/semantic_memory._fallback_keyword_search` | tabelas-fonte (nao derivadas) | `semantic_search` | expurgo das tabelas-fonte (`core/db/erase.py`) |
 
 O que este corte **nao** alcanca (ja identificado, sem mudanca): linhagem
@@ -216,16 +216,16 @@ producao sem decisao registrada do mantenedor.
    unica regra honesta e a do envelope: nunca atribuir — hoje o caminho por
    Relation responde recusa estavel (`erase_relation_history_cache`:
    `cache_rows_not_relation_attributable`) e nenhum arquivo e tocado.
-3. **Caches de mundo** (`world_state_cache.<instance>.json`,
-   `world_state_history.<instance>.jsonl`) — sem caminho de exclusao/redacao
-   hoje, embora o contrato (`core/db/cognitive_ownership.py`, familia
-   `knowledge_and_world`) mande redigir o gatilho privado na exclusao.
-   *Pendencia do corte proprio de caches*; fora do escopo deste corte, ja
-   identificados no inventario acima.
-4. **Indice BM25 legado** (`bm25_search._cache`, em memoria, chave por
-   `user_id` cru) — sem invalidacao por revogacao/expurgo; modulo legado sem
-   leitor no repositorio. Remocao/retirada do modulo e decisao de limpeza de
-   legado, junto com o item 2 do corte de caches.
+3. **Caches de mundo** — caminho por instancia entregue em
+   `core/db/erase_world_cache.py`: recusa `agent_instance` divergente (inclui
+   colisao do `instance_slug`), symlink, inode compartilhado e payload sem
+   vínculo; preserva arquivos singleton legados. A redação remove campos
+   privados/epistêmicos e referências de fonte, preservando síntese pública.
+   O inventário do arquivo é local e não substitui evidência de expurgo em
+   produção.
+4. **Indice BM25 legado** — `bm25_search.py` foi reduzido a um stub inerte
+   após `rg` confirmar ausência de chamadores/importadores no clone; nenhum
+   índice em memória ativo permanece para invalidar.
 5. **Bloqueio de recuperacao enquanto ha reconciliacao pendente** —
    **COMPROVADO** para o circuito M1: `correction.apply` bloqueia as derivacoes
    (`core/db/derived_correction_*`) e `context.retrieve` nao entrega material
@@ -248,10 +248,9 @@ producao sem decisao registrada do mantenedor.
 1. **Expurgo em producao** (vetores legados, memoria historica do admin,
    caches): nao executado; exige decisao registrada do mantenedor e acesso
    externo. Este corte e somente leitura.
-2. **Caminho de exclusao dos caches de mundo e do indice BM25**: corte
-   proprio, com o plano da Secao 4 (o cache local do mem0 tem caminho
-   verificavel por instancia desde o corte de exclusao
-   `core/db/erase_history_cache.py`).
+2. **Expurgo em produção dos caches de mundo**: o caminho verificável existe,
+   mas não foi executado em produção. O índice BM25 legado está aposentado;
+   não há leitor ativo conhecido no repositório.
 3. **Bloqueio de recuperacao das derivacoes vetoriais** durante reconciliacao
    pendente: sem linhagem fonte->vetor e com mudanca de controle de acesso;
    proposta na Secao 4, aguardando aprovacao.
@@ -264,6 +263,9 @@ producao sem decisao registrada do mantenedor.
    antigas. O opt-in esta separado e DESLIGADO por padrao (comportamento
    existente preservado); ligar em producao e decisao registrada do
    mantenedor.
+6. **Opt-in de runtime**: segue decisão do mantenedor; esta entrega não altera
+   `MEM0_HISTORY_DB_PER_INSTANCE` nem ativa qualquer comportamento novo.
 
 Nenhum item acima e declarado aceito por este corte; a suite completa roda na
-CI `test`.
+CI `test`. O inventario e o mapa de expurgo continuam text-free e nao
+representam prova de limpeza do ambiente de producao.
