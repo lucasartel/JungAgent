@@ -38,6 +38,38 @@ def _payload(instance=INSTANCE):
     }
 
 
+def _real_shape_payload(instance=INSTANCE):
+    payload = _payload(instance)
+    payload.update({
+        "formatted_prompt_summary": "PRIVATE_FORMATTED_PROMPT",
+        "formatted_admin_summary": "PRIVATE_FORMATTED_ADMIN",
+        "formatted_synthesis": "PRIVATE_FORMATTED_SYNTHESIS",
+        "latent_probe_summary": "PRIVATE_LATENT_PROBE",
+        "dynamic_queries": ["PRIVATE_DYNAMIC_QUERY"],
+        "firecrawl_urls": ["PRIVATE_URL"],
+        "firecrawl_findings": "PRIVATE_FIRECRAWL_FINDING",
+        "firecrawl_errors": ["PRIVATE_FIRECRAWL_ERROR"],
+        "knowledge_findings": ["PRIVATE_KNOWLEDGE_FINDING"],
+        "knowledge_seed": "PRIVATE_KNOWLEDGE_SEED",
+        "will_signature": {"text": "PRIVATE_WILL"},
+        "will_bias_summary": "PRIVATE_WILL_BIAS",
+        "seed_bias_explanation": "PRIVATE_SEED_BIAS",
+        "world_seeds": {"text": "PRIVATE_WORLD_SEED"},
+        "work_seeds": ["PRIVATE_WORK_SEED"],
+        "hobby_seeds": ["PRIVATE_HOBBY_SEED"],
+        "state_version": 1,
+        "ownership_class": "instance_global",
+        "cache_timestamp": "2026-12-08T00:00:00",
+        "current_time": "2026-12-08 00:00:00",
+        "weather": "public weather",
+        "signals": [],
+        "headlines": [],
+        "area_panels": [{"label": "public"}],
+        "world_lucidity_summary": {"prompt_summary": "PRIVATE_LUCIDITY"},
+    })
+    return payload
+
+
 def _write(root, instance=INSTANCE):
     root.mkdir(parents=True, exist_ok=True)
     cache, history = _names(root, instance)
@@ -56,6 +88,26 @@ def test_redaction_preserves_public_summary_and_removes_private_epistemic_fields
         assert item["atmosphere"] == "public synthesis"
         assert item["dominant_tensions"] == ["public theme"]
         assert not any(key in item for key in erase.PRIVATE_FIELDS)
+
+
+def test_redaction_allows_only_public_cache_schema_fields(tmp_path):
+    cache, history = _write(tmp_path)
+    payload = _real_shape_payload()
+    cache.write_text(json.dumps(payload), encoding="utf-8")
+    history.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+    report = erase.redact_instance_world_cache(INSTANCE, str(tmp_path))
+
+    assert report["state"] == "verified"
+    for path in (cache, history):
+        raw = path.read_text(encoding="utf-8")
+        item = json.loads(raw if path == cache else raw.splitlines()[0])
+        rendered = json.dumps(item)
+        assert item["agent_instance"] == INSTANCE
+        assert item["atmosphere"] == "public synthesis"
+        assert item["area_panels"] == [{"label": "public"}]
+        assert "PRIVATE_" not in rendered
+        assert not (set(item) - erase.PUBLIC_FIELDS)
 
 
 def test_erasure_is_per_instance_and_preserves_legacy_singletons(tmp_path):
@@ -131,6 +183,56 @@ def test_unreadable_payload_is_unknown_and_not_reported_as_zero(tmp_path):
     assert report["files"][cache.name]["reason"] == "payload_unreadable"
     assert cache.exists()
     assert history.exists()
+
+
+def test_empty_history_is_unverifiable(tmp_path):
+    cache, history = _write(tmp_path)
+    history.write_text("  \n", encoding="utf-8")
+
+    report = erase.erase_instance_world_cache(INSTANCE, str(tmp_path))
+
+    assert report["state"] == "unknown"
+    assert report["files"][history.name]["reason"] == "empty_payload_unverifiable"
+    assert cache.exists() and history.exists()
+
+
+def test_refused_remove_is_unknown(tmp_path, monkeypatch):
+    cache, history = _write(tmp_path)
+    monkeypatch.setattr(erase, "_remove_verified_file", lambda *_: ("refused", "file_replaced_before_operation"))
+
+    report = erase.erase_instance_world_cache(INSTANCE, str(tmp_path))
+
+    assert report["state"] == "unknown"
+    assert report["files"][cache.name] == {"state": "unknown", "reason": "file_replaced_before_operation"}
+    assert cache.exists() and history.exists()
+
+
+def test_broken_symlink_after_remove_is_not_verified(tmp_path, monkeypatch):
+    cache, history = _write(tmp_path)
+
+    def replace_with_broken_symlink(path, _identity):
+        if path != str(cache):
+            os.unlink(path)
+            return "removed", None
+        os.unlink(path)
+        os.symlink(tmp_path / "missing-target", path)
+        return "removed", None
+
+    monkeypatch.setattr(erase, "_remove_verified_file", replace_with_broken_symlink)
+    report = erase.erase_instance_world_cache(INSTANCE, str(tmp_path))
+
+    assert report["state"] == "unavailable"
+    assert report["files"][cache.name]["reason"] == "post_operation_verification_failed"
+    assert cache.is_symlink() and not history.exists()
+
+
+def test_default_cache_directory_matches_world_consciousness(monkeypatch):
+    monkeypatch.delenv("RAILWAY_VOLUME_MOUNT_PATH", raising=False)
+    monkeypatch.setattr(erase.os.path, "exists", lambda path: path == "/data")
+    assert erase._paths(INSTANCE, None)[0].parent == erase.Path("/data")
+
+    monkeypatch.setattr(erase.os.path, "exists", lambda _path: False)
+    assert erase._paths(INSTANCE, None)[0].parent == erase.Path("./data")
 
 
 def test_bm25_legacy_module_is_an_inert_compatibility_stub():

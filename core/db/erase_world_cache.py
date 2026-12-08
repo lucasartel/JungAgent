@@ -22,11 +22,30 @@ PRIVATE_FIELDS = frozenset({
     "knowledge_gap_closure", "epistemic_object", "epistemic_receipts",
     "epistemic_longitudinal_summary", "source_refs", "private_trigger",
     "trigger_private", "private_triggers", "source_trace", "world_source_trace",
+    "formatted_prompt_summary", "formatted_admin_summary", "formatted_synthesis",
+    "latent_probe_summary", "dynamic_queries", "firecrawl_urls",
+    "firecrawl_findings", "firecrawl_errors", "knowledge_findings", "knowledge_seed",
+    "will_signature", "will_bias_summary", "seed_bias_explanation",
+    "world_seeds", "work_seeds", "hobby_seeds", "knowledge_source_decision",
+    "knowledge_carried_from_recent_cycle", "epistemic_discernment_active",
+})
+
+# Cache refresh can safely reuse only these public fields. Keeping this list
+# narrow prevents newly added _build_world_state fields from leaking by default.
+PUBLIC_FIELDS = frozenset({
+    "agent_instance", "state_version", "ownership_class", "cache_timestamp",
+    "current_time", "weather", "atmosphere", "dominant_tension",
+    "dominant_tensions", "confidence_overall", "lucidity_level", "signals",
+    "headlines", "raw_area_digest", "area_digest", "stale_areas", "area_panels",
+    "world_area_panels", "consensus_map", "world_consensus_map", "divergence_map",
+    "world_divergence_map", "world_confidence_map", "continuity",
+    "continuity_note", "news",
 })
 
 
 def _paths(instance: str, cache_dir: Optional[str]) -> Tuple[Path, Path]:
-    root = Path(cache_dir or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "/data")
+    default_dir = "/data" if os.path.exists("/data") else "./data"
+    root = Path(cache_dir or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or default_dir)
     slug = re.sub(r"[^a-zA-Z0-9_.-]+", "_", instance).strip("._") or "instance"
     return (
         root / f"world_state_cache.{slug}.json",
@@ -63,16 +82,22 @@ def _read_bound(path: Path, instance: str, *, lines: bool) -> Tuple[Optional[Lis
         records = [json.loads(line) for line in text.splitlines() if line.strip()] if lines else [json.loads(text)]
     except (json.JSONDecodeError, TypeError):
         return None, None, "payload_unreadable"
+    if lines and not records:
+        return None, None, "empty_payload_unverifiable"
     if any(not isinstance(record, dict) or record.get("agent_instance") != instance for record in records):
         return None, None, "instance_binding_mismatch"
     return records, opened, "verified"
 
 
-def _redact(value: Any) -> Any:
+def _redact(value: Any, *, top_level: bool = True) -> Any:
     if isinstance(value, dict):
-        return {key: _redact(item) for key, item in value.items() if key not in PRIVATE_FIELDS}
+        return {
+            key: _redact(item, top_level=False)
+            for key, item in value.items()
+            if key not in PRIVATE_FIELDS and (not top_level or key in PUBLIC_FIELDS)
+        }
     if isinstance(value, list):
-        return [_redact(item) for item in value]
+        return [_redact(item, top_level=False) for item in value]
     return value
 
 
@@ -150,12 +175,21 @@ def _operate(instance: str, cache_dir: Optional[str], *, redact: bool) -> Dict[s
             try:
                 outcome, reason = _remove_verified_file(str(path), identity)
                 if outcome != "removed":
-                    raise RuntimeError(reason or "file_replaced_before_unlink")
-                if path.exists():
+                    failure = reason or "file_replaced_before_operation"
+                    files[path.name] = {
+                        "state": STATE_UNKNOWN if outcome == "refused" else STATE_UNAVAILABLE,
+                        "reason": failure,
+                    }
+                    continue
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    pass
+                else:
                     raise RuntimeError("post_operation_verification_failed")
                 files[path.name] = {"state": STATE_VERIFIED, "records": len(records), "erased": True}
             except (OSError, RuntimeError) as exc:
-                files[path.name] = {"state": STATE_UNAVAILABLE, "reason": str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__}
+                files[path.name] = {"state": STATE_UNKNOWN if str(exc) == "file_replaced_before_operation" else STATE_UNAVAILABLE, "reason": str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__}
     states = [item["state"] for item in files.values()]
     overall = STATE_VERIFIED if all(state in {STATE_VERIFIED, "absent"} for state in states) else STATE_UNAVAILABLE if STATE_UNAVAILABLE in states else STATE_UNKNOWN
     return {"state": overall, "agent_instance": name, "files": files}
