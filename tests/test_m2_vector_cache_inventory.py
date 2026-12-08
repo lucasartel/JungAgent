@@ -1550,6 +1550,15 @@ def test_legacy_cache_is_reported_never_attributed_and_never_erased(
         "scope": "instance",
         "relation_scope": vci.ERASURE_BY_INFERENCE,
     }
+    assert erasure["world_cache"] == {
+        "erase_path": vci.ERASURE_WORLD_CACHE,
+        "redact_path": vci.REDACT_WORLD_CACHE,
+        "status": "available",
+        "scope": "instance",
+        "relation_scope": vci.ERASURE_BY_INFERENCE,
+        "legacy_shared": "never_erased_by_inference",
+    }
+    assert erasure["bm25_legacy"] == {"erase_path": None, "status": "retired"}
     assert erasure["legacy_cache"] == {
         "erase_path": None,
         "status": vci.ERASURE_BY_INFERENCE,

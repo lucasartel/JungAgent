@@ -197,6 +197,8 @@ LEGACY_STATE_NOT_REPORTED = "not_reported"
 # RELATION continua sem vinculo comprovavel e nunca acontece por inferencia.
 ERASURE_VECTORS = "core.db.erase_vectors.erase_relation_vectors"
 ERASURE_CACHE = "core.db.erase_history_cache.erase_instance_history_cache"
+ERASURE_WORLD_CACHE = "core.db.erase_world_cache.erase_instance_world_cache"
+REDACT_WORLD_CACHE = "core.db.erase_world_cache.redact_instance_world_cache"
 ERASURE_BY_INFERENCE = "not_erased_by_inference"
 
 
@@ -210,6 +212,15 @@ def erasure_map() -> Dict[str, Dict[str, Optional[str]]]:
             "scope": "instance",
             "relation_scope": ERASURE_BY_INFERENCE,
         },
+        "world_cache": {
+            "erase_path": ERASURE_WORLD_CACHE,
+            "redact_path": REDACT_WORLD_CACHE,
+            "status": "available",
+            "scope": "instance",
+            "relation_scope": ERASURE_BY_INFERENCE,
+            "legacy_shared": "never_erased_by_inference",
+        },
+        "bm25_legacy": {"erase_path": None, "status": "retired"},
         "legacy_cache": {"erase_path": None, "status": ERASURE_BY_INFERENCE},
     }
 
