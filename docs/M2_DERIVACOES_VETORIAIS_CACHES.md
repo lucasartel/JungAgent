@@ -27,7 +27,7 @@ sao operacoes explicitas e verificaveis; nenhum expurgo roda por conta propria.
 | Cache local do mem0 `messages` | `SQLiteManager.save_messages` (ultimas 10 mensagens brutas por escopo de sessao) | mesmo SQLite local | o proprio mem0 (`get_last_messages` alimenta a extracao) | mesmo caminho da linha acima (o arquivo carimbado e removido inteiro) |
 | Cache de mundo | `world_consciousness.py:312-315` (`world_state_cache.<instance>.json`, `world_state_history.<instance>.jsonl`) | arquivos por instancia; payload e registros JSONL precisam provar `agent_instance` | `instance_dashboard.py:76`, `consciousness_loop.py:2331`, `engines/synthesis_action.py:148` | `core/db/erase_world_cache.erase_instance_world_cache` e `redact_instance_world_cache` (preflight, identidade regular sem link compartilhado, operacao e verificacao nova) |
 | Projecao de indexacao R1c | `core/db/knowledge_unit_index.py` (fila `processing_queue`, `refresh_unit_index`) | tabela `knowledge_unit_index` | `search_knowledge_units` | `core/db/erase.py` (`_ERASE_DELETE_TABLES`: linha apagada com a Relation) |
-| Indice BM25 legado | `bm25_search._build_index` (antigo cache em memoria `_cache`) | modulo removido; busca local confirmou nenhum importador/chamador | nenhum no repositorio | aposentado; nao ha indice ativo a invalidar |
+| Indice BM25 legado | `bm25_search.py` | stub de compatibilidade inerte, sem cache ou índice | nenhum no repositorio; `rg` confirmou ausência de importadores/chamadores | aposentado; busca retorna vazio sem reter dados |
 | Fallback semantico SQLite | `core/db/semantic_memory._fallback_keyword_search` | tabelas-fonte (nao derivadas) | `semantic_search` | expurgo das tabelas-fonte (`core/db/erase.py`) |
 
 O que este corte **nao** alcanca (ja identificado, sem mudanca): linhagem
@@ -223,9 +223,9 @@ producao sem decisao registrada do mantenedor.
    privados/epistêmicos e referências de fonte, preservando síntese pública.
    O inventário do arquivo é local e não substitui evidência de expurgo em
    produção.
-4. **Indice BM25 legado** — `bm25_search.py` foi removido após `rg` confirmar
-   ausência de chamadores/importadores no clone; nenhum índice em memória
-   ativo permanece para invalidar.
+4. **Indice BM25 legado** — `bm25_search.py` foi reduzido a um stub inerte
+   após `rg` confirmar ausência de chamadores/importadores no clone; nenhum
+   índice em memória ativo permanece para invalidar.
 5. **Bloqueio de recuperacao enquanto ha reconciliacao pendente** —
    **COMPROVADO** para o circuito M1: `correction.apply` bloqueia as derivacoes
    (`core/db/derived_correction_*`) e `context.retrieve` nao entrega material

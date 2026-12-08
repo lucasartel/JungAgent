@@ -133,7 +133,7 @@ def test_unreadable_payload_is_unknown_and_not_reported_as_zero(tmp_path):
     assert history.exists()
 
 
-def test_bm25_legacy_module_has_no_repository_callers():
-    # The legacy implementation is retired; its module is removed in this cut.
-    from pathlib import Path
-    assert not (Path(__file__).resolve().parents[1] / "bm25_search.py").exists()
+def test_bm25_legacy_module_is_an_inert_compatibility_stub():
+    import bm25_search
+    assert bm25_search.search("participant", "query") == []
+    assert not hasattr(bm25_search, "_cache")
