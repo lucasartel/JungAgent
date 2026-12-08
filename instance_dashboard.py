@@ -29,9 +29,15 @@ def _fetch_all(db, query: str, params: tuple = ()) -> List[Dict[str, Any]]:
     return [dict(row) for row in cursor.fetchall()]
 
 
+def _legacy_artifact_filter(db) -> str:
+    cursor = db.conn.cursor()
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(agent_hobby_artifacts)")}
+    return " AND COALESCE(origin_class, '') != 'legacy_unscoped'" if "origin_class" in columns else ""
+
+
 def _cockpit_aggregate(db):
-    from core.db.cockpit_identity_aggregates import cockpit_stats
-    return cockpit_stats(db)
+    from core.db.cockpit_identity_aggregates import internal_cockpit_stats
+    return internal_cockpit_stats(db, bound_instance=getattr(db, "agent_instance", None))
 
 
 def _truncate(value: str | None, limit: int = 260) -> str:
@@ -101,19 +107,24 @@ def get_latest_loop_state(db) -> Optional[Dict[str, Any]]:
     )
 
 
-def get_latest_artifacts(db, limit: int = 12) -> List[Dict[str, Any]]:
+def get_latest_artifacts(db, limit: int = 12, aggregate=None) -> List[Dict[str, Any]]:
     try:
+        aggregate = aggregate or _cockpit_aggregate(db)
+        instance = aggregate.get("agent_instance")
+        if not aggregate.get("available") or not instance:
+            return []
+        legacy_clause = _legacy_artifact_filter(db)
         return _fetch_all(
             db,
-            """
+            f"""
         SELECT id, user_id, cycle_id, title, summary, image_prompt, image_url,
                provider, status, critique_summary, evaluation_model, created_at
         FROM agent_hobby_artifacts
-        WHERE user_id = ? AND agent_instance = ?
+        WHERE user_id = ? AND agent_instance = ?{legacy_clause}
         ORDER BY created_at DESC, id DESC
         LIMIT ?
         """,
-        (ADMIN_USER_ID, AGENT_INSTANCE, limit),
+        (ADMIN_USER_ID, instance, limit),
         )
     except Exception as exc:
         from core.db.aggregate_reasons import stable_failure_reason
@@ -123,38 +134,41 @@ def get_latest_artifacts(db, limit: int = 12) -> List[Dict[str, Any]]:
         return []
 
 
-def get_latest_artifact(db) -> Optional[Dict[str, Any]]:
-    artifacts = get_latest_artifacts(db, limit=1)
+def get_latest_artifact(db, aggregate=None) -> Optional[Dict[str, Any]]:
+    artifacts = get_latest_artifacts(db, limit=1, aggregate=aggregate)
     return artifacts[0] if artifacts else None
 
 
 def get_art_dashboard_payload(db) -> Dict[str, Any]:
     world_state = _safe_world_state()
     aggregate = _cockpit_aggregate(db)
-    artifacts = get_latest_artifacts(db, limit=18)
+    artifacts = get_latest_artifacts(db, limit=18, aggregate=aggregate)
     latest = artifacts[0] if artifacts else None
     try:
+        if not aggregate.get("available") or not aggregate.get("agent_instance"):
+            raise ValueError("cockpit_identity_aggregate_query_failed")
+        legacy_clause = _legacy_artifact_filter(db)
         provider_counts = _fetch_all(
         db,
-        """
+        f"""
         SELECT COALESCE(provider, 'unknown') AS provider, COUNT(*) AS count
         FROM agent_hobby_artifacts
-        WHERE user_id = ? AND agent_instance = ?
+        WHERE user_id = ? AND agent_instance = ?{legacy_clause}
         GROUP BY COALESCE(provider, 'unknown')
         ORDER BY count DESC
         """,
-        (ADMIN_USER_ID, AGENT_INSTANCE),
+        (ADMIN_USER_ID, aggregate["agent_instance"]),
         )
         status_counts = _fetch_all(
         db,
-        """
+        f"""
         SELECT COALESCE(status, 'unknown') AS status, COUNT(*) AS count
         FROM agent_hobby_artifacts
-        WHERE user_id = ? AND agent_instance = ?
+        WHERE user_id = ? AND agent_instance = ?{legacy_clause}
         GROUP BY COALESCE(status, 'unknown')
         ORDER BY count DESC
         """,
-        (ADMIN_USER_ID, AGENT_INSTANCE),
+        (ADMIN_USER_ID, aggregate["agent_instance"]),
         )
     except Exception as exc:
         from core.db.aggregate_reasons import stable_failure_reason
@@ -179,7 +193,7 @@ def get_art_dashboard_payload(db) -> Dict[str, Any]:
     }
 
 
-def get_latest_rumination_delivery_snapshot(db) -> Dict[str, Any]:
+def get_latest_rumination_delivery_snapshot(db, aggregate=None) -> Dict[str, Any]:
     latest_phase = _fetch_one(
         db,
         """
@@ -199,7 +213,7 @@ def get_latest_rumination_delivery_snapshot(db) -> Dict[str, Any]:
     relief_state = rumination_raw.get("delivery_relief_state") or {}
 
     delivered_id = int(metrics.get("delivered_insight_id") or 0)
-    aggregate = _cockpit_aggregate(db)
+    aggregate = aggregate or _cockpit_aggregate(db)
     counts = aggregate.get("counts", {})
     ready_insights = counts.get("rumination_ready_insights", 0)
     delivered_total = counts.get("rumination_delivered_insights", 0)
@@ -284,7 +298,7 @@ def build_instance_cockpit_payload(db) -> Dict[str, Any]:
     settings_service = get_instance_settings_service(db)
     loop_state = get_latest_loop_state(db)
     world_state = _safe_world_state()
-    latest_artifact = get_latest_artifact(db)
+    latest_artifact = get_latest_artifact(db, aggregate=aggregate)
 
     try:
         from will_engine import load_latest_will_state
@@ -342,7 +356,7 @@ def build_instance_cockpit_payload(db) -> Dict[str, Any]:
         "open_tensions": counts.get("rumination_open_tensions", 0),
         "insights": counts.get("rumination_insights", 0),
     }
-    rumination_delivery = get_latest_rumination_delivery_snapshot(db)
+    rumination_delivery = get_latest_rumination_delivery_snapshot(db, aggregate=aggregate)
     loop_failure = get_latest_loop_failure_snapshot(db)
 
     recent_events = _fetch_all(

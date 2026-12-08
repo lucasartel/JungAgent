@@ -2335,9 +2335,11 @@ class AgentIdentityContextBuilder:
         return "\n".join(lines)
 
     def get_identity_stats(self) -> Dict:
-        from core.db.cockpit_identity_aggregates import identity_stats
+        from core.db.cockpit_identity_aggregates import internal_identity_stats
 
-        aggregate = identity_stats(self.db)
+        aggregate = internal_identity_stats(
+            self.db, bound_instance=getattr(self.db, "agent_instance", None)
+        )
         if not aggregate.get("available"):
             return {"aggregate": aggregate}
         return {**aggregate["counts"], "aggregate": aggregate}

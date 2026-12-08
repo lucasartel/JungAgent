@@ -673,17 +673,22 @@ async def run_manual_consolidation(
         # Calcular estatísticas
         processing_time = time.time() - start_time
 
-        # Obter estatísticas atualizadas
-        cursor.execute("""
-            SELECT
-                (SELECT COUNT(*) FROM agent_identity_core WHERE agent_instance = ? AND is_current = 1) as nuclear_count,
-                (SELECT AVG(certainty) FROM agent_identity_core WHERE agent_instance = ? AND is_current = 1) as avg_certainty,
-                (SELECT COUNT(*) FROM agent_identity_contradictions WHERE agent_instance = ? AND status IN ('unresolved', 'integrating')) as contradictions_count,
-                (SELECT COUNT(*) FROM agent_narrative_chapters WHERE agent_instance = ?) as chapters_count,
-                (SELECT COUNT(*) FROM agent_possible_selves WHERE agent_instance = ? AND status = 'active') as possible_selves_count,
-                (SELECT COUNT(*) FROM agent_agency_memory WHERE agent_instance = ?) as agency_moments_count
-        """, (AGENT_INSTANCE, AGENT_INSTANCE, AGENT_INSTANCE, AGENT_INSTANCE, AGENT_INSTANCE, AGENT_INSTANCE))
-        current_stats = cursor.fetchone()
+        # The same audited, instance-bound projection powers the identity page
+        # and consolidation response; raw SQL here used to include legacy rows.
+        from core.db.cockpit_identity_aggregates import internal_identity_stats
+
+        identity_aggregate = internal_identity_stats(
+            db, bound_instance=getattr(db, "agent_instance", None)
+        )
+        identity_counts = identity_aggregate.get("counts", {})
+        current_stats = {
+            "nuclear_beliefs": identity_counts.get("nuclear_count", 0),
+            "avg_certainty": round(identity_counts.get("nuclear_avg_certainty", 0), 2),
+            "active_contradictions": identity_counts.get("contradictions_active", 0),
+            "narrative_chapters": identity_counts.get("narrative_chapters_total", 0),
+            "possible_selves": sum(identity_counts.get("possible_selves_by_type", {}).values()),
+            "agency_moments": sum(identity_counts.get("agency_by_type", {}).values()),
+        }
 
         logger.info(f"✅ Consolidação manual executada por {admin['email']}")
         logger.info(f"   📊 {conversations_processed} conversas processadas")
@@ -698,14 +703,7 @@ async def run_manual_consolidation(
                 "elements_extracted": total_elements,
                 "processing_time_seconds": round(processing_time, 2)
             },
-            "current_identity_stats": {
-                "nuclear_beliefs": current_stats[0] or 0,
-                "avg_certainty": round(current_stats[1] or 0, 2),
-                "active_contradictions": current_stats[2] or 0,
-                "narrative_chapters": current_stats[3] or 0,
-                "possible_selves": current_stats[4] or 0,
-                "agency_moments": current_stats[5] or 0
-            }
+            "current_identity_stats": current_stats
         })
 
     except Exception as e:
