@@ -135,7 +135,7 @@ function escapeHtml(value) {
 }
 
 function renderIdentityStats(stats) {
-    const cards = Object.entries(stats || {}).slice(0, 8);
+    const cards = Object.entries(stats || {}).filter(([key]) => key !== "aggregate").slice(0, 8);
     document.getElementById("identityStats").innerHTML = cards.length
         ? cards.map(([key, value]) => `
             <article class="metric-card-v2">

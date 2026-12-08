@@ -185,7 +185,7 @@
     "path": "/context",
     "full_path": "/admin/agent-identity/context",
     "endpoint": "get_agent_identity_context",
-    "line": 81,
+    "line": 84,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -194,7 +194,7 @@
     "path": "/current-state",
     "full_path": "/admin/agent-identity/current-state",
     "endpoint": "get_current_mind_state",
-    "line": 127,
+    "line": 130,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -203,7 +203,7 @@
     "path": "/meta-consciousness",
     "full_path": "/admin/agent-identity/meta-consciousness",
     "endpoint": "get_meta_consciousness_status",
-    "line": 188,
+    "line": 191,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -212,7 +212,7 @@
     "path": "/nuclear",
     "full_path": "/admin/agent-identity/nuclear",
     "endpoint": "get_nuclear_beliefs",
-    "line": 308,
+    "line": 311,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -221,7 +221,7 @@
     "path": "/contradictions",
     "full_path": "/admin/agent-identity/contradictions",
     "endpoint": "get_active_contradictions",
-    "line": 375,
+    "line": 378,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -230,7 +230,7 @@
     "path": "/narrative",
     "full_path": "/admin/agent-identity/narrative",
     "endpoint": "get_narrative_chapters",
-    "line": 442,
+    "line": 445,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -239,7 +239,7 @@
     "path": "/relational",
     "full_path": "/admin/agent-identity/relational",
     "endpoint": "get_relational_identities",
-    "line": 511,
+    "line": 514,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -248,7 +248,7 @@
     "path": "/consolidate",
     "full_path": "/admin/agent-identity/consolidate",
     "endpoint": "run_manual_consolidation",
-    "line": 572,
+    "line": 575,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -257,7 +257,7 @@
     "path": "/export/download",
     "full_path": "/admin/agent-identity/export/download",
     "endpoint": "download_endojung_snapshot",
-    "line": 717,
+    "line": 718,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -266,7 +266,7 @@
     "path": "/dashboard",
     "full_path": "/admin/agent-identity/dashboard",
     "endpoint": "agent_identity_dashboard",
-    "line": 748,
+    "line": 749,
     "migration_bucket": "agent_identity_routes"
   },
   {

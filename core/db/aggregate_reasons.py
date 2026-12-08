@@ -28,6 +28,8 @@ STABLE_REASONS = frozenset(
         "cache_path_binding_unverifiable",
         "cache_rows_not_relation_attributable",
         "cache_schema_unexpected",
+        "cockpit_identity_aggregate_query_failed",
+        "cockpit_identity_scope_column_missing",
         "consent_gate_unavailable_for_relation_scope",
         "index_stats_query_failed",
         "instance_scope_column_missing",

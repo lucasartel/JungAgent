@@ -143,10 +143,10 @@ privilegiada.
    **coberto pelo corte `docs/M2_VONTADE_GLOBAL.md`** (contribuicoes
    numericas limitadas das Relations sob escopo validado no servidor, duas
    interfaces separadas, envelope text-free sem identificadores e legado
-   nunca contado nem exposto); contagens do cockpit (`instance_dashboard`) e
-   estatisticas de identidade legadas seguem sem envelope auditavel por
-   instancia. Este corte cobriu apenas o PRIMEIRO agregado pendente
-   (fila/indexacao).
+   nunca contado nem exposto); contagens do cockpit (`instance_dashboard`)
+   e estatisticas de identidade estao cobertas pelo corte
+   `docs/M2_COCKPIT_IDENTIDADE.md`, sem declarar aceite integral do M2.
+   Este documento cobre o agregado de fila/indexacao.
 2. **Memoria historica do admin** (C12 remanescente): definir o tratamento
    sem reimportacao silenciosa para outros escopos; segue aberto.
 3. **Vetores** (C12g / I6 do contrato M0): inventario e expurgo de vetores
