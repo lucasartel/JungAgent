@@ -1,61 +1,4 @@
-"""Circuito minimo local de interioridade (M1, Secao 5.1 do documento mestre).
-
-Fluxo demonstrado: experiencia de teste autorizada -> questao viva ->
-canto/contracanto/coro -> persistencia -> consulta contextual e revisao.
-
-Reuso seletivo do inventario M0 (`docs/M0_INVENTARIO_NUCLEO_REUTILIZAVEL.md`):
-
-* **R1 (questoes)**: registro, estados e transicoes motivadas e versionadas
-  (CAS) vao direto para `core/db/knowledge_questions` — nenhum ciclo de vida
-  novo e criado; motivo so nos destinos de `_REASON_ALWAYS` ou em reabertura
-  (Secao 3.2 do contrato M0).
-* **R1 (ancoras/proveniencia)**: `core/db/knowledge_question_anchors` e
-  `core/db/cognitive_provenance` decidem sustentacao e proveniencia; experiencia
-  sem ancora valida e recusada (``source_refs_required``).
-* **R1 (leitura viva)**: `context.retrieve` reusa `search_knowledge_questions`
-  (leitura pura) e o escopo fail-closed de `question_read_scope`
-  (`engines/interiority_context.py`).
-* **Ruminacao**: as vozes ancoram material de ruminacao pelos prefixos
-  canonicos `rumination_fragment#id`/`rumination_insight#id` e a ausencia de
-  sintese segue a regra da ruminacao — tensao aberta continua aberta.
-
-Contrato local (versao `0.1`, rascunho; congelamento em `1.0` e proposto na
-revisao deste corte, nunca declarado por este codigo):
-
-* **Geracao explicita** (`engines/interiority_voices.py`): nenhuma operacao
-  chama LLM implicitamente; o chamador injeta
-  `voice_generator(voice, payload) -> str | None` e cada voz registra duracao
-  observavel.
-* **Idempotencia**: toda escrita exige `idempotency_key`; a chave pertence ao
-  pedido original — mudanca de dados (conteudo, `subject`, `source_refs`,
-  vinculos) com a mesma chave e recusada (`idempotency_key_payload_mismatch`)
-  e chamadas concorrentes nunca duplicam. Replay devolve o resultado original
-  sem regravar; retentativa executa so as vozes nao gravadas, sem duplicar
-  linhas.
-* **Politica de replay** (ancoras): a decisao registrada no primeiro pedido e
-  a decisao do replay — a recusa registrada e final (nunca gera vozes depois
-  dela, mesmo com a referencia depois valida) e nenhuma recusa e devolvida
-  sem estar registrada (referencia que deixa de ser valida nao transforma o
-  replay em recusa). Nova geracao exige veredito atual nao bloqueante; o
-  estado devolvido e sempre o registrado.
-* **Referencias verificadas antes do texto**: a elaboracao confere as ancoras
-  antes de qualquer geracao e preserva os vereditos (`anchor_support`);
-  ancora bloqueante recusa sem gerar nenhuma voz (`refused` com motivo
-  auditavel), `unverifiable` segue com `pending_review`.
-* **Falha nao fabrica progresso**: voz que falha fica ``failed``, voz sem
-  conteudo fica ``absent`` e a ausencia de sintese e declarada
-  (``synthesis_absent``); geracao nao persistida nunca alimenta a proxima voz.
-* **Fail-closed**: sem Relation elegivel resolvida nao ha leitura nem escrita
-  (`relation_scope_required_for_production`); IDs do cliente nunca provam
-  escopo.
-* **Autenticacao efetiva (M2)**: a instancia e a do proprio agente em
-  execucao (ou a da construcao do circuito) e a Relation so resolve com
-  cadastro verificado — claims de `agent_instance`/`relation_id` falsificados
-  sao recusados (`engines/interiority_scope.py`).
-
-Fora do escopo deste corte: vontade executora, efeitos externos, alteracao de
-politica de seguranca, adaptador do hospedeiro e qualquer acao em producao.
-"""
+"""M1/M2 circuit; scoped reads live in ``engines.interiority_export``."""
 from __future__ import annotations
 
 import logging
@@ -70,6 +13,7 @@ from core.db.interiority_store import (
     SCOPE_REQUIRED,
     create_experience,
     ensure_schema,
+    experience_item,
     experience_by_key,
 )
 from core.db.knowledge_question_anchors import (
@@ -79,13 +23,16 @@ from core.db.knowledge_question_anchors import (
 )
 from core.db.knowledge_questions import (
     register_candidate_question,
-    search_knowledge_questions,
-    question_read_scope,
     transition_question_state,
 )
 from core.db.derived_corrections import blocked_records
+from core.db.db_lock import db_lock
 from core.db.relations import require_eligible_relation
 from engines.interiority_context import retrieve_context as _retrieve_context
+from engines.interiority_export import (
+    export_circuit as _export_circuit,
+    query_questions as _query_questions,
+)
 from engines.interiority_corrections import (
     apply_correction as _apply_correction,
 )
@@ -126,15 +73,12 @@ class InteriorityCircuit:
     ):
         self.db = db
         self.voice_generator = voice_generator
-        # Instancia autenticada do circuito (M2): fixada na construcao, no
-        # lado server-side (argumento de construcao e vinculo de servidor,
-        # nao claim de cliente). Claims de cliente que a contradizem sao
-        # recusados em toda operacao; nunca ampliam o tenancy.
+        # Instancia server-side; claims do cliente nunca ampliam o tenancy.
         self._instance = _bind_instance(db, agent_instance)
         ensure_schema(db)
 
     # ------------------------------------------------------------------
-    # question.query / export.export (M0 catalog, M2 scoped readers)
+    # question.query / export.export (dedicated atomic readers)
     # ------------------------------------------------------------------
 
     def query_questions(
@@ -142,111 +86,21 @@ class InteriorityCircuit:
         relation_id: Optional[str] = None, agent_instance: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Consulta questoes vivas no escopo verificado e retém correcoes."""
-        try:
-            instance, _origin, relation, _participant = _resolve_verified_origin(
-                self.db, participant_user_id=participant_user_id,
-                relation_id=relation_id, agent_instance=agent_instance,
-                bound_instance=self._instance,
-            )
-        except ValueError:
-            return self._question_query_refused()
-        scope = question_read_scope(
-            self.db, participant_user_id, relation_id=relation,
-            agent_instance=instance,
+        return _query_questions(
+            self.db, participant_user_id=participant_user_id, query=query, limit=limit,
+            relation_id=relation_id, agent_instance=agent_instance,
+            bound_instance=self._instance,
         )
-        if not relation or scope is None or not scope.get("relation"):
-            return self._question_query_refused()
-        require_eligible_relation(self.db, str(relation))
-        blocked = blocked_records(
-            self.db, agent_instance=instance, origin_relation_id=str(relation)
-        )
-        withheld = {"pending": 0, "retracted": 0}
-        for (kind, _record_id), state in blocked.items():
-            if kind == "question":
-                withheld[state] = withheld.get(state, 0) + 1
-        rows = search_knowledge_questions(
-            self.db, participant_user_id, query, limit=limit,
-            relation_id=relation, agent_instance=instance,
-            exclude_ids={record_id for (kind, record_id) in blocked if kind == "question"},
-        )
-        return {
-            "contract_version": CONTRACT_VERSION, "operation": "question.query",
-            "scope": {"agent_instance": instance, "relation_id": relation},
-            "items": rows, "correction_withheld": withheld,
-            "out_of_personal_scope": self._out_of_scope_counts(
-                participant_user_id, instance, relation
-            ),
-        }
-
-    def _out_of_scope_counts(self, participant: str, instance: str, relation: str) -> Dict[str, int]:
-        from core.db.legacy_exports import count_out_of_personal_scope
-
-        return {
-            table: count_out_of_personal_scope(
-                self.db.conn, participant, table=table, relation_id=relation,
-                agent_instance=instance, relation_column="origin_relation_id",
-            )
-            for table in ("knowledge_gaps", "interiority_experiences", "interiority_elaborations")
-        }
-
-    @staticmethod
-    def _question_query_refused() -> Dict[str, Any]:
-        return {
-            "contract_version": CONTRACT_VERSION, "operation": "question.query",
-            "scope": None, "items": [], "correction_withheld":{"pending":0,"retracted":0},
-            "out_of_personal_scope": {}, "reason": SCOPE_REQUIRED,
-        }
 
     def export_circuit(
         self, *, participant_user_id: str, relation_id: Optional[str] = None,
         agent_instance: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Exporta somente linhas M1/M2 da Relation validada, com rótulos."""
-        from engines.interiority_context import retrieve_context
-
-        try:
-            instance, _origin, relation, _participant = _resolve_verified_origin(
-                self.db, participant_user_id=participant_user_id,
-                relation_id=relation_id, agent_instance=agent_instance,
-                bound_instance=self._instance,
-            )
-        except ValueError:
-            return {"contract_version": CONTRACT_VERSION, "operation":"export.export",
-                    "scope":None,"items":[],"counts_by_scope":{},
-                    "correction_withheld":{"pending":0,"retracted":0},
-                    "out_of_personal_scope":{},"reason":SCOPE_REQUIRED}
-        if not relation:
-            return {"contract_version": CONTRACT_VERSION, "operation":"export.export",
-                    "scope":None,"items":[],"counts_by_scope":{},
-                    "correction_withheld":{"pending":0,"retracted":0},
-                    "out_of_personal_scope":{},"reason":SCOPE_REQUIRED}
-        require_eligible_relation(self.db, str(relation))
-        result = retrieve_context(
-            self.db, participant_user_id=participant_user_id, focus="", limit=50,
-            relation_id=relation, agent_instance=instance, bound_instance=instance,
+        """Exporta todas as linhas M1/M2 da Relation validada, sem truncamento."""
+        return _export_circuit(
+            self.db, participant_user_id=participant_user_id, relation_id=relation_id,
+            agent_instance=agent_instance, bound_instance=self._instance,
         )
-        if result.get("reason"):
-            return {"contract_version": CONTRACT_VERSION, "operation":"export.export",
-                    "scope":None,"items":[],"counts_by_scope":{},
-                    "correction_withheld":{"pending":0,"retracted":0},
-                    "out_of_personal_scope":{},"reason":SCOPE_REQUIRED}
-        items = [
-            {**item, "scope": "relation" if item.get("scope_label",{}).get("origin_relation_id") else "instance_global"}
-            for item in result.get("items", [])
-        ]
-        counts = {"relation":0,"instance_global":0}
-        for item in items:
-            counts[item["scope"]] += 1
-        return {
-            "contract_version": CONTRACT_VERSION, "operation":"export.export",
-            "scope":{"agent_instance":instance,"relation_id":relation},
-            "items":items,"counts_by_scope":counts,
-            "correction_withheld":result.get("correction_withheld",{}),
-            "out_of_personal_scope":self._out_of_scope_counts(
-                participant_user_id, instance, relation
-            ),
-            "truncated":result.get("truncated",False),
-        }
 
     # ------------------------------------------------------------------
     # experience.intake
@@ -338,18 +192,28 @@ class InteriorityCircuit:
     def _experience_replay_envelope(
         self, row: Dict[str, Any], instance: str, relation: str
     ) -> Dict[str, Any]:
-        """Replay idempotente não contorna retenção de correção/retratação."""
-        result = _experience_envelope(self.db, row, reused=True)
-        blocked = blocked_records(
-            self.db, agent_instance=instance, origin_relation_id=str(relation or "")
-        ).get(("experience", int(row["id"])))
-        result["correction_withheld"] = {
-            "pending": int(blocked == "pending"),
-            "retracted": int(blocked == "retracted"),
-        }
-        result["content"] = None
-        result["withheld"] = bool(blocked)
-        return result
+        """Replay preserva o envelope normal e retém apenas material bloqueado."""
+        with db_lock(self.db):
+            current = self.db.conn.execute(
+                "SELECT * FROM interiority_experiences WHERE id = ? AND agent_instance = ? "
+                "AND origin_relation_id = ?",
+                (int(row["id"]), str(instance), str(relation)),
+            ).fetchone()
+            if current is None:
+                return _experience_envelope(self.db, row, reused=True)
+            current = experience_item(dict(current))
+            blocked = blocked_records(
+                self.db, agent_instance=instance, origin_relation_id=str(relation or "")
+            ).get(("experience", int(current["id"])))
+            result = _experience_envelope(self.db, current, reused=True)
+            if blocked in {"pending", "retracted"}:
+                result["correction_withheld"] = {
+                    "pending": int(blocked == "pending"),
+                    "retracted": int(blocked == "retracted"),
+                }
+                result["content"] = None
+                result["withheld"] = True
+            return result
 
     # ------------------------------------------------------------------
     # question.propose / question.revise (reuso direto do R1)

@@ -213,7 +213,111 @@ def test_question_query_and_export_are_scoped_and_labeled(tmp_path):
     )
     assert export["operation"] == "export.export"
     assert all(item["scope"] == "relation" for item in export["items"])
-    assert not any(item.get("origin_relation_id") == bob_relation for item in export["items"])
+    assert all(item["scope_label"]["origin_relation_id"] == alice_relation for item in export["items"])
+    assert not any(item["scope_label"]["origin_relation_id"] == bob_relation for item in export["items"])
+
+
+def test_question_query_excludes_pending_and_retracted_before_limit(tmp_path):
+    db = _db(tmp_path)
+    relation = _register(db)
+    conv = _conversation(db, relation)
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    gap_ids = []
+    for index in range(3):
+        result = circuit.propose_question(
+            participant_user_id="alice", relation_id=relation,
+            topic=f"limitword-{index}", the_gap=f"limitword question {index}",
+            question_kind="sense_question", source_kind="conversation",
+            relevance_justification="limitword scope test", source_refs=[f"conversation#{conv}"],
+        )
+        gap_ids.append(result["gap_id"])
+    for index, action in enumerate(("correction", "retraction")):
+        circuit.apply_correction(
+            participant_user_id="alice", relation_id=relation,
+            idempotency_key=f"question-block-{index}", action=action,
+            target_kind="question", target_id=gap_ids[index], reason="review",
+            source_refs=[f"conversation#{conv}"],
+        )
+
+    result = circuit.query_questions(
+        participant_user_id="alice", relation_id=relation, query="limitword", limit=1,
+    )
+    assert [item["id"] for item in result["items"]] == [gap_ids[2]]
+    assert result["correction_withheld"] == {"pending": 1, "retracted": 1}
+
+
+def test_export_is_untruncated_and_retains_blocked_metadata(tmp_path):
+    db = _db(tmp_path)
+    relation = _register(db)
+    conv = _conversation(db, relation)
+    bob_relation = _register(db, "bob")
+    bob_conv = _conversation(db, bob_relation, user="bob")
+    long_text = "Long experience " * 35
+    generator = _generator_factory({"canto": "C" * 450, "contracanto": "K" * 460})
+    circuit = InteriorityCircuit(db, voice_generator=generator, agent_instance=_INSTANCE)
+    experience = _experience(
+        circuit, relation, num=conv, key="export-long", content=long_text,
+    )
+    refused = circuit.intake_experience(
+        participant_user_id="alice", relation_id=relation,
+        content="refused experience with another participant source",
+        source_refs=[f"conversation#{bob_conv}"], idempotency_key="export-refused",
+    )
+    question_ids = []
+    for index in range(3):
+        proposed = circuit.propose_question(
+            participant_user_id="alice", relation_id=relation, topic=f"all-states-{index}",
+            the_gap=f"all states question {index}", question_kind="sense_question",
+            source_kind="conversation", relevance_justification="export every state",
+            source_refs=[f"conversation#{conv}"],
+        )
+        question_ids.append(proposed["gap_id"])
+    for question_id, state in zip(question_ids, ("answered", "abandoned", "blocked")):
+        db.conn.execute("UPDATE knowledge_gaps SET question_state=? WHERE id=?", (state, question_id))
+    db.conn.commit()
+    elaboration = circuit.elaborate(
+        participant_user_id="alice", relation_id=relation, idempotency_key="export-elab",
+        source_refs=[f"conversation#{conv}"], voice_generator=generator,
+    )
+    circuit.apply_correction(
+        participant_user_id="alice", relation_id=relation,
+        idempotency_key="export-correct", action="correction", target_kind="experience",
+        target_id=experience["experience_id"], reason="recheck", source_refs=[f"conversation#{conv}"],
+    )
+
+    result = circuit.export_circuit(participant_user_id="alice", relation_id=relation)
+    exported_exp = next(item for item in result["items"] if item["item_kind"] == "experience")
+    exported_refused = next(
+        item for item in result["items"]
+        if item["item_kind"] == "experience" and item["item_id"] == refused["experience_id"]
+    )
+    exported_elab = next(item for item in result["items"] if item["item_kind"] == "elaboration")
+    assert exported_exp["content"] is None and exported_exp["withheld"] is True
+    assert exported_exp["item_id"] == experience["experience_id"]
+    assert exported_refused["lifecycle_state"] == "refused"
+    assert exported_elab["item_id"] == elaboration["elaboration_id"]
+    assert len(exported_elab["voices"][0]["content"]) == 450
+    assert len(exported_elab["voices"][1]["content"]) == 460
+    assert result["correction_withheld"] == {"pending": 1, "retracted": 0}
+    assert result["truncated"] is False
+    assert {item["question_state"] for item in result["items"] if item["item_kind"] == "question"} == {
+        "answered", "abandoned", "blocked",
+    }
+
+
+@pytest.mark.parametrize("status,consent", [("active", "pending"), ("revoked", "revoked")])
+def test_query_and_export_fail_closed_for_ineligible_relation(tmp_path, status, consent):
+    db = _db(tmp_path)
+    relation = _register(db, consent=consent)
+    if status != "active":
+        db.conn.execute("UPDATE agent_relations SET status=? WHERE relation_id=?", (status, relation))
+        db.conn.commit()
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    query = circuit.query_questions(participant_user_id="alice", relation_id=relation)
+    exported = circuit.export_circuit(participant_user_id="alice", relation_id=relation)
+    for result in (query, exported):
+        assert result["scope"] is None and result["items"] == []
+        assert result["reason"] == "relation_scope_required_for_production"
 
 
 def test_question_query_and_export_fail_closed_for_forged_scope(tmp_path):
@@ -287,6 +391,8 @@ def test_intake_replay_same_key_does_not_duplicate(tmp_path):
     first = _experience(circuit, rel, num=conv)
     second = _experience(circuit, rel, num=conv)
     assert second["reused"] is True
+    assert "content" not in second
+    assert "withheld" not in second and "correction_withheld" not in second
     assert second["experience_id"] == first["experience_id"]
     assert second["version"] == first["version"]
     rows = db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()
