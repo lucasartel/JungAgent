@@ -50,6 +50,7 @@ _module = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 _spec.loader.exec_module(_module)
 _fetch_user_memory_detail = _module._fetch_user_memory_detail
+_build_memory_metrics_payload = _module._build_memory_metrics_payload
 
 # A rota usa `instance_config.AGENT_INSTANCE` no escopo; os dados
 # precisam estar na MESMA instancia senao a clausula os exclui.
@@ -114,3 +115,69 @@ def test_admin_route_still_serves_open_unquarantined_gaps(db=None):
     assert len(gaps) == 1
     assert gaps[0]["topic"] == "unico-topico"
     assert gaps[0]["status"] == "open"
+
+
+def test_admin_metrics_only_count_conversations_from_bound_instance():
+    database = _db()
+    database.conn.execute("INSERT INTO users (user_id, user_name) VALUES ('other', 'Other')")
+    relation_id = database.register_agent_relation(
+        agent_instance=_INSTANCE, participant_user_id=_USER, consent_status="granted"
+    )
+    database.conn.execute(
+        "INSERT INTO conversations (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response) VALUES (?, 'Admin', ?, ?, '2026-11-01', 'same', 'same')",
+        (_USER, _INSTANCE, relation_id),
+    )
+    database.conn.execute(
+        "INSERT INTO conversations (user_id, user_name, agent_instance, timestamp, user_input, ai_response) VALUES (?, 'Admin', ?, '2026-11-02', 'unscoped', 'unscoped')",
+        (_USER, _INSTANCE),
+    )
+    database.conn.execute(
+        "INSERT INTO conversations (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response) VALUES ('other', 'Other', 'another_instance', 'other-rel', '2026-11-02', 'other', 'other')"
+    )
+    database.conn.commit()
+
+    metrics = _build_memory_metrics_payload(database, admin={"role": "master"})
+    rows = {row["user_id"]: row for row in metrics["users"]}
+    assert _USER in rows
+    assert rows[_USER]["conversation_count"] == 1
+    assert "other" not in rows
+
+
+def test_semantic_memories_are_not_read_without_resolved_relation():
+    database = _db()
+    database.conn.execute("INSERT INTO users (user_id, user_name) VALUES ('unbound', 'Unbound')")
+    database.conn.commit()
+
+    class FakeMem0:
+        calls = []
+
+        def get_all_memories(self, user_id, **kwargs):
+            self.calls.append((user_id, kwargs))
+            return [{"memory": "should not be read"}]
+
+    database.mem0 = FakeMem0()
+    detail = _fetch_user_memory_detail(database, "unbound")
+    assert database.mem0.calls == []
+    assert detail["mem0"]["memories"] == []
+    assert detail["mem0"]["error"] == "relation_scope_required_for_semantic_memory"
+
+
+def test_semantic_memories_use_only_the_resolved_relation_namespace():
+    database = _db()
+    database.conn.execute("INSERT INTO users (user_id, user_name) VALUES ('bound', 'Bound')")
+    database.conn.commit()
+    relation_id = database.register_agent_relation(
+        agent_instance=_INSTANCE, participant_user_id="bound", consent_status="granted"
+    )
+
+    class FakeMem0:
+        calls = []
+
+        def get_all_memories(self, user_id, **kwargs):
+            self.calls.append((user_id, kwargs))
+            return [{"memory": "same relation"}]
+
+    database.mem0 = FakeMem0()
+    detail = _fetch_user_memory_detail(database, "bound")
+    assert database.mem0.calls == [("bound", {"relation_id": relation_id})]
+    assert detail["mem0"]["memories"] == [{"memory": "same relation"}]
