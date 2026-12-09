@@ -9,6 +9,7 @@ from tests.m2_transport_identity_support import (
 )
 from engines.interiority_circuit import InteriorityCircuit
 from engines.transport_identity import admit_transport_request
+from engines import interiority_lifecycle
 
 
 def test_m2_integrated_transport_relations_correction_revoke_and_delete(tmp_path):
@@ -139,15 +140,33 @@ def test_m2_integrated_transport_relations_correction_revoke_and_delete(tmp_path
             target_kind="experience", target_id=exp["experience_id"], reason="blocked",
             source_refs=[f"conversation#{conv_alice}"],
         ),
+        lambda: circuit.reconcile_correction(
+            **claims, correction_id=correction["correction_id"], decisions=decisions,
+        ),
     )
     for write in blocked_writes:
         with pytest.raises(ValueError, match="relation_not_eligible"):
             write()
 
-    deleted = circuit.delete_relation(**claims, users_root=tmp_path / "users")
+    users_root = tmp_path / "users"
+    for relation, instance, name in (
+        (rel_alice, _INSTANCE_A, "private.md"),
+        (rel_alice_other_instance, _INSTANCE_B, "neighbor.md"),
+    ):
+        namespace = users_root / "instances" / instance / "relations" / relation / "users" / "alice"
+        namespace.mkdir(parents=True)
+        (namespace / name).write_text("fixture privado")
+    legacy = users_root / "alice"
+    legacy.mkdir(parents=True)
+    (legacy / "legacy.md").write_text("legado preservado")
+    deleted = circuit.delete_relation(**claims, users_root=users_root)
     assert deleted["operation"] == "deletion.delete"
     assert deleted["completed"] is True
     assert deleted["verification"] == {"sqlite": True, "files": True}
+    assert deleted["files"]["erased"]["files_removed"] == 1
+    assert deleted["files"]["remaining"]["files"] == 0
+    assert (users_root / "instances" / _INSTANCE_B / "relations" / rel_alice_other_instance / "users" / "alice" / "neighbor.md").exists()
+    assert (legacy / "legacy.md").exists()
     assert db.get_agent_relation(rel_alice)["consent_status"] == "revoked"
     assert db.conn.execute(
         "SELECT COUNT(*) FROM transport_credentials WHERE relation_id = ?", (rel_alice,)
@@ -183,3 +202,43 @@ def test_lifecycle_rejects_forged_scope_and_reports_unverified_files(tmp_path):
     )
     assert result["completed"] is False
     assert result["verification"] == {"sqlite": True, "files": False}
+
+
+def test_lifecycle_delete_fails_closed_on_file_removal_failure(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE_A)
+    monkeypatch.setattr(interiority_lifecycle, "erase_relation_files", lambda *a, **k: {
+        "scope": "resolved", "files_removed": 0, "removal_failures": 1,
+    })
+    result = circuit.delete_relation(
+        participant_user_id="alice", relation_id=relation,
+        users_root=tmp_path / "users",
+    )
+    assert result["completed"] is False
+    assert result["verification"]["files"] is False
+    assert result["files"]["erased"]["removal_failures"] == 1
+
+
+def test_lifecycle_revoke_is_idempotent_and_returns_persisted_timestamp(tmp_path):
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE_A)
+    first = circuit.revoke_relation(participant_user_id="alice", relation_id=relation)
+    second = circuit.revoke_relation(participant_user_id="alice", relation_id=relation)
+    assert second["revoked_at"] == first["revoked_at"]
+    assert second["revoked_at"] == db.get_agent_relation(relation)["revoked_at"]
+
+
+def test_lifecycle_delete_reports_configured_missing_vector_adapter(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE_A)
+    monkeypatch.delenv("QDRANT_URL", raising=False)
+    result = circuit.delete_relation(
+        participant_user_id="alice", relation_id=relation,
+        users_root=tmp_path / "users", vectors_configured=True,
+        vector_adapter=None,
+    )
+    assert result["completed"] is False
+    assert result["verification"]["vectors"] is False
