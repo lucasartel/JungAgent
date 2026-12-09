@@ -5,6 +5,15 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
+import sys
+import types
+
+if "openai" not in sys.modules:
+    _openai = types.ModuleType("openai")
+    _openai.OpenAI = object
+    sys.modules["openai"] = _openai
+elif not hasattr(sys.modules["openai"], "OpenAI"):
+    sys.modules["openai"].OpenAI = object
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,20 +61,22 @@ def test_register_relation_binds_legacy_participant_rows():
     db = RelationStateDB()
     db.conn.executescript(
         """
-        CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, relation_id TEXT);
-        CREATE TABLE user_facts (id INTEGER PRIMARY KEY, user_id TEXT, relation_id TEXT);
-        CREATE TABLE user_facts_v2 (id INTEGER PRIMARY KEY, user_id TEXT, relation_id TEXT);
-        INSERT INTO conversations VALUES (1, 'u1', NULL);
-        INSERT INTO user_facts VALUES (1, 'u1', NULL);
-        INSERT INTO user_facts_v2 VALUES (1, 'u1', NULL);
+        CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT);
+        CREATE TABLE user_facts (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT);
+        CREATE TABLE user_facts_v2 (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT);
+        INSERT INTO conversations VALUES (1, 'u1', 'test_jung', NULL);
+        INSERT INTO user_facts VALUES (1, 'u1', 'test_jung', NULL);
+        INSERT INTO user_facts_v2 VALUES (1, 'u1', 'test_jung', NULL);
+        INSERT INTO conversations VALUES (2, 'u1', NULL, NULL);
         """
     )
     relation_id = db.register_agent_relation(
         agent_instance="test_jung", participant_user_id="u1", consent_status="granted"
     )
     for table in ("conversations", "user_facts", "user_facts_v2"):
-        row = db.conn.execute(f"SELECT relation_id FROM {table} WHERE user_id = 'u1'").fetchone()
+        row = db.conn.execute(f"SELECT relation_id FROM {table} WHERE id = 1").fetchone()
         assert row[0] == relation_id
+    assert db.conn.execute("SELECT relation_id FROM conversations WHERE id = 2").fetchone()[0] is None
 
 
 def test_relational_state_engine_reads_only_relation_scoped_conversations():

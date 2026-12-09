@@ -144,7 +144,10 @@ def test_register_relation_binds_legacy_rumination_rows() -> None:
             """
         )
         db.conn.execute(
-            f"INSERT INTO {table} (id, user_id) VALUES (1, 'user_a')"
+            f"INSERT INTO {table} (id, user_id, agent_instance) VALUES (1, 'user_a', 'jung_a')"
+        )
+        db.conn.execute(
+            f"INSERT INTO {table} (id, user_id, agent_instance) VALUES (2, 'user_a', NULL)"
         )
     db.conn.commit()
 
@@ -167,3 +170,7 @@ def test_register_relation_binds_legacy_rumination_rows() -> None:
             "agent_instance": "jung_a",
             "relation_id": relation_id,
         }
+        quarantined = db.conn.execute(
+            f"SELECT agent_instance, relation_id FROM {table} WHERE id = 2"
+        ).fetchone()
+        assert dict(quarantined) == {"agent_instance": None, "relation_id": None}

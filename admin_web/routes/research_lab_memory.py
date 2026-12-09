@@ -320,7 +320,8 @@ def _build_memory_metrics_payload(db, admin=None) -> Dict[str, object]:
     recent = 0
     if _sqlite_table_exists(cursor, "conversations"):
         recent_sql, params = scoped("c", "conversations")
-        cursor.execute(f"SELECT COUNT(*) FROM conversations c WHERE c.timestamp >= datetime('now', '-30 day') AND {recent_sql}", params)
+        recent_org_sql, recent_org_params = org_user_scope_clause(admin, table_alias="c")
+        cursor.execute(f"SELECT COUNT(*) FROM conversations c WHERE c.timestamp >= datetime('now', '-30 day') AND {recent_sql}{recent_org_sql}", (*params, *recent_org_params))
         recent = int(cursor.fetchone()[0] or 0)
     overview = {
         "total_users": len(users), "total_conversations": sum(u["conversation_count"] for u in users),
