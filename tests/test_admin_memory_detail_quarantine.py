@@ -143,6 +143,36 @@ def test_admin_metrics_only_count_conversations_from_bound_instance():
     assert "other" not in rows
 
 
+def test_recent_conversation_metrics_fail_closed_and_isolate_org_admins():
+    database = _db()
+    database.conn.executescript(
+        """
+        CREATE TABLE user_organization_mapping (
+            user_id TEXT, org_id TEXT, status TEXT
+        );
+        INSERT INTO users (user_id, user_name) VALUES ('org-a-user', 'Org A');
+        INSERT INTO users (user_id, user_name) VALUES ('org-b-user', 'Org B');
+        INSERT INTO user_organization_mapping VALUES ('org-a-user', 'org_a', 'active');
+        INSERT INTO user_organization_mapping VALUES ('org-b-user', 'org_b', 'active');
+        INSERT INTO conversations
+            (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response)
+            VALUES ('org-a-user', 'Org A', 'test_jung_ci', 'rel-a', datetime('now'), 'a', 'a');
+        INSERT INTO conversations
+            (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response)
+            VALUES ('org-b-user', 'Org B', 'test_jung_ci', 'rel-b', datetime('now'), 'b', 'b');
+        """
+    )
+    database.conn.commit()
+
+    assert _build_memory_metrics_payload(database, admin=None)["overview"]["recent_conversations_30d"] == 0
+    assert _build_memory_metrics_payload(
+        database, admin={"role": "org_admin", "org_id": "org_a"}
+    )["overview"]["recent_conversations_30d"] == 1
+    assert _build_memory_metrics_payload(
+        database, admin={"role": "org_admin", "org_id": "org_b"}
+    )["overview"]["recent_conversations_30d"] == 1
+
+
 def test_semantic_memories_are_not_read_without_resolved_relation():
     database = _db()
     database.conn.execute("INSERT INTO users (user_id, user_name) VALUES ('unbound', 'Unbound')")

@@ -91,6 +91,32 @@ def test_internal_inventory_reports_text_free_quarantine_counts():
     assert "private marker" not in repr(report)
 
 
+def test_internal_inventory_counts_relation_null_rows_as_legacy():
+    db = _db()
+    relation_id = db.register_agent_relation(
+        agent_instance="test_jung_ci", participant_user_id="bound-user",
+        consent_status="granted",
+    )
+    db.conn.execute(
+        "INSERT INTO conversations (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response) VALUES ('bound-user', 'Bound', 'test_jung_ci', NULL, '2026-01-01', 'legacy', 'legacy')"
+    )
+    db.conn.execute(
+        "INSERT INTO conversations (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response) VALUES ('bound-user', 'Bound', 'test_jung_ci', ?, '2026-01-02', 'scoped', 'scoped')",
+        (relation_id,),
+    )
+    db.conn.commit()
+
+    internal = internal_historical_memory_inventory(db)
+    counts = internal["domains"]["conversations"]["conversations"]
+    assert counts["instance_scoped"] == 1
+    assert counts["instance_legacy_unscoped"] == 1
+    participant = historical_memory_inventory(db, participant_user_id="bound-user")
+    participant_counts = participant["domains"]["conversations"]["conversations"]
+    assert participant_counts["instance_scoped"] == 1
+    assert participant_counts["instance_legacy_unscoped"] is None
+    assert participant["legacy_unscoped"] is None
+
+
 def test_legacy_table_schema_fails_closed_with_stable_reason():
     db = _db()
     db.conn.execute("ALTER TABLE conversations RENAME TO conversations_scoped")

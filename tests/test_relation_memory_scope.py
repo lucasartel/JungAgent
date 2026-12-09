@@ -79,6 +79,25 @@ def test_register_relation_binds_legacy_participant_rows():
     assert db.conn.execute("SELECT relation_id FROM conversations WHERE id = 2").fetchone()[0] is None
 
 
+def test_register_relation_does_not_bind_explicitly_legacy_rows():
+    db = RelationStateDB()
+    db.conn.execute(
+        "CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, origin_class TEXT)"
+    )
+    db.conn.executemany(
+        "INSERT INTO conversations VALUES (?, 'u1', 'test_jung', NULL, ?)",
+        [(1, "relation_private"), (2, "legacy_unscoped")],
+    )
+    db.conn.commit()
+
+    relation_id = db.register_agent_relation(
+        agent_instance="test_jung", participant_user_id="u1", consent_status="granted"
+    )
+
+    assert db.conn.execute("SELECT relation_id FROM conversations WHERE id = 1").fetchone()[0] == relation_id
+    assert db.conn.execute("SELECT relation_id FROM conversations WHERE id = 2").fetchone()[0] is None
+
+
 def test_relational_state_engine_reads_only_relation_scoped_conversations():
     db = RelationStateDB()
     _seed_eligible_relation(db, "r1", "u1")

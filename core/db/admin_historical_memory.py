@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from core.db.aggregate_reasons import stable_failure_reason
-from core.db.cognitive_ownership import OWNERSHIP_CONTRACTS
+from core.db.cognitive_ownership import OWNERSHIP_CONTRACTS, RELATION_PRIVATE
 from core.db.processing_queue import resolve_internal_stats_scope, resolve_stats_scope
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,7 @@ def _tables_by_domain(cursor) -> Dict[str, list[str]]:
 
 def _counts(cursor, tables: Dict[str, list[str]], instance: str, *, relation_id=None):
     report = {}
+    targets = {contract.domain: contract.target_class for contract in OWNERSHIP_CONTRACTS}
     for domain, names in tables.items():
         for table in names:
             cols = _columns(cursor, table)
@@ -75,7 +76,16 @@ def _counts(cursor, tables: Dict[str, list[str]], instance: str, *, relation_id=
                     continue
                 predicates.append(f"{relation_col} = ?")
                 params.append(relation_id)
-            legacy = "COALESCE(origin_class, '') = 'legacy_unscoped'" if "origin_class" in cols else "0"
+            legacy_terms = []
+            if "origin_class" in cols:
+                legacy_terms.append("COALESCE(origin_class, '') = 'legacy_unscoped'")
+            relation_col = "relation_id" if "relation_id" in cols else (
+                "origin_relation_id" if "origin_relation_id" in cols else None
+            )
+            if (targets.get(domain) == RELATION_PRIVATE and domain != "relation_registry"
+                    and relation_col):
+                legacy_terms.append(f"{relation_col} IS NULL")
+            legacy = " OR ".join(legacy_terms) if legacy_terms else "0"
             cursor.execute(
                 f"SELECT COUNT(*) FROM {table} WHERE {' AND '.join(predicates)} AND NOT ({legacy})",
                 params,
@@ -135,7 +145,6 @@ def internal_historical_memory_inventory(db: Any, *, bound_instance: Optional[st
     """Privileged server-side audit; legacy counters are visible only here."""
     result = _inventory(db, internal=True, bound_instance=bound_instance)
     if result["available"]:
-        cursor = db.conn.cursor()
         result["legacy_unscoped"] = {}
         result["unscoped_without_instance_quarantined"] = {}
         for domain, tables in result["domains"].items():
