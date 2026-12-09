@@ -204,11 +204,15 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
 
     mem0_memories = []
     mem0_error = None
-    if getattr(db, "mem0", None):
+    # The unscoped admin/history namespace has no provable Relation owner.
+    # Only an eligible, resolved Relation can be passed to the exact reader.
+    if getattr(db, "mem0", None) and conv_relation:
         try:
-            mem0_memories = db.mem0.get_all_memories(user_id)
-        except Exception as e:
-            mem0_error = str(e)
+            mem0_memories = db.mem0.get_all_memories(user_id, relation_id=conv_relation)
+        except Exception as exc:
+            mem0_error = "relation_scoped_memory_unavailable"
+    elif getattr(db, "mem0", None):
+        mem0_error = "relation_scope_required_for_semantic_memory"
 
     return {
         "user": {
@@ -245,146 +249,104 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
 
 def _build_memory_metrics_payload(db, admin=None) -> Dict[str, object]:
     cursor = db.conn.cursor()
+    from instance_config import AGENT_INSTANCE
+    instance = str(AGENT_INSTANCE)
 
-    # C12c3: org_admin vê apenas os usuários da própria org.
+    def scoped(alias: str, table: str):
+        columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+        if "agent_instance" not in columns:
+            return "1 = 0", []
+        clauses = [f"{alias}.agent_instance = ?"]
+        if "origin_class" in columns:
+            clauses.append(f"COALESCE({alias}.origin_class, '') != 'legacy_unscoped'")
+        relation_column = "relation_id" if "relation_id" in columns else (
+            "origin_relation_id" if "origin_relation_id" in columns else None
+        )
+        if relation_column:
+            clauses.append(f"{alias}.{relation_column} IS NOT NULL")
+        return " AND ".join(clauses), [instance]
+
+    # Keep the existing organization gate and pin every cognitive row to this
+    # process's trusted instance. Unscoped schemas fail closed.
     from admin_web.auth.org_scope import org_user_scope_clause
-
-    scope_sql, scope_params = org_user_scope_clause(admin, table_alias="u")
+    org_sql, org_params = org_user_scope_clause(admin, table_alias="u")
+    conv_sql, conv_params = scoped("c", "conversations")
+    visible_sql = conv_sql.replace("c.", "visible.")
     cursor.execute(f"""
-        SELECT
-            u.user_id,
-            COALESCE(NULLIF(u.user_name, ''), NULLIF(u.first_name, ''), 'Sem nome') AS user_name,
-            u.platform,
-            u.last_seen,
-            COUNT(c.id) AS conversation_count,
-            MAX(c.timestamp) AS last_conversation_at,
-            SUM(CASE WHEN c.chroma_id IS NOT NULL AND c.chroma_id != '' THEN 1 ELSE 0 END) AS chroma_linked_conversations
+        SELECT u.user_id,
+               COALESCE(NULLIF(u.user_name, ''), NULLIF(u.first_name, ''), 'Sem nome') AS user_name,
+               u.platform, u.last_seen, COUNT(c.id) AS conversation_count,
+               MAX(c.timestamp) AS last_conversation_at,
+               SUM(CASE WHEN c.chroma_id IS NOT NULL AND c.chroma_id != '' THEN 1 ELSE 0 END) AS chroma_linked_conversations
         FROM users u
-        LEFT JOIN conversations c ON c.user_id = u.user_id
-        WHERE 1=1{scope_sql}
+        LEFT JOIN conversations c ON c.user_id = u.user_id AND {conv_sql}
+        WHERE EXISTS (SELECT 1 FROM conversations visible WHERE visible.user_id = u.user_id AND {visible_sql}){org_sql}
         GROUP BY u.user_id, u.user_name, u.first_name, u.platform, u.last_seen
         ORDER BY conversation_count DESC, COALESCE(MAX(c.timestamp), u.last_seen) DESC, user_name ASC
-    """, scope_params)
-    users = []
-    for row in cursor.fetchall():
-        user = {
-            "user_id": row["user_id"],
-            "user_name": row["user_name"],
-            "platform": row["platform"],
-            "last_seen": _safe_iso_label(row["last_seen"]),
-            "last_conversation_at": _safe_iso_label(row["last_conversation_at"]),
-            "conversation_count": int(row["conversation_count"] or 0),
-            "chroma_linked_conversations": int(row["chroma_linked_conversations"] or 0),
-            "sqlite_current_facts": 0,
-            "sqlite_v2_current_facts": 0,
-            "sqlite_v1_current_facts": 0,
-            "knowledge_gaps": 0,
-        }
-        users.append(user)
-
+    """, (*conv_params, *conv_params, *org_params))
+    users = [{
+        "user_id": row["user_id"], "user_name": row["user_name"], "platform": row["platform"],
+        "last_seen": _safe_iso_label(row["last_seen"]),
+        "last_conversation_at": _safe_iso_label(row["last_conversation_at"]),
+        "conversation_count": int(row["conversation_count"] or 0),
+        "chroma_linked_conversations": int(row["chroma_linked_conversations"] or 0),
+        "sqlite_current_facts": 0, "sqlite_v2_current_facts": 0,
+        "sqlite_v1_current_facts": 0, "knowledge_gaps": 0,
+    } for row in cursor.fetchall()]
     users_by_id = {user["user_id"]: user for user in users}
-
     has_v2 = _sqlite_table_exists(cursor, "user_facts_v2")
     has_v1 = _sqlite_table_exists(cursor, "user_facts")
-    has_knowledge_gaps = _sqlite_table_exists(cursor, "knowledge_gaps")
+    has_gaps = _sqlite_table_exists(cursor, "knowledge_gaps")
 
-    if has_v2:
-        counts = _group_counts(
-            cursor,
-            "SELECT user_id, COUNT(*) FROM user_facts_v2 WHERE is_current = 1 GROUP BY user_id",
-        )
-        for user_id, count in counts.items():
+    for table, key, exists in (("user_facts_v2", "sqlite_v2_current_facts", has_v2),
+                               ("user_facts", "sqlite_v1_current_facts", has_v1)):
+        if exists:
+            fact_sql, params = scoped("f", table)
+            cursor.execute(f"SELECT f.user_id, COUNT(*) FROM {table} f WHERE f.is_current = 1 AND {fact_sql} GROUP BY f.user_id", params)
+            for user_id, count in cursor.fetchall():
+                if user_id in users_by_id:
+                    users_by_id[user_id][key] = int(count)
+    if has_gaps:
+        gap_sql, params = scoped("g", "knowledge_gaps")
+        gap_cols = {row[1] for row in cursor.execute("PRAGMA table_info(knowledge_gaps)")}
+        quarantine = " AND g.origin_quarantined = 0" if "origin_quarantined" in gap_cols else ""
+        cursor.execute(f"SELECT g.user_id, COUNT(*) FROM knowledge_gaps g WHERE g.status = 'open' AND {gap_sql}{quarantine} GROUP BY g.user_id", params)
+        for user_id, count in cursor.fetchall():
             if user_id in users_by_id:
-                users_by_id[user_id]["sqlite_v2_current_facts"] = count
-
-    if has_v1:
-        counts = _group_counts(
-            cursor,
-            "SELECT user_id, COUNT(*) FROM user_facts WHERE is_current = 1 GROUP BY user_id",
-        )
-        for user_id, count in counts.items():
-            if user_id in users_by_id:
-                users_by_id[user_id]["sqlite_v1_current_facts"] = count
-
-    if has_knowledge_gaps:
-        counts = _group_counts(
-            cursor,
-            "SELECT user_id, COUNT(*) FROM knowledge_gaps WHERE status = 'open' GROUP BY user_id",
-        )
-        for user_id, count in counts.items():
-            if user_id in users_by_id:
-                users_by_id[user_id]["knowledge_gaps"] = count
+                users_by_id[user_id]["knowledge_gaps"] = int(count)
 
     for user in users:
-        user["sqlite_current_facts"] = (
-            user["sqlite_v2_current_facts"]
-            if has_v2
-            else user["sqlite_v1_current_facts"]
-        )
-
-    total_conversations = sum(user["conversation_count"] for user in users)
-    total_sqlite_current_facts = sum(user["sqlite_current_facts"] for user in users)
-    total_chroma_links = sum(user["chroma_linked_conversations"] for user in users)
-    users_with_facts = sum(1 for user in users if user["sqlite_current_facts"] > 0)
-
-    recent_conversations_30d = 0
+        user["sqlite_current_facts"] = user["sqlite_v2_current_facts"] if has_v2 else user["sqlite_v1_current_facts"]
+    recent = 0
     if _sqlite_table_exists(cursor, "conversations"):
-        # C12c3: métrica fatiada pela org (não é global).
-        scope_c, params_c = org_user_scope_clause(admin, table_alias="c")
-        cursor.execute(f"""
-            SELECT COUNT(*)
-            FROM conversations c
-            WHERE c.timestamp >= datetime('now', '-30 day'){scope_c}
-        """, params_c)
-        recent_conversations_30d = int(cursor.fetchone()[0] or 0)
-
-    chroma_documents = None
-    chroma_error = None
-    if getattr(db, "chroma_enabled", False):
-        try:
-            chroma_documents = int(db.vectorstore._collection.count())
-        except Exception as e:
-            chroma_error = str(e)
-
+        recent_sql, params = scoped("c", "conversations")
+        recent_org_sql, recent_org_params = org_user_scope_clause(admin, table_alias="c")
+        cursor.execute(f"SELECT COUNT(*) FROM conversations c WHERE c.timestamp >= datetime('now', '-30 day') AND {recent_sql}{recent_org_sql}", (*params, *recent_org_params))
+        recent = int(cursor.fetchone()[0] or 0)
+    overview = {
+        "total_users": len(users), "total_conversations": sum(u["conversation_count"] for u in users),
+        "recent_conversations_30d": recent,
+        "total_sqlite_current_facts": sum(u["sqlite_current_facts"] for u in users),
+        "total_chroma_links": sum(u["chroma_linked_conversations"] for u in users),
+        "users_with_facts": sum(1 for u in users if u["sqlite_current_facts"] > 0),
+    }
     mem0_enabled = bool(getattr(db, "mem0", None))
     mem0_healthy = False
     mem0_error = None
     if mem0_enabled:
         try:
             mem0_healthy = bool(db.mem0.health_check())
-        except Exception as e:
-            mem0_error = str(e)
-
+        except Exception:
+            mem0_error = "mem0_health_check_failed"
     return {
-        "generated_at": datetime.now().isoformat(),
-        "overview": {
-            "total_users": len(users),
-            "total_conversations": total_conversations,
-            "recent_conversations_30d": recent_conversations_30d,
-            "total_sqlite_current_facts": total_sqlite_current_facts,
-            "total_chroma_links": total_chroma_links,
-            "users_with_facts": users_with_facts,
-        },
+        "generated_at": datetime.now().isoformat(), "overview": overview,
         "layers": {
-            "sqlite": {
-                "has_v2": has_v2,
-                "has_v1": has_v1,
-                "canonical_source": "user_facts_v2" if has_v2 else ("user_facts" if has_v1 else None),
-                "note": "SQLite é a camada canônica de fatos estruturados usada pelo sistema legado de recall.",
-            },
-            "mem0": {
-                "enabled": mem0_enabled,
-                "healthy": mem0_healthy,
-                "note": "Mem0/Qdrant é memória semântica remota e extração automática; seus detalhes são carregados sob demanda por usuário.",
-                "error": mem0_error,
-            },
-            "chroma": {
-                "enabled": bool(getattr(db, "chroma_enabled", False)),
-                "legacy": True,
-                "documents": chroma_documents,
-                "note": "ChromaDB é legado/local fallback. Com mem0/Qdrant configurado, fica desligado para evitar dupla memória vetorial.",
-                "error": chroma_error,
-            },
-        },
-        "users": users,
+            "sqlite": {"has_v2": has_v2, "has_v1": has_v1,
+                       "canonical_source": "user_facts_v2" if has_v2 else ("user_facts" if has_v1 else None),
+                       "note": "SQLite é a camada canônica de fatos estruturados usada pelo sistema legado de recall."},
+            "mem0": {"enabled": mem0_enabled, "healthy": mem0_healthy,
+                     "note": "Mem0/Qdrant é memória semântica remota; detalhes exigem Relation resolvida.", "error": mem0_error},
+            "chroma": {"enabled": bool(getattr(db, "chroma_enabled", False)), "legacy": True,
+                       "documents": None, "note": "ChromaDB é legado/local fallback.", "error": None},
+        }, "users": users,
     }

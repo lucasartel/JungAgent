@@ -874,10 +874,14 @@ class Mem0MemoryAdapter:
             logger.warning(f"⚠️ [MEM0] Erro ao recuperar todos os fatos: {e}")
             return ""
 
-    def get_all_memories(self, user_id: str) -> list:
+    def get_all_memories(self, user_id: str, relation_id=None) -> list:
         """Retorna todas as memórias do usuário em formato estruturado."""
         try:
-            scoped_user_id = self._memory_user_id(user_id)
+            scoped_user_id = self._memory_user_id(user_id, relation_id)
+            # Explicit Relation reads are exact. The historical admin namespace
+            # has no Relation attribution and must never be mixed into them.
+            if relation_id:
+                return self._result_rows(self.mem.get_all(user_id=scoped_user_id))
             legacy_user_id = self._legacy_admin_namespace(user_id, scoped_user_id)
             batches = []
             for namespace in (scoped_user_id, legacy_user_id):

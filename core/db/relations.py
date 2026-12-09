@@ -499,18 +499,21 @@ class RelationsDatabaseMixin:
             if "relation_id" not in columns or "user_id" not in columns:
                 continue
             if "agent_instance" in columns:
+                legacy_filter = (
+                    " AND COALESCE(origin_class, '') != 'legacy_unscoped'"
+                    if "origin_class" in columns else ""
+                )
                 cursor.execute(
                     f"""UPDATE {table}
-                        SET relation_id = ?, agent_instance = COALESCE(agent_instance, ?)
+                        SET relation_id = ?
                         WHERE user_id = ? AND relation_id IS NULL
-                          AND (agent_instance = ? OR agent_instance IS NULL)""",
-                    (relation_id, agent_instance, participant_user_id, agent_instance),
+                          AND agent_instance = ?{legacy_filter}""",
+                    (relation_id, participant_user_id, agent_instance),
                 )
             else:
-                cursor.execute(
-                    f"UPDATE {table} SET relation_id = ? WHERE user_id = ? AND relation_id IS NULL",
-                    (relation_id, participant_user_id),
-                )
+                # A table without an instance stamp cannot prove that its
+                # historical rows belong to this Relation. Keep them quarantined.
+                continue
 
     def get_agent_relation(self, relation_id: str) -> Optional[Dict[str, Any]]:
         cursor = self.conn.cursor()
