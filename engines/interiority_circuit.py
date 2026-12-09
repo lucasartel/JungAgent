@@ -40,6 +40,7 @@ from engines.interiority_corrections import (
     reconcile_correction as _reconcile_correction,
 )
 from engines.interiority_elaborate import run_elaboration
+from engines.interiority_lifecycle import InteriorityLifecycleMixin
 from engines.interiority_requests import (
     assert_same_payload as _assert_same_payload,
     assert_same_scope as _assert_same_scope,
@@ -58,7 +59,7 @@ logger = logging.getLogger(__name__)
 __all__ = ["CONTRACT_VERSION", "SCOPE_REQUIRED", "InteriorityCircuit"]
 
 
-class InteriorityCircuit:
+class InteriorityCircuit(InteriorityLifecycleMixin):
     """Circuito local de interioridade sobre o banco do nucleo.
 
     ``db`` segue o contrato dos mixins (``.conn``; lock opcional). Nenhum
