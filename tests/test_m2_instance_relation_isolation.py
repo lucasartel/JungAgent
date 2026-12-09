@@ -51,10 +51,11 @@ def _db(tmp_path):
     return db
 
 
-def _register(db, participant, *, instance, consent="granted", status="active"):
+def _register(db, participant, *, instance, consent="granted", status="active", relation_type="participant"):
     return db.register_agent_relation(
         agent_instance=instance,
         participant_user_id=participant,
+        relation_type=relation_type,
         status=status,
         consent_status=consent,
     )
@@ -120,10 +121,20 @@ def test_same_participant_two_instances_never_share_content(tmp_path):
     circuit_a = InteriorityCircuit(db, _generator("INSTANCIA_A"), agent_instance=_INSTANCE_A)
     circuit_b = InteriorityCircuit(db, _generator("INSTANCIA_B"), agent_instance=_INSTANCE_B)
 
-    _write(circuit_a, user="alice", rel=rel_a, conv=conv_a, key="a",
-           marker=MARK_A, tag="A", instance=_INSTANCE_A)
-    _write(circuit_b, user="alice", rel=rel_b, conv=conv_b, key="b",
-           marker=MARK_B, tag="B", instance=_INSTANCE_B)
+    exp_a, _elab_a = _write(circuit_a, user="alice", rel=rel_a, conv=conv_a, key="a",
+                            marker=MARK_A, tag="A", instance=_INSTANCE_A)
+    exp_b, _elab_b = _write(circuit_b, user="alice", rel=rel_b, conv=conv_b, key="b",
+                            marker=MARK_B, tag="B", instance=_INSTANCE_B)
+    question_a = circuit_a.propose_question(
+        participant_user_id="alice", relation_id=rel_a, topic="isolation-a",
+        the_gap=f"question {MARK_A}", question_kind="sense_question",
+        source_kind="conversation", relevance_justification="A", source_refs=[f"conversation#{conv_a}"],
+    )
+    question_b = circuit_b.propose_question(
+        participant_user_id="alice", relation_id=rel_b, topic="isolation-b",
+        the_gap=f"question {MARK_B}", question_kind="sense_question",
+        source_kind="conversation", relevance_justification="B", source_refs=[f"conversation#{conv_b}"],
+    )
 
     ctx_a = circuit_a.retrieve_context(participant_user_id="alice", relation_id=rel_a)
     ctx_b = circuit_b.retrieve_context(participant_user_id="alice", relation_id=rel_b)
@@ -138,6 +149,60 @@ def test_same_participant_two_instances_never_share_content(tmp_path):
         assert item["scope_label"]["origin_relation_id"] == rel_a
     for item in ctx_b["items"]:
         assert item["scope_label"]["origin_relation_id"] == rel_b
+
+    # New M2 operations share the same two-tenant SQLite isolation boundary.
+    query_a = circuit_a.query_questions(participant_user_id="alice", relation_id=rel_a)
+    export_a = circuit_a.export_circuit(participant_user_id="alice", relation_id=rel_a)
+    export_b = circuit_b.export_circuit(participant_user_id="alice", relation_id=rel_b)
+    assert [row["id"] for row in query_a["items"]] == [question_a["gap_id"]]
+    assert all(item["scope_label"]["origin_relation_id"] == rel_a for item in export_a["items"])
+    assert all(item["scope_label"]["origin_relation_id"] == rel_b for item in export_b["items"])
+    assert MARK_B not in _dump(export_a) and MARK_A not in _dump(export_b)
+    assert question_b["gap_id"] not in [item["item_id"] for item in export_a["items"]]
+
+    # A server-bound circuit refuses forged relation and instance claims.
+    forged_relation = circuit_a.export_circuit(participant_user_id="alice", relation_id=rel_b)
+    forged_instance = circuit_a.query_questions(
+        participant_user_id="alice", relation_id=rel_a, agent_instance=_INSTANCE_B,
+    )
+    assert forged_relation["scope"] is None and forged_relation["items"] == []
+    assert forged_instance["scope"] is None and forged_instance["items"] == []
+
+    # Include an agent participant alongside the human participant.
+    rel_agent = _register(db, "agent_alpha", instance=_INSTANCE_A, relation_type="agent")
+    conv_agent = _conversation(db, rel_agent, instance=_INSTANCE_A, user="agent_alpha")
+    agent_question = circuit_a.propose_question(
+        participant_user_id="agent_alpha", relation_id=rel_agent, topic="agent-boundary",
+        the_gap="agent participant scoped question", question_kind="sense_question",
+        source_kind="conversation", relevance_justification="agent fixture",
+        source_refs=[f"conversation#{conv_agent}"],
+    )
+    agent_export = circuit_a.export_circuit(participant_user_id="agent_alpha", relation_id=rel_agent)
+    assert any(item["item_id"] == agent_question["gap_id"] for item in agent_export["items"])
+    assert all(item["scope_label"]["origin_relation_id"] == rel_agent for item in agent_export["items"])
+
+    circuit_b.apply_correction(
+        participant_user_id="alice", relation_id=rel_b, idempotency_key="pending-q-b",
+        action="correction", target_kind="question", target_id=question_b["gap_id"],
+        reason="recheck question", source_refs=[f"conversation#{conv_b}"],
+    )
+    circuit_b.apply_correction(
+        participant_user_id="alice", relation_id=rel_b, idempotency_key="retract-exp-b",
+        action="retraction", target_kind="experience", target_id=exp_b["experience_id"],
+        reason="retract source", source_refs=[f"conversation#{conv_b}"],
+    )
+    blocked_query_b = circuit_b.query_questions(
+        participant_user_id="alice", relation_id=rel_b,
+    )
+    blocked_export_b = circuit_b.export_circuit(
+        participant_user_id="alice", relation_id=rel_b,
+    )
+    assert question_b["gap_id"] not in [row["id"] for row in blocked_query_b["items"]]
+    assert blocked_query_b["correction_withheld"]["pending"] == 1
+    assert blocked_export_b["correction_withheld"]["pending"] == 1
+    assert blocked_export_b["correction_withheld"]["retracted"] >= 1
+    assert MARK_A not in _dump(blocked_export_b)
+    assert exp_a["experience_id"] not in [item["item_id"] for item in blocked_export_b["items"]]
 
 
 def test_negative_leakage_between_relations_of_same_instance(tmp_path):
@@ -245,6 +310,8 @@ def test_opt_in_required_pending_consent_neither_produces_nor_reads(tmp_path):
     assert ctx["items"] == []
     assert ctx["reason"] == "relation_scope_required_for_production"
     assert MARK_DAVE not in _dump(ctx)
+    assert circuit.query_questions(participant_user_id="dave", relation_id=rel)["scope"] is None
+    assert circuit.export_circuit(participant_user_id="dave", relation_id=rel)["scope"] is None
 
 
 def test_revocation_blocks_reads_and_writes_but_not_the_other_instance(tmp_path):
@@ -285,6 +352,8 @@ def test_revocation_blocks_reads_and_writes_but_not_the_other_instance(tmp_path)
     assert ctx_a["items"] == []
     assert ctx_a["reason"] == "relation_scope_required_for_production"
     assert MARK_A not in _dump(ctx_a)
+    assert circuit_a.query_questions(participant_user_id="alice", relation_id=rel_a)["scope"] is None
+    assert circuit_a.export_circuit(participant_user_id="alice", relation_id=rel_a)["scope"] is None
     assert _count(db, "interiority_experiences", idempotency_key="exp-a-pos") == 0
 
     # A vizinha da outra instancia continua operante.
