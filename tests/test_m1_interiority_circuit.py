@@ -94,9 +94,9 @@ def _generator_factory(mapping=None, fail_on=(), empty_on=()):
     return generator
 
 
-def _question(circuit, rel, *, num=1):
+def _question(circuit, rel, *, num=1, user="alice"):
     return circuit.propose_question(
-        participant_user_id="alice",
+        participant_user_id=user,
         topic="memoria",
         the_gap="Como separar fonte de inferencia na resposta sustentada?",
         question_kind="sense_question",
@@ -187,6 +187,90 @@ def test_full_circuit_flow(tmp_path):
         (proposed["gap_id"],),
     ).fetchall()
     assert len(revisions) == 2  # registro + revisao
+
+
+def test_question_query_and_export_are_scoped_and_labeled(tmp_path):
+    db = _db(tmp_path)
+    alice_relation = _register(db, "alice")
+    bob_relation = _register(db, "bob")
+    alice_conv = _conversation(db, alice_relation, user="alice")
+    bob_conv = _conversation(db, bob_relation, user="bob")
+    alice = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    bob = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    _question(alice, alice_relation, num=alice_conv)
+    _question(bob, bob_relation, num=bob_conv, user="bob")
+
+    questions = alice.query_questions(
+        participant_user_id="alice", query="fonte inferencia",
+        relation_id=alice_relation,
+    )
+    assert questions["operation"] == "question.query"
+    assert len(questions["items"]) == 1
+    assert questions["items"][0]["origin_relation_id"] == alice_relation
+    assert questions["correction_withheld"] == {"pending": 0, "retracted": 0}
+    export = alice.export_circuit(
+        participant_user_id="alice", relation_id=alice_relation,
+    )
+    assert export["operation"] == "export.export"
+    assert all(item["scope"] == "relation" for item in export["items"])
+    assert not any(item.get("origin_relation_id") == bob_relation for item in export["items"])
+
+
+def test_question_query_and_export_fail_closed_for_forged_scope(tmp_path):
+    db = _db(tmp_path)
+    alice_relation = _register(db, "alice")
+    _conversation(db, alice_relation, user="alice")
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    query = circuit.query_questions(
+        participant_user_id="mallory", query="fonte", relation_id=alice_relation,
+    )
+    exported = circuit.export_circuit(
+        participant_user_id="mallory", relation_id=alice_relation,
+    )
+    assert query["items"] == [] and query["scope"] is None
+    assert exported["items"] == [] and exported["scope"] is None
+
+
+def test_agent_participant_relation_can_query_and_export_its_own_records(tmp_path):
+    db = _db(tmp_path)
+    relation = db.register_agent_relation(
+        agent_instance=_INSTANCE, participant_user_id="agent_alpha",
+        relation_type="agent", status="active", consent_status="granted",
+    )
+    conv = _conversation(db, relation, user="agent_alpha")
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    circuit.propose_question(
+        participant_user_id="agent_alpha", relation_id=relation,
+        topic="agency", the_gap="Como distinguir dados de comandos?",
+        question_kind="sense_question", source_kind="conversation",
+        relevance_justification="mantem limites", source_refs=[f"conversation#{conv}"],
+    )
+    result = circuit.query_questions(
+        participant_user_id="agent_alpha", relation_id=relation, query="comandos",
+    )
+    assert len(result["items"]) == 1
+    exported = circuit.export_circuit(
+        participant_user_id="agent_alpha", relation_id=relation,
+    )
+    assert all(item["scope"] == "relation" for item in exported["items"])
+
+
+def test_intake_replay_reports_pending_correction_without_content(tmp_path):
+    db = _db(tmp_path)
+    relation = _register(db)
+    conv = _conversation(db, relation)
+    circuit = InteriorityCircuit(db, agent_instance=_INSTANCE)
+    first = _experience(circuit, relation, num=conv)
+    circuit.apply_correction(
+        participant_user_id="alice", relation_id=relation,
+        idempotency_key="correction-exp-1", action="correction",
+        target_kind="experience", target_id=first["experience_id"],
+        reason="revisao da fonte", source_refs=[f"conversation#{conv}"],
+    )
+    replay = _experience(circuit, relation, num=conv)
+    assert replay["reused"] is True
+    assert replay["withheld"] is True and replay["content"] is None
+    assert replay["correction_withheld"] == {"pending": 1, "retracted": 0}
 
 
 # ---------------------------------------------------------------------------

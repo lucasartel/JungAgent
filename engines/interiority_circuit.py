@@ -79,8 +79,11 @@ from core.db.knowledge_question_anchors import (
 )
 from core.db.knowledge_questions import (
     register_candidate_question,
+    search_knowledge_questions,
+    question_read_scope,
     transition_question_state,
 )
+from core.db.derived_corrections import blocked_records
 from core.db.relations import require_eligible_relation
 from engines.interiority_context import retrieve_context as _retrieve_context
 from engines.interiority_corrections import (
@@ -129,6 +132,121 @@ class InteriorityCircuit:
         # recusados em toda operacao; nunca ampliam o tenancy.
         self._instance = _bind_instance(db, agent_instance)
         ensure_schema(db)
+
+    # ------------------------------------------------------------------
+    # question.query / export.export (M0 catalog, M2 scoped readers)
+    # ------------------------------------------------------------------
+
+    def query_questions(
+        self, *, participant_user_id: str, query: str = "", limit: int = 10,
+        relation_id: Optional[str] = None, agent_instance: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Consulta questoes vivas no escopo verificado e retém correcoes."""
+        try:
+            instance, _origin, relation, _participant = _resolve_verified_origin(
+                self.db, participant_user_id=participant_user_id,
+                relation_id=relation_id, agent_instance=agent_instance,
+                bound_instance=self._instance,
+            )
+        except ValueError:
+            return self._question_query_refused()
+        scope = question_read_scope(
+            self.db, participant_user_id, relation_id=relation,
+            agent_instance=instance,
+        )
+        if not relation or scope is None or not scope.get("relation"):
+            return self._question_query_refused()
+        require_eligible_relation(self.db, str(relation))
+        blocked = blocked_records(
+            self.db, agent_instance=instance, origin_relation_id=str(relation)
+        )
+        withheld = {"pending": 0, "retracted": 0}
+        for (kind, _record_id), state in blocked.items():
+            if kind == "question":
+                withheld[state] = withheld.get(state, 0) + 1
+        rows = search_knowledge_questions(
+            self.db, participant_user_id, query, limit=limit,
+            relation_id=relation, agent_instance=instance,
+            exclude_ids={record_id for (kind, record_id) in blocked if kind == "question"},
+        )
+        return {
+            "contract_version": CONTRACT_VERSION, "operation": "question.query",
+            "scope": {"agent_instance": instance, "relation_id": relation},
+            "items": rows, "correction_withheld": withheld,
+            "out_of_personal_scope": self._out_of_scope_counts(
+                participant_user_id, instance, relation
+            ),
+        }
+
+    def _out_of_scope_counts(self, participant: str, instance: str, relation: str) -> Dict[str, int]:
+        from core.db.legacy_exports import count_out_of_personal_scope
+
+        return {
+            table: count_out_of_personal_scope(
+                self.db.conn, participant, table=table, relation_id=relation,
+                agent_instance=instance, relation_column="origin_relation_id",
+            )
+            for table in ("knowledge_gaps", "interiority_experiences", "interiority_elaborations")
+        }
+
+    @staticmethod
+    def _question_query_refused() -> Dict[str, Any]:
+        return {
+            "contract_version": CONTRACT_VERSION, "operation": "question.query",
+            "scope": None, "items": [], "correction_withheld":{"pending":0,"retracted":0},
+            "out_of_personal_scope": {}, "reason": SCOPE_REQUIRED,
+        }
+
+    def export_circuit(
+        self, *, participant_user_id: str, relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Exporta somente linhas M1/M2 da Relation validada, com rótulos."""
+        from engines.interiority_context import retrieve_context
+
+        try:
+            instance, _origin, relation, _participant = _resolve_verified_origin(
+                self.db, participant_user_id=participant_user_id,
+                relation_id=relation_id, agent_instance=agent_instance,
+                bound_instance=self._instance,
+            )
+        except ValueError:
+            return {"contract_version": CONTRACT_VERSION, "operation":"export.export",
+                    "scope":None,"items":[],"counts_by_scope":{},
+                    "correction_withheld":{"pending":0,"retracted":0},
+                    "out_of_personal_scope":{},"reason":SCOPE_REQUIRED}
+        if not relation:
+            return {"contract_version": CONTRACT_VERSION, "operation":"export.export",
+                    "scope":None,"items":[],"counts_by_scope":{},
+                    "correction_withheld":{"pending":0,"retracted":0},
+                    "out_of_personal_scope":{},"reason":SCOPE_REQUIRED}
+        require_eligible_relation(self.db, str(relation))
+        result = retrieve_context(
+            self.db, participant_user_id=participant_user_id, focus="", limit=50,
+            relation_id=relation, agent_instance=instance, bound_instance=instance,
+        )
+        if result.get("reason"):
+            return {"contract_version": CONTRACT_VERSION, "operation":"export.export",
+                    "scope":None,"items":[],"counts_by_scope":{},
+                    "correction_withheld":{"pending":0,"retracted":0},
+                    "out_of_personal_scope":{},"reason":SCOPE_REQUIRED}
+        items = [
+            {**item, "scope": "relation" if item.get("scope_label",{}).get("origin_relation_id") else "instance_global"}
+            for item in result.get("items", [])
+        ]
+        counts = {"relation":0,"instance_global":0}
+        for item in items:
+            counts[item["scope"]] += 1
+        return {
+            "contract_version": CONTRACT_VERSION, "operation":"export.export",
+            "scope":{"agent_instance":instance,"relation_id":relation},
+            "items":items,"counts_by_scope":counts,
+            "correction_withheld":result.get("correction_withheld",{}),
+            "out_of_personal_scope":self._out_of_scope_counts(
+                participant_user_id, instance, relation
+            ),
+            "truncated":result.get("truncated",False),
+        }
 
     # ------------------------------------------------------------------
     # experience.intake
@@ -182,7 +300,7 @@ class InteriorityCircuit:
         if existing is not None:
             _assert_same_scope(existing, resolved_relation, participant)
             _assert_same_payload(existing, refs, content=text)
-            return _experience_envelope(self.db, existing, reused=True)
+            return self._experience_replay_envelope(existing, instance, resolved_relation)
 
         support = verify_anchor_support(
             self.db, refs, agent_instance=instance, relation_id=resolved_relation
@@ -214,8 +332,24 @@ class InteriorityCircuit:
                 raise
             _assert_same_scope(existing, resolved_relation, participant)
             _assert_same_payload(existing, refs, content=text)
-            return _experience_envelope(self.db, existing, reused=True)
+            return self._experience_replay_envelope(existing, instance, resolved_relation)
         return _experience_envelope(self.db, row, reused=False)
+
+    def _experience_replay_envelope(
+        self, row: Dict[str, Any], instance: str, relation: str
+    ) -> Dict[str, Any]:
+        """Replay idempotente não contorna retenção de correção/retratação."""
+        result = _experience_envelope(self.db, row, reused=True)
+        blocked = blocked_records(
+            self.db, agent_instance=instance, origin_relation_id=str(relation or "")
+        ).get(("experience", int(row["id"])))
+        result["correction_withheld"] = {
+            "pending": int(blocked == "pending"),
+            "retracted": int(blocked == "retracted"),
+        }
+        result["content"] = None
+        result["withheld"] = bool(blocked)
+        return result
 
     # ------------------------------------------------------------------
     # question.propose / question.revise (reuso direto do R1)
