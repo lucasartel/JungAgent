@@ -2,12 +2,29 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any, Callable, Dict, Optional
 
 from core.db.interiority_store import CONTRACT_VERSION
+from core.db.db_lock import db_lock
 from engines.transport_identity import admit_transport_request
+
+
+def ensure_mcp_schema(db: Any) -> None:
+    """Create adapter-owned tables on a compatible SQLite manager."""
+    with db_lock(db), db.conn:
+        conn = db.conn
+        conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_cycles (
+            agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL,
+            cycle_ref TEXT NOT NULL, intention TEXT, result TEXT,
+            PRIMARY KEY(agent_instance, relation_id, cycle_ref))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, agent_instance TEXT NOT NULL,
+            relation_id TEXT NOT NULL, operation TEXT NOT NULL,
+            contract_version TEXT NOT NULL, duration_ms REAL NOT NULL,
+            status TEXT NOT NULL, error_code TEXT, tokens INTEGER, cost REAL)""")
 
 
 class InteriorityMCPAdapter:
@@ -21,6 +38,10 @@ class InteriorityMCPAdapter:
         )
         self.events = []
         self.cycles: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+        ensure_mcp_schema(self.db)
+        self._load_cycles()
+        self._load_events()
+        self._active_scope = None
         self.tools: Dict[str, Callable[..., Any]] = {
             "experience.intake": self._intake,
             "question.propose": self._propose,
@@ -33,6 +54,7 @@ class InteriorityMCPAdapter:
             "export.export": self._export,
             "cycle.record_intention": self._record_intention,
             "cycle.record_result": self._record_result,
+            "observability.query": self._observability_query,
             "capabilities": self._capabilities,
         }
 
@@ -67,26 +89,50 @@ class InteriorityMCPAdapter:
             "cycle.record_intention": {"cycle_ref": {"type": "string"}},
             "cycle.record_result": {"cycle_ref": {"type": "string"}, "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
             "capabilities": {},
+            "observability.query": {"limit": {"type": "integer"}},
         }
         properties = {**common, **fields.get(name, {})}
         return {"type": "object", "properties": properties, "additionalProperties": False}
 
+    def _load_cycles(self):
+        with db_lock(self.db):
+            rows = self.db.conn.execute("SELECT * FROM interiority_mcp_cycles").fetchall()
+        for row in rows:
+            key = (row["agent_instance"], row["relation_id"], row["cycle_ref"])
+            self.cycles[key] = {"cycle_ref": row["cycle_ref"], "intention": row["intention"], "result": row["result"]}
+
+    def _load_events(self):
+        with db_lock(self.db):
+            rows = self.db.conn.execute("""SELECT operation, contract_version, duration_ms,
+                status, error_code, tokens, cost FROM interiority_mcp_events ORDER BY id""").fetchall()
+        self.events.extend(dict(row) for row in rows)
+
     def _record(self, operation: str, started: float, status: str,
-                code: Optional[str] = None):
+                code: Optional[str] = None, tokens=None, cost=None):
+        scope = self._active_scope
         event = {
             "operation": operation,
             "contract_version": CONTRACT_VERSION,
             "duration_ms": round((time.monotonic() - started) * 1000, 3),
             "status": status,
             "error_code": code,
-            "tokens": None,
-            "cost": None,
+            "tokens": tokens if type(tokens) is int and tokens >= 0 else None,
+            "cost": cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None,
         }
         self.events.append(event)
+        if scope:
+            with db_lock(self.db), self.db.conn:
+                self.db.conn.execute("""INSERT INTO interiority_mcp_events
+                    (agent_instance, relation_id, operation, contract_version,
+                     duration_ms, status, error_code, tokens, cost)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (scope[0], scope[1], event["operation"], event["contract_version"],
+                     event["duration_ms"], status, code, event["tokens"], event["cost"]))
 
     def call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         args = {} if arguments is None else arguments
         started = time.monotonic()
+        self._active_scope = None
         if not isinstance(args, dict) or not isinstance(name, str):
             self._record(name, started, "refused", "invalid_arguments")
             raise ValueError("invalid_arguments")
@@ -104,6 +150,7 @@ class InteriorityMCPAdapter:
                 }
             )
             claims = identity.claims()
+            self._active_scope = (claims["agent_instance"], claims["relation_id"])
             safe_args = {k: v for k, v in args.items() if k not in claims}
             if name in {"cycle.record_intention", "cycle.record_result"}:
                 result = self.tools[name](**claims, **safe_args)
@@ -116,9 +163,11 @@ class InteriorityMCPAdapter:
                 self._record(name, started, "refused", refusal)
                 return result
             if isinstance(result, dict) and result.get("status") in {"failed", "partial"}:
-                self._record(name, started, "failed", "generation_incomplete")
+                metrics = self._generation_metrics(name, result)
+                self._record(name, started, "failed", "generation_incomplete", metrics.get("tokens"), metrics.get("cost"))
             else:
-                self._record(name, started, "ok")
+                metrics = self._generation_metrics(name, result)
+                self._record(name, started, "ok", tokens=metrics.get("tokens"), cost=metrics.get("cost"))
             return result
         except (TypeError, ValueError) as exc:
             code = str(exc) if str(exc) in {
@@ -148,6 +197,12 @@ class InteriorityMCPAdapter:
         except Exception:
             self._record(name, started, "failed", "operation_failed")
             raise
+
+    def _generation_metrics(self, name: str, result: Any) -> Dict[str, Any]:
+        if name != "elaboration.elaborate" or not isinstance(result, dict) or result.get("reused"):
+            return {}
+        metrics = getattr(getattr(self.circuit, "voice_generator", None), "last_metrics", None)
+        return metrics if isinstance(metrics, dict) else {}
 
     @staticmethod
     def _refusal_code(result: Any) -> Optional[str]:
@@ -179,8 +234,14 @@ class InteriorityMCPAdapter:
             raise ValueError("invalid_arguments")
         cycle_ref = cycle_ref.strip()
         key = (agent_instance, relation_id, cycle_ref)
-        row = self.cycles.setdefault(key, {"cycle_ref": cycle_ref,
-            "intention": "recorded", "result": None})
+        with db_lock(self.db), self.db.conn:
+            self.db.conn.execute("""INSERT OR IGNORE INTO interiority_mcp_cycles
+                (agent_instance, relation_id, cycle_ref, intention, result)
+                VALUES (?, ?, ?, 'recorded', NULL)""", key)
+            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result
+                FROM interiority_mcp_cycles WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""", key).fetchone()
+        row = dict(stored)
+        self.cycles[key] = row
         return dict(row)
 
     def _record_result(self, cycle_ref: str, status: str, agent_instance: str,
@@ -192,12 +253,30 @@ class InteriorityMCPAdapter:
             raise ValueError("invalid_arguments")
         cycle_ref = cycle_ref.strip()
         key = (agent_instance, relation_id, cycle_ref)
-        row = self.cycles.setdefault(key, {"cycle_ref": cycle_ref,
-            "intention": None, "result": None})
-        if row["result"] is not None and row["result"] != status:
-            raise ValueError("cycle_result_conflict")
-        row["result"] = status
+        with db_lock(self.db), self.db.conn:
+            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result
+                FROM interiority_mcp_cycles WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""", key).fetchone()
+            row = dict(stored) if stored else {"cycle_ref": cycle_ref, "intention": None, "result": None}
+            if row["result"] is not None and row["result"] != status:
+                raise ValueError("cycle_result_conflict")
+            self.db.conn.execute("""INSERT INTO interiority_mcp_cycles
+                (agent_instance, relation_id, cycle_ref, intention, result)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_instance, relation_id, cycle_ref)
+                DO UPDATE SET result=excluded.result""",
+                (agent_instance, relation_id, cycle_ref, row["intention"], status))
+            row["result"] = status
+        self.cycles[key] = row
         return dict(row)
+
+    def _observability_query(self, agent_instance: str, relation_id: str,
+                             limit: int = 100, **_):
+        limit = max(1, min(int(limit), 500))
+        with db_lock(self.db):
+            rows = self.db.conn.execute("""SELECT operation, contract_version, duration_ms,
+                status, error_code, tokens, cost FROM interiority_mcp_events
+                WHERE agent_instance=? AND relation_id=? ORDER BY id DESC LIMIT ?""",
+                (agent_instance, relation_id, limit)).fetchall()
+        return {"operation": "observability.query", "items": [dict(row) for row in rows]}
 
     def _capabilities(self, **_): return self.capabilities()
 

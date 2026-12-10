@@ -123,6 +123,9 @@ def _schema_db():
     from core.db import interiority_store
 
     interiority_store.ensure_schema(db)
+    from engines.interiority_mcp_adapter import ensure_mcp_schema
+
+    ensure_mcp_schema(db)
     # M2 (item 3): ledger de correcao/retratacao de material derivado
     # (producers carimbados com a Relation; expurgo em core/db/erase.py).
     from core.db import derived_corrections
@@ -937,3 +940,22 @@ def test_p1_produtores_com_carimbo_fora_do_inventario():
         "produtores com carimbo de Relation fora do inventario da fixture "
         "(materializar + decidir colunas): " + str(fora)
     )
+
+
+def test_m3_cycle_and_observability_rows_are_erased_with_relation():
+    from core.db.erase import erase_relation, verify_relation_erase
+
+    db = _schema_db()
+    db.conn.execute("""INSERT INTO interiority_mcp_cycles
+        (agent_instance, relation_id, cycle_ref, intention, result)
+        VALUES ('jung_v1', 'rel-A', 'host-cycle', 'recorded', 'ok')""")
+    db.conn.execute("""INSERT INTO interiority_mcp_events
+        (agent_instance, relation_id, operation, contract_version, duration_ms, status)
+        VALUES ('jung_v1', 'rel-A', 'cycle.record_result', 'm3', 1, 'ok')""")
+    db.conn.commit()
+
+    counts = erase_relation(db.conn, "rel-A")
+
+    assert counts["interiority_mcp_cycles"] == 1
+    assert counts["interiority_mcp_events"] == 1
+    assert verify_relation_erase(db.conn, "rel-A") == {}
