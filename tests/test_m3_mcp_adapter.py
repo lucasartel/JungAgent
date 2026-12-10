@@ -202,6 +202,57 @@ def test_cycle_records_are_scoped_copied_and_idempotent(tmp_path):
     assert proof["secret"] not in repr(adapter.events + adapter_b.events)
 
 
+def test_cycles_and_scoped_observability_survive_adapter_restart(tmp_path):
+    db, relation, _conv, proof, circuit, adapter, claims = _setup(tmp_path)
+    adapter.call("cycle.record_intention", {**claims, "cycle_ref": "restart"})
+    adapter.call("cycle.record_result", {**claims, "cycle_ref": "restart", "status": "ok"})
+    restarted = InteriorityMCPAdapter(db, circuit, proof["secret"])
+    result = restarted.call("cycle.record_result", {
+        **claims, "cycle_ref": "restart", "status": "ok"})
+    assert result["result"] == "ok"
+    with pytest.raises(ValueError, match="cycle_result_conflict"):
+        restarted.call("cycle.record_result", {
+            **claims, "cycle_ref": "restart", "status": "failed"})
+    observed = restarted.call("observability.query", {**claims, "limit": 500})
+    assert observed["items"]
+    assert all(row["operation"] in restarted.tools for row in observed["items"])
+    assert all("restart" not in repr(row) and proof["secret"] not in repr(row)
+               for row in observed["items"])
+    rel_b = _register(db, "bob", instance=_INSTANCE_A)
+    _conversation(db, rel_b, instance=_INSTANCE_A, user="bob")
+    proof_b = _issued(db, "bob", rel_b)
+    other = InteriorityMCPAdapter(db, circuit, proof_b["secret"])
+    other_claims = {"agent_instance": _INSTANCE_A, "participant_user_id": "bob",
+                    "relation_id": rel_b}
+    assert other.call("observability.query", other_claims)["items"] == []
+    assert relation != rel_b
+
+
+def test_adapter_records_explicit_generator_metrics_without_payload(tmp_path):
+    def generator(voice, _payload):
+        return f"safe {voice}"
+    generator.last_metrics = {"tokens": 27, "cost": 0.004}
+    _db_obj, _rel, conversation, proof, _circuit, adapter, claims = _setup(tmp_path, generator)
+    exp = adapter.call("experience.intake", {**claims, "content": "private text",
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "metric-exp"})
+    adapter.call("elaboration.elaborate", {**claims, "experience_id": exp["experience_id"],
+        "idempotency_key": "metric-run", "source_refs": [f"conversation#{conversation}"]})
+    row = adapter.call("observability.query", claims)["items"][0]
+    assert (row["tokens"], row["cost"]) == (27, 0.004)
+    assert "private text" not in repr(adapter.events)
+    assert proof["secret"] not in repr(adapter.events)
+
+
+def test_elaboration_fails_closed_without_configured_generator(tmp_path):
+    db, _rel, conversation, proof, _circuit, _adapter, claims = _setup(tmp_path)
+    circuit = InteriorityCircuit(db, None, agent_instance=_INSTANCE_A)
+    adapter = InteriorityMCPAdapter(db, circuit, proof["secret"])
+    with pytest.raises(ValueError, match="voice_generator_required"):
+        adapter.call("elaboration.elaborate", {**claims, "idempotency_key": "no-generator",
+            "source_refs": [f"conversation#{conversation}"]})
+    assert adapter.events[-1]["status"] == "refused"
+
+
 def test_refused_intake_is_recorded_without_private_anchor_details(tmp_path):
     _db_obj, _rel, _conv, _issued_proof, _circuit, adapter, claims = _setup(tmp_path)
     result = adapter.call("experience.intake", {

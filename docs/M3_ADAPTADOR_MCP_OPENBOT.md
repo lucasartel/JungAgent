@@ -21,9 +21,16 @@ comparados com a credencial e substituídos pelos valores verificados antes de
 chamar o circuito. IDs falsificados, segredo ausente, inválido ou revogado
 falham fechados.
 
-O hospedeiro cria banco, circuito e gerador explicitamente e chama
-`serve_stdio(adapter)`. `initialize`, `tools/list`, `tools/call` e `ping` usam
-framing de uma mensagem JSON por linha. Não há dependência MCP externa.
+O host pode executar o servidor com `python3 -m engines.interiority_mcp_server`.
+Configure `SQLITE_DB_PATH`, `JUNGAGENT_AGENT_INSTANCE` e
+`JUNGAGENT_TRANSPORT_CREDENTIAL`. O banco é aberto pelo
+`HybridDatabaseManager`; logs de diagnóstico vão apenas para `stderr`.
+O gerador é opcional para inicializar o transporte e só é carregado quando
+`JUNGAGENT_VOICE_GENERATOR=modulo:funcao` aponta explicitamente para uma função
+carregável. Sem ele, `elaboration.elaborate` falha fechado com
+`voice_generator_required`; nenhuma chamada implícita é feita.
+`initialize`, `tools/list`, `tools/call` e `ping` usam framing de uma mensagem
+JSON por linha. Não há dependência MCP externa.
 
 ## Capacidades e observabilidade
 
@@ -33,18 +40,21 @@ atestação da identidade do participante são `false`/não comprovadas. Um
 gerador só roda quando `elaboration.elaborate` é chamado e fornecido pelo
 hospedeiro.
 
-O adaptador mantém trilha em memória por chamada com operação, versão do
-contrato, duração, status, código estável de falha e campos de tokens/custo
-(nulos quando o gerador não informa esses valores). Não inclui payloads,
-conteúdo privado, claims nem credenciais. Ciclos têm registro explícito e
-idempotente por `cycle_ref`; esse registro é local ao processo do adaptador.
+O adaptador persiste ciclos e eventos em tabelas SQLite aditivas. Ciclos são
+idempotentes por `cycle_ref` dentro de `(agent_instance, relation_id)` e
+mantêm conflito de resultado após reinício. `observability.query` é autenticada
+e retorna apenas eventos do escopo verificado. A trilha guarda operação,
+versão, duração, status, código estável e tokens/custo (nulos quando não
+informados); não inclui payloads, conteúdo privado, claims nem credenciais.
+Um gerador pode expor métricas explicitamente em `last_metrics` como um mapa
+com `tokens` e `cost`; valores inválidos são descartados e ausência permanece
+nula.
 
 ## Instalação e teste manual futuro
 
-1. O mantenedor deve criar um harness que inicialize o banco autorizado,
-   `InteriorityCircuit`, gerador explícito e `InteriorityMCPAdapter`.
-2. Armazenar o segredo de transporte como configuração protegida do servidor
-   MCP e configurar o comando do host para executar `serve_stdio`.
+1. O mantenedor configura o caminho SQLite, a instância, a credencial e, se
+   necessário, `JUNGAGENT_VOICE_GENERATOR=modulo:funcao` no host.
+2. Configurar o comando do servidor MCP como `python3 -m engines.interiority_mcp_server`.
 3. Registrar e testar o servidor MCP manualmente no OpenBot após revisão e
    autorização próprias. Este PR não altera essa configuração.
 4. Em um fluxo explicitamente iniciado, chamar `capabilities`, registrar
