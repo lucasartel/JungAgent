@@ -11,8 +11,6 @@ from typing import List, Dict, Optional, Tuple, Any
 from datetime import datetime, timedelta
 from collections import Counter
 
-from openai import OpenAI
-
 from core.config import Config
 from core.db.analysis_records import AnalysisRecordsDatabaseMixin
 from core.db.action_proposals import ActionProposalDatabaseMixin
@@ -151,6 +149,8 @@ class HybridDatabaseManager(
         try:
             from llm_providers import AnthropicCompatWrapper
             if Config.OPENROUTER_API_KEY:
+                from openai import OpenAI
+
                 # Cria cliente OpenRouter dedicado para chamadas internas
                 _or_client_internal = OpenAI(
                     base_url="https://openrouter.ai/api/v1",

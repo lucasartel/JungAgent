@@ -4,10 +4,32 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import sqlite3
 import sys
 from typing import Any
 
 logger = logging.getLogger("jungagent.m3_stdio")
+
+
+class _SQLiteMCPDatabase:
+    """Offline SQLite host exposing only the core schema and Relation APIs."""
+
+    def __new__(cls, path: str):
+        from core.db.db_lock import guard_for
+        from core.db.knowledge_gaps import KnowledgeGapDatabaseMixin
+        from core.db.relations import RelationsDatabaseMixin
+        from core.db.schema import SchemaDatabaseMixin
+
+        class Database(SchemaDatabaseMixin, RelationsDatabaseMixin, KnowledgeGapDatabaseMixin):
+            def __init__(self, db_path):
+                os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+                self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+                self.conn.row_factory = sqlite3.Row
+                self.conn.execute("PRAGMA busy_timeout = 30000")
+                self._lock = guard_for(self)
+                self._init_sqlite_schema()
+
+        return Database(path)
 
 
 def _configured_generator() -> Any:
@@ -30,7 +52,6 @@ def main() -> int:
                         format="%(levelname)s %(name)s %(message)s")
     try:
         # Imports are delayed so the host's SQLite path is read from environment.
-        from core.database import HybridDatabaseManager
         from engines.interiority_circuit import InteriorityCircuit
         from engines.interiority_mcp_adapter import InteriorityMCPAdapter, serve_stdio
 
@@ -42,7 +63,7 @@ def main() -> int:
         instance = os.environ.get("JUNGAGENT_AGENT_INSTANCE", "").strip()
         if not instance:
             raise ValueError("agent_instance_configuration_required")
-        db = HybridDatabaseManager()
+        db = _SQLiteMCPDatabase(Config.SQLITE_PATH)
         generator = _configured_generator()
         circuit = InteriorityCircuit(db, generator, agent_instance=instance)
         logger.warning("M3 stdio server initialized; database=%s generator_configured=%s",

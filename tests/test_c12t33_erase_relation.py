@@ -123,9 +123,9 @@ def _schema_db():
     from core.db import interiority_store
 
     interiority_store.ensure_schema(db)
-    from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+    from engines.interiority_mcp_adapter import ensure_mcp_schema
 
-    InteriorityMCPAdapter._create_adapter_schema(db.conn)
+    ensure_mcp_schema(db)
     # M2 (item 3): ledger de correcao/retratacao de material derivado
     # (producers carimbados com a Relation; expurgo em core/db/erase.py).
     from core.db import derived_corrections

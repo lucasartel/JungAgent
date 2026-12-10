@@ -9,7 +9,7 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 
 `experience.intake`, `question.propose`, `question.query`, `question.revise`,
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
-`correction.reconcile`, `export.export`, `capabilities`,
+`correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention` e `cycle.record_result`.
 
 Todas as chamadas de ferramentas, inclusive capacidades e registro de ciclo,
@@ -23,8 +23,10 @@ falham fechados.
 
 O host pode executar o servidor com `python3 -m engines.interiority_mcp_server`.
 Configure `SQLITE_DB_PATH`, `JUNGAGENT_AGENT_INSTANCE` e
-`JUNGAGENT_TRANSPORT_CREDENTIAL`. O banco é aberto pelo
-`HybridDatabaseManager`; logs de diagnóstico vão apenas para `stderr`.
+`JUNGAGENT_TRANSPORT_CREDENTIAL`. O servidor abre o SQLite configurado usando
+somente o schema local e as APIs de Relation; não inicializa mem0/Qdrant
+nem clientes LLM. O caminho configurado é criado quando necessário, e logs de
+diagnóstico vão apenas para `stderr`.
 O gerador é opcional para inicializar o transporte e só é carregado quando
 `JUNGAGENT_VOICE_GENERATOR=modulo:funcao` aponta explicitamente para uma função
 carregável. Sem ele, `elaboration.elaborate` falha fechado com

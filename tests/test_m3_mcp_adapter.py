@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -200,6 +204,10 @@ def test_cycle_records_are_scoped_copied_and_idempotent(tmp_path):
     assert result["result"] == "ok"
     assert len(adapter.cycles) == 2
     assert proof["secret"] not in repr(adapter.events + adapter_b.events)
+    competing = InteriorityMCPAdapter(db, circuit, proof["secret"])
+    with pytest.raises(ValueError, match="cycle_result_conflict"):
+        competing.call("cycle.record_result", {
+            **claims, "cycle_ref": "same", "status": "failed"})
 
 
 def test_cycles_and_scoped_observability_survive_adapter_restart(tmp_path):
@@ -241,6 +249,116 @@ def test_adapter_records_explicit_generator_metrics_without_payload(tmp_path):
     assert (row["tokens"], row["cost"]) == (27, 0.004)
     assert "private text" not in repr(adapter.events)
     assert proof["secret"] not in repr(adapter.events)
+
+
+def test_metrics_none_and_replay_do_not_reuse_stale_metrics(tmp_path):
+    def generator(voice, _payload):
+        return f"safe {voice}"
+
+    generator.last_metrics = None
+    _db_obj, _rel, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path, generator)
+    exp = adapter.call("experience.intake", {**claims, "content": "metric safe",
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "metric-none-exp"})
+    args = {**claims, "experience_id": exp["experience_id"], "idempotency_key": "metric-none-run",
+        "source_refs": [f"conversation#{conversation}"]}
+    adapter.call("elaboration.elaborate", args)
+    assert adapter.events[-1]["tokens"] is None and adapter.events[-1]["cost"] is None
+    generator.last_metrics = {"tokens": 5, "cost": float("inf")}
+    adapter.call("elaboration.elaborate", {**args, "idempotency_key": "metric-infinite-cost"})
+    assert adapter.events[-1]["tokens"] == 5 and adapter.events[-1]["cost"] is None
+    generator.last_metrics = {"tokens": 900, "cost": float("inf")}
+    adapter.call("elaboration.elaborate", args)
+    assert adapter.events[-1]["tokens"] is None and adapter.events[-1]["cost"] is None
+
+
+def test_stdio_server_runs_offline_across_two_processes(tmp_path):
+    db, _rel, conversation, proof, _circuit, _adapter, claims = _setup(tmp_path)
+    database_path = db.conn.execute("PRAGMA database_list").fetchone()[2]
+    db.conn.close()
+    generator_file = tmp_path / "m3_test_generator.py"
+    generator_file.write_text("def generate(voice, payload):\n    return 'offline ' + voice\n")
+    root = Path(__file__).resolve().parents[1]
+    import_check = subprocess.run([sys.executable, "-c",
+        "import core.db.interiority_store, engines.interiority_mcp_adapter, engines.interiority_mcp_server"],
+        text=True, capture_output=True, cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root)})
+    assert import_check.returncode == 0, import_check.stderr
+    env = os.environ.copy()
+    env.update({
+        "PYTHONPATH": os.pathsep.join([str(tmp_path), str(root),
+            "/tmp/opencode/mem0-env/lib/python3.12/site-packages",
+            "/tmp/opencode/jungagent-test-deps/lib/python3.12/site-packages"]),
+        "SQLITE_DB_PATH": database_path,
+        "JUNGAGENT_AGENT_INSTANCE": claims["agent_instance"],
+        "JUNGAGENT_TRANSPORT_CREDENTIAL": proof["secret"],
+        "JUNGAGENT_VOICE_GENERATOR": "m3_test_generator:generate",
+    })
+
+    def run(messages, overrides=None):
+        child_env = {**env, **(overrides or {})}
+        completed = subprocess.run([sys.executable, "-m", "engines.interiority_mcp_server"],
+            input="\n".join(json.dumps(item) for item in messages) + "\n",
+            text=True, capture_output=True, env=child_env, cwd=root, timeout=30)
+        assert completed.returncode == 0, completed.stderr
+        lines = completed.stdout.splitlines()
+        replies = [json.loads(line) for line in lines]
+        assert all(item.get("jsonrpc") == "2.0" for item in replies)
+        return replies
+
+    def call(name, args, request_id):
+        return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": name, "arguments": args}}
+
+    first = run([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+        call("cycle.record_intention", {**claims, "cycle_ref": "stdio-cycle"}, 4),
+        call("experience.intake", {**claims, "content": "saved offline",
+            "source_refs": [f"conversation#{conversation}"], "idempotency_key": "stdio-exp"}, 5),
+        call("question.propose", {**claims, "topic": "continuity", "the_gap": "what persists?",
+            "question_kind": "sense_question", "source_kind": "conversation",
+            "relevance_justification": "explicit test flow",
+            "source_refs": [f"conversation#{conversation}"]}, 6),
+    ])
+    assert first[0]["result"]["serverInfo"]["name"] == "jungagent-interiority"
+    assert "observability.query" in [tool["name"] for tool in first[1]["result"]["tools"]]
+    assert first[2]["result"] == {}
+    # replies omit the notification, so ids 5 and 6 follow ping and intention.
+    exp_result = json.loads(first[4]["result"]["content"][0]["text"])
+    proposal = json.loads(first[5]["result"]["content"][0]["text"])
+    elaboration = run([call("elaboration.elaborate", {**claims,
+        "experience_id": exp_result["experience_id"], "gap_id": proposal["gap_id"],
+        "idempotency_key": "stdio-elaboration",
+        "source_refs": [f"conversation#{conversation}"]}, 7)])
+    assert json.loads(elaboration[0]["result"]["content"][0]["text"])["status"] == "completed"
+    later = run([
+        call("context.retrieve", claims, 8),
+        call("question.query", claims, 9),
+        call("cycle.record_result", {**claims, "cycle_ref": "stdio-cycle", "status": "ok"}, 10),
+        call("observability.query", claims, 11),
+    ])
+    assert json.loads(later[0]["result"]["content"][0]["text"])["items"]
+    assert json.loads(later[1]["result"]["content"][0]["text"])["items"]
+    assert json.loads(later[2]["result"]["content"][0]["text"])["result"] == "ok"
+    assert json.loads(later[3]["result"]["content"][0]["text"])["items"]
+    no_generator = run([call("elaboration.elaborate", {**claims,
+        "experience_id": exp_result["experience_id"], "gap_id": proposal["gap_id"],
+        "idempotency_key": "stdio-no-generator",
+        "source_refs": [f"conversation#{conversation}"]}, 12)],
+        {"JUNGAGENT_VOICE_GENERATOR": ""})
+    assert no_generator[0]["result"]["isError"] is True
+    assert no_generator[0]["result"]["content"][0]["text"] == "voice_generator_required"
+
+    missing_auth = subprocess.run([sys.executable, "-m", "engines.interiority_mcp_server"],
+        input="", text=True, capture_output=True,
+        env={**env, "JUNGAGENT_TRANSPORT_CREDENTIAL": ""}, cwd=root, timeout=30)
+    assert missing_auth.returncode == 2 and missing_auth.stdout == ""
+    missing_instance = subprocess.run([sys.executable, "-m", "engines.interiority_mcp_server"],
+        input="", text=True, capture_output=True,
+        env={**env, "JUNGAGENT_AGENT_INSTANCE": ""}, cwd=root, timeout=30)
+    assert missing_instance.returncode == 2 and missing_instance.stdout == ""
 
 
 def test_elaboration_fails_closed_without_configured_generator(tmp_path):
