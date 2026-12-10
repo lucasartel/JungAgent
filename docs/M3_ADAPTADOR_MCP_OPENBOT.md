@@ -28,9 +28,19 @@ somente o schema local e as APIs de Relation; não inicializa mem0/Qdrant
 nem clientes LLM. O caminho configurado é criado quando necessário, e logs de
 diagnóstico vão apenas para `stderr`.
 O gerador é opcional para inicializar o transporte e só é carregado quando
-`JUNGAGENT_VOICE_GENERATOR=modulo:funcao` aponta explicitamente para uma função
-carregável. Sem ele, `elaboration.elaborate` falha fechado com
-`voice_generator_required`; nenhuma chamada implícita é feita.
+`JUNGAGENT_VOICE_GENERATOR=engines.interiority_voice_generator:generate_voice`
+aponta explicitamente para uma função carregável. Sem ele,
+`elaboration.elaborate` falha fechado com `voice_generator_required`; nenhuma
+chamada implícita é feita. A função suporta `canto`, `contracanto` e `coro` e
+só chama o provedor quando a elaboração explícita é invocada. Por padrão usa
+OpenRouter (`OPENROUTER_API_KEY` e `INTERNAL_MODEL`,
+com modelo padrão `z-ai/glm-5`); `JUNGAGENT_LLM_PROVIDER=anthropic` seleciona
+Anthropic (`ANTHROPIC_API_KEY`, modelo padrão `claude-sonnet-4-5-20250929`).
+Credencial ausente ou provedor inválido falha fechado, sem síntese inventada.
+Uso e custo são somados por elaboração a partir dos dados de uso informados
+pelo provedor; campos ausentes ou inválidos permanecem nulos. Nenhum payload,
+texto privado ou credencial é escrito nos logs/eventos. Os testes usam apenas
+um provedor injetado e não enviam tráfego de rede.
 `initialize`, `tools/list`, `tools/call` e `ping` usam framing de uma mensagem
 JSON por linha. Não há dependência MCP externa.
 

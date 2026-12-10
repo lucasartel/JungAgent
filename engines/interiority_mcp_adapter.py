@@ -133,6 +133,11 @@ class InteriorityMCPAdapter:
         args = {} if arguments is None else arguments
         started = time.monotonic()
         self._active_scope = None
+        if name == "elaboration.elaborate":
+            generator = getattr(self.circuit, "voice_generator", None)
+            reset_metrics = getattr(generator, "reset_metrics", None)
+            if callable(reset_metrics):
+                reset_metrics()
         if not isinstance(args, dict) or not isinstance(name, str):
             self._record(name, started, "refused", "invalid_arguments")
             raise ValueError("invalid_arguments")
