@@ -462,3 +462,78 @@ def test_voice_generator_fails_closed_when_provider_key_is_missing(monkeypatch):
     with pytest.raises(ValueError, match="voice_provider_credentials_required"):
         generator("canto", {"subject": "privado"})
     assert generator.last_metrics is None
+
+
+def test_voice_generator_prompt_filters_internal_payload_fields():
+    prompt = VoiceGenerator._prompt("canto", {
+        "experience": {"content": "relato", "user_id": "u-secret",
+                       "origin_relation_id": "r-secret", "idempotency_key": "i-secret"},
+        "question": {"topic": "tema", "the_gap": "lacuna", "user_id": "u-secret"},
+    })
+    assert "relato" in prompt and "tema lacuna" in prompt
+    for secret in ("u-secret", "r-secret", "i-secret", "origin_relation_id"):
+        assert secret not in prompt
+
+
+def test_voice_generator_anthropic_extract_and_missing_key(monkeypatch):
+    generator = VoiceGenerator()
+    response = SimpleNamespace(
+        content=[SimpleNamespace(text="voz")],
+        usage=SimpleNamespace(input_tokens=4, output_tokens=6),
+    )
+    text, metrics = generator._extract(response)
+    assert (text, metrics) == ("voz", {"tokens": 10})
+    monkeypatch.setenv("JUNGAGENT_LLM_PROVIDER", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="voice_provider_credentials_required"):
+        generator("canto", {"subject": "privado"})
+
+
+def test_voice_generator_invalid_provider_and_empty_model_fallback(monkeypatch):
+    generator = VoiceGenerator()
+    monkeypatch.setenv("JUNGAGENT_LLM_PROVIDER", "bogus")
+    with pytest.raises(ValueError, match="voice_provider_configuration_invalid"):
+        generator("canto", {"subject": "privado"})
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            pass
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    FakeOpenAI.request = kwargs
+                    return "ok"
+
+    monkeypatch.setenv("JUNGAGENT_LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("INTERNAL_MODEL", "")
+    import openai
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    generator._request("prompt")
+    assert FakeOpenAI.request["model"] == "z-ai/glm-5"
+
+
+def test_configured_generator_adapter_resets_metrics_on_success_failure_and_refusal(tmp_path, monkeypatch):
+    from engines import interiority_voice_generator as voice_module
+    from engines.interiority_mcp_server import _configured_generator
+
+    replies = iter([_provider_reply("voz", 5, 0.01) for _ in range(3)])
+    voice_module._default_generator = VoiceGenerator(provider=lambda _prompt: next(replies))
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR",
+        "engines.interiority_voice_generator:generate_voice")
+    configured = _configured_generator()
+    _db_obj, _rel, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path, configured)
+    exp = adapter.call("experience.intake", {**claims, "content": "material",
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "adapter-generator-exp"})
+    run_args = {**claims, "experience_id": exp["experience_id"],
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "adapter-generator-run"}
+    assert adapter.call("elaboration.elaborate", run_args)["status"] == "completed"
+    assert voice_module.generate_voice.last_metrics["tokens"] == 15
+    partial = adapter.call("elaboration.elaborate", {**run_args, "idempotency_key": "adapter-generator-fail"})
+    assert partial["status"] == "failed"
+    assert voice_module.generate_voice.last_metrics is None
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        adapter.call("elaboration.elaborate", {**claims, "unexpected": True})
+    assert voice_module.generate_voice.last_metrics is None
