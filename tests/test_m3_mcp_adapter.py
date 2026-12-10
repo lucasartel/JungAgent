@@ -46,6 +46,11 @@ def test_mcp_stdio_handshake_lists_tools_and_requires_credential(tmp_path):
     assert adapter.events[-1]["status"] == "refused"
     assert issued["secret"] not in repr(adapter.events)
     assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+    assert adapter.handle({"jsonrpc": "2.0", "id": 4, "method": "ping"})["result"] == {}
+    assert adapter.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    for name, args in (("capabilities", {}), ("cycle.record_intention", {"cycle_ref": "x"})):
+        with pytest.raises(ValueError, match="transport_identity_required"):
+            adapter.call(name, args)
     adapter._credential = "invalid-credential-value"
     with pytest.raises(ValueError, match="transport_identity_unproven"):
         adapter.call("context.retrieve", claims)
@@ -87,7 +92,24 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
     assert result["status"] == "completed"
     assert adapter.call("question.query", claims)["items"]
     assert adapter.call("context.retrieve", claims)["items"]
-    assert circuit.export_circuit(**claims)["operation"] == "export.export"
+    assert adapter.call("export.export", claims)["operation"] == "export.export"
+    revised = adapter.call("question.revise", {
+        **claims, "gap_id": question["gap_id"], "new_state": "investigating",
+    })
+    assert revised["question_state"] == "investigating"
+    correction = adapter.call("correction.apply", {
+        **claims, "idempotency_key": "m3-correction", "action": "correction",
+        "target_kind": "experience", "target_id": exp["experience_id"],
+        "reason": "revisar material", "source_refs": [f"conversation#{conversation}"],
+    })
+    decision = [{"record_kind": item["record_kind"], "record_id": item["record_id"],
+        "decision": "retained", "material_version": item["material_version"]}
+        for item in correction["impacts"]]
+    reconciled = adapter.call("correction.reconcile", {
+        **claims, "correction_id": correction["correction_id"],
+        "reviewer_id": "reviewer", "decisions": decision,
+    })
+    assert reconciled["status"] == "reconciled"
 
     # A new adapter models a later explicit session using the same persistent DB.
     later = InteriorityMCPAdapter(circuit.db, circuit, issued["secret"])
@@ -128,3 +150,80 @@ def test_generator_failure_has_no_fabricated_synthesis_and_records_failure(tmp_p
     assert adapter.events[-1]["error_code"] == "generation_incomplete"
     assert "private generation failure payload" not in repr(adapter.events)
     assert issued["secret"] not in repr(adapter.events)
+
+
+def test_adapter_validates_arguments_and_json_rpc_params(tmp_path):
+    _db_obj, _rel, _conv, _issued_proof, _circuit, adapter, claims = _setup(tmp_path)
+    for invalid in ([], "", 0, False):
+        with pytest.raises(ValueError, match="invalid_arguments"):
+            adapter.call("capabilities", invalid)
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        adapter.call("capabilities", {"unexpected": True})
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        adapter.call("context.retrieve", {**claims, "voice_generator": "no"})
+    with pytest.raises(ValueError, match="question_not_found"):
+        adapter.call("question.revise", {**claims, "gap_id": 99999999,
+                                          "new_state": "investigating"})
+    tools = adapter.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    schema = {item["name"]: item["inputSchema"] for item in tools}
+    assert schema["correction.reconcile"]["properties"]["correction_id"] == {"type": "integer"}
+    assert schema["correction.reconcile"]["properties"]["reviewer_id"] == {"type": "string"}
+    for params in (["bad"], {"name": 1}, None):
+        response = adapter.handle({"jsonrpc": "2.0", "id": 2,
+                                   "method": "tools/call", "params": params})
+        assert response["error"]["code"] == -32602
+    source, sink = io.StringIO("\n  \n"), io.StringIO()
+    serve_stdio(adapter, source, sink)
+    assert sink.getvalue() == ""
+
+
+def test_cycle_records_are_scoped_copied_and_idempotent(tmp_path):
+    db, _rel, _conv, proof, circuit, adapter, claims = _setup(tmp_path)
+    first = adapter.call("cycle.record_intention", {**claims, "cycle_ref": "same"})
+    first["intention"] = "mutated"
+    assert adapter.call("cycle.record_intention", {**claims, "cycle_ref": "same"})["intention"] == "recorded"
+    result = adapter.call("cycle.record_result", {**claims, "cycle_ref": "same", "status": "ok"})
+    assert adapter.call("cycle.record_result", {**claims, "cycle_ref": "same", "status": "ok"}) == result
+    with pytest.raises(ValueError, match="cycle_result_conflict"):
+        adapter.call("cycle.record_result", {**claims, "cycle_ref": "same", "status": "failed"})
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        adapter.call("cycle.record_intention", {**claims, "cycle_ref": "   "})
+
+    rel_b = _register(db, "bob", instance=_INSTANCE_A)
+    _conversation(db, rel_b, instance=_INSTANCE_A, user="bob")
+    proof_b = _issued(db, "bob", rel_b)
+    adapter_b = InteriorityMCPAdapter(db, circuit, proof_b["secret"])
+    claims_b = {"agent_instance": _INSTANCE_A, "participant_user_id": "bob", "relation_id": rel_b}
+    other = adapter_b.call("cycle.record_intention", {**claims_b, "cycle_ref": "same"})
+    assert other["result"] is None
+    adapter._record_intention(cycle_ref="same", agent_instance=_INSTANCE_A, relation_id=rel_b)
+    assert result["result"] == "ok"
+    assert len(adapter.cycles) == 2
+    assert proof["secret"] not in repr(adapter.events + adapter_b.events)
+
+
+def test_refused_intake_is_recorded_without_private_anchor_details(tmp_path):
+    _db_obj, _rel, _conv, _issued_proof, _circuit, adapter, claims = _setup(tmp_path)
+    result = adapter.call("experience.intake", {
+        **claims, "content": "conteudo confidencial", "source_refs": ["conversation#999999"],
+        "idempotency_key": "m3-refused-anchor",
+    })
+    assert result["lifecycle_state"] == "refused"
+    assert adapter.events[-1]["status"] == "refused"
+    assert adapter.events[-1]["error_code"] == "experience_refused"
+    assert "conteudo confidencial" not in repr(adapter.events)
+
+
+@pytest.mark.parametrize("name,result,expected_code", [
+    ("question.propose", {"accepted": False, "reason": "question_admission_refused"}, "question_refused"),
+    ("question.query", {"scope": None, "reason": "relation_scope_required_for_production"},
+     "relation_scope_required_for_production"),
+    ("export.export", {"scope": None, "reason": "private details must not leak"}, "scope_refused"),
+])
+def test_refusal_envelopes_are_observed_without_private_reason(tmp_path, name, result, expected_code):
+    _db_obj, _rel, _conv, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    adapter.tools[name] = lambda **_kwargs: result
+    assert adapter.call(name, claims) == result
+    assert adapter.events[-1]["status"] == "refused"
+    assert adapter.events[-1]["error_code"] == expected_code
+    assert "private details" not in repr(adapter.events)

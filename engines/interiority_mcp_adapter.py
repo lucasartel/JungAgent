@@ -20,7 +20,7 @@ class InteriorityMCPAdapter:
             "JUNGAGENT_TRANSPORT_CREDENTIAL", ""
         )
         self.events = []
-        self.cycles: Dict[str, Dict[str, Any]] = {}
+        self.cycles: Dict[tuple[str, str, str], Dict[str, Any]] = {}
         self.tools: Dict[str, Callable[..., Any]] = {
             "experience.intake": self._intake,
             "question.propose": self._propose,
@@ -62,7 +62,7 @@ class InteriorityMCPAdapter:
             "elaboration.elaborate": {"idempotency_key": {"type": "string"}, "source_refs": {"type": "array"}, "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
             "context.retrieve": {"focus": {"type": "string"}, "limit": {"type": "integer"}},
             "correction.apply": {"idempotency_key": {"type": "string"}, "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": {"type": "array"}},
-            "correction.reconcile": {"correction_id": {"type": "string"}, "decisions": {"type": "array"}},
+            "correction.reconcile": {"correction_id": {"type": "integer"}, "decisions": {"type": "array"}, "reviewer_id": {"type": "string"}},
             "export.export": {},
             "cycle.record_intention": {"cycle_ref": {"type": "string"}},
             "cycle.record_result": {"cycle_ref": {"type": "string"}, "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
@@ -72,7 +72,7 @@ class InteriorityMCPAdapter:
         return {"type": "object", "properties": properties, "additionalProperties": False}
 
     def _record(self, operation: str, started: float, status: str,
-                code: Optional[str] = None, usage: Optional[Dict[str, Any]] = None):
+                code: Optional[str] = None):
         event = {
             "operation": operation,
             "contract_version": CONTRACT_VERSION,
@@ -82,27 +82,20 @@ class InteriorityMCPAdapter:
             "tokens": None,
             "cost": None,
         }
-        if usage:
-            for key in ("input_tokens", "output_tokens", "total_tokens", "cost"):
-                if key in usage and isinstance(usage[key], (int, float)):
-                    event["tokens" if key.endswith("tokens") else "cost"] = usage[key]
         self.events.append(event)
 
-    @staticmethod
-    def _claims(args: Dict[str, Any]) -> Dict[str, Any]:
-        return {key: args[key] for key in (
-            "agent_instance", "participant_user_id", "relation_id"
-        ) if key in args}
-
     def call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        args = arguments or {}
+        args = {} if arguments is None else arguments
         started = time.monotonic()
-        if not isinstance(args, dict):
+        if not isinstance(args, dict) or not isinstance(name, str):
             self._record(name, started, "refused", "invalid_arguments")
             raise ValueError("invalid_arguments")
         try:
             if name not in self.tools:
                 raise ValueError("unknown_operation")
+            allowed = set(self._tool_schema(name)["properties"])
+            if set(args) - allowed:
+                raise ValueError("invalid_arguments")
             identity = admit_transport_request(
                 self.db, credential=self._credential, **{
                     "claimed_instance": args.get("agent_instance"),
@@ -112,10 +105,16 @@ class InteriorityMCPAdapter:
             )
             claims = identity.claims()
             safe_args = {k: v for k, v in args.items() if k not in claims}
-            if name in {"cycle.record_intention", "cycle.record_result", "capabilities"}:
+            if name in {"cycle.record_intention", "cycle.record_result"}:
+                result = self.tools[name](**claims, **safe_args)
+            elif name == "capabilities":
                 result = self.tools[name](**safe_args)
             else:
                 result = self.tools[name](**claims, **safe_args)
+            refusal = self._refusal_code(result)
+            if refusal:
+                self._record(name, started, "refused", refusal)
+                return result
             if isinstance(result, dict) and result.get("status") in {"failed", "partial"}:
                 self._record(name, started, "failed", "generation_incomplete")
             else:
@@ -128,12 +127,41 @@ class InteriorityMCPAdapter:
                 "relation_scope_required_for_production", "unknown_operation",
                 "invalid_arguments", "relation_not_eligible",
                 "source_refs_required", "voice_generator_required",
+                "experience_content_required", "experience_not_admitted",
+                "experience_refused", "question_refused", "scope_refused",
+                "idempotency_key_required", "idempotency_key_too_long",
+                "idempotency_key_scope_mismatch", "idempotency_key_payload_mismatch",
+                "consent_gate_unavailable_for_relation_scope",
+                "correction_target_out_of_scope", "correction_impact_material_changed",
+                "question_not_found", "question_not_registered", "question_out_of_scope",
+                "experience_not_found", "experience_out_of_scope",
+                "correction_decisions_required", "correction_impact_unknown",
+                "correction_not_found", "correction_out_of_scope",
+                "experience_content_too_long", "source_refs_too_many",
+                "correction_action_unknown", "question_admission_refused",
+                "cycle_result_conflict", "question_text_required",
+                "relevance_justification_required", "correction_target_not_found",
+                "correction_target_out_of_scope",
             } else "invalid_or_refused_request"
             self._record(name, started, "refused", code)
             raise ValueError(code) from None
         except Exception:
             self._record(name, started, "failed", "operation_failed")
             raise
+
+    @staticmethod
+    def _refusal_code(result: Any) -> Optional[str]:
+        """Return only a stable refusal marker, never envelope content."""
+        if not isinstance(result, dict):
+            return None
+        if result.get("lifecycle_state") == "refused":
+            return "experience_refused"
+        if result.get("accepted") is False:
+            return "question_refused"
+        if result.get("scope") is None and result.get("reason"):
+            reason = result["reason"]
+            return reason if reason == "relation_scope_required_for_production" else "scope_refused"
+        return None
 
     def _intake(self, **a): return self.circuit.intake_experience(**a)
     def _propose(self, **a): return self.circuit.propose_question(**a)
@@ -145,17 +173,29 @@ class InteriorityMCPAdapter:
     def _reconcile(self, **a): return self.circuit.reconcile_correction(**a)
     def _export(self, **a): return self.circuit.export_circuit(**a)
 
-    def _record_intention(self, cycle_ref: str, **_):
-        if not cycle_ref or len(cycle_ref) > 128:
+    def _record_intention(self, cycle_ref: str, agent_instance: str,
+                          relation_id: str, **_):
+        if not isinstance(cycle_ref, str) or not cycle_ref.strip() or len(cycle_ref.strip()) > 128:
             raise ValueError("invalid_arguments")
-        return self.cycles.setdefault(cycle_ref, {"cycle_ref": cycle_ref,
+        cycle_ref = cycle_ref.strip()
+        key = (agent_instance, relation_id, cycle_ref)
+        row = self.cycles.setdefault(key, {"cycle_ref": cycle_ref,
             "intention": "recorded", "result": None})
+        return dict(row)
 
-    def _record_result(self, cycle_ref: str, status: str, **_):
-        if not cycle_ref or len(cycle_ref) > 128 or status not in {"ok", "failed", "refused"}:
+    def _record_result(self, cycle_ref: str, status: str, agent_instance: str,
+                       relation_id: str, **_):
+        if (not isinstance(cycle_ref, str) or not cycle_ref.strip()
+                or len(cycle_ref.strip()) > 128
+                or not isinstance(status, str)
+                or status not in {"ok", "failed", "refused"}):
             raise ValueError("invalid_arguments")
-        row = self.cycles.setdefault(cycle_ref, {"cycle_ref": cycle_ref,
+        cycle_ref = cycle_ref.strip()
+        key = (agent_instance, relation_id, cycle_ref)
+        row = self.cycles.setdefault(key, {"cycle_ref": cycle_ref,
             "intention": None, "result": None})
+        if row["result"] is not None and row["result"] != status:
+            raise ValueError("cycle_result_conflict")
         row["result"] = status
         return dict(row)
 
@@ -178,9 +218,12 @@ class InteriorityMCPAdapter:
             result = {"tools": [{"name": n, "description": "Explicit authenticated JungAgent operation",
                 "inputSchema": self._tool_schema(n)} for n in self.tools]}
         elif method == "tools/call":
-            params = message.get("params") or {}
+            params = message.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+                return {"jsonrpc": "2.0", "id": msg_id,
+                        "error": {"code": -32602, "message": "Invalid params"}}
             try:
-                value = self.call(params.get("name", ""), params.get("arguments", {}))
+                value = self.call(params["name"], params.get("arguments"))
                 result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False,
                             default=str)}], "isError": False}
             except ValueError as exc:
@@ -201,6 +244,8 @@ def serve_stdio(adapter: InteriorityMCPAdapter, reader=None, writer=None) -> Non
     import sys
     source, sink = reader or sys.stdin, writer or sys.stdout
     for line in source:
+        if not line.strip():
+            continue
         try:
             response = adapter.handle(json.loads(line))
             if response is not None:
