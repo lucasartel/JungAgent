@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from tests.m2_transport_identity_support import (
 )
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter, serve_stdio
+from engines.interiority_voice_generator import VoiceGenerator
 from engines.transport_identity import revoke_transport_credential
 
 
@@ -396,3 +398,67 @@ def test_refusal_envelopes_are_observed_without_private_reason(tmp_path, name, r
     assert adapter.events[-1]["status"] == "refused"
     assert adapter.events[-1]["error_code"] == expected_code
     assert "private details" not in repr(adapter.events)
+
+
+def _provider_reply(text, tokens, cost):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+        usage=SimpleNamespace(total_tokens=tokens, cost=cost),
+    )
+
+
+def test_configured_voice_generator_factory_and_accumulated_observability(tmp_path, monkeypatch):
+    from engines.interiority_mcp_server import _configured_generator
+
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR",
+        "engines.interiority_voice_generator:generate_voice")
+    configured = _configured_generator()
+    assert callable(configured)
+
+    replies = iter([_provider_reply(f"texto {n}", n, n / 100) for n in (1, 2, 3)])
+    generator = VoiceGenerator(provider=lambda _prompt: next(replies))
+    _db_obj, _rel, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path, generator)
+    exp = adapter.call("experience.intake", {**claims, "content": "material reservado",
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "voice-metrics-exp"})
+    result = adapter.call("elaboration.elaborate", {**claims,
+        "experience_id": exp["experience_id"], "idempotency_key": "voice-metrics-run",
+        "source_refs": [f"conversation#{conversation}"]})
+    assert result["status"] == "completed"
+    event = next(row for row in adapter.call("observability.query", claims)["items"]
+                 if row["operation"] == "elaboration.elaborate")
+    assert (event["tokens"], event["cost"]) == (6, 0.06)
+    assert "material reservado" not in repr(adapter.events)
+
+
+def test_partial_voice_failure_keeps_prior_usage_without_logging_private_text(tmp_path):
+    calls = 0
+
+    def provider(_prompt):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("texto privado do provedor")
+        return _provider_reply("voz produzida", 7, 0.02)
+
+    generator = VoiceGenerator(provider=provider)
+    _db_obj, _rel, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path, generator)
+    exp = adapter.call("experience.intake", {**claims, "content": "conteudo pessoal",
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "voice-partial-exp"})
+    result = adapter.call("elaboration.elaborate", {**claims,
+        "experience_id": exp["experience_id"], "idempotency_key": "voice-partial-run",
+        "source_refs": [f"conversation#{conversation}"]})
+    assert result["status"] == "partial"
+    event = next(row for row in adapter.call("observability.query", claims)["items"]
+                 if row["operation"] == "elaboration.elaborate")
+    assert (event["tokens"], event["cost"]) == (14, 0.04)
+    assert "texto privado do provedor" not in repr(adapter.events)
+    assert "conteudo pessoal" not in repr(adapter.events)
+
+
+def test_voice_generator_fails_closed_when_provider_key_is_missing(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("JUNGAGENT_LLM_PROVIDER", "openrouter")
+    generator = VoiceGenerator()
+    with pytest.raises(ValueError, match="voice_provider_credentials_required"):
+        generator("canto", {"subject": "privado"})
+    assert generator.last_metrics is None
