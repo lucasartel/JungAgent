@@ -107,6 +107,10 @@ _ERASE_DELETE_TABLES = (
     "knowledge_gap_revisions",
     "knowledge_question_unit_links",
     "transport_credentials",
+    # M3: cycle refs can be host-defined identifiers; remove them together
+    # with their scoped observability rows when the Relation is erased.
+    "interiority_mcp_cycles",
+    "interiority_mcp_events",
 )
 
 # Revisao da PR #59 (Rodada 5, conferencia de produtores): conteudo
@@ -518,6 +522,10 @@ _ERASE_FIELDS: Dict[str, list] = {
         "source_refs_json",
         "provenance_json",
     ],
+    # M3 host cycle refs and its per-Relation usage metrics are deleted with
+    # the Relation; treat all non-classifier values as private in inventory.
+    "interiority_mcp_cycles": ["cycle_ref", "intention", "result"],
+    "interiority_mcp_events": ["duration_ms", "tokens", "cost"],
     # M2 (item 3): pedido de correcao/retratacao de material derivado e a
     # trilha de revisao dos impactos. O alegado (action/reason/referencias) e
     # a decisao final (state/motivo) sao conteudo da Relation (mesmo criterio

@@ -81,15 +81,19 @@ class InteriorityMCPAdapter:
 
     def _ensure_adapter_schema(self):
         with self.db.conn:
-            self.db.conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_cycles (
-                agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL,
-                cycle_ref TEXT NOT NULL, intention TEXT, result TEXT,
-                PRIMARY KEY(agent_instance, relation_id, cycle_ref))""")
-            self.db.conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, agent_instance TEXT NOT NULL,
-                relation_id TEXT NOT NULL, operation TEXT NOT NULL,
-                contract_version TEXT NOT NULL, duration_ms REAL NOT NULL,
-                status TEXT NOT NULL, error_code TEXT, tokens INTEGER, cost REAL)""")
+            self._create_adapter_schema(self.db.conn)
+
+    @staticmethod
+    def _create_adapter_schema(conn):
+        conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_cycles (
+            agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL,
+            cycle_ref TEXT NOT NULL, intention TEXT, result TEXT,
+            PRIMARY KEY(agent_instance, relation_id, cycle_ref))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, agent_instance TEXT NOT NULL,
+            relation_id TEXT NOT NULL, operation TEXT NOT NULL,
+            contract_version TEXT NOT NULL, duration_ms REAL NOT NULL,
+            status TEXT NOT NULL, error_code TEXT, tokens INTEGER, cost REAL)""")
 
     def _load_cycles(self):
         rows = self.db.conn.execute("SELECT * FROM interiority_mcp_cycles").fetchall()

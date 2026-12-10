@@ -48,7 +48,8 @@ versão, duração, status, código estável e tokens/custo (nulos quando não
 informados); não inclui payloads, conteúdo privado, claims nem credenciais.
 Um gerador pode expor métricas explicitamente em `last_metrics` como um mapa
 com `tokens` e `cost`; valores inválidos são descartados e ausência permanece
-nula.
+nula. A exclusão de uma Relation apaga seus ciclos e eventos M3, incluindo as
+referências de ciclo e métricas de uso.
 
 ## Instalação e teste manual futuro
 
