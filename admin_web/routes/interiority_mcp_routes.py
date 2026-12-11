@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -52,10 +51,14 @@ async def mcp_post(request: Request):
         return JSONResponse(_rpc_error(message.get("id") if isinstance(message, dict) else None, -32600, "Invalid Request"), status_code=200)
     method = message["method"]
     params = message.get("params", {})
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
         return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
     if method == "tools/call":
         arguments = params.get("arguments", {})
+        if arguments is None:
+            arguments = {}
         if not isinstance(arguments, dict):
             return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
         claims = identity.claims()
@@ -67,11 +70,15 @@ async def mcp_post(request: Request):
     try:
         from engines.interiority_circuit import InteriorityCircuit
         from engines.interiority_mcp_adapter import InteriorityMCPAdapter
-        from engines.interiority_mcp_server import _configured_generator
+        from engines.interiority_voice_config import configured_voice_generator
 
-        if not os.environ.get("JUNGAGENT_VOICE_GENERATOR", "").strip():
-            raise ValueError("voice_generator_required")
-        circuit = InteriorityCircuit(_db, _configured_generator(), agent_instance=identity.agent_instance)
+        try:
+            voice_generator = configured_voice_generator()
+        except (ValueError, ImportError, AttributeError):
+            logger.warning("MCP voice generator configuration is invalid")
+            response = _rpc_error(message.get("id"), -32603, "Server configuration error")
+            return JSONResponse(response, status_code=200)
+        circuit = InteriorityCircuit(_db, voice_generator, agent_instance=identity.agent_instance)
         adapter = InteriorityMCPAdapter(_db, circuit, credential)
         if method == "tools/call":
             response = adapter.handle({**message, "params": {**params, "arguments": arguments}})
@@ -79,9 +86,8 @@ async def mcp_post(request: Request):
             response = adapter.handle(message)
         else:
             response = _rpc_error(message.get("id"), -32601, "Method not found")
-    except ValueError as exc:
-        code = str(exc)
-        response = _rpc_error(message.get("id"), -32602, "Invalid params" if code != "voice_generator_required" else "Server configuration error")
+    except ValueError:
+        response = _rpc_error(message.get("id"), -32602, "Invalid params")
     except Exception as exc:
         logger.warning("MCP request failed (%s)", type(exc).__name__)
         response = _rpc_error(message.get("id"), -32603, "Internal error")

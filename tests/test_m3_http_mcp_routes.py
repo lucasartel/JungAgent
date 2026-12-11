@@ -81,16 +81,85 @@ def test_http_mcp_requires_bearer_and_handles_jsonrpc(monkeypatch, tmp_path):
     assert bad_request["error"]["code"] == -32600
 
 
-def test_http_mcp_explicit_generator_configuration_is_required(monkeypatch, tmp_path):
+def test_http_mcp_generator_is_opt_in_for_other_operations(monkeypatch, tmp_path):
     routes = _load_routes(monkeypatch)
     db = _db(tmp_path)
     relation = _register(db, "alice", instance=_INSTANCE_A)
     issued = _issued(db, "alice", relation)
     routes.init_interiority_mcp_routes(db)
     monkeypatch.delenv("JUNGAGENT_VOICE_GENERATOR", raising=False)
-    response = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 1, "method": "ping"})))
-    assert response["error"]["code"] == -32602
-    assert "Server configuration error" == response["error"]["message"]
+    auth = "Bearer " + issued["secret"]
+    for request_id, method in enumerate(("initialize", "ping", "tools/list"), start=1):
+        response = asyncio.run(routes.mcp_post(_Request(auth, {
+            "jsonrpc": "2.0", "id": request_id, "method": method,
+        })))
+        assert "result" in response
+    caps = asyncio.run(routes.mcp_post(_Request(auth, {
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "capabilities", "arguments": None},
+    })))
+    assert caps["result"]["isError"] is False
+
+    notification = asyncio.run(routes.mcp_post(_Request(auth, {
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": None,
+    })))
+    assert notification.status_code == 202
+    elaboration = asyncio.run(routes.mcp_post(_Request(auth, {
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "elaboration.elaborate", "arguments": {
+            "idempotency_key": "missing-generator", "source_refs": [],
+        }},
+    })))
+    assert elaboration["result"]["isError"] is True
+    assert elaboration["result"]["content"][0]["text"] == "voice_generator_required"
+
+
+def test_http_mcp_invalid_generator_configuration_is_controlled(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "malformed")
+    response = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {
+        "jsonrpc": "2.0", "id": 1, "method": "ping",
+    })))
+    assert response["error"] == {"code": -32603, "message": "Server configuration error"}
+    assert "traceback" not in str(response).lower()
+
+
+def test_http_mcp_null_params_and_arguments_and_claims(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+    auth = "Bearer " + issued["secret"]
+
+    for request_id, method in enumerate(("ping", "tools/list"), start=1):
+        response = asyncio.run(routes.mcp_post(_Request(auth, {
+            "jsonrpc": "2.0", "id": request_id, "method": method, "params": None,
+        })))
+        assert "result" in response
+    null_arguments = asyncio.run(routes.mcp_post(_Request(auth, {
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "capabilities", "arguments": None},
+    })))
+    assert null_arguments["result"]["isError"] is False
+
+    for claim, forged in (("participant_user_id", "mallory"), ("relation_id", "forged-relation")):
+        response = asyncio.run(routes.mcp_post(_Request(auth, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "capabilities", "arguments": {claim: forged}},
+        })))
+        assert response["error"]["code"] == -32602
+
+    for invalid_params in ([], "bad", 1, True):
+        response = asyncio.run(routes.mcp_post(_Request(auth, {
+            "jsonrpc": "2.0", "id": 5, "method": "ping", "params": invalid_params,
+        })))
+        assert response["error"]["code"] == -32602
 
 
 def test_http_mcp_keeps_concurrent_identity_scopes_separate(monkeypatch, tmp_path):
