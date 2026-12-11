@@ -1787,6 +1787,16 @@ except Exception as e:
     logger.error(f"❌ Erro ao carregar Relations routes: {e}")
     logger.error(traceback.format_exc())
 
+# Transporte HTTP/MCP autenticado do circuito de interioridade
+try:
+    from admin_web.routes.interiority_mcp_routes import router as interiority_mcp_router, init_interiority_mcp_routes
+    if hasattr(bot_state, 'db') and bot_state.db:
+        init_interiority_mcp_routes(bot_state.db)
+        app.include_router(interiority_mcp_router)
+        logger.info("Rotas HTTP/MCP de interioridade carregadas")
+except Exception as e:
+    logger.error("Erro ao carregar rotas HTTP/MCP de interioridade (%s)", type(e).__name__)
+
 # Rotas legadas de psicometria
 try:
     from admin_web.routes.psychometrics_routes import router as psychometrics_router, init_psychometrics_routes

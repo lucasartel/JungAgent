@@ -1,12 +1,12 @@
 """Executable stdio host for the explicit, offline-capable M3 MCP adapter."""
 from __future__ import annotations
 
-import importlib
 import logging
 import os
 import sqlite3
 import sys
 from typing import Any
+from engines.interiority_voice_config import configured_voice_generator
 
 logger = logging.getLogger("jungagent.m3_stdio")
 
@@ -32,18 +32,7 @@ class _SQLiteMCPDatabase:
         return Database(path)
 
 
-def _configured_generator() -> Any:
-    """Load only an explicitly configured module:callable; never guess a model."""
-    target = os.environ.get("JUNGAGENT_VOICE_GENERATOR", "").strip()
-    if not target:
-        return None
-    module_name, separator, attribute = target.partition(":")
-    if not separator or not module_name or not attribute:
-        raise ValueError("voice_generator_configuration_invalid")
-    generator = getattr(importlib.import_module(module_name), attribute)
-    if not callable(generator):
-        raise ValueError("voice_generator_configuration_invalid")
-    return generator
+_configured_generator = configured_voice_generator
 
 
 def main() -> int:
