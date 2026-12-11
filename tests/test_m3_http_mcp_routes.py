@@ -52,6 +52,10 @@ class _Request:
             raise ValueError("bad json")
         return self.body
 
+    async def stream(self):
+        import json
+        yield json.dumps(self.body).encode() if self.body is not None else b"{"
+
 
 def test_http_mcp_requires_bearer_and_handles_jsonrpc(monkeypatch, tmp_path):
     routes = _load_routes(monkeypatch)
@@ -207,3 +211,17 @@ def test_http_mcp_revoked_and_expired_credentials_share_401(monkeypatch, tmp_pat
     expired_response = asyncio.run(routes.mcp_post(_Request("Bearer " + expired["secret"], body)))
     assert revoked_response.status_code == expired_response.status_code == 401
     assert revoked_response == expired_response
+
+
+def test_http_mcp_rejects_oversized_body_before_json_parse(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    request = _Request("Bearer " + issued["secret"], {"private": "x"})
+    request.headers["content-length"] = str(routes.MAX_MCP_REQUEST_BYTES + 1)
+    response = asyncio.run(routes.mcp_post(request))
+    assert response.status_code == 413
+    assert response["error"] == {"code": -32600, "message": "Request too large"}
+    assert "private" not in str(response)

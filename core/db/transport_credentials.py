@@ -76,6 +76,7 @@ __all__ = [
     "CREDENTIALS_TABLE",
     "credential_by_id",
     "credential_by_secret",
+    "credentials_for_binding",
     "ensure_schema",
     "insert_credential",
     "record_access_event",
@@ -194,6 +195,20 @@ def credential_by_id(db: Any, credential_id: str) -> Optional[Dict[str, Any]]:
         (str(credential_id or "").strip(),),
     ).fetchone()
     return credential_item(row)
+
+
+def credentials_for_binding(
+    db: Any, agent_instance: str, relation_id: str
+) -> list[Dict[str, Any]]:
+    """Return credential metadata for one binding; never select hashes."""
+    ensure_schema(db)
+    rows = db.conn.execute(
+        "SELECT credential_id, issued_by, issued_at, expires_at, revoked_at "
+        "FROM transport_credentials WHERE agent_instance = ? AND relation_id = ? "
+        "ORDER BY issued_at DESC, credential_id",
+        (str(agent_instance or ""), str(relation_id or "")),
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def revoke_credential(db: Any, credential_id: str, *, revoked_at: Optional[str] = None) -> bool:
