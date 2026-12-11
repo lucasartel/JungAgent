@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import json
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -9,6 +10,7 @@ from fastapi.responses import JSONResponse
 router = APIRouter(tags=["interiority-mcp"])
 logger = logging.getLogger(__name__)
 _db = None
+MAX_MCP_REQUEST_BYTES = 1024 * 1024
 
 
 def init_interiority_mcp_routes(db):
@@ -44,7 +46,15 @@ async def mcp_post(request: Request):
     except ValueError:
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     try:
-        message = await request.json()
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > MAX_MCP_REQUEST_BYTES:
+            return JSONResponse(_rpc_error(None, -32600, "Request too large"), status_code=413)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_MCP_REQUEST_BYTES:
+                return JSONResponse(_rpc_error(None, -32600, "Request too large"), status_code=413)
+            body.extend(chunk)
+        message = json.loads(body)
     except Exception:
         return JSONResponse(_rpc_error(None, -32700, "Parse error"), status_code=200)
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):

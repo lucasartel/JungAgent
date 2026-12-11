@@ -51,8 +51,20 @@ fastapi.status = types.SimpleNamespace(
 )
 
 responses = types.ModuleType("fastapi.responses")
-responses.HTMLResponse = object
-responses.RedirectResponse = object
+class _HTMLResponse:
+    def __init__(self, content, headers=None):
+        self.body = content
+        self.headers = headers or {}
+
+
+responses.HTMLResponse = _HTMLResponse
+class _RedirectResponse:
+    def __init__(self, url, status_code=303):
+        self.url = url
+        self.status_code = status_code
+
+
+responses.RedirectResponse = _RedirectResponse
 sys.modules["fastapi.responses"] = responses
 
 templating = types.ModuleType("fastapi.templating")
@@ -143,3 +155,43 @@ def test_reconciliation_template_has_review_only_controls():
     template = (Path(__file__).resolve().parents[1] / "admin_web" / "templates" / "reconciliation.html").read_text(encoding="utf-8")
     assert "Acknowledge" in template and "Hold" in template
     assert "never retries, resets, sends, or changes pressure" in template
+
+
+def test_transport_credential_admin_issue_is_one_time_and_revocation_is_scoped(monkeypatch):
+    import asyncio
+    import engines.transport_identity as transport_identity
+    import core.db.transport_credentials as transport_credentials
+
+    db = FakeDB()
+    relation = {
+        "relation_id": "relation-a", "agent_instance": relations_routes.AGENT_INSTANCE,
+        "participant_user_id": "user-a", "org_id": "org-a",
+    }
+    db.get_agent_relation = lambda relation_id: relation if relation_id == "relation-a" else None
+    relations_routes.init_relations_routes(db)
+    secret = "one-time-secret"
+    monkeypatch.setattr(transport_identity, "issue_transport_credential", lambda *_a, **_kw: {
+        "credential_id": "tc-a", "secret": secret,
+    })
+    response = asyncio.run(relations_routes.issue_relation_transport_credential(
+        "relation-a", {"role": "org_admin", "org_id": "org-a", "admin_id": "admin-a"}, None,
+    ))
+    assert secret in response.body
+    assert "no-store" in response.headers["Cache-Control"]
+    assert "secret" not in response.headers
+
+    monkeypatch.setattr(transport_credentials, "credential_by_id", lambda *_a: {
+        "credential_id": "tc-a", "agent_instance": relations_routes.AGENT_INSTANCE,
+        "relation_id": "relation-a",
+    })
+    revoked = []
+    monkeypatch.setattr(transport_identity, "revoke_transport_credential", lambda _db, cid: revoked.append(cid) or True)
+    asyncio.run(relations_routes.revoke_relation_transport_credential(
+        "relation-a", "tc-a", {"role": "org_admin", "org_id": "org-a"},
+    ))
+    assert revoked == ["tc-a"]
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(relations_routes.issue_relation_transport_credential(
+            "relation-a", {"role": "org_admin", "org_id": "org-b"}, None,
+        ))
+    assert exc_info.value.status_code == 403

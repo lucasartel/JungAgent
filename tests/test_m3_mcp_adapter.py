@@ -62,6 +62,62 @@ def test_mcp_stdio_handshake_lists_tools_and_requires_credential(tmp_path):
         adapter.call("context.retrieve", claims)
 
 
+def test_transport_credential_listing_returns_metadata_without_hash_or_secret(tmp_path):
+    from core.db.transport_credentials import credentials_for_binding
+
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    rows = credentials_for_binding(db, _INSTANCE_A, relation)
+    assert rows == [{key: issued[key] for key in (
+        "credential_id", "issued_by", "issued_at", "expires_at", "revoked_at"
+    )}]
+    assert issued["secret"] not in repr(rows)
+    assert "secret_hash" not in repr(rows)
+    other_relation = _register(db, "bob", instance="another-instance")
+    _issued(db, "bob", other_relation, instance="another-instance")
+    assert len(credentials_for_binding(db, _INSTANCE_A, relation)) == 1
+    assert credentials_for_binding(db, _INSTANCE_A, other_relation) == []
+    revoke_transport_credential(db, issued["credential_id"])
+    assert credentials_for_binding(db, _INSTANCE_A, relation)[0]["revoked_at"]
+
+
+def test_transport_credential_cli_requires_explicit_db_and_lists_safe_fields(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    from types import SimpleNamespace
+
+    cli_path = Path(__file__).resolve().parents[1] / "scripts" / "operations" / "transport_credentials.py"
+    spec = importlib.util.spec_from_file_location("transport_credentials_cli_test", cli_path)
+    cli = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(cli)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    _issued(db, "alice", relation)
+    database_path = tmp_path / "transport.db"
+    db.conn.close()
+    monkeypatch.setenv("SQLITE_DB_PATH", str(database_path))
+    import instance_config
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", _INSTANCE_A)
+    cli.run(SimpleNamespace(db_path=str(database_path), command="list", relation_id=relation))
+    output = capsys.readouterr().out
+    assert "credential_id" in output
+    assert "secret_hash" not in output
+    cli.run(SimpleNamespace(db_path=str(database_path), command="issue", relation_id=relation, ttl_seconds=None))
+    issued_output = capsys.readouterr().out
+    secret = issued_output.split("secret (shown once): ", 1)[1].strip()
+    credential_id = issued_output.split('"credential_id": "', 1)[1].split('"', 1)[0]
+    assert secret and issued_output.count(secret) == 1
+    cli.run(SimpleNamespace(db_path=str(database_path), command="revoke", credential_id=credential_id))
+    assert '"revoked": true' in capsys.readouterr().out
+    import sqlite3
+    conn = sqlite3.connect(str(database_path))
+    assert conn.execute(
+        "SELECT revoked_at FROM transport_credentials WHERE credential_id = ?", (credential_id,)
+    ).fetchone()[0]
+    conn.close()
+
+
 @pytest.mark.parametrize("claim,value,code", [
     ("agent_instance", "other-instance", "agent_instance_authentication_mismatch"),
     ("relation_id", "other-relation", "relation_scope_required_for_production"),

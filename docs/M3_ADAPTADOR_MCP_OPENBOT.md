@@ -88,3 +88,16 @@ explícito, não um teste integrado ao OpenBot ao vivo.
 O servidor web expõe `POST /mcp` para JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `ping`, `tools/list` e `tools/call`). Cada requisição deve enviar `Authorization: Bearer <credencial>` emitida pelo mecanismo `transport_identity`; credenciais ausentes, inválidas, revogadas ou expiradas recebem a mesma resposta HTTP 401. IDs de instância, participante e Relation são derivados do vínculo verificado da credencial. Claims incompatíveis são recusados.
 
 O transporte cria estado do adaptador por requisição para impedir mistura de escopo entre chamadas concorrentes. O gerador de voz continua sendo opt-in via `JUNGAGENT_VOICE_GENERATOR=modulo:funcao`; o endpoint não captura turnos nem injeta prompts automaticamente. O modo local `stdio` continua disponível e não depende do servidor web. Métodos HTTP diferentes de POST não são aceitos pelo endpoint.
+
+### Provisionar a credencial
+
+No cockpit `/admin/relations`, emita uma credencial para a Relation correta. O
+segredo aparece apenas na resposta imediata da emissão; copie-o diretamente
+para a configuração protegida do cliente MCP, pois o JungAgent guarda somente
+seu hash e não consegue recuperá-lo. O cockpit lista apenas IDs e datas e
+permite revogação. Para operação sem cockpit, use
+`python scripts/operations/transport_credentials.py --db-path /caminho/explicito.db`
+com os subcomandos `list --relation-id`, `issue --relation-id` e
+`revoke --credential-id`. O comando `issue` imprime o segredo uma vez em
+stdout, portanto não redirecione essa saída para logs. O `POST /mcp` rejeita
+corpos acima de 1 MiB antes de interpretar JSON.

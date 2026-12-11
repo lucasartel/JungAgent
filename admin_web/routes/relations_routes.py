@@ -182,6 +182,10 @@ def _relation_rows(db, relations: List[Dict]) -> List[Dict]:
         view["global_interiority"] = flag_enabled(
             (relation.get("scope") or {}).get("global_interiority"), absent=False
         )
+        from core.db.transport_credentials import credentials_for_binding
+        view["transport_credentials"] = credentials_for_binding(
+            db, relation["agent_instance"], relation["relation_id"]
+        )
         rows.append(view)
     return rows
 
@@ -360,3 +364,64 @@ async def update_global_interiority(
     return RedirectResponse(
         "/admin/relations?success=Global interiority updated", status_code=303
     )
+
+
+@router.post("/{relation_id}/transport-credentials/issue", response_class=HTMLResponse)
+async def issue_relation_transport_credential(
+    relation_id: str,
+    admin: Dict = Depends(require_org_admin),
+    ttl_seconds: Optional[int] = Form(None),
+):
+    """Issue one secret and return it in this response only; do not persist it in session/URL."""
+    from engines.transport_identity import issue_transport_credential
+
+    db = get_db()
+    relation = db.get_agent_relation(relation_id)
+    if not relation:
+        raise HTTPException(404, "Relation not found")
+    _ensure_access(admin, relation)
+    try:
+        issued = issue_transport_credential(
+            db,
+            agent_instance=relation["agent_instance"],
+            participant_user_id=relation["participant_user_id"],
+            relation_id=relation["relation_id"],
+            issued_by=str(admin.get("admin_id") or admin.get("email") or "admin"),
+            ttl_seconds=ttl_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, "Unable to issue transport credential") from exc
+    from html import escape
+    return HTMLResponse(
+        "<!doctype html><meta charset='utf-8'><title>Credential issued</title>"
+        "<h1>Credential issued</h1><p>Copy this secret now. It cannot be shown again.</p>"
+        f"<p>Credential: <code>{escape(issued['credential_id'])}</code></p>"
+        f"<textarea readonly rows='3' cols='64'>{escape(issued['secret'])}</textarea>"
+        "<p><a href='/admin/relations'>Return to relations</a></p>",
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+@router.post("/{relation_id}/transport-credentials/{credential_id}/revoke")
+async def revoke_relation_transport_credential(
+    relation_id: str,
+    credential_id: str,
+    admin: Dict = Depends(require_org_admin),
+):
+    from core.db.transport_credentials import credential_by_id
+    from engines.transport_identity import revoke_transport_credential
+
+    db = get_db()
+    relation = db.get_agent_relation(relation_id)
+    if not relation:
+        raise HTTPException(404, "Relation not found")
+    _ensure_access(admin, relation)
+    credential = credential_by_id(db, credential_id)
+    if (
+        not credential
+        or credential["agent_instance"] != relation["agent_instance"]
+        or credential["relation_id"] != relation_id
+    ):
+        raise HTTPException(404, "Credential not found")
+    revoke_transport_credential(db, credential_id)
+    return RedirectResponse("/admin/relations?success=Transport credential revoked", status_code=303)

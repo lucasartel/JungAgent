@@ -473,7 +473,7 @@
     "path": "/mcp",
     "full_path": "/mcp",
     "endpoint": "mcp_post",
-    "line": 41,
+    "line": 43,
     "migration_bucket": "interiority_mcp_routes"
   },
   {
@@ -653,7 +653,7 @@
     "path": "",
     "full_path": "/admin/relations",
     "endpoint": "relations_dashboard",
-    "line": 207,
+    "line": 211,
     "migration_bucket": "relations_routes"
   },
   {
@@ -662,7 +662,7 @@
     "path": "/reconciliation",
     "full_path": "/admin/relations/reconciliation",
     "endpoint": "reconciliation_dashboard",
-    "line": 214,
+    "line": 218,
     "migration_bucket": "relations_routes"
   },
   {
@@ -671,7 +671,7 @@
     "path": "/reconciliation",
     "full_path": "/admin/relations/reconciliation",
     "endpoint": "record_reconciliation_decision",
-    "line": 228,
+    "line": 232,
     "migration_bucket": "relations_routes"
   },
   {
@@ -680,7 +680,7 @@
     "path": "",
     "full_path": "/admin/relations",
     "endpoint": "create_or_update_relation",
-    "line": 252,
+    "line": 256,
     "migration_bucket": "relations_routes"
   },
   {
@@ -689,7 +689,7 @@
     "path": "/{relation_id}/state",
     "full_path": "/admin/relations/{relation_id}/state",
     "endpoint": "update_relation_state",
-    "line": 292,
+    "line": 296,
     "migration_bucket": "relations_routes"
   },
   {
@@ -698,7 +698,25 @@
     "path": "/{relation_id}/global-interiority",
     "full_path": "/admin/relations/{relation_id}/global-interiority",
     "endpoint": "update_global_interiority",
-    "line": 323,
+    "line": 327,
+    "migration_bucket": "relations_routes"
+  },
+  {
+    "module": "admin_web/routes/relations_routes.py",
+    "method": "POST",
+    "path": "/{relation_id}/transport-credentials/issue",
+    "full_path": "/admin/relations/{relation_id}/transport-credentials/issue",
+    "endpoint": "issue_relation_transport_credential",
+    "line": 370,
+    "migration_bucket": "relations_routes"
+  },
+  {
+    "module": "admin_web/routes/relations_routes.py",
+    "method": "POST",
+    "path": "/{relation_id}/transport-credentials/{credential_id}/revoke",
+    "full_path": "/admin/relations/{relation_id}/transport-credentials/{credential_id}/revoke",
+    "endpoint": "revoke_relation_transport_credential",
+    "line": 406,
     "migration_bucket": "relations_routes"
   },
   {
