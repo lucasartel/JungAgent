@@ -473,7 +473,7 @@
     "path": "/mcp",
     "full_path": "/mcp",
     "endpoint": "mcp_post",
-    "line": 42,
+    "line": 41,
     "migration_bucket": "interiority_mcp_routes"
   },
   {
