@@ -1,0 +1,90 @@
+"""Authenticated, request-isolated HTTP transport for the M3 MCP adapter."""
+from __future__ import annotations
+
+import logging
+import os
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+router = APIRouter(tags=["interiority-mcp"])
+logger = logging.getLogger(__name__)
+_db = None
+
+
+def init_interiority_mcp_routes(db):
+    global _db
+    _db = db
+
+
+def _authenticate(request: Request):
+    from engines.transport_identity import admit_transport_request
+
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, secret = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not separator or not secret or secret.strip() != secret or _db is None:
+        raise ValueError("unauthorized")
+    try:
+        identity = admit_transport_request(
+            _db, credential=secret, claimed_instance=None,
+            claimed_participant=None, claimed_relation_id=None,
+        )
+    except Exception as exc:
+        raise ValueError("unauthorized") from exc
+    return secret, identity
+
+
+def _rpc_error(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+@router.post("/mcp")
+async def mcp_post(request: Request):
+    try:
+        credential, identity = _authenticate(request)
+    except ValueError:
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    try:
+        message = await request.json()
+    except Exception:
+        return JSONResponse(_rpc_error(None, -32700, "Parse error"), status_code=200)
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+        return JSONResponse(_rpc_error(message.get("id") if isinstance(message, dict) else None, -32600, "Invalid Request"), status_code=200)
+    method = message["method"]
+    params = message.get("params", {})
+    if not isinstance(params, dict):
+        return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
+    if method == "tools/call":
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
+        claims = identity.claims()
+        if any(key in arguments and arguments[key] != claims[key] for key in claims):
+            return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
+        arguments = {**arguments, **claims}
+    else:
+        arguments = {}
+    try:
+        from engines.interiority_circuit import InteriorityCircuit
+        from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+        from engines.interiority_mcp_server import _configured_generator
+
+        if not os.environ.get("JUNGAGENT_VOICE_GENERATOR", "").strip():
+            raise ValueError("voice_generator_required")
+        circuit = InteriorityCircuit(_db, _configured_generator(), agent_instance=identity.agent_instance)
+        adapter = InteriorityMCPAdapter(_db, circuit, credential)
+        if method == "tools/call":
+            response = adapter.handle({**message, "params": {**params, "arguments": arguments}})
+        elif method in {"initialize", "notifications/initialized", "ping", "tools/list"}:
+            response = adapter.handle(message)
+        else:
+            response = _rpc_error(message.get("id"), -32601, "Method not found")
+    except ValueError as exc:
+        code = str(exc)
+        response = _rpc_error(message.get("id"), -32602, "Invalid params" if code != "voice_generator_required" else "Server configuration error")
+    except Exception as exc:
+        logger.warning("MCP request failed (%s)", type(exc).__name__)
+        response = _rpc_error(message.get("id"), -32603, "Internal error")
+    if response is None:
+        return JSONResponse({}, status_code=202)
+    return JSONResponse(response, status_code=200)

@@ -82,3 +82,9 @@ OpenBot. Também não fornece portabilidade para outro hospedeiro, agendamento
 próprio, geração implícita de modelo, execução autônoma, efeitos externos ou
 política nova de acesso. É uma prova offline do adaptador e do caminho
 explícito, não um teste integrado ao OpenBot ao vivo.
+
+## Transporte HTTP/MCP (M3)
+
+O servidor web expõe `POST /mcp` para JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `ping`, `tools/list` e `tools/call`). Cada requisição deve enviar `Authorization: Bearer <credencial>` emitida pelo mecanismo `transport_identity`; credenciais ausentes, inválidas, revogadas ou expiradas recebem a mesma resposta HTTP 401. IDs de instância, participante e Relation são derivados do vínculo verificado da credencial. Claims incompatíveis são recusados.
+
+O transporte cria estado do adaptador por requisição para impedir mistura de escopo entre chamadas concorrentes. O gerador de voz continua sendo opt-in via `JUNGAGENT_VOICE_GENERATOR=modulo:funcao`; o endpoint não captura turnos nem injeta prompts automaticamente. O modo local `stdio` continua disponível e não depende do servidor web. Métodos HTTP diferentes de POST não são aceitos pelo endpoint.

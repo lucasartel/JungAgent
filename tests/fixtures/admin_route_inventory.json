@@ -468,6 +468,15 @@
     "migration_bucket": "diagnostics_routes"
   },
   {
+    "module": "admin_web/routes/interiority_mcp_routes.py",
+    "method": "POST",
+    "path": "/mcp",
+    "full_path": "/mcp",
+    "endpoint": "mcp_post",
+    "line": 42,
+    "migration_bucket": "interiority_mcp_routes"
+  },
+  {
     "module": "admin_web/routes/irt_routes.py",
     "method": "GET",
     "path": "/dashboard",

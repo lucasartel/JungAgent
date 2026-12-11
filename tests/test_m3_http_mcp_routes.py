@@ -1,0 +1,140 @@
+"""Offline protocol and authentication checks for the HTTP MCP boundary."""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import sys
+import types
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from tests.m2_transport_identity_support import _db, _issued, _register, _INSTANCE_A
+from engines.transport_identity import revoke_transport_credential
+
+
+class _Router:
+    def __init__(self, **_kwargs):
+        self.routes = []
+
+    def post(self, path):
+        return lambda fn: self.routes.append((path, fn)) or fn
+
+
+class _Response(dict):
+    def __init__(self, content, status_code=200):
+        super().__init__(content)
+        self.status_code = status_code
+
+
+def _load_routes(monkeypatch):
+    fastapi = types.ModuleType("fastapi")
+    fastapi.APIRouter = _Router
+    fastapi.Request = object
+    responses = types.ModuleType("fastapi.responses")
+    responses.JSONResponse = _Response
+    monkeypatch.setitem(sys.modules, "fastapi", fastapi)
+    monkeypatch.setitem(sys.modules, "fastapi.responses", responses)
+    routes_package = types.ModuleType("admin_web.routes")
+    routes_package.__path__ = [str(Path(__file__).resolve().parents[1] / "admin_web" / "routes")]
+    monkeypatch.setitem(sys.modules, "admin_web.routes", routes_package)
+    sys.modules.pop("admin_web.routes.interiority_mcp_routes", None)
+    return importlib.import_module("admin_web.routes.interiority_mcp_routes")
+
+
+class _Request:
+    def __init__(self, authorization, body=None, malformed=False):
+        self.headers = {"authorization": authorization} if authorization is not None else {}
+        self.body = body
+        self.malformed = malformed
+
+    async def json(self):
+        if self.malformed:
+            raise ValueError("bad json")
+        return self.body
+
+
+def test_http_mcp_requires_bearer_and_handles_jsonrpc(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    denied = asyncio.run(routes.mcp_post(_Request(None, {"jsonrpc": "2.0", "id": 1, "method": "ping"})))
+    unknown = asyncio.run(routes.mcp_post(_Request("Bearer " + "x" * 43, {"jsonrpc": "2.0", "id": 1, "method": "ping"})))
+    assert denied.status_code == unknown.status_code == 401
+    assert denied == unknown
+
+    init = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 1, "method": "initialize"})))
+    tools = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})))
+    assert init["result"]["protocolVersion"] == "2024-11-05"
+    assert "capabilities" in [item["name"] for item in tools["result"]["tools"]]
+
+    invalid = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "capabilities", "arguments": {"agent_instance": "forged"}}})))
+    unknown_method = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 4, "method": "absent"})))
+    malformed = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], malformed=True)))
+    bad_request = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], [])))
+    assert invalid["error"]["code"] == -32602
+    assert unknown_method["error"]["code"] == -32601
+    assert malformed["error"]["code"] == -32700
+    assert bad_request["error"]["code"] == -32600
+
+
+def test_http_mcp_explicit_generator_configuration_is_required(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.delenv("JUNGAGENT_VOICE_GENERATOR", raising=False)
+    response = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 1, "method": "ping"})))
+    assert response["error"]["code"] == -32602
+    assert "Server configuration error" == response["error"]["message"]
+
+
+def test_http_mcp_keeps_concurrent_identity_scopes_separate(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation_a = _register(db, "alice", instance="instance-a")
+    relation_b = _register(db, "bob", instance="instance-b")
+    token_a = _issued(db, "alice", relation_a, instance="instance-a")["secret"]
+    token_b = _issued(db, "bob", relation_b, instance="instance-b")["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    async def call(token, request_id):
+        return await routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "cycle.record_intention", "arguments": {"cycle_ref": "same-ref"}},
+        }))
+
+    async def run_both():
+        return await asyncio.gather(call(token_a, 1), call(token_b, 2))
+
+    first, second = asyncio.run(run_both())
+    assert first["result"]["content"] and second["result"]["content"]
+    stored = db.conn.execute(
+        "SELECT agent_instance, relation_id FROM interiority_mcp_cycles WHERE cycle_ref='same-ref' ORDER BY agent_instance"
+    ).fetchall()
+    assert {(row["agent_instance"], row["relation_id"]) for row in stored} == {
+        ("instance-a", relation_a), ("instance-b", relation_b)
+    }
+
+
+def test_http_mcp_revoked_and_expired_credentials_share_401(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    revoked = _issued(db, "alice", relation)
+    expired = _issued(db, "alice", relation, ttl_seconds=1)
+    routes.init_interiority_mcp_routes(db)
+    assert revoke_transport_credential(db, revoked["credential_id"])
+
+    future = datetime.now(timezone.utc) + timedelta(seconds=5)
+    monkeypatch.setattr("engines.transport_identity._now", lambda: future)
+    body = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+    revoked_response = asyncio.run(routes.mcp_post(_Request("Bearer " + revoked["secret"], body)))
+    expired_response = asyncio.run(routes.mcp_post(_Request("Bearer " + expired["secret"], body)))
+    assert revoked_response.status_code == expired_response.status_code == 401
+    assert revoked_response == expired_response
