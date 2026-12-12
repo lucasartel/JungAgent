@@ -44,6 +44,7 @@ class InteriorityMCPAdapter:
         self._active_scope = None
         self.tools: Dict[str, Callable[..., Any]] = {
             "experience.intake": self._intake,
+            "provenance.register_host_anchor": self._register_host_anchor,
             "question.propose": self._propose,
             "question.query": self._query,
             "question.revise": self._revise,
@@ -79,6 +80,7 @@ class InteriorityMCPAdapter:
         string_array = {"type": "array", "items": {"type": "string"}}
         fields = {
             "experience.intake": {"content": {"type": "string"}, "source_refs": string_array, "idempotency_key": {"type": "string"}},
+            "provenance.register_host_anchor": {"host_operation": {"type": "string"}, "operation_version": {"type": "string"}},
             "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string"}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
             "question.query": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "question.revise": {"gap_id": {"type": "integer"}, "new_state": {"type": "string"}, "reason": {"type": "string"}},
@@ -193,6 +195,7 @@ class InteriorityMCPAdapter:
                 "correction_decisions_required", "correction_impact_unknown",
                 "correction_not_found", "correction_out_of_scope",
                 "experience_content_too_long", "source_refs_too_many",
+                "host_anchor_operation_invalid",
                 "correction_action_unknown", "question_admission_refused",
                 "cycle_result_conflict", "question_text_required",
                 "relevance_justification_required", "correction_target_not_found",
@@ -225,6 +228,7 @@ class InteriorityMCPAdapter:
         return None
 
     def _intake(self, **a): return self.circuit.intake_experience(**a)
+    def _register_host_anchor(self, **a): return self.circuit.register_mcp_host_anchor(**a)
     def _propose(self, **a): return self.circuit.propose_question(**a)
     def _query(self, **a): return self.circuit.query_questions(**a)
     def _revise(self, **a): return self.circuit.revise_question(**a)
@@ -302,6 +306,7 @@ class InteriorityMCPAdapter:
         elif method == "tools/list":
             descriptions = {
                 "experience.intake": "Admit an anchored experience into the authenticated Relation scope.",
+                "provenance.register_host_anchor": "Register a versioned host MCP operation as an evidence anchor in this authenticated Relation.",
                 "question.propose": "Propose a knowledge question with its relevance and source anchors.",
                 "question.query": "Search questions in the authenticated Relation scope.",
                 "question.revise": "Revise a question state in the authenticated Relation scope.",

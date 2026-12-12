@@ -108,6 +108,133 @@ def test_http_mcp_requires_bearer_and_handles_jsonrpc(monkeypatch, tmp_path):
     assert bad_request["error"]["code"] == -32600
 
 
+def test_http_mcp_scoped_host_and_admitted_experience_anchors(monkeypatch, tmp_path):
+    import json
+    from core.db.erase import erase_relation
+
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance="anchor-a")
+    same_instance_relation = _register(db, "bob", instance="anchor-a")
+    other_relation = _register(db, "bob", instance="anchor-b")
+    token = _issued(db, "alice", relation, instance="anchor-a")["secret"]
+    same_instance_token = _issued(
+        db, "bob", same_instance_relation, instance="anchor-a"
+    )["secret"]
+    other_token = _issued(db, "bob", other_relation, instance="anchor-b")["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    def call(secret, number, name, arguments):
+        response = asyncio.run(routes.mcp_post(_Request("Bearer " + secret, {
+            "jsonrpc": "2.0", "id": number, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })))
+        return response["result"]
+
+    def value(result):
+        return json.loads(result["content"][0]["text"])
+
+    registered = value(call(token, 1, "provenance.register_host_anchor", {
+        "host_operation": "openbot.history_read", "operation_version": "v1",
+    }))
+    assert registered["source_ref"].startswith("mcp_host#")
+    replay = value(call(token, 2, "provenance.register_host_anchor", {
+        "host_operation": "openbot.history_read", "operation_version": "v1",
+    }))
+    assert replay["source_ref"] == registered["source_ref"] and replay["reused"]
+
+    first = value(call(token, 3, "experience.intake", {
+        "content": "experiencia recebida do host", "source_refs": [registered["source_ref"]],
+        "idempotency_key": "external-anchor-first",
+    }))
+    assert first["lifecycle_state"] == "admitted"
+    intake_replay = value(call(token, 31, "experience.intake", {
+        "content": "experiencia recebida do host", "source_refs": [registered["source_ref"]],
+        "idempotency_key": "external-anchor-first",
+    }))
+    assert intake_replay["reused"]
+    assert value(call(token, 4, "experience.intake", {
+        "content": "experiencia seguinte", "source_refs": [f"experience#{first['experience_id']}"],
+        "idempotency_key": "external-anchor-second",
+    }))['lifecycle_state'] == "admitted"
+
+    second_id = db.conn.execute(
+        "SELECT id FROM interiority_experiences WHERE idempotency_key='external-anchor-second'"
+    ).fetchone()[0]
+    question = call(token, 5, "question.propose", {
+        "topic": "continuidade", "the_gap": "Como preservar esta experiencia?",
+        "question_kind": "sense_question", "source_kind": "conversation",
+        "relevance_justification": "teste de ancora admitida",
+        "source_refs": [f"experience#{second_id}"],
+    })
+    assert question["isError"] is False
+    elaboration = call(token, 6, "elaboration.elaborate", {
+        "idempotency_key": "experience-anchor-elaboration",
+        "experience_id": second_id, "source_refs": [f"experience#{second_id}"],
+    })
+    assert elaboration["isError"] is False
+    assert value(elaboration)["status"] == "completed"
+
+    missing = call(token, 7, "experience.intake", {
+        "content": "sem referencia registrada", "source_refs": ["mcp_host#999999"],
+        "idempotency_key": "external-anchor-missing",
+    })
+    assert value(missing)["lifecycle_state"] == "refused"
+    refused_id = db.conn.execute(
+        "SELECT id FROM interiority_experiences WHERE idempotency_key='external-anchor-missing'"
+    ).fetchone()[0]
+    refused_question = call(token, 8, "question.propose", {
+        "topic": "recusa", "the_gap": "Fonte recusada?", "question_kind": "sense_question",
+        "source_kind": "conversation", "relevance_justification": "teste fail closed",
+        "source_refs": [f"experience#{refused_id}"],
+    })
+    assert refused_question["isError"] is False
+    stored_question = db.conn.execute(
+        "SELECT question_state FROM knowledge_gaps WHERE the_gap='Fonte recusada?'"
+    ).fetchone()
+    assert stored_question[0] == "blocked"
+
+    correction = call(token, 11, "correction.apply", {
+        "idempotency_key": "block-experience-anchor",
+        "action": "correction", "target_kind": "experience",
+        "target_id": first["experience_id"], "reason": "validar bloqueio de ancora",
+        "source_refs": [registered["source_ref"]],
+    })
+    assert correction["isError"] is False
+    blocked_question = call(token, 12, "question.propose", {
+        "topic": "experiencia corrigida", "the_gap": "Experiencia sob revisao?",
+        "question_kind": "sense_question", "source_kind": "conversation",
+        "relevance_justification": "ancora com correcao pendente",
+        "source_refs": [f"experience#{first['experience_id']}"],
+    })
+    assert blocked_question["isError"] is False
+    assert db.conn.execute(
+        "SELECT question_state FROM knowledge_gaps WHERE the_gap='Experiencia sob revisao?'"
+    ).fetchone()[0] == "blocked"
+
+    cross_relation = value(call(other_token, 9, "experience.intake", {
+        "content": "outra relacao", "source_refs": [registered["source_ref"]],
+        "idempotency_key": "external-anchor-cross-relation",
+    }))
+    assert cross_relation["lifecycle_state"] == "refused"
+    same_instance_cross_relation = value(call(same_instance_token, 10, "experience.intake", {
+        "content": "outra relation na mesma instancia",
+        "source_refs": [registered["source_ref"]],
+        "idempotency_key": "external-anchor-same-instance-cross-relation",
+    }))
+    assert same_instance_cross_relation["lifecycle_state"] == "refused"
+
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_experiences WHERE idempotency_key='external-anchor-first'"
+    ).fetchone()[0] == 1
+    counts = erase_relation(db.conn, relation)
+    assert counts["interiority_mcp_host_anchors"] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_host_anchors WHERE origin_relation_id=?", (relation,)
+    ).fetchone()[0] == 0
+
+
 def test_http_mcp_generator_is_opt_in_for_other_operations(monkeypatch, tmp_path):
     routes = _load_routes(monkeypatch)
     db = _db(tmp_path)
@@ -349,7 +476,7 @@ def test_http_mcp_elaboration_is_nonblocking_and_generator_metrics_are_isolated(
         return results[:2], ticks
 
     responses, ticks = asyncio.run(run())
-    assert all(response["result"]["isError"] is False for response in responses)
+    assert all(response["result"]["isError"] is False for response in responses), responses
     events = db.conn.execute("SELECT tokens, cost FROM interiority_mcp_events WHERE operation='elaboration.elaborate' ORDER BY id").fetchall()
     assert sorted(row["tokens"] for row in events) == [3, 30]
     assert sorted(round(row["cost"], 2) for row in events) == [0.03, 0.3]

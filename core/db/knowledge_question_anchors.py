@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 # Prefixo canonico ``SOURCE_REF_RE`` -> tabela de existencia. O escopo e
 # decidido por coluna na propria linha (ver ``_anchor_verdict``).
 _ANCHOR_TABLES: Dict[str, str] = {
+    "experience": "interiority_experiences",
     "conversation": "conversations",
     "dream": "agent_dreams",
     "knowledge_gap": "knowledge_gaps",
@@ -52,6 +53,7 @@ _ANCHOR_TABLES: Dict[str, str] = {
     "work_ticket": "work_approval_tickets",
     "work_delivery": "work_delivery_events",
     "agent_development": "agent_development",
+    "mcp_host": "interiority_mcp_host_anchors",
 }
 
 # Vereditos de ancora. ``missing``/``unauthorized`` bloqueiam;
@@ -81,6 +83,7 @@ def _anchor_verdict(
     *,
     agent_instance: str,
     relation_id: Optional[str],
+    participant_user_id: Optional[str],
 ) -> str:
     """Veredito de uma ancora: existencia + escopo C12 fail-closed.
 
@@ -89,6 +92,45 @@ def _anchor_verdict(
     ``unverifiable`` (revisao pendente), nunca consentimento.
     """
     cursor = db.conn.cursor()
+    # MCP host references are capabilities registered explicitly for the
+    # authenticated Relation and participant, never arbitrary client refs.
+    if table == "interiority_mcp_host_anchors":
+        row = cursor.execute(
+            "SELECT * FROM interiority_mcp_host_anchors WHERE id = ?", (row_id,)
+        ).fetchone()
+        if row is None:
+            return MISSING
+        data = dict(row)
+        if (str(data["agent_instance"]) != str(agent_instance)
+                or not relation_id
+                or str(data["origin_relation_id"]) != str(relation_id)
+                or str(data["participant_user_id"]) != str(participant_user_id or "")
+                or data["origin_class"] != "relation_private"):
+            return UNAUTHORIZED
+        return VERIFIED
+    if table == "interiority_experiences":
+        row = cursor.execute(
+            "SELECT * FROM interiority_experiences WHERE id = ?", (row_id,)
+        ).fetchone()
+        if row is None:
+            return MISSING
+        data = dict(row)
+        if (str(data.get("agent_instance") or "") != str(agent_instance)
+                or not relation_id
+                or str(data.get("origin_relation_id") or "") != str(relation_id)):
+            return UNAUTHORIZED
+        if data.get("lifecycle_state") != "admitted":
+            return UNAUTHORIZED
+        if int(data.get("origin_quarantined") or 0):
+            return UNAUTHORIZED
+        from core.db.derived_corrections import blocked_records
+        blocked = blocked_records(
+            db, agent_instance=str(agent_instance),
+            origin_relation_id=str(relation_id),
+        )
+        if ("experience", row_id) in blocked:
+            return UNAUTHORIZED
+        return VERIFIED
     if not _table_exists(cursor, table):
         return UNVERIFIABLE
     row = cursor.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone()
@@ -155,6 +197,7 @@ def verify_anchor_support(
     *,
     agent_instance: str,
     relation_id: Optional[str],
+    participant_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Verifica sustentacao das ancoras: existencia + escopo (somente leitura).
 
@@ -174,6 +217,7 @@ def verify_anchor_support(
         verdicts[ref] = _anchor_verdict(
             db, table, int(raw_id),
             agent_instance=agent_instance, relation_id=relation_id,
+            participant_user_id=participant_user_id,
         )
     blocking = [ref for ref, verdict in verdicts.items() if verdict in BLOCKING_VERDICTS]
     unverified = [ref for ref, verdict in verdicts.items() if verdict == UNVERIFIABLE]

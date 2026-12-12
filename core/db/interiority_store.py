@@ -215,6 +215,20 @@ def ensure_schema(db: Any) -> None:
         cursor.execute(_ELABORATIONS_STATEMENT)
         cursor.execute(_VOICES_STATEMENT)
         cursor.execute(
+            "CREATE TABLE IF NOT EXISTS interiority_mcp_host_anchors ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " agent_instance TEXT NOT NULL, origin_relation_id TEXT NOT NULL,"
+            " participant_user_id TEXT NOT NULL, origin_class TEXT NOT NULL"
+            " CHECK(origin_class = 'relation_private'),"
+            " host_operation TEXT NOT NULL, operation_version TEXT NOT NULL,"
+            " created_at DATETIME NOT NULL)"
+        )
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_host_anchor_scope"
+            " ON interiority_mcp_host_anchors(agent_instance, origin_relation_id,"
+            " participant_user_id, host_operation, operation_version)"
+        )
+        cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_scope ON "
             "interiority_experiences(agent_instance, origin_relation_id, lifecycle_state)"
         )

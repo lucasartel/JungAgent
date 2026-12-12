@@ -111,6 +111,7 @@ _ERASE_DELETE_TABLES = (
     # with their scoped observability rows when the Relation is erased.
     "interiority_mcp_cycles",
     "interiority_mcp_events",
+    "interiority_mcp_host_anchors",
 )
 
 # Revisao da PR #59 (Rodada 5, conferencia de produtores): conteudo

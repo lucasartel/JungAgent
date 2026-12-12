@@ -263,7 +263,8 @@ def register_candidate_question(
     )
 
     support = verify_anchor_support(
-        db, refs, agent_instance=instance, relation_id=resolved_relation
+        db, refs, agent_instance=instance, relation_id=resolved_relation,
+        participant_user_id=_participant,
     )
     blocking = [r for r, v in support["refs"].items() if v in BLOCKING_VERDICTS]
     state = "blocked" if blocking else STATE_ACTIVE
@@ -445,7 +446,8 @@ def transition_question_state(
                 if not stored_refs:
                     raise ValueError("source_refs_required")
                 support_obj = verify_anchor_support(
-                    db, stored_refs, agent_instance=instance, relation_id=row_relation
+                    db, stored_refs, agent_instance=instance, relation_id=row_relation,
+                    participant_user_id=str(parent.get("user_id") or ""),
                 )
                 blocking = [
                     r for r, v in support_obj["refs"].items() if v in BLOCKING_VERDICTS

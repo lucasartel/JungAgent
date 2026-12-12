@@ -320,7 +320,8 @@ def _open_elaboration(
         # Verificacao das referencias antes de qualquer geracao de texto;
         # os vereditos (inclusive o motivo de recusa) ficam preservados.
         support = verify_anchor_support(
-            db, refs, agent_instance=instance, relation_id=resolved_relation
+            db, refs, agent_instance=instance, relation_id=resolved_relation,
+            participant_user_id=participant,
         )
         blocking = [
             ref

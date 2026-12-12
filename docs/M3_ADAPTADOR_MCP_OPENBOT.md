@@ -7,7 +7,7 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 
 ## Ferramentas
 
-`experience.intake`, `question.propose`, `question.query`, `question.revise`,
+`experience.intake`, `provenance.register_host_anchor`, `question.propose`, `question.query`, `question.revise`,
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention` e `cycle.record_result`.
@@ -83,11 +83,13 @@ próprio, geração implícita de modelo, execução autônoma, efeitos externos
 política nova de acesso. É uma prova offline do adaptador e do caminho
 explícito, não um teste integrado ao OpenBot ao vivo.
 
-Antes do teste ao vivo a partir de um host externo, considere que
-`experience.intake` e `question.propose` validam `source_refs` somente contra
-as tabelas locais do SQLite do JungAgent (`_ANCHOR_TABLES`). Se o host OpenBot
-não tiver a âncora registrada localmente, será necessária uma decisão/corte
-próprio do mantenedor sobre âncoras externas ou o registro prévio da âncora.
+`provenance.register_host_anchor` registra uma operação MCP do host e sua
+versão na Relation autenticada, retornando uma referência `mcp_host#<id>`.
+Essa âncora e `experience#<id>` só são verificadas para a mesma instância,
+Relation e participante; a experiência precisa estar admitida e sem bloqueio
+de correção/retratação. Referências externas inventadas, ausentes ou de outro
+escopo continuam bloqueadas. A exclusão da Relation remove os registros de
+âncoras do host.
 
 ## Transporte HTTP/MCP (M3)
 
