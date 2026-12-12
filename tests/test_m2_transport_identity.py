@@ -35,7 +35,9 @@ conexao — capacidade do hospedeiro nao comprovada, integracao fechada
 Offline: SQLite temporario, sem LLM, Qdrant, rede ou producao.
 """
 import hashlib
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -51,9 +53,12 @@ from tests.m2_transport_identity_support import (  # noqa: E402,F401
 )
 from core.db.transport_credentials import (  # noqa: E402
     credential_by_id,
+    credential_by_secret,
+    credentials_for_binding,
     ensure_schema,
     secret_fingerprint,
 )
+from core.db.db_lock import db_lock  # noqa: E402
 from engines.transport_identity import (  # noqa: E402
     INSTANCE_AUTH_MISMATCH,
     MAX_SECRET_CHARS,
@@ -346,6 +351,34 @@ def test_secret_is_never_persisted_and_returned_once(scenario):
     # Nenhuma coluna de nenhuma linha guarda o segredo bruto.
     for stored in db.conn.execute("SELECT * FROM transport_credentials").fetchall():
         assert all(secret != str(value) for value in dict(stored).values())
+
+
+def test_transport_authentication_reads_wait_for_active_database_write(scenario):
+    db = scenario["db"]
+    issued = _issued(db, "alice", scenario["rel_a"])
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_write():
+        with db_lock(db):
+            db.conn.execute("BEGIN IMMEDIATE")
+            locked.set()
+            assert release.wait(2)
+            db.conn.rollback()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        writer = pool.submit(hold_write)
+        assert locked.wait(1)
+        readers = [
+            pool.submit(credential_by_secret, db, secret_fingerprint(issued["secret"])),
+            pool.submit(credential_by_id, db, issued["credential_id"]),
+            pool.submit(credentials_for_binding, db, _INSTANCE_A, scenario["rel_a"]),
+            pool.submit(admit_transport_request, db, credential=issued["secret"]),
+        ]
+        assert not any(reader.done() for reader in readers)
+        release.set()
+        writer.result(timeout=2)
+        assert all(reader.result(timeout=2) for reader in readers)
 
 
 def test_revocation_closes_access_persistently(scenario):

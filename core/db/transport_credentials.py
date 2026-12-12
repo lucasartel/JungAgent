@@ -180,20 +180,22 @@ def insert_credential(
 def credential_by_secret(db: Any, secret_hash: str) -> Optional[Dict[str, Any]]:
     """Consulta a credencial pelo hash do segredo; ausente = `None`."""
     ensure_schema(db)
-    row = db.conn.execute(
-        "SELECT * FROM transport_credentials WHERE secret_hash = ? LIMIT 1",
-        (str(secret_hash or ""),),
-    ).fetchone()
+    with db_lock(db):
+        row = db.conn.execute(
+            "SELECT * FROM transport_credentials WHERE secret_hash = ? LIMIT 1",
+            (str(secret_hash or ""),),
+        ).fetchone()
     return credential_item(row)
 
 
 def credential_by_id(db: Any, credential_id: str) -> Optional[Dict[str, Any]]:
     """Consulta a credencial pelo id; a linha NUNCA traz o segredo bruto."""
     ensure_schema(db)
-    row = db.conn.execute(
-        "SELECT * FROM transport_credentials WHERE credential_id = ? LIMIT 1",
-        (str(credential_id or "").strip(),),
-    ).fetchone()
+    with db_lock(db):
+        row = db.conn.execute(
+            "SELECT * FROM transport_credentials WHERE credential_id = ? LIMIT 1",
+            (str(credential_id or "").strip(),),
+        ).fetchone()
     return credential_item(row)
 
 
@@ -202,12 +204,13 @@ def credentials_for_binding(
 ) -> list[Dict[str, Any]]:
     """Return credential metadata for one binding; never select hashes."""
     ensure_schema(db)
-    rows = db.conn.execute(
-        "SELECT credential_id, issued_by, issued_at, expires_at, revoked_at "
-        "FROM transport_credentials WHERE agent_instance = ? AND relation_id = ? "
-        "ORDER BY issued_at DESC, credential_id",
-        (str(agent_instance or ""), str(relation_id or "")),
-    ).fetchall()
+    with db_lock(db):
+        rows = db.conn.execute(
+            "SELECT credential_id, issued_by, issued_at, expires_at, revoked_at "
+            "FROM transport_credentials WHERE agent_instance = ? AND relation_id = ? "
+            "ORDER BY issued_at DESC, credential_id",
+            (str(agent_instance or ""), str(relation_id or "")),
+        ).fetchall()
     return [dict(row) for row in rows]
 
 

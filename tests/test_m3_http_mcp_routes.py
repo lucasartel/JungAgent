@@ -6,6 +6,7 @@ import importlib
 import sys
 import types
 import time
+import threading
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -97,6 +98,7 @@ def test_http_mcp_requires_bearer_and_handles_jsonrpc(monkeypatch, tmp_path):
     assert "capabilities" in [item["name"] for item in tools["result"]["tools"]]
 
     invalid = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "capabilities", "arguments": {"agent_instance": "forged"}}})))
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "invalid-configuration")
     unknown_method = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], {"jsonrpc": "2.0", "id": 4, "method": "absent"})))
     malformed = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], malformed=True)))
     bad_request = asyncio.run(routes.mcp_post(_Request("Bearer " + issued["secret"], [])))
@@ -214,6 +216,48 @@ def test_http_mcp_keeps_concurrent_identity_scopes_separate(monkeypatch, tmp_pat
     assert {(row["agent_instance"], row["relation_id"]) for row in stored} == {
         ("instance-a", relation_a), ("instance-b", relation_b)
     }
+
+
+def test_http_mcp_concurrent_initialization_does_not_block_event_loop(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    from engines.interiority_circuit import InteriorityCircuit
+    original_init = InteriorityCircuit.__init__
+    init_started = threading.Event()
+
+    def slow_init(self, *args, **kwargs):
+        init_started.set()
+        time.sleep(0.06)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(InteriorityCircuit, "__init__", slow_init)
+    request = _Request("Bearer " + issued["secret"], {
+        "jsonrpc": "2.0", "id": 1, "method": "ping",
+    })
+
+    async def run():
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal ticks
+            for _ in range(20):
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        responses = await asyncio.gather(
+            routes.mcp_post(request), routes.mcp_post(request), heartbeat()
+        )
+        return responses[:2], ticks
+
+    responses, ticks = asyncio.run(run())
+    assert init_started.is_set()
+    assert all(response["result"] == {} for response in responses)
+    assert ticks >= 10
 
 
 def test_http_mcp_revoked_and_expired_credentials_share_401(monkeypatch, tmp_path):

@@ -148,11 +148,13 @@ def _verify_binding(db: Any, *, instance: str, participant: str, relation: str) 
     ferramentas de cadastro faltam. Chamada na emissao E em toda admissao —
     a credencial caduca junto com o cadastro.
     """
+    from core.db.db_lock import db_lock
     from engines.interiority_scope import verify_relation_claim
 
-    verify_relation_claim(
-        db, participant_user_id=participant, instance=instance, relation_id=relation
-    )
+    with db_lock(db):
+        verify_relation_claim(
+            db, participant_user_id=participant, instance=instance, relation_id=relation
+        )
 
 
 def issue_transport_credential(
