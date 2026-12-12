@@ -72,19 +72,20 @@ class InteriorityMCPAdapter:
     @staticmethod
     def _tool_schema(name: str) -> Dict[str, Any]:
         common = {
-            "agent_instance": {"type": "string"},
-            "participant_user_id": {"type": "string"},
-            "relation_id": {"type": "string"},
+            "agent_instance": {"type": "string", "description": "Optional; must match the authenticated Bearer credential."},
+            "participant_user_id": {"type": "string", "description": "Optional; must match the authenticated Bearer credential."},
+            "relation_id": {"type": "string", "description": "Optional; must match the authenticated Bearer credential."},
         }
+        string_array = {"type": "array", "items": {"type": "string"}}
         fields = {
-            "experience.intake": {"content": {"type": "string"}, "source_refs": {"type": "array"}, "idempotency_key": {"type": "string"}},
-            "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string"}, "relevance_justification": {"type": "string"}, "source_refs": {"type": "array"}},
+            "experience.intake": {"content": {"type": "string"}, "source_refs": string_array, "idempotency_key": {"type": "string"}},
+            "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string"}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
             "question.query": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "question.revise": {"gap_id": {"type": "integer"}, "new_state": {"type": "string"}, "reason": {"type": "string"}},
-            "elaboration.elaborate": {"idempotency_key": {"type": "string"}, "source_refs": {"type": "array"}, "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
+            "elaboration.elaborate": {"idempotency_key": {"type": "string"}, "source_refs": string_array, "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
             "context.retrieve": {"focus": {"type": "string"}, "limit": {"type": "integer"}},
-            "correction.apply": {"idempotency_key": {"type": "string"}, "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": {"type": "array"}},
-            "correction.reconcile": {"correction_id": {"type": "integer"}, "decisions": {"type": "array"}, "reviewer_id": {"type": "string"}},
+            "correction.apply": {"idempotency_key": {"type": "string"}, "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": string_array},
+            "correction.reconcile": {"correction_id": {"type": "integer"}, "decisions": {"type": "array", "items": {"type": "object", "properties": {"record_kind": {"type": "string"}, "record_id": {"type": "integer"}, "decision": {"type": "string"}, "material_version": {"type": "integer"}}, "additionalProperties": True}}, "reviewer_id": {"type": "string"}},
             "export.export": {},
             "cycle.record_intention": {"cycle_ref": {"type": "string"}},
             "cycle.record_result": {"cycle_ref": {"type": "string"}, "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
@@ -291,7 +292,7 @@ class InteriorityMCPAdapter:
             return {"jsonrpc": "2.0", "id": message.get("id") if isinstance(message, dict) else None,
                     "error": {"code": -32600, "message": "Invalid Request"}}
         method, msg_id = message.get("method"), message.get("id")
-        if method == "notifications/initialized":
+        if isinstance(method, str) and method.startswith("notifications/") and msg_id is None:
             return None
         if method == "initialize":
             result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
@@ -299,7 +300,22 @@ class InteriorityMCPAdapter:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": [{"name": n, "description": "Explicit authenticated JungAgent operation",
+            descriptions = {
+                "experience.intake": "Admit an anchored experience into the authenticated Relation scope.",
+                "question.propose": "Propose a knowledge question with its relevance and source anchors.",
+                "question.query": "Search questions in the authenticated Relation scope.",
+                "question.revise": "Revise a question state in the authenticated Relation scope.",
+                "elaboration.elaborate": "Run an explicitly requested elaboration using the configured voice generator.",
+                "context.retrieve": "Retrieve context for a focus within the authenticated Relation scope.",
+                "correction.apply": "Apply a scoped correction with evidence anchors.",
+                "correction.reconcile": "Reconcile a correction using reviewer decisions.",
+                "export.export": "Export data visible in the authenticated Relation scope.",
+                "cycle.record_intention": "Record an explicit cycle intention for this Relation.",
+                "cycle.record_result": "Record an explicit cycle result for this Relation.",
+                "observability.query": "Read operational metrics for the authenticated Relation.",
+                "capabilities": "Return the adapter's declared capabilities and limitations.",
+            }
+            result = {"tools": [{"name": n, "description": descriptions[n] + " Optional agent_instance, participant_user_id, and relation_id arguments must match the Bearer credential.",
                 "inputSchema": self._tool_schema(n)} for n in self.tools]}
         elif method == "tools/call":
             params = message.get("params")

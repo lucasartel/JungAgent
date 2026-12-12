@@ -147,6 +147,11 @@ class VoiceGenerator:
 _default_generator = VoiceGenerator()
 
 
+def create_voice_generator() -> VoiceGenerator:
+    """Create request-local generator state for concurrent HTTP calls."""
+    return VoiceGenerator()
+
+
 def generate_voice(voice: str, payload: Dict[str, Any]) -> Optional[str]:
     """Function entrypoint for ``JUNGAGENT_VOICE_GENERATOR=module:function``."""
     try:

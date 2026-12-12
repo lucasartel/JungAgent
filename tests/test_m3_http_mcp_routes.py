@@ -5,11 +5,32 @@ import asyncio
 import importlib
 import sys
 import types
+import time
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tests.m2_transport_identity_support import _db, _issued, _register, _INSTANCE_A
 from engines.transport_identity import revoke_transport_credential
+from engines.interiority_voice_generator import VoiceGenerator
+
+
+_HTTP_GENERATORS = []
+
+
+def create_voice_generator():
+    token_count = 1 if len(_HTTP_GENERATORS) == 0 else 10
+    _HTTP_GENERATORS.append(token_count)
+
+    def provider(_prompt):
+        time.sleep(0.02)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="voz"))],
+                               usage=SimpleNamespace(total_tokens=token_count, cost=token_count / 100))
+    return VoiceGenerator(provider=provider)
+
+
+def generate_voice(voice, payload):
+    raise AssertionError("HTTP path should use an isolated factory")
 
 
 class _Router:
@@ -225,3 +246,67 @@ def test_http_mcp_rejects_oversized_body_before_json_parse(monkeypatch, tmp_path
     assert response.status_code == 413
     assert response["error"] == {"code": -32600, "message": "Request too large"}
     assert "private" not in str(response)
+
+
+def test_http_mcp_invalid_content_length_and_generic_notification(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    issued = _issued(db, "alice", relation)
+    routes.init_interiority_mcp_routes(db)
+    auth = "Bearer " + issued["secret"]
+    for value in ("abc", "-1"):
+        request = _Request(auth, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        request.headers["content-length"] = value
+        response = asyncio.run(routes.mcp_post(request))
+        assert response["error"]["code"] == -32600
+        assert response["error"]["message"] == "Invalid Request"
+    notification = asyncio.run(routes.mcp_post(_Request(auth, {
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+    })))
+    assert notification.status_code == 202
+
+
+def test_http_mcp_elaboration_is_nonblocking_and_generator_metrics_are_isolated(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    _HTTP_GENERATORS.clear()
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    conversation = __import__("tests.m2_transport_identity_support", fromlist=["_conversation"])._conversation(
+        db, relation, instance=_INSTANCE_A, user="alice")
+    issued = _issued(db, "alice", relation)
+    from engines.interiority_circuit import InteriorityCircuit
+    from tests.test_m3_mcp_adapter import _generator
+    circuit = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_A)
+    exp = circuit.intake_experience(agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, content="offline", source_refs=[f"conversation#{conversation}"],
+        idempotency_key="http-concurrent-exp")
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_http_mcp_routes:generate_voice")
+    auth = "Bearer " + issued["secret"]
+
+    async def call(request_id):
+        return await routes.mcp_post(_Request(auth, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "elaboration.elaborate", "arguments": {
+                "experience_id": exp["experience_id"], "idempotency_key": f"http-run-{request_id}",
+                "source_refs": [f"conversation#{conversation}"],
+            }},
+        }))
+
+    async def run():
+        ticks = 0
+        async def heartbeat():
+            nonlocal ticks
+            for _ in range(30):
+                ticks += 1
+                await asyncio.sleep(0.002)
+        results = await asyncio.gather(call(1), call(2), heartbeat())
+        return results[:2], ticks
+
+    responses, ticks = asyncio.run(run())
+    assert all(response["result"]["isError"] is False for response in responses)
+    events = db.conn.execute("SELECT tokens, cost FROM interiority_mcp_events WHERE operation='elaboration.elaborate' ORDER BY id").fetchall()
+    assert sorted(row["tokens"] for row in events) == [3, 30]
+    assert sorted(round(row["cost"], 2) for row in events) == [0.03, 0.3]
+    assert ticks > 10
