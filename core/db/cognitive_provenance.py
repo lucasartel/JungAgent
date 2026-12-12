@@ -11,7 +11,7 @@ AUTHORIZED_AGGREGATE = "authorized_aggregate"
 LEGACY_UNSCOPED = "legacy_unscoped"
 
 SOURCE_REF_RE = re.compile(
-    r"^(?:loop|conversation|dream|will|meta|rumination_insight|rumination_fragment|"
+    r"^(?:loop|conversation|dream|will|meta|rumination_insight|rumination_fragment|experience|mcp_host|"
     r"work_run|work_ticket|work_delivery|hobby_artifact|agent_development|"
     r"knowledge_gap|research)#\d+$"
 )

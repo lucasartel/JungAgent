@@ -287,6 +287,8 @@ Cada entrega deve registrar quatro dimensoes separadas: **implementado** (codigo
 
 **Proximo corte (atualizado em 10/12/2026):** com M0-M2 e a base offline do M3 (adaptador `stdio`, observabilidade persistente e gerador de vozes) mesclados ate a PR #140, a proxima pendencia no M3 e expor o adaptador MCP por transporte HTTP autenticado no servidor online e validar a conexao remota no OpenBot, mantendo compatibilidade aberta com qualquer harness de IA que suporte MCP (M4) para prover interioridade, subjetividade emulada e proatividade governada (M5). Antes de despachar implementacao, verificar PRs abertas e trabalho em andamento; nao iniciar trabalho duplicado.
 
+**Complemento do fechamento remoto M3:** o transporte HTTP e o provisionamento de credenciais ja foram mesclados nas PRs #142-#144. O proximo bloqueio antes da validacao remota e permitir referencias de host MCP persistidas e escopadas, alem de usar apenas experiencias admitidas do circuito como ancoras. Este complemento nao autoriza registro do servidor no OpenBot nem atividade em producao.
+
 ### 5.2 Roadmap anterior: historico e manutencao do legado
 
 O quadro abaixo registra o plano e o estado declarados antes da mudanca de direcao; pode conter estados sinteticos desatualizados. Nao e fila vigente do middleware. Consultar detalhes posteriores e Git para estado de cada corte; a Secao 5.1 prevalece quanto a prioridade, sem apagar evidencias, condicoes de seguranca ou responsabilidades da instalacao existente.

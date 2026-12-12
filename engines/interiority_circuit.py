@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from core.db.interiority_store import (
@@ -158,7 +159,8 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
             return self._experience_replay_envelope(existing, instance, resolved_relation)
 
         support = verify_anchor_support(
-            self.db, refs, agent_instance=instance, relation_id=resolved_relation
+            self.db, refs, agent_instance=instance, relation_id=resolved_relation,
+            participant_user_id=participant,
         )
         blocking = [
             ref for ref, verdict in support["refs"].items() if verdict in BLOCKING_VERDICTS
@@ -189,6 +191,46 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
             _assert_same_payload(existing, refs, content=text)
             return self._experience_replay_envelope(existing, instance, resolved_relation)
         return _experience_envelope(self.db, row, reused=False)
+
+    def register_mcp_host_anchor(
+        self, *, participant_user_id: str, host_operation: str,
+        operation_version: str, relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist a versioned host operation as a scoped evidence reference."""
+        if not isinstance(host_operation, str) or not isinstance(operation_version, str):
+            raise ValueError("host_anchor_operation_invalid")
+        operation = host_operation.strip()
+        version = operation_version.strip()
+        if not operation or len(operation) > 160 or not version or len(version) > 40:
+            raise ValueError("host_anchor_operation_invalid")
+        instance, origin, relation, participant = _resolve_verified_origin(
+            self.db, participant_user_id=participant_user_id,
+            relation_id=relation_id, origin_class="relation_private",
+            agent_instance=agent_instance, bound_instance=self._instance,
+        )
+        if not relation or origin != "relation_private":
+            raise ValueError(SCOPE_REQUIRED)
+        require_eligible_relation(self.db, relation)
+        with db_lock(self.db), self.db.conn:
+            inserted = self.db.conn.execute(
+                "INSERT OR IGNORE INTO interiority_mcp_host_anchors "
+                "(agent_instance, origin_relation_id, participant_user_id, "
+                "origin_class, host_operation, operation_version, created_at) "
+                "VALUES (?, ?, ?, 'relation_private', ?, ?, ?)",
+                (instance, relation, participant, operation, version,
+                 datetime.now(timezone.utc).isoformat()),
+            )
+            row = self.db.conn.execute(
+                "SELECT id FROM interiority_mcp_host_anchors WHERE "
+                "agent_instance=? AND origin_relation_id=? AND participant_user_id=? "
+                "AND host_operation=? AND operation_version=?",
+                (instance, relation, participant, operation, version),
+            ).fetchone()
+        return {"contract_version": CONTRACT_VERSION,
+                "operation": "provenance.register_host_anchor",
+                "source_ref": f"mcp_host#{int(row['id'])}",
+                "reused": inserted.rowcount == 0}
 
     def _experience_replay_envelope(
         self, row: Dict[str, Any], instance: str, relation: str

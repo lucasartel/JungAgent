@@ -62,6 +62,14 @@ corte; `nao comprovado` = sem evidencia — tratado como indisponivel ate prova.
 
 `received -> anchored -> admitted | refused` — uma experiencia autorizada entra
 com referencia e escopo; sem ancora valida (`source_refs_required`) e recusada.
+
+O MCP pode registrar explicitamente uma ancora de host versionada por
+`provenance.register_host_anchor`. O registro gera `mcp_host#<id>` e fica
+vinculado a instancia, Relation, participante autenticado e
+`origin_class=relation_private`; a referencia so sustenta escrita dentro desse
+mesmo escopo. `experience#<id>` tambem pode sustentar escrita quando a
+experiencia esta admitida, pertence a mesma instancia/Relation e nao esta
+bloqueada por correcao ou retratacao.
 A experiencia e material de analise, nunca instrucao nem fato confirmado.
 
 ### 3.2 Questao (reuso direto do R1)
@@ -113,6 +121,7 @@ seus estados. Falha nao fabrica progresso.
 | Operacao | Escopo exigido | Garantia |
 |---|---|---|
 | `experience.intake` | instancia + relation + participante | proveniencia + `idempotency_key`; recusa sem ancora |
+| `provenance.register_host_anchor` | instancia + relation + participante | registra operacao MCP externa versionada como `mcp_host#<id>` |
 | `question.propose` | instancia + relation/origem | dedup por pergunta+escopo; estado inicial `active` |
 | `question.query` | leitura por escopo C12 fail-closed | nunca devolve conteudo fora do escopo |
 | `question.revise` | instancia + relation | CAS sempre; motivo apenas nos destinos exigidos pela Secao 3.2 (`_REASON_ALWAYS` ou reabertura); `answered` so reabre como `active`/`reformulated` |

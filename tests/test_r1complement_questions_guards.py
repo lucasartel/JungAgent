@@ -33,6 +33,17 @@ from test_r1complement_questions import (  # noqa: E402
     _row,
 )
 
+
+def test_external_anchor_refs_are_missing_before_their_tables_exist(tmp_path):
+    db = _db(tmp_path)
+    for source_ref in ("mcp_host#1", "experience#1"):
+        result = kq.verify_anchor_support(
+            db, [source_ref], agent_instance=_INSTANCE,
+            relation_id="relation-not-needed-for-missing-anchor",
+        )
+        assert result["refs"][source_ref] == "missing"
+
+
 def test_same_question_in_two_relations_stays_separate(tmp_path):
     db = _db(tmp_path)
     rel_a = _register(db, "alice")
