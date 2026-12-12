@@ -584,6 +584,8 @@ ANCHOR_PREFIXES = (
     "meta",
     "rumination_insight",
     "rumination_fragment",
+    "experience",
+    "mcp_host",
     "work_run",
     "work_ticket",
     "work_delivery",

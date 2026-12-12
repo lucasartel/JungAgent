@@ -218,8 +218,7 @@ def ensure_schema(db: Any) -> None:
             "CREATE TABLE IF NOT EXISTS interiority_mcp_host_anchors ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
             " agent_instance TEXT NOT NULL, origin_relation_id TEXT NOT NULL,"
-            " participant_user_id TEXT NOT NULL, origin_class TEXT NOT NULL"
-            " CHECK(origin_class = 'relation_private'),"
+            " participant_user_id TEXT NOT NULL, origin_class TEXT NOT NULL,"
             " host_operation TEXT NOT NULL, operation_version TEXT NOT NULL,"
             " created_at DATETIME NOT NULL)"
         )
