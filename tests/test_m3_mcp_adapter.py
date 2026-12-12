@@ -230,10 +230,19 @@ def test_adapter_validates_arguments_and_json_rpc_params(tmp_path):
     schema = {item["name"]: item["inputSchema"] for item in tools}
     assert schema["correction.reconcile"]["properties"]["correction_id"] == {"type": "integer"}
     assert schema["correction.reconcile"]["properties"]["reviewer_id"] == {"type": "string"}
+    for tool in tools:
+        assert tool["description"]
+        assert "Bearer credential" in tool["description"]
+    for name, properties in schema.items():
+        for field, definition in properties["properties"].items():
+            if definition["type"] == "array":
+                assert "items" in definition, (name, field)
+    assert schema["correction.reconcile"]["properties"]["decisions"]["items"]["type"] == "object"
     for params in (["bad"], {"name": 1}, None):
         response = adapter.handle({"jsonrpc": "2.0", "id": 2,
                                    "method": "tools/call", "params": params})
         assert response["error"]["code"] == -32602
+    assert adapter.handle({"jsonrpc": "2.0", "method": "notifications/cancelled"}) is None
     source, sink = io.StringIO("\n  \n"), io.StringIO()
     serve_stdio(adapter, source, sink)
     assert sink.getvalue() == ""

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import json
+import asyncio
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -42,13 +43,20 @@ def _rpc_error(request_id, code, message):
 @router.post("/mcp")
 async def mcp_post(request: Request):
     try:
-        credential, identity = _authenticate(request)
+        credential, identity = await asyncio.to_thread(_authenticate, request)
     except ValueError:
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     try:
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > MAX_MCP_REQUEST_BYTES:
-            return JSONResponse(_rpc_error(None, -32600, "Request too large"), status_code=413)
+        if content_length is not None:
+            try:
+                parsed_length = int(content_length)
+            except (TypeError, ValueError):
+                return JSONResponse(_rpc_error(None, -32600, "Invalid Request"), status_code=200)
+            if parsed_length < 0:
+                return JSONResponse(_rpc_error(None, -32600, "Invalid Request"), status_code=200)
+            if parsed_length > MAX_MCP_REQUEST_BYTES:
+                return JSONResponse(_rpc_error(None, -32600, "Request too large"), status_code=413)
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > MAX_MCP_REQUEST_BYTES:
@@ -65,6 +73,10 @@ async def mcp_post(request: Request):
         params = {}
     if not isinstance(params, dict):
         return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
+    if message.get("id") is None and method.startswith("notifications/"):
+        return JSONResponse({}, status_code=202)
+    if method not in {"tools/call", "initialize", "notifications/initialized", "ping", "tools/list"}:
+        return JSONResponse(_rpc_error(message.get("id"), -32601, "Method not found"), status_code=200)
     if method == "tools/call":
         arguments = params.get("arguments", {})
         if arguments is None:
@@ -77,25 +89,23 @@ async def mcp_post(request: Request):
         arguments = {**arguments, **claims}
     else:
         arguments = {}
-    try:
+    def _dispatch():
         from engines.interiority_circuit import InteriorityCircuit
         from engines.interiority_mcp_adapter import InteriorityMCPAdapter
         from engines.interiority_voice_config import configured_voice_generator
-
-        try:
-            voice_generator = configured_voice_generator()
-        except (ValueError, ImportError, AttributeError):
-            logger.warning("MCP voice generator configuration is invalid")
-            response = _rpc_error(message.get("id"), -32603, "Server configuration error")
-            return JSONResponse(response, status_code=200)
+        voice_generator = configured_voice_generator(isolated=True)
         circuit = InteriorityCircuit(_db, voice_generator, agent_instance=identity.agent_instance)
         adapter = InteriorityMCPAdapter(_db, circuit, credential)
         if method == "tools/call":
-            response = adapter.handle({**message, "params": {**params, "arguments": arguments}})
-        elif method in {"initialize", "notifications/initialized", "ping", "tools/list"}:
-            response = adapter.handle(message)
-        else:
-            response = _rpc_error(message.get("id"), -32601, "Method not found")
+            return adapter.handle({**message, "params": {**params, "arguments": arguments}})
+        return adapter.handle(message)
+
+    try:
+        try:
+            response = await asyncio.to_thread(_dispatch)
+        except (ValueError, ImportError, AttributeError):
+            logger.warning("MCP voice generator configuration is invalid")
+            response = _rpc_error(message.get("id"), -32603, "Server configuration error")
     except ValueError:
         response = _rpc_error(message.get("id"), -32602, "Invalid params")
     except Exception as exc:
