@@ -235,6 +235,27 @@ def test_http_mcp_scoped_host_and_admitted_experience_anchors(monkeypatch, tmp_p
     ).fetchone()[0] == 0
 
 
+def test_http_mcp_host_anchor_rejects_non_string_values(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    token = _issued(db, "alice", relation, instance=_INSTANCE_A)["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    for field in ("host_operation", "operation_version"):
+        response = asyncio.run(routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "provenance.register_host_anchor", "arguments": {
+                "host_operation": "valid.operation", "operation_version": "v1",
+                field: 7,
+            }},
+        })))
+        result = response["result"]
+        assert result["isError"] is True
+        assert "host_anchor_operation_invalid" in result["content"][0]["text"]
+
+
 def test_http_mcp_generator_is_opt_in_for_other_operations(monkeypatch, tmp_path):
     routes = _load_routes(monkeypatch)
     db = _db(tmp_path)

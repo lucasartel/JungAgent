@@ -95,6 +95,8 @@ def _anchor_verdict(
     # MCP host references are capabilities registered explicitly for the
     # authenticated Relation and participant, never arbitrary client refs.
     if table == "interiority_mcp_host_anchors":
+        if not _table_exists(cursor, table):
+            return MISSING
         row = cursor.execute(
             "SELECT * FROM interiority_mcp_host_anchors WHERE id = ?", (row_id,)
         ).fetchone()
@@ -109,6 +111,8 @@ def _anchor_verdict(
             return UNAUTHORIZED
         return VERIFIED
     if table == "interiority_experiences":
+        if not _table_exists(cursor, table):
+            return MISSING
         row = cursor.execute(
             "SELECT * FROM interiority_experiences WHERE id = ?", (row_id,)
         ).fetchone()

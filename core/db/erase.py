@@ -527,6 +527,7 @@ _ERASE_FIELDS: Dict[str, list] = {
     # the Relation; treat all non-classifier values as private in inventory.
     "interiority_mcp_cycles": ["cycle_ref", "intention", "result"],
     "interiority_mcp_events": ["duration_ms", "tokens", "cost"],
+    "interiority_mcp_host_anchors": ["host_operation", "operation_version"],
     # M2 (item 3): pedido de correcao/retratacao de material derivado e a
     # trilha de revisao dos impactos. O alegado (action/reason/referencias) e
     # a decisao final (state/motivo) sao conteudo da Relation (mesmo criterio

@@ -198,8 +198,10 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
         agent_instance: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Persist a versioned host operation as a scoped evidence reference."""
-        operation = str(host_operation or "").strip()
-        version = str(operation_version or "").strip()
+        if not isinstance(host_operation, str) or not isinstance(operation_version, str):
+            raise ValueError("host_anchor_operation_invalid")
+        operation = host_operation.strip()
+        version = operation_version.strip()
         if not operation or len(operation) > 160 or not version or len(version) > 40:
             raise ValueError("host_anchor_operation_invalid")
         instance, origin, relation, participant = _resolve_verified_origin(

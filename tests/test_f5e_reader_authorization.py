@@ -372,7 +372,8 @@ def test_sql_anchor_rule_matches_canonical_regex():
         "#1", "invalid#1suffix", "will#30", "will#1suffix", "conversation#12",
         "will#", "will#0", "loop#7", "rumination_insight#4", "work_ticket#9",
         "hobby_artifact#2", "agent_development#5", "knowledge_gap#3", "research#8",
-        "dream#1", "rumination_fragment#6", "work_run#1", "work_delivery#1",
+        "dream#1", "rumination_fragment#6", "experience#11", "mcp_host#12",
+        "work_run#1", "work_delivery#1",
         "xwill#1", "will#1#2", "will#abc", "WILL#1", "will #1", "  will#1",
         "will#1 ", "will#-1", "will#1.5", "meta#123",
     ]
