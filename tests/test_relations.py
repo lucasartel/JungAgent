@@ -69,6 +69,30 @@ def test_register_is_idempotent_per_instance_and_participant() -> None:
     assert rows[0]["consent_status"] == "granted"
 
 
+def test_relation_records_human_or_ai_participant_kind():
+    db = _RelationsDB()
+    relation_id = db.register_agent_relation(
+        agent_instance="jung_a", participant_user_id="agent_user", participant_kind="ai_agent"
+    )
+    assert db.get_agent_relation(relation_id)["participant_kind"] == "ai_agent"
+    updated_id = db.register_agent_relation(
+        agent_instance="jung_a", participant_user_id="agent_user", participant_kind="human"
+    )
+    assert db.get_agent_relation(updated_id)["participant_kind"] == "human"
+    with pytest.raises(ValueError, match="invalid_participant_kind"):
+        db.register_agent_relation(
+            agent_instance="jung_a", participant_user_id="bad", participant_kind="robot"
+        )
+
+
+def test_relations_schema_adds_participant_kind_to_legacy_table():
+    db = _RelationsDB()
+    db.conn.execute("ALTER TABLE agent_relations DROP COLUMN participant_kind")
+    db._init_relations_schema()
+    columns = {row[1] for row in db.conn.execute("PRAGMA table_info(agent_relations)")}
+    assert "participant_kind" in columns
+
+
 def test_relations_are_isolated_by_agent_and_organization() -> None:
     db = _RelationsDB()
     db.register_agent_relation(agent_instance="jung_a", org_id="org_a", participant_user_id="user_a")

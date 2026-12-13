@@ -99,6 +99,14 @@ class FakeDB:
         self.conn.execute("INSERT INTO organizations VALUES ('org-a', 'Acme')")
         self.conn.execute("INSERT INTO user_organization_mapping VALUES ('user-a', 'org-a', 'active')")
         self.conn.commit()
+        self.instances = [
+            {"instance_id": "jung_v1", "display_name": "Default", "org_id": None},
+            {"instance_id": "org_a_agent", "display_name": "Org A", "org_id": "org-a"},
+            {"instance_id": "org_b_agent", "display_name": "Org B", "org_id": "org-b"},
+        ]
+
+    def list_agent_instances(self, status=None):
+        return list(self.instances)
 
     def get_user(self, user_id):
         row = self.conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
@@ -125,6 +133,31 @@ def test_reconciliation_is_reserved_for_instance_master():
     assert exc_info.value.status_code == 403
 
 
+def test_instance_selection_is_scoped_to_org_admin_and_validated():
+    db = FakeDB()
+    admin = {"role": "org_admin", "org_id": "org-a"}
+    assert [item["instance_id"] for item in relations_routes._available_instances(db, admin)] == ["jung_v1", "org_a_agent"]
+    assert relations_routes._select_instance(db, admin, "org_a_agent") == "org_a_agent"
+    with pytest.raises(HTTPException) as exc_info:
+        relations_routes._select_instance(db, admin, "org_b_agent")
+    assert exc_info.value.status_code == 404
+
+
+def test_relation_access_rejects_a_different_selected_instance():
+    with pytest.raises(HTTPException) as exc_info:
+        relations_routes._ensure_access(
+            {"role": "master"}, {"agent_instance": "jung_a"}, "jung_b"
+        )
+    assert exc_info.value.status_code == 404
+
+
+def test_legacy_registry_fallback_uses_configured_instance():
+    class LegacyDB:
+        pass
+
+    assert relations_routes._select_instance(LegacyDB(), {"role": "master"}, None) == relations_routes.AGENT_INSTANCE
+
+
 def test_relation_rows_expose_metadata_but_not_conversation_content():
     rows = relations_routes._relation_rows(FakeDB(), [{
         "relation_id": "rel-a", "agent_instance": "jung_v1", "org_id": "org-a",
@@ -149,6 +182,9 @@ def test_relations_template_contains_empty_state_and_scope_contract():
     assert "Reserve" in template_text
     assert 'name="org_id"' in template_text
     assert 'name="memory_scope"' in template_text
+    assert 'name="agent_instance"' in template_text
+    assert 'name="participant_kind"' in template_text
+    assert "AI agent" in template_text
 
 
 def test_reconciliation_template_has_review_only_controls():
@@ -182,7 +218,7 @@ def test_transport_credential_admin_issue_is_one_time_and_revocation_is_scoped(m
 
     monkeypatch.setattr(transport_credentials, "credential_by_id", lambda *_a: {
         "credential_id": "tc-a", "agent_instance": relations_routes.AGENT_INSTANCE,
-        "relation_id": "relation-a",
+        "relation_id": "relation-a", "participant_user_id": "user-a",
     })
     revoked = []
     monkeypatch.setattr(transport_identity, "revoke_transport_credential", lambda _db, cid: revoked.append(cid) or True)
