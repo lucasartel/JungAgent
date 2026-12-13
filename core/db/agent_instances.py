@@ -44,7 +44,7 @@ class AgentInstancesDatabaseMixin:
 
         name = str(INSTANCE_NAME or "").strip()
         now = _now()
-        with db_lock(self):
+        with db_lock(self), self.conn:
             cursor = self.conn.cursor()
             cursor.execute(
                 """CREATE TABLE IF NOT EXISTS agent_instances (

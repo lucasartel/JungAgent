@@ -82,7 +82,7 @@
                 {% if is_master_admin %}<a href="/admin/instances" class="admin-nav-link-v2{% if instances_path %} is-active{% endif %}">
                     Instances
                 </a>{% endif %}
-                <a href="{{ legacy_href }}" class="admin-nav-link-v2{% if path == '/admin/master/dashboard' or path.startswith('/admin/instance') %} is-active{% endif %}">
+                <a href="{{ legacy_href }}" class="admin-nav-link-v2{% if path == '/admin/master/dashboard' or path.startswith('/admin/instance/') %} is-active{% endif %}">
                     Legacy
                 </a>
                 {% endif %}
