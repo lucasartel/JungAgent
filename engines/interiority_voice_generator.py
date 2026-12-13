@@ -76,7 +76,7 @@ class VoiceGenerator:
             client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=key)
             return client.chat.completions.create(
                 model=model,
-                max_tokens=1200,
+                max_tokens=2000,
                 temperature=0.7,
                 messages=[{"role": "user", "content": prompt}],
             )
@@ -90,7 +90,7 @@ class VoiceGenerator:
             client = anthropic.Anthropic(api_key=key)
             return client.messages.create(
                 model=model,
-                max_tokens=1200,
+                max_tokens=2000,
                 temperature=0.7,
                 messages=[{"role": "user", "content": prompt}],
             )
@@ -119,10 +119,16 @@ class VoiceGenerator:
                 metrics["cost"] = float(cost)
         choices = getattr(response, "choices", None)
         if choices:
-            text = getattr(getattr(choices[0], "message", None), "content", None)
+            choice = choices[0]
+            text = getattr(getattr(choice, "message", None), "content", None)
+            if getattr(choice, "finish_reason", None) == "length":
+                # Never persist a provider response explicitly marked truncated.
+                text = None
         else:
             content = getattr(response, "content", None)
             text = getattr(content[0], "text", None) if content else None
+            if getattr(response, "stop_reason", None) == "max_tokens":
+                text = None
         return (text if isinstance(text, str) else None), metrics
 
     def _accumulate(self, metrics: Dict[str, Any]) -> None:

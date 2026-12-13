@@ -12,6 +12,11 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention` e `cycle.record_result`.
 
+`question.propose` aceita apenas `source_kind` do contrato fechado de lacunas:
+`conversation`, `world`, `goal_manager` e `work_reading`. Valores desconhecidos
+são recusados antes da gravação, em vez de criarem uma questão em quarentena
+com resposta de sucesso.
+
 Todas as chamadas de ferramentas, inclusive capacidades e registro de ciclo,
 passam por `admit_transport_request`. O segredo é lido da configuração de
 transporte `JUNGAGENT_TRANSPORT_CREDENTIAL` (ou passado ao construtor do
@@ -40,7 +45,10 @@ Credencial ausente ou provedor inválido falha fechado, sem síntese inventada.
 Uso e custo são somados por elaboração a partir dos dados de uso informados
 pelo provedor; campos ausentes ou inválidos permanecem nulos. Nenhum payload,
 texto privado ou credencial é escrito nos logs/eventos. Os testes usam apenas
-um provedor injetado e não enviam tráfego de rede.
+um provedor injetado e não enviam tráfego de rede. O limite de resposta é
+2.000 tokens; respostas que o provedor marcar como truncadas são tratadas como
+voz ausente para que o texto cortado não seja persistido. Uma retentativa que
+gere vozes faltantes registra apenas o uso novo daquela chamada.
 `initialize`, `tools/list`, `tools/call` e `ping` usam framing de uma mensagem
 JSON por linha. Não há dependência MCP externa.
 

@@ -47,6 +47,11 @@ def test_mcp_stdio_handshake_lists_tools_and_requires_credential(tmp_path):
     replies = [json.loads(line) for line in sink.getvalue().splitlines()]
     assert replies[0]["result"]["serverInfo"]["name"] == "jungagent-interiority"
     assert "experience.intake" in [tool["name"] for tool in replies[1]["result"]["tools"]]
+    propose_schema = next(tool for tool in replies[1]["result"]["tools"]
+                          if tool["name"] == "question.propose")["inputSchema"]
+    assert propose_schema["properties"]["source_kind"]["enum"] == [
+        "conversation", "goal_manager", "work_reading", "world"
+    ]
     assert replies[2]["result"]["isError"] is True
     assert replies[2]["result"]["content"][0]["text"] == "transport_identity_required"
     assert adapter.events[-1]["status"] == "refused"
@@ -495,6 +500,34 @@ def test_configured_voice_generator_factory_and_accumulated_observability(tmp_pa
     assert "material reservado" not in repr(adapter.events)
 
 
+def test_elaboration_retry_records_generation_metrics_after_partial_replay(tmp_path):
+    calls = 0
+
+    def provider(_prompt):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("provider temporarily unavailable")
+        return _provider_reply(f"texto {calls}", 5, 0.03)
+
+    generator = VoiceGenerator(provider=provider)
+    _db_obj, _rel, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path, generator)
+    exp = adapter.call("experience.intake", {**claims, "content": "material privado",
+        "source_refs": [f"conversation#{conversation}"], "idempotency_key": "retry-metrics-exp"})
+    arguments = {**claims, "experience_id": exp["experience_id"],
+        "idempotency_key": "retry-metrics-run", "source_refs": [f"conversation#{conversation}"]}
+    first = adapter.call("elaboration.elaborate", arguments)
+    assert first["status"] == "partial"
+    retried = adapter.call("elaboration.elaborate", arguments)
+    assert retried["retried"] is True
+    assert retried["status"] == "completed"
+    events = [row for row in adapter.call("observability.query", claims)["items"]
+              if row["operation"] == "elaboration.elaborate"]
+    assert len(events) == 2
+    assert (events[0]["tokens"], events[0]["cost"]) == (5, 0.03)
+    assert (events[1]["tokens"], events[1]["cost"]) == (10, 0.06)
+
+
 def test_partial_voice_failure_keeps_prior_usage_without_logging_private_text(tmp_path):
     calls = 0
 
@@ -548,6 +581,11 @@ def test_voice_generator_anthropic_extract_and_missing_key(monkeypatch):
     )
     text, metrics = generator._extract(response)
     assert (text, metrics) == ("voz", {"tokens": 10})
+    truncated = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="frase cortada"), finish_reason="length")],
+        usage=SimpleNamespace(total_tokens=10),
+    )
+    assert generator._extract(truncated) == (None, {"tokens": 10})
     monkeypatch.setenv("JUNGAGENT_LLM_PROVIDER", "anthropic")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with pytest.raises(ValueError, match="voice_provider_credentials_required"):
@@ -578,6 +616,7 @@ def test_voice_generator_invalid_provider_and_empty_model_fallback(monkeypatch):
     monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
     generator._request("prompt")
     assert FakeOpenAI.request["model"] == "z-ai/glm-5"
+    assert FakeOpenAI.request["max_tokens"] == 2000
 
 
 def test_configured_generator_adapter_resets_metrics_on_success_failure_and_refusal(tmp_path, monkeypatch):

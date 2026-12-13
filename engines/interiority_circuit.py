@@ -26,6 +26,7 @@ from core.db.knowledge_questions import (
     register_candidate_question,
     transition_question_state,
 )
+from core.db.source_kinds import validate_gap_source_kind
 from core.db.derived_corrections import blocked_records
 from core.db.db_lock import db_lock
 from core.db.relations import require_eligible_relation
@@ -306,13 +307,19 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
             raise ValueError(SCOPE_REQUIRED)
         require_eligible_relation(self.db, str(resolved_relation))
 
+        normalized_source_kind, source_kind_error = validate_gap_source_kind(
+            source_kind, allow_null=False
+        )
+        if source_kind_error or normalized_source_kind is None:
+            raise ValueError("question_source_kind_invalid")
+
         result = register_candidate_question(
             self.db,
             user_id=participant,
             topic=topic,
             the_gap=the_gap,
             question_kind=question_kind,
-            source_kind=source_kind,
+            source_kind=normalized_source_kind,
             relevance_justification=relevance_justification,
             source_refs=source_refs,
             importance=importance,
