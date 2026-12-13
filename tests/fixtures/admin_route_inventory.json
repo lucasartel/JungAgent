@@ -270,6 +270,33 @@
     "migration_bucket": "agent_identity_routes"
   },
   {
+    "module": "admin_web/routes/agent_instances_routes.py",
+    "method": "GET",
+    "path": "",
+    "full_path": "/admin/instances",
+    "endpoint": "list_agent_instances",
+    "line": 45,
+    "migration_bucket": "agent_instances_routes"
+  },
+  {
+    "module": "admin_web/routes/agent_instances_routes.py",
+    "method": "POST",
+    "path": "",
+    "full_path": "/admin/instances",
+    "endpoint": "create_agent_instance",
+    "line": 63,
+    "migration_bucket": "agent_instances_routes"
+  },
+  {
+    "module": "admin_web/routes/agent_instances_routes.py",
+    "method": "POST",
+    "path": "/{instance_id}/status",
+    "full_path": "/admin/instances/{instance_id}/status",
+    "endpoint": "update_agent_instance_status",
+    "line": 86,
+    "migration_bucket": "agent_instances_routes"
+  },
+  {
     "module": "admin_web/routes/art_routes.py",
     "method": "GET",
     "path": "/state",

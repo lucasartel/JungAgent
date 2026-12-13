@@ -1446,6 +1446,9 @@ class SchemaDatabaseMixin:
         if hasattr(self, "_init_relations_schema"):
             self._init_relations_schema()
 
+        if hasattr(self, "_init_agent_instances_schema"):
+            self._init_agent_instances_schema()
+
         if hasattr(self, "_init_availability_schema"):
             self._init_availability_schema()
 
