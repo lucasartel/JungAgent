@@ -680,7 +680,7 @@
     "path": "",
     "full_path": "/admin/relations",
     "endpoint": "relations_dashboard",
-    "line": 250,
+    "line": 253,
     "migration_bucket": "relations_routes"
   },
   {
@@ -689,7 +689,7 @@
     "path": "/reconciliation",
     "full_path": "/admin/relations/reconciliation",
     "endpoint": "reconciliation_dashboard",
-    "line": 258,
+    "line": 261,
     "migration_bucket": "relations_routes"
   },
   {
@@ -698,7 +698,7 @@
     "path": "/reconciliation",
     "full_path": "/admin/relations/reconciliation",
     "endpoint": "record_reconciliation_decision",
-    "line": 273,
+    "line": 276,
     "migration_bucket": "relations_routes"
   },
   {
@@ -707,7 +707,7 @@
     "path": "",
     "full_path": "/admin/relations",
     "endpoint": "create_or_update_relation",
-    "line": 300,
+    "line": 303,
     "migration_bucket": "relations_routes"
   },
   {
@@ -716,7 +716,7 @@
     "path": "/{relation_id}/state",
     "full_path": "/admin/relations/{relation_id}/state",
     "endpoint": "update_relation_state",
-    "line": 347,
+    "line": 356,
     "migration_bucket": "relations_routes"
   },
   {
@@ -725,7 +725,7 @@
     "path": "/{relation_id}/global-interiority",
     "full_path": "/admin/relations/{relation_id}/global-interiority",
     "endpoint": "update_global_interiority",
-    "line": 380,
+    "line": 389,
     "migration_bucket": "relations_routes"
   },
   {
@@ -734,7 +734,7 @@
     "path": "/{relation_id}/transport-credentials/issue",
     "full_path": "/admin/relations/{relation_id}/transport-credentials/issue",
     "endpoint": "issue_relation_transport_credential",
-    "line": 424,
+    "line": 433,
     "migration_bucket": "relations_routes"
   },
   {
@@ -743,7 +743,7 @@
     "path": "/{relation_id}/transport-credentials/{credential_id}/revoke",
     "full_path": "/admin/relations/{relation_id}/transport-credentials/{credential_id}/revoke",
     "endpoint": "revoke_relation_transport_credential",
-    "line": 461,
+    "line": 473,
     "migration_bucket": "relations_routes"
   },
   {

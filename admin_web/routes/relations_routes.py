@@ -4,8 +4,10 @@ from __future__ import annotations
 import importlib.util
 import logging
 import sys
+from html import escape
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -94,9 +96,10 @@ def _select_instance(db, admin: Dict, requested: Optional[str]) -> str:
 
 
 def _ensure_access(admin: Dict, relation: Dict, agent_instance: Optional[str] = None, db=None) -> None:
-    if db is not None and agent_instance:
-        _select_instance(db, admin, agent_instance)
-    if agent_instance and relation.get("agent_instance") != agent_instance:
+    requested_instance = (agent_instance or "").strip() or None
+    if db is not None and requested_instance:
+        _select_instance(db, admin, requested_instance)
+    if requested_instance and relation.get("agent_instance") != requested_instance:
         raise HTTPException(404, "Relation not found")
     if admin.get("role") != "master" and relation.get("org_id") != admin.get("org_id"):
         raise HTTPException(403, "Relation is outside your organization")
@@ -314,6 +317,12 @@ async def create_or_update_relation(
     target_org = _validate_target(db, admin, participant_user_id, org_id)
     registry_reader = getattr(db, "get_agent_instance", None)
     selected_instance = registry_reader(agent_instance) if callable(registry_reader) else None
+    if selected_instance is None:
+        selected_instance = next(
+            (item for item in _available_instances(db, admin)
+             if item.get("instance_id") == agent_instance),
+            None,
+        )
     if selected_instance and selected_instance.get("org_id") and target_org != selected_instance["org_id"]:
         raise HTTPException(403, "Relation organization is outside the instance scope")
     relation_type = (relation_type or "participant").strip().lower()
@@ -446,13 +455,16 @@ async def issue_relation_transport_credential(
         )
     except ValueError as exc:
         raise HTTPException(400, "Unable to issue transport credential") from exc
-    from html import escape
+    return_url = (
+        "/admin/relations?agent_instance="
+        f"{escape(quote(relation['agent_instance'], safe=''))}"
+    )
     return HTMLResponse(
         "<!doctype html><meta charset='utf-8'><title>Credential issued</title>"
         "<h1>Credential issued</h1><p>Copy this secret now. It cannot be shown again.</p>"
         f"<p>Credential: <code>{escape(issued['credential_id'])}</code></p>"
         f"<textarea readonly rows='3' cols='64'>{escape(issued['secret'])}</textarea>"
-        "<p><a href='/admin/relations'>Return to relations</a></p>",
+        f"<p><a href='{return_url}'>Return to relations</a></p>",
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
 
