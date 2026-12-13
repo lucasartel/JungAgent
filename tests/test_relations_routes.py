@@ -99,6 +99,14 @@ class FakeDB:
         self.conn.execute("INSERT INTO organizations VALUES ('org-a', 'Acme')")
         self.conn.execute("INSERT INTO user_organization_mapping VALUES ('user-a', 'org-a', 'active')")
         self.conn.commit()
+        self.instances = [
+            {"instance_id": "jung_v1", "display_name": "Default", "org_id": None},
+            {"instance_id": "org_a_agent", "display_name": "Org A", "org_id": "org-a"},
+            {"instance_id": "org_b_agent", "display_name": "Org B", "org_id": "org-b"},
+        ]
+
+    def list_agent_instances(self, status=None):
+        return list(self.instances)
 
     def get_user(self, user_id):
         row = self.conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
@@ -125,6 +133,38 @@ def test_reconciliation_is_reserved_for_instance_master():
     assert exc_info.value.status_code == 403
 
 
+def test_instance_selection_is_scoped_to_org_admin_and_validated():
+    db = FakeDB()
+    admin = {"role": "org_admin", "org_id": "org-a"}
+    assert [item["instance_id"] for item in relations_routes._available_instances(db, admin)] == ["jung_v1", "org_a_agent"]
+    assert relations_routes._select_instance(db, admin, "org_a_agent") == "org_a_agent"
+    with pytest.raises(HTTPException) as exc_info:
+        relations_routes._select_instance(db, admin, "org_b_agent")
+    assert exc_info.value.status_code == 404
+
+
+def test_relation_access_rejects_a_different_selected_instance():
+    with pytest.raises(HTTPException) as exc_info:
+        relations_routes._ensure_access(
+            {"role": "master"}, {"agent_instance": "jung_a"}, "jung_b"
+        )
+    assert exc_info.value.status_code == 404
+
+
+def test_relation_access_normalizes_blank_instance_to_default():
+    relations_routes._ensure_access(
+        {"role": "master"}, {"agent_instance": relations_routes.AGENT_INSTANCE}, "   ",
+        FakeDB(),
+    )
+
+
+def test_legacy_registry_fallback_uses_configured_instance():
+    class LegacyDB:
+        pass
+
+    assert relations_routes._select_instance(LegacyDB(), {"role": "master"}, None) == relations_routes.AGENT_INSTANCE
+
+
 def test_relation_rows_expose_metadata_but_not_conversation_content():
     rows = relations_routes._relation_rows(FakeDB(), [{
         "relation_id": "rel-a", "agent_instance": "jung_v1", "org_id": "org-a",
@@ -149,6 +189,9 @@ def test_relations_template_contains_empty_state_and_scope_contract():
     assert "Reserve" in template_text
     assert 'name="org_id"' in template_text
     assert 'name="memory_scope"' in template_text
+    assert 'name="agent_instance"' in template_text
+    assert 'name="participant_kind"' in template_text
+    assert "AI agent" in template_text
 
 
 def test_reconciliation_template_has_review_only_controls():
@@ -182,7 +225,7 @@ def test_transport_credential_admin_issue_is_one_time_and_revocation_is_scoped(m
 
     monkeypatch.setattr(transport_credentials, "credential_by_id", lambda *_a: {
         "credential_id": "tc-a", "agent_instance": relations_routes.AGENT_INSTANCE,
-        "relation_id": "relation-a",
+        "relation_id": "relation-a", "participant_user_id": "user-a",
     })
     revoked = []
     monkeypatch.setattr(transport_identity, "revoke_transport_credential", lambda _db, cid: revoked.append(cid) or True)
@@ -195,3 +238,111 @@ def test_transport_credential_admin_issue_is_one_time_and_revocation_is_scoped(m
             "relation-a", {"role": "org_admin", "org_id": "org-b"}, None,
         ))
     assert exc_info.value.status_code == 403
+
+
+def test_multi_instance_routes_keep_instance_scope_and_ai_participant_kind(monkeypatch):
+    import asyncio
+
+    db = FakeDB()
+    listed = []
+    db.list_agent_relations = lambda **kw: listed.append(kw) or []
+    db.get_agent_relation = lambda relation_id: {
+        "relation_id": relation_id, "agent_instance": "org_a_agent",
+        "participant_user_id": "user-a", "participant_kind": "ai_agent",
+        "relation_type": "participant", "status": "active", "consent_status": "granted",
+        "org_id": "org-a",
+    }
+    writes = []
+    db.register_agent_relation = lambda **kw: writes.append(kw) or {"relation_id": "rel-a"}
+    relations_routes.init_relations_routes(db)
+    rendered = []
+    monkeypatch.setattr(relations_routes.templates, "TemplateResponse",
+                        lambda template, context: rendered.append((template, context)) or context,
+                        raising=False)
+
+    class Request:
+        query_params = {"agent_instance": "org_a_agent"}
+
+    asyncio.run(relations_routes.relations_dashboard(Request(), {"role": "master"}))
+    assert listed[-1]["agent_instance"] == "org_a_agent"
+    assert rendered[-1][1]["agent_instance"] == "org_a_agent"
+
+    import engines.reconciliation_review as reconciliation_review
+    seen = []
+
+    class Review:
+        def __init__(self, _db, instance):
+            seen.append(instance)
+
+        def candidates(self):
+            return []
+
+    monkeypatch.setattr(reconciliation_review, "ReconciliationReview", Review)
+    asyncio.run(relations_routes.reconciliation_dashboard(Request(), {"role": "master"}))
+    assert seen == ["org_a_agent"]
+
+    saved = asyncio.run(relations_routes.create_or_update_relation(
+        Request(), {"role": "master"}, "user-a", "org-a", "participant", None,
+        "granted", "private", "ai_agent", "org_a_agent",
+    ))
+    assert writes[-1]["participant_kind"] == "ai_agent"
+    assert writes[-1]["agent_instance"] == "org_a_agent"
+    assert "?agent_instance=org_a_agent" in saved.url
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(relations_routes.create_or_update_relation(
+            Request(), {"role": "master"}, "user-a", "org-a", "participant", None,
+            "granted", "private", "ai_agent", "org_b_agent",
+        ))
+    assert exc_info.value.status_code == 403
+
+    state_response = asyncio.run(relations_routes.update_relation_state(
+        "rel-a", {"role": "master"}, "active", "granted", "org_a_agent",
+    ))
+    assert writes[-1]["participant_kind"] == "ai_agent"
+    assert "?agent_instance=org_a_agent" in state_response.url
+
+
+def test_transport_credential_issue_and_revoke_keep_instance_scope(monkeypatch):
+    import asyncio
+    import engines.transport_identity as transport_identity
+    import core.db.transport_credentials as transport_credentials
+
+    db = FakeDB()
+    relation = {
+        "relation_id": "rel-a", "agent_instance": "org_a_agent",
+        "participant_user_id": "user-a", "org_id": "org-a",
+    }
+    db.get_agent_relation = lambda relation_id: relation if relation_id == "rel-a" else None
+    relations_routes.init_relations_routes(db)
+    monkeypatch.setattr(transport_identity, "issue_transport_credential", lambda *_a, **_kw: {
+        "credential_id": "cred-a", "secret": "secret-a",
+    })
+    response = asyncio.run(relations_routes.issue_relation_transport_credential(
+        "rel-a", {"role": "master"}, None, "org_a_agent",
+    ))
+    assert "/admin/relations?agent_instance=org_a_agent" in response.body
+    assert response.headers["Cache-Control"] == "no-store"
+
+    monkeypatch.setattr(transport_credentials, "credential_by_id", lambda *_a: {
+        "agent_instance": "org_a_agent", "relation_id": "rel-a", "participant_user_id": "user-a",
+    })
+    revoked = []
+    monkeypatch.setattr(transport_identity, "revoke_transport_credential",
+                        lambda _db, credential_id: revoked.append(credential_id))
+    response = asyncio.run(relations_routes.revoke_relation_transport_credential(
+        "rel-a", "cred-a", {"role": "master"}, "org_a_agent",
+    ))
+    assert revoked == ["cred-a"]
+    assert "?agent_instance=org_a_agent" in response.url
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(relations_routes.issue_relation_transport_credential(
+            "rel-a", {"role": "master"}, None, "jung_v1",
+        ))
+    assert exc_info.value.status_code == 404
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(relations_routes.revoke_relation_transport_credential(
+            "rel-a", "cred-a", {"role": "master"}, "jung_v1",
+        ))
+    assert exc_info.value.status_code == 404

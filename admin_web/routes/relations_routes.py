@@ -4,8 +4,10 @@ from __future__ import annotations
 import importlib.util
 import logging
 import sys
+from html import escape
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -58,8 +60,46 @@ def _org_scope(admin: Dict) -> Optional[str]:
     return org_id
 
 
-def _ensure_access(admin: Dict, relation: Dict) -> None:
-    if relation.get("agent_instance") != AGENT_INSTANCE:
+def _available_instances(db, admin: Dict) -> List[Dict]:
+    reader = getattr(db, "list_agent_instances", None)
+    if not callable(reader):
+        return [{"instance_id": AGENT_INSTANCE, "display_name": AGENT_INSTANCE, "org_id": None}]
+    instances = reader(status="active")
+    if not instances:
+        getter = getattr(db, "get_agent_instance", None)
+        default = getter(AGENT_INSTANCE) if callable(getter) else None
+        if default and default.get("status") == "active":
+            instances = [default]
+        elif not callable(getter):
+            instances = [{"instance_id": AGENT_INSTANCE, "display_name": AGENT_INSTANCE, "org_id": None}]
+    if admin.get("role") == "master":
+        return instances
+    org_id = _org_scope(admin)
+    # Unscoped instances retain legacy availability, while their Relation rows
+    # remain filtered by the administrator's organization below.
+    return [item for item in instances if item.get("org_id") in {None, org_id}]
+
+
+def _select_instance(db, admin: Dict, requested: Optional[str]) -> str:
+    instances = _available_instances(db, admin)
+    requested = (requested or "").strip()
+    ids = {item["instance_id"] for item in instances}
+    if requested:
+        if requested not in ids:
+            raise HTTPException(404, "Agent instance not found")
+        return requested
+    if AGENT_INSTANCE in ids:
+        return AGENT_INSTANCE
+    if instances:
+        return instances[0]["instance_id"]
+    raise HTTPException(404, "No active agent instances available")
+
+
+def _ensure_access(admin: Dict, relation: Dict, agent_instance: Optional[str] = None, db=None) -> None:
+    requested_instance = (agent_instance or "").strip() or None
+    if db is not None and requested_instance:
+        _select_instance(db, admin, requested_instance)
+    if requested_instance and relation.get("agent_instance") != requested_instance:
         raise HTTPException(404, "Relation not found")
     if admin.get("role") != "master" and relation.get("org_id") != admin.get("org_id"):
         raise HTTPException(403, "Relation is outside your organization")
@@ -190,14 +230,16 @@ def _relation_rows(db, relations: List[Dict]) -> List[Dict]:
     return rows
 
 
-def _context(request: Request, admin: Dict, db, message: Optional[str] = None) -> Dict:
+def _context(request: Request, admin: Dict, db, message: Optional[str] = None,
+             agent_instance: Optional[str] = None) -> Dict:
+    agent_instance = _select_instance(db, admin, agent_instance)
     relations = db.list_agent_relations(
-        agent_instance=AGENT_INSTANCE, org_id=_org_scope(admin), limit=500
+        agent_instance=agent_instance, org_id=_org_scope(admin), limit=500
     )
     rows = _relation_rows(db, relations)
     return {
         "request": request, "admin": admin, "active_nav": "relations",
-        "agent_instance": AGENT_INSTANCE, "relations": rows,
+        "agent_instance": agent_instance, "instances": _available_instances(db, admin), "relations": rows,
         "organizations": _organizations(db, admin),
         "participant_options": _participant_options(db, admin),
         "total_relations": len(rows),
@@ -210,7 +252,8 @@ def _context(request: Request, admin: Dict, db, message: Optional[str] = None) -
 @router.get("", response_class=HTMLResponse)
 async def relations_dashboard(request: Request, admin: Dict = Depends(require_org_admin)):
     return templates.TemplateResponse(
-        "relations.html", _context(request, admin, get_db(), request.query_params.get("success"))
+        "relations.html", _context(request, admin, get_db(), request.query_params.get("success"),
+                                    request.query_params.get("agent_instance"))
     )
 
 
@@ -220,10 +263,11 @@ async def reconciliation_dashboard(request: Request, admin: Dict = Depends(requi
     from engines.reconciliation_review import ReconciliationReview
 
     db = get_db()
+    agent_instance = _select_instance(db, admin, request.query_params.get("agent_instance"))
     return templates.TemplateResponse("reconciliation.html", {
         "request": request, "admin": admin, "active_nav": "relations",
-        "agent_instance": AGENT_INSTANCE,
-        "candidates": ReconciliationReview(db, AGENT_INSTANCE).candidates(),
+        "agent_instance": agent_instance, "instances": _available_instances(db, admin),
+        "candidates": ReconciliationReview(db, agent_instance).candidates(),
         "message": request.query_params.get("success"),
     })
 
@@ -237,19 +281,22 @@ async def record_reconciliation_decision(
     decision: str = Form(...),
     evidence_ref: str = Form(...),
     note: Optional[str] = Form(None),
+    agent_instance: Optional[str] = Form(None),
 ):
     _require_reconciliation_admin(admin)
     from engines.reconciliation_review import ReconciliationReview
 
     try:
-        ReconciliationReview(get_db(), AGENT_INSTANCE).record(
+        db = get_db()
+        agent_instance = _select_instance(db, admin, agent_instance)
+        ReconciliationReview(db, agent_instance).record(
             source_kind=source_kind, source_id=source_id, state=state, decision=decision,
             evidence_ref=evidence_ref, reviewer_id=str(admin.get("admin_id") or "master"),
             note=(note or "").strip()[:500] or None,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return RedirectResponse("/admin/relations/reconciliation?success=Review recorded", status_code=303)
+    return RedirectResponse(f"/admin/relations/reconciliation?agent_instance={agent_instance}&success=Review recorded", status_code=303)
 
 
 @router.post("")
@@ -262,9 +309,22 @@ async def create_or_update_relation(
     role: Optional[str] = Form(None),
     consent_status: str = Form("pending"),
     memory_scope: str = Form("private"),
+    participant_kind: str = Form("human"),
+    agent_instance: Optional[str] = Form(None),
 ):
     db = get_db()
+    agent_instance = _select_instance(db, admin, agent_instance)
     target_org = _validate_target(db, admin, participant_user_id, org_id)
+    registry_reader = getattr(db, "get_agent_instance", None)
+    selected_instance = registry_reader(agent_instance) if callable(registry_reader) else None
+    if selected_instance is None:
+        selected_instance = next(
+            (item for item in _available_instances(db, admin)
+             if item.get("instance_id") == agent_instance),
+            None,
+        )
+    if selected_instance and selected_instance.get("org_id") and target_org != selected_instance["org_id"]:
+        raise HTTPException(403, "Relation organization is outside the instance scope")
     relation_type = (relation_type or "participant").strip().lower()
     memory_scope = (memory_scope or "private").strip().lower()
     if relation_type not in _ALLOWED_TYPES:
@@ -279,7 +339,7 @@ async def create_or_update_relation(
         # contra a leitura desta requisicao. Aqui vai so a intencao deste
         # formulario: o ``memory`` escolhido e a fonte do cadastro.
         db.register_agent_relation(
-            agent_instance=AGENT_INSTANCE, org_id=target_org,
+            agent_instance=agent_instance, participant_kind=participant_kind, org_id=target_org,
             participant_user_id=participant_user_id.strip(),
             relation_type=relation_type, role=(role or "").strip() or None,
             status="active", consent_status=(consent_status or "pending").strip().lower(),
@@ -289,7 +349,7 @@ async def create_or_update_relation(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return RedirectResponse("/admin/relations?success=Relation saved", status_code=303)
+    return RedirectResponse(f"/admin/relations?agent_instance={agent_instance}&success=Relation saved", status_code=303)
 
 
 @router.post("/{relation_id}/state")
@@ -298,12 +358,13 @@ async def update_relation_state(
     admin: Dict = Depends(require_org_admin),
     status: str = Form(...),
     consent_status: str = Form(...),
+    agent_instance: Optional[str] = Form(None),
 ):
     db = get_db()
     relation = db.get_agent_relation(relation_id)
     if not relation:
         raise HTTPException(404, "Relation not found")
-    _ensure_access(admin, relation)
+    _ensure_access(admin, relation, agent_instance, db)
     try:
         # ``merge_existing`` sem escopo/metadados da requisicao: a rota
         # altera so status/consentimento, e o que ja esta gravado (chaves de
@@ -312,6 +373,7 @@ async def update_relation_state(
         db.register_agent_relation(
             agent_instance=relation["agent_instance"], org_id=relation.get("org_id"),
             participant_user_id=relation["participant_user_id"],
+            participant_kind=relation.get("participant_kind") or "human",
             relation_type=relation.get("relation_type") or "participant",
             role=relation.get("role"), status=status, consent_status=consent_status,
             cadence_baseline_hours=relation.get("cadence_baseline_hours"),
@@ -320,7 +382,7 @@ async def update_relation_state(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return RedirectResponse("/admin/relations?success=Relation state updated", status_code=303)
+    return RedirectResponse(f"/admin/relations?agent_instance={relation['agent_instance']}&success=Relation state updated", status_code=303)
 
 
 @router.post("/{relation_id}/global-interiority")
@@ -328,6 +390,7 @@ async def update_global_interiority(
     relation_id: str,
     admin: Dict = Depends(require_org_admin),
     enabled: str = Form(...),
+    agent_instance: Optional[str] = Form(None),
 ):
     """Gestao visivel e auditavel do opt-in ``global_interiority`` (R1).
 
@@ -347,7 +410,7 @@ async def update_global_interiority(
     relation = db.get_agent_relation(relation_id)
     if not relation:
         raise HTTPException(404, "Relation not found")
-    _ensure_access(admin, relation)
+    _ensure_access(admin, relation, agent_instance, db)
 
     try:
         result = db.set_relation_scope_flag(
@@ -359,10 +422,10 @@ async def update_global_interiority(
         raise HTTPException(400, str(exc)) from exc
     if not result["changed"]:
         return RedirectResponse(
-            "/admin/relations?success=Global interiority unchanged", status_code=303
+            f"/admin/relations?agent_instance={relation['agent_instance']}&success=Global interiority unchanged", status_code=303
         )
     return RedirectResponse(
-        "/admin/relations?success=Global interiority updated", status_code=303
+        f"/admin/relations?agent_instance={relation['agent_instance']}&success=Global interiority updated", status_code=303
     )
 
 
@@ -371,6 +434,7 @@ async def issue_relation_transport_credential(
     relation_id: str,
     admin: Dict = Depends(require_org_admin),
     ttl_seconds: Optional[int] = Form(None),
+    agent_instance: Optional[str] = Form(None),
 ):
     """Issue one secret and return it in this response only; do not persist it in session/URL."""
     from engines.transport_identity import issue_transport_credential
@@ -379,7 +443,7 @@ async def issue_relation_transport_credential(
     relation = db.get_agent_relation(relation_id)
     if not relation:
         raise HTTPException(404, "Relation not found")
-    _ensure_access(admin, relation)
+    _ensure_access(admin, relation, agent_instance, db)
     try:
         issued = issue_transport_credential(
             db,
@@ -391,13 +455,16 @@ async def issue_relation_transport_credential(
         )
     except ValueError as exc:
         raise HTTPException(400, "Unable to issue transport credential") from exc
-    from html import escape
+    return_url = (
+        "/admin/relations?agent_instance="
+        f"{escape(quote(relation['agent_instance'], safe=''))}"
+    )
     return HTMLResponse(
         "<!doctype html><meta charset='utf-8'><title>Credential issued</title>"
         "<h1>Credential issued</h1><p>Copy this secret now. It cannot be shown again.</p>"
         f"<p>Credential: <code>{escape(issued['credential_id'])}</code></p>"
         f"<textarea readonly rows='3' cols='64'>{escape(issued['secret'])}</textarea>"
-        "<p><a href='/admin/relations'>Return to relations</a></p>",
+        f"<p><a href='{return_url}'>Return to relations</a></p>",
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
 
@@ -407,6 +474,7 @@ async def revoke_relation_transport_credential(
     relation_id: str,
     credential_id: str,
     admin: Dict = Depends(require_org_admin),
+    agent_instance: Optional[str] = Form(None),
 ):
     from core.db.transport_credentials import credential_by_id
     from engines.transport_identity import revoke_transport_credential
@@ -415,13 +483,14 @@ async def revoke_relation_transport_credential(
     relation = db.get_agent_relation(relation_id)
     if not relation:
         raise HTTPException(404, "Relation not found")
-    _ensure_access(admin, relation)
+    _ensure_access(admin, relation, agent_instance, db)
     credential = credential_by_id(db, credential_id)
     if (
         not credential
         or credential["agent_instance"] != relation["agent_instance"]
         or credential["relation_id"] != relation_id
+        or credential.get("participant_user_id") != relation["participant_user_id"]
     ):
         raise HTTPException(404, "Credential not found")
     revoke_transport_credential(db, credential_id)
-    return RedirectResponse("/admin/relations?success=Transport credential revoked", status_code=303)
+    return RedirectResponse(f"/admin/relations?agent_instance={relation['agent_instance']}&success=Transport credential revoked", status_code=303)

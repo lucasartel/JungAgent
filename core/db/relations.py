@@ -147,6 +147,7 @@ class RelationsDatabaseMixin:
                 agent_instance TEXT NOT NULL,
                 org_id TEXT,
                 participant_user_id TEXT NOT NULL,
+                participant_kind TEXT NOT NULL DEFAULT 'human',
                 relation_type TEXT NOT NULL DEFAULT 'participant',
                 role TEXT,
                 status TEXT NOT NULL DEFAULT 'active',
@@ -163,6 +164,11 @@ class RelationsDatabaseMixin:
             )
             """
         )
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(agent_relations)")}
+        if "participant_kind" not in columns:
+            cursor.execute(
+                "ALTER TABLE agent_relations ADD COLUMN participant_kind TEXT NOT NULL DEFAULT 'human'"
+            )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_agent_relations_instance "
             "ON agent_relations(agent_instance, status, updated_at DESC)"
@@ -182,6 +188,7 @@ class RelationsDatabaseMixin:
         *,
         agent_instance: str,
         participant_user_id: str,
+        participant_kind: str = "human",
         org_id: Optional[str] = None,
         relation_type: str = "participant",
         role: Optional[str] = None,
@@ -207,6 +214,9 @@ class RelationsDatabaseMixin:
         propria intencao (ex.: ``memory`` do cockpit, sua fonte)."""
         clean_instance = (agent_instance or "").strip()
         clean_participant = (participant_user_id or "").strip()
+        clean_participant_kind = (participant_kind or "human").strip().lower()
+        if clean_participant_kind not in {"human", "ai_agent"}:
+            raise ValueError("invalid_participant_kind")
         if not clean_instance:
             raise ValueError("agent_instance_required")
         if not clean_participant:
@@ -229,14 +239,15 @@ class RelationsDatabaseMixin:
             cursor = self.conn.cursor()
             statement = """
                 INSERT INTO agent_relations (
-                    relation_id, agent_instance, org_id, participant_user_id,
+                    relation_id, agent_instance, org_id, participant_user_id, participant_kind,
                     relation_type, role, status, consent_status, consented_at,
                     revoked_at, scope_json, cadence_baseline_hours,
                     last_interaction_at, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(agent_instance, participant_user_id) DO UPDATE SET
                     org_id = COALESCE(excluded.org_id, agent_relations.org_id),
                     relation_type = excluded.relation_type,
+                    participant_kind = excluded.participant_kind,
                     role = COALESCE(excluded.role, agent_relations.role),
                     status = excluded.status,
                     consent_status = excluded.consent_status,
@@ -291,6 +302,7 @@ class RelationsDatabaseMixin:
                     clean_instance,
                     (org_id or "").strip() or None,
                     clean_participant,
+                    clean_participant_kind,
                     clean_type,
                     (role or "").strip() or None,
                     clean_status,
