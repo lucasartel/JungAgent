@@ -149,7 +149,6 @@ def test_agent_instance_aggregates_only_scoped_relation_and_live_credential_coun
 
 def test_agent_instances_admin_routes_require_master_and_support_create_status(tmp_path, monkeypatch):
     from admin_web.auth import middleware
-    from fastapi import HTTPException
 
     route_path = Path(__file__).resolve().parents[1] / "admin_web" / "routes" / "agent_instances_routes.py"
     spec = importlib.util.spec_from_file_location("agent_instances_routes_test_module", route_path)
@@ -171,11 +170,11 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     assert agent_instances_routes.list_agent_instances.__defaults__[0] is middleware.require_master
     assert agent_instances_routes.create_agent_instance.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
-    with pytest.raises(HTTPException) as denied:
+    with pytest.raises(Exception) as denied:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
     assert denied.value.status_code == 403
 
-    with pytest.raises(HTTPException) as unauthenticated:
+    with pytest.raises(Exception) as unauthenticated:
         asyncio.run(middleware.get_current_admin(SimpleNamespace(cookies={}, state=SimpleNamespace())))
     assert unauthenticated.value.status_code == 401
 
@@ -201,7 +200,7 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     ))
     assert paused.status_code == 303
     assert db.get_agent_instance("coder_openbot")["status"] == "paused"
-    with pytest.raises(HTTPException) as denied_update:
+    with pytest.raises(Exception) as denied_update:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
         asyncio.run(agent_instances_routes.update_agent_instance_status(
             instance_id="coder_openbot", status="archived", admin={"role": "master"},

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from core.db.db_lock import db_lock
+
+logger = logging.getLogger(__name__)
 
 INSTANCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 INSTANCE_STATUSES = {"active", "paused", "archived"}
@@ -39,10 +42,7 @@ class AgentInstancesDatabaseMixin:
     def _init_agent_instances_schema(self) -> None:
         from instance_config import AGENT_INSTANCE, INSTANCE_NAME
 
-        instance_id = _instance_id(AGENT_INSTANCE)
         name = str(INSTANCE_NAME or "").strip()
-        if not name:
-            raise ValueError("agent_instance_display_name_required")
         now = _now()
         with db_lock(self):
             cursor = self.conn.cursor()
@@ -68,6 +68,18 @@ class AgentInstancesDatabaseMixin:
                 "CREATE INDEX IF NOT EXISTS idx_agent_instances_org "
                 "ON agent_instances(org_id, status)"
             )
+            if not name:
+                logger.warning(
+                    "agent_instances: default seed skipped because display name is empty"
+                )
+                return
+            try:
+                instance_id = _instance_id(AGENT_INSTANCE)
+            except ValueError:
+                logger.warning(
+                    "agent_instances: default seed skipped because configured instance id is invalid"
+                )
+                return
             cursor.execute(
                 """INSERT OR IGNORE INTO agent_instances
                     (instance_id, display_name, org_id, host_kind, description,
