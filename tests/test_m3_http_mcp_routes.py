@@ -176,6 +176,18 @@ def test_http_mcp_scoped_host_and_admitted_experience_anchors(monkeypatch, tmp_p
     assert elaboration["isError"] is False
     assert value(elaboration)["status"] == "completed"
 
+    invalid_source_kind = call(token, 61, "question.propose", {
+        "topic": "origem desconhecida", "the_gap": "Esta origem pode ser usada?",
+        "question_kind": "sense_question", "source_kind": "experience",
+        "relevance_justification": "entrada deve ser validada antes de gravar",
+        "source_refs": [f"experience#{second_id}", registered["source_ref"]],
+    })
+    assert invalid_source_kind["isError"] is True
+    assert "question_source_kind_invalid" in invalid_source_kind["content"][0]["text"]
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM knowledge_gaps WHERE the_gap='Esta origem pode ser usada?'"
+    ).fetchone()[0] == 0
+
     missing = call(token, 7, "experience.intake", {
         "content": "sem referencia registrada", "source_refs": ["mcp_host#999999"],
         "idempotency_key": "external-anchor-missing",

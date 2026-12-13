@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Optional
 
 from core.db.interiority_store import CONTRACT_VERSION
 from core.db.db_lock import db_lock
+from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.transport_identity import admit_transport_request
 
 
@@ -81,7 +82,7 @@ class InteriorityMCPAdapter:
         fields = {
             "experience.intake": {"content": {"type": "string"}, "source_refs": string_array, "idempotency_key": {"type": "string"}},
             "provenance.register_host_anchor": {"host_operation": {"type": "string"}, "operation_version": {"type": "string"}},
-            "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string"}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
+            "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string", "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS), "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing."}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
             "question.query": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "question.revise": {"gap_id": {"type": "integer"}, "new_state": {"type": "string"}, "reason": {"type": "string"}},
             "elaboration.elaborate": {"idempotency_key": {"type": "string"}, "source_refs": string_array, "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
@@ -195,7 +196,7 @@ class InteriorityMCPAdapter:
                 "correction_decisions_required", "correction_impact_unknown",
                 "correction_not_found", "correction_out_of_scope",
                 "experience_content_too_long", "source_refs_too_many",
-                "host_anchor_operation_invalid",
+                "host_anchor_operation_invalid", "question_source_kind_invalid",
                 "correction_action_unknown", "question_admission_refused",
                 "cycle_result_conflict", "question_text_required",
                 "relevance_justification_required", "correction_target_not_found",
@@ -208,7 +209,8 @@ class InteriorityMCPAdapter:
             raise
 
     def _generation_metrics(self, name: str, result: Any) -> Dict[str, Any]:
-        if name != "elaboration.elaborate" or not isinstance(result, dict) or result.get("reused"):
+        if (name != "elaboration.elaborate" or not isinstance(result, dict)
+                or (result.get("reused") and not result.get("retried"))):
             return {}
         metrics = getattr(getattr(self.circuit, "voice_generator", None), "last_metrics", None)
         return metrics if isinstance(metrics, dict) else {}
