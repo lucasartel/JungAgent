@@ -28,6 +28,7 @@ from core.db.knowledge_unit_review import KnowledgeUnitReviewMixin
 from core.db.psychometrics import PsychometricsDatabaseMixin
 from core.db.relational_state import RelationalStateDatabaseMixin
 from core.db.relations import RelationsDatabaseMixin
+from core.db.agent_instances import AgentInstancesDatabaseMixin
 from core.db.availability import AvailabilityDatabaseMixin
 from core.db.schema import SchemaDatabaseMixin
 from engines.will_expression import WillExpressionDatabaseMixin
@@ -71,6 +72,7 @@ class HybridDatabaseManager(
     IntegrativeSelfDatabaseMixin,
     RelationalStateDatabaseMixin,
     RelationsDatabaseMixin,
+    AgentInstancesDatabaseMixin,
     AvailabilityDatabaseMixin,
     WillScopeDatabaseMixin,
     WillExpressionDatabaseMixin,

@@ -1787,6 +1787,23 @@ except Exception as e:
     logger.error(f"❌ Erro ao carregar Relations routes: {e}")
     logger.error(traceback.format_exc())
 
+# Registry and master cockpit for the orthogonal agent_instance axis.
+try:
+    from admin_web.routes.agent_instances_routes import (
+        router as agent_instances_router,
+        init_agent_instances_routes,
+    )
+    if hasattr(bot_state, 'db') and bot_state.db:
+        init_agent_instances_routes(bot_state.db)
+        app.include_router(agent_instances_router)
+        logger.info("✅ Rotas de agent instances carregadas (Master Admin only)")
+    else:
+        logger.warning("⚠️  DatabaseManager não disponível - agent instances routes não carregadas")
+except Exception as e:
+    import traceback
+    logger.error(f"❌ Erro ao carregar agent instances routes: {e}")
+    logger.error(traceback.format_exc())
+
 # Transporte HTTP/MCP autenticado do circuito de interioridade
 try:
     from admin_web.routes.interiority_mcp_routes import router as interiority_mcp_router, init_interiority_mcp_routes
