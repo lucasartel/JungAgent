@@ -167,14 +167,23 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
             }.get(session_id)
 
     monkeypatch.setattr(middleware, "session_manager", Sessions())
+
+    class RouteTestHTTPException(Exception):
+        def __init__(self, status_code, detail=None, headers=None):
+            self.status_code = status_code
+            self.detail = detail
+            self.headers = headers or {}
+            super().__init__(detail)
+
+    monkeypatch.setattr(middleware, "HTTPException", RouteTestHTTPException)
     assert agent_instances_routes.list_agent_instances.__defaults__[0] is middleware.require_master
     assert agent_instances_routes.create_agent_instance.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
-    with pytest.raises(Exception) as denied:
+    with pytest.raises(RouteTestHTTPException) as denied:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
     assert denied.value.status_code == 403
 
-    with pytest.raises(Exception) as unauthenticated:
+    with pytest.raises(RouteTestHTTPException) as unauthenticated:
         asyncio.run(middleware.get_current_admin(SimpleNamespace(cookies={}, state=SimpleNamespace())))
     assert unauthenticated.value.status_code == 401
 
@@ -200,7 +209,7 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     ))
     assert paused.status_code == 303
     assert db.get_agent_instance("coder_openbot")["status"] == "paused"
-    with pytest.raises(Exception) as denied_update:
+    with pytest.raises(RouteTestHTTPException) as denied_update:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
         asyncio.run(agent_instances_routes.update_agent_instance_status(
             instance_id="coder_openbot", status="archived", admin={"role": "master"},
