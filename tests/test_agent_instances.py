@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 import types
 import pytest
@@ -13,51 +14,55 @@ from tests.m2_transport_identity_support import _db, _register, _issued
 from core.db.agent_instances import INSTANCE_STATUSES
 from engines.transport_identity import revoke_transport_credential
 
-_fastapi = sys.modules.setdefault("fastapi", types.ModuleType("fastapi"))
-if not hasattr(_fastapi, "Request"):
-    _fastapi.Request = object
-if not hasattr(_fastapi, "HTTPException"):
-    class _HTTPException(Exception):
-        def __init__(self, status_code, detail=None, headers=None):
+def _install_route_test_stubs(monkeypatch):
+    """Install private FastAPI stubs for the route test, then restore sys.modules."""
+    fastapi = types.ModuleType("fastapi")
+
+    class StubHTTPException(Exception):
+        def __init__(self, status_code=500, detail=None, headers=None):
             self.status_code = status_code
             self.detail = detail
             self.headers = headers or {}
             super().__init__(detail)
-    _fastapi.HTTPException = _HTTPException
-if not hasattr(_fastapi, "status"):
-    _fastapi.status = types.SimpleNamespace(
-        HTTP_401_UNAUTHORIZED=401, HTTP_403_FORBIDDEN=403,
-        HTTP_500_INTERNAL_SERVER_ERROR=500,
-    )
-if not hasattr(_fastapi, "Depends"):
-    _fastapi.Depends = lambda value=None: value
-if not hasattr(_fastapi, "Form"):
-    _fastapi.Form = lambda default=None, *args, **kwargs: default
-if not hasattr(_fastapi, "APIRouter"):
-    class _Router:
+
+    class StubRouter:
         def __init__(self, *args, **kwargs):
             self.routes = []
         def get(self, *args, **kwargs):
             return lambda function: function
         def post(self, *args, **kwargs):
             return lambda function: function
-    _fastapi.APIRouter = _Router
 
-_responses = sys.modules.setdefault("fastapi.responses", types.ModuleType("fastapi.responses"))
-if not hasattr(_responses, "RedirectResponse"):
-    class _RedirectResponse:
+    fastapi.Request = object
+    fastapi.HTTPException = StubHTTPException
+    fastapi.status = types.SimpleNamespace(
+        HTTP_401_UNAUTHORIZED=401, HTTP_403_FORBIDDEN=403,
+        HTTP_500_INTERNAL_SERVER_ERROR=500,
+    )
+    fastapi.Depends = lambda value=None: value
+    fastapi.Form = lambda default=None, *args, **kwargs: default
+    fastapi.APIRouter = StubRouter
+
+    responses = types.ModuleType("fastapi.responses")
+
+    class StubRedirectResponse:
         def __init__(self, url, status_code=303):
             self.url = url
             self.status_code = status_code
-    _responses.RedirectResponse = _RedirectResponse
-if not hasattr(_responses, "HTMLResponse"):
-    _responses.HTMLResponse = object
-_templating = sys.modules.setdefault("fastapi.templating", types.ModuleType("fastapi.templating"))
-if not hasattr(_templating, "Jinja2Templates"):
-    class _Templates:
+
+    responses.RedirectResponse = StubRedirectResponse
+    responses.HTMLResponse = object
+    templating = types.ModuleType("fastapi.templating")
+
+    class StubTemplates:
         def __init__(self, *args, **kwargs):
             pass
-    _templating.Jinja2Templates = _Templates
+
+    templating.Jinja2Templates = StubTemplates
+    monkeypatch.setitem(sys.modules, "fastapi", fastapi)
+    monkeypatch.setitem(sys.modules, "fastapi.responses", responses)
+    monkeypatch.setitem(sys.modules, "fastapi.templating", templating)
+    return fastapi
 
 
 def test_agent_instance_schema_seed_is_idempotent_and_preserves_manual_edits(tmp_path, monkeypatch):
@@ -91,6 +96,12 @@ def test_agent_instance_schema_seed_is_idempotent_and_preserves_manual_edits(tmp
     assert fallback["display_name"] == "JungAgent"
     assert fallback["host_kind"] == "native" and fallback["is_default"] == 1
     assert db.get_agent_instance(default_id)["display_name"] == "Manual name"
+    with sqlite3.connect(str(tmp_path / "transport.db")) as observer:
+        persisted = observer.execute(
+            "SELECT display_name, is_default FROM agent_instances WHERE instance_id=?",
+            ("jung_v1",),
+        ).fetchone()
+    assert persisted == ("JungAgent", 1)
 
 
 def test_agent_instance_registration_validation_and_status_lifecycle(tmp_path):
@@ -121,6 +132,13 @@ def test_agent_instance_registration_validation_and_status_lifecycle(tmp_path):
     assert set(INSTANCE_STATUSES) == {"active", "paused", "archived"}
 
 
+def test_instances_navigation_does_not_activate_legacy_link():
+    template = Path(__file__).resolve().parents[1] / "admin_web" / "templates" / "base_v2.html"
+    source = template.read_text(encoding="utf-8")
+    assert "path.startswith('/admin/instance/')" in source
+    assert "path.startswith('/admin/instance') %}" not in source
+
+
 def test_agent_instance_aggregates_only_scoped_relation_and_live_credential_counts(tmp_path):
     db = _db(tmp_path)
     instance_id = "count-test-agent"
@@ -148,7 +166,17 @@ def test_agent_instance_aggregates_only_scoped_relation_and_live_credential_coun
 
 
 def test_agent_instances_admin_routes_require_master_and_support_create_status(tmp_path, monkeypatch):
-    from admin_web.auth import middleware
+    fastapi = _install_route_test_stubs(monkeypatch)
+
+    middleware_name = "admin_web.auth.middleware"
+    import importlib
+    middleware_path = Path(__file__).resolve().parents[1] / "admin_web" / "auth" / "middleware.py"
+    middleware_spec = importlib.util.spec_from_file_location(middleware_name, middleware_path)
+    middleware = importlib.util.module_from_spec(middleware_spec)
+    monkeypatch.setitem(sys.modules, middleware_name, middleware)
+    auth_package = importlib.import_module("admin_web.auth")
+    monkeypatch.setattr(auth_package, "middleware", middleware, raising=False)
+    middleware_spec.loader.exec_module(middleware)
 
     route_path = Path(__file__).resolve().parents[1] / "admin_web" / "routes" / "agent_instances_routes.py"
     spec = importlib.util.spec_from_file_location("agent_instances_routes_test_module", route_path)
@@ -168,14 +196,8 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
 
     monkeypatch.setattr(middleware, "session_manager", Sessions())
 
-    class RouteTestHTTPException(Exception):
-        def __init__(self, status_code, detail=None, headers=None):
-            self.status_code = status_code
-            self.detail = detail
-            self.headers = headers or {}
-            super().__init__(detail)
-
-    monkeypatch.setattr(middleware, "HTTPException", RouteTestHTTPException)
+    RouteTestHTTPException = fastapi.HTTPException
+    assert middleware.HTTPException is RouteTestHTTPException
     assert agent_instances_routes.list_agent_instances.__defaults__[0] is middleware.require_master
     assert agent_instances_routes.create_agent_instance.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
