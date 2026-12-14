@@ -307,6 +307,8 @@ def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp
     ("Conta pendente", "Conta paga", "contradicted", False),
     ("Projeto Alfa concluído e projeto Beta incompleto", "Projeto Alfa concluído",
      "verified", True),
+    ("Pedido 456 rejeitado", "Pedido 123 aprovado", "verified", True),
+    ("Proposta ainda não foi aprovada", "Proposta aprovada", "contradicted", False),
 ])
 def test_context_anchor_polarity_is_subject_and_clause_scoped(
     tmp_path, source, claim, expected, supported
@@ -328,6 +330,30 @@ def test_context_anchor_polarity_is_subject_and_clause_scoped(
     assert item["anchor_support"]["supported"] is supported
     assert item["anchor_valid"] is supported
     assert (item["content"] is None) is (not supported)
+
+
+def test_context_checks_user_and_assistant_conversation_fields_separately(tmp_path):
+    db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    from core.db.derived_corrections import ensure_schema
+    ensure_schema(db)
+    # Put the independent propositions in their respective conversation fields.
+    db.conn.execute(
+        "UPDATE conversations SET user_input=?, ai_response=? WHERE id=?",
+        ("Projeto concluído", "Pedido rejeitado", conversation),
+    )
+    exp = adapter.call("experience.intake", {
+        **claims, "content": "Pedido aprovado",
+        "source_refs": [f"conversation#{conversation}"],
+        "idempotency_key": f"split-propositions-{conversation}",
+    })
+    context = adapter.call("context.retrieve", claims)
+    item = next(row for row in context["items"]
+                if row.get("item_id") == exp["experience_id"])
+    source_ref = f"conversation#{conversation}"
+    assert item["anchor_support"]["refs"][source_ref] == "contradicted"
+    assert item["anchor_support"]["supported"] is False
+    assert item["anchor_valid"] is False
+    assert item["content"] is None
 
 
 @pytest.mark.parametrize("failure_stage", ["after_anchor", "after_experience"])

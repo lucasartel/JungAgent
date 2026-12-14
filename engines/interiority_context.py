@@ -79,8 +79,12 @@ def _current_anchor_support(
                 "SELECT user_input, ai_response FROM conversations WHERE id=?",
                 (row_id,),
             ).fetchone()
-            source = " ".join(str(value or "") for value in row) if row else ""
-            if _has_direct_polarity_conflict(str(content or ""), source):
+            # Keep each speaker's propositions independent. Joining the two
+            # fields can make an unrelated user statement look like context
+            # for the assistant's polarity (or vice versa).
+            sources = [str(value or "") for value in row] if row else []
+            if any(_has_direct_polarity_conflict(str(content or ""), source)
+                   for source in sources):
                 refs[ref] = "contradicted"
         except (TypeError, ValueError, KeyError):
             refs[ref] = "unverifiable"
@@ -124,9 +128,9 @@ def _has_direct_polarity_conflict(item: str, source: str) -> bool:
                 match = re.search(pattern, clause)
                 if match:
                     prefix = clause[:match.start()]
-                    subject_words = set(re.findall(r"[a-z]+", prefix)) - {
+                    subject_words = set(re.findall(r"[a-z0-9]+", prefix)) - {
                         "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
-                        "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ficou", "segue",
+                        "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ainda", "ficou", "segue",
                     }
                     # Negation belongs to the polarity predicate, including
                     # auxiliary constructions such as "nao foi aprovado".
