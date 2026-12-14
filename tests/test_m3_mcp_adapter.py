@@ -345,6 +345,102 @@ def test_exchange_uses_scoped_will_signal_and_instance_proactivity_gate(tmp_path
     }
 
 
+@pytest.mark.parametrize("status", ["failed", "refused"])
+def test_exchange_uses_persisted_relation_pressure_and_contains_failed_shadow_intent(
+    tmp_path, status,
+):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="mcp-persisted", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(
+        row["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0,
+        dominant_pressure="saber", threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}),
+    )
+    assert adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)["status"] == "proposed"
+
+    # A prior failed proposal is looked up from persisted scoped cycle rows.
+    adapter._record_intention(cycle_ref="old-shadow", agent_instance=_INSTANCE_A,
+                              relation_id=relation)
+    db.conn.execute("""UPDATE interiority_mcp_cycles SET intention=?
+        WHERE agent_instance=? AND relation_id=? AND cycle_ref='old-shadow'""",
+        (json.dumps({"state": "proposed", "will": "saber"}), _INSTANCE_A, relation))
+    adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": "old-shadow", "status": status})
+    contained = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert contained == {
+        "status": "deferred", "reason": "prior_attempt_not_confirmed",
+        "proposal": None,
+    }
+
+
+def test_shadow_result_does_not_claim_real_execution_and_utc_refractory_is_expired(
+    tmp_path, monkeypatch,
+):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    from datetime import datetime, timedelta, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "epistemic_status": "validated_deliberation",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2,
+            "relacionar_pressure": 0, "expressar_pressure": 0,
+            "dominant_pressure": "saber", "threshold_crossed": 1,
+            "updated_at": now.isoformat(),
+            "refractory_until_saber": (now - timedelta(hours=1)).isoformat(),
+        },
+    })
+    assert adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)["status"] == "proposed"
+
+    cycle_ref = "mcp:shadow-result"
+    db.conn.execute("""INSERT INTO interiority_mcp_cycles
+        (agent_instance, relation_id, cycle_ref, intention, result)
+        VALUES (?, ?, ?, ?, NULL)""",
+        (_INSTANCE_A, relation, cycle_ref,
+         json.dumps({"state": "proposed", "will": "saber"})))
+    result = adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": cycle_ref, "status": "ok"})
+    assert result["execution_confirmed"] == "unknown"
+    assert result["need_met"] == result["learning_incorporated"] == "unknown"
+
+
+def test_uncertain_will_judgment_is_deferred(tmp_path, monkeypatch):
+    db, relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    from datetime import datetime, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "epistemic_status": "preliminary_deliberation",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2,
+            "relacionar_pressure": 0, "expressar_pressure": 0,
+            "dominant_pressure": "saber", "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    assert adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True) == {
+            "status": "deferred", "reason": "will_uncertain", "proposal": None,
+        }
+
+
 def test_exchange_defers_conflicted_will_signal_and_reflects_scoped_identity(
     tmp_path, monkeypatch
 ):

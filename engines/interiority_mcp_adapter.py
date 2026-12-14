@@ -323,11 +323,16 @@ class InteriorityMCPAdapter:
             # Shadow-only intention record. It has a deterministic host-turn
             # reference and evidence; the adapter never dispatches an action.
             cycle_ref = f"mcp:{turn_ref}"
+            success_criteria = {
+                "saber": "host verifies whether the surfaced question was relevant",
+                "relacionar": "host verifies whether the prior Relation topic was resumed",
+                "expressar": "host verifies whether the offered expression was accepted",
+            }
             intention = json.dumps({
                 "state": "proposed", "will": will_signal["will_name"],
                 "goal": will_signal["proposal"],
                 "evidence_refs": [anchor["source_ref"]],
-                "success_criterion": "host records a verifiable result",
+                "success_criterion": success_criteria[will_signal["will_name"]],
                 "decision_version": CONTRACT_VERSION,
             }, sort_keys=True)
             with db_write(self.db):
@@ -449,28 +454,34 @@ class InteriorityMCPAdapter:
                     "proposal": None}
         if not pressure.get("threshold_crossed") or dominant not in active:
             return {"status": "quiet", "proposal": None}
+        # The MCP proposal is a shadow signal. Uncertain/fallback judgments
+        # are withheld; only a validated WILL result can arbitrate a proposal.
+        epistemic_status = (state or {}).get("epistemic_status")
+        if epistemic_status is not None and epistemic_status != "validated_deliberation":
+            return {"status": "deferred", "reason": "will_uncertain", "proposal": None}
+        diagnostics = (state or {}).get("r3b_diagnostics") or {}
+        if isinstance(diagnostics, dict) and diagnostics.get("uncertain") is True:
+            return {"status": "deferred", "reason": "will_uncertain", "proposal": None}
         scope = {"agent_instance": agent_instance, "relation_id": relation_id,
                  "scope_kind": "relation"}
         from engines.availability import AvailabilityEngine
         eligibility = AvailabilityEngine(self.db).evaluate(scope)
-        availability = eligibility.get("state") or {}
         from engines.availability import _parse_time
-        now = datetime.now()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         blocked = not eligibility.get("allowed")
-        for key in ("contact_window_start_at", "contact_window_end_at",
-                    "refractory_until"):
-            boundary = _parse_time(availability.get(key))
-            if not boundary:
-                continue
-            if key == "contact_window_start_at" and now < boundary:
-                blocked = True
-            elif key == "contact_window_end_at" and now >= boundary:
-                blocked = True
-            elif key == "refractory_until" and now < boundary:
-                blocked = True
+        def utc_boundary(value):
+            boundary = _parse_time(value)
+            if boundary is None:
+                return None
+            try:
+                parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+            except ValueError:
+                return boundary
+            return (parsed.astimezone(timezone.utc).replace(tzinfo=None)
+                    if parsed.tzinfo is not None else parsed)
         active = [name for name in active
-                  if not (_parse_time(pressure.get(f"refractory_until_{name}"))
-                          and now < _parse_time(pressure.get(f"refractory_until_{name}")))]
+                  if not (utc_boundary(pressure.get(f"refractory_until_{name}"))
+                          and now < utc_boundary(pressure.get(f"refractory_until_{name}")))]
         if blocked or not active:
             return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
         if dominant not in active:
@@ -480,6 +491,9 @@ class InteriorityMCPAdapter:
             if not eligible or (len(eligible) > 1 and eligible[0][0] == eligible[1][0]):
                 return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
             dominant = eligible[0][1]
+        if self._has_prior_will_failure(agent_instance, relation_id, dominant):
+            return {"status": "deferred", "reason": "prior_attempt_not_confirmed",
+                    "proposal": None}
         return {
             "status": "proposed",
             "proposal": "review_relevant_question" if dominant == "saber"
@@ -530,6 +544,27 @@ class InteriorityMCPAdapter:
             "anchor_support": support,
         }
 
+    def _has_prior_will_failure(self, agent_instance, relation_id, will_name):
+        """Contain another proposal for a will with a failed/refused result."""
+        with db_lock(self.db):
+            rows = self.db.conn.execute(
+                """SELECT intention FROM interiority_mcp_cycles
+                   WHERE agent_instance=? AND relation_id=?
+                     AND result IN ('failed', 'refused')""",
+                (agent_instance, relation_id),
+            ).fetchall()
+        for row in rows:
+            try:
+                intention = json.loads(row["intention"] or "")
+            except (TypeError, ValueError):
+                # An unverifiable failure in this scope contains all proposals.
+                return True
+            if not isinstance(intention, dict):
+                return True
+            if intention.get("will") == will_name:
+                return True
+        return False
+
     def _intake(self, **a): return self.circuit.intake_experience(**a)
     def _register_host_anchor(self, **a): return self.circuit.register_mcp_host_anchor(**a)
     def _propose(self, **a): return self.circuit.propose_question(**a)
@@ -577,6 +612,19 @@ class InteriorityMCPAdapter:
                 "learning_incorporated": "unknown"}
             if row["result"] is not None and row["result"] != status:
                 raise ValueError("cycle_result_conflict")
+            shadow_intention = False
+            try:
+                parsed_intention = json.loads(row["intention"] or "")
+                shadow_intention = (isinstance(parsed_intention, dict)
+                                    and parsed_intention.get("state") == "proposed")
+            except (TypeError, ValueError):
+                pass
+            # record_result reports the host's bookkeeping status. A shadow
+            # proposal did not execute anything, so an "ok" cannot confirm an
+            # external effect; only a later evidence-bearing contract can.
+            execution = ("unknown" if shadow_intention else
+                         "confirmed" if status == "ok" else "failed"
+                         if status == "failed" else "refused")
             self.db.conn.execute("""INSERT INTO interiority_mcp_cycles
                 (agent_instance, relation_id, cycle_ref, intention, result,
                  execution_confirmed, need_met, learning_incorporated)
@@ -584,12 +632,9 @@ class InteriorityMCPAdapter:
                 DO UPDATE SET result=excluded.result,
                     execution_confirmed=excluded.execution_confirmed""",
                 (agent_instance, relation_id, cycle_ref, row["intention"], status,
-                 "confirmed" if status == "ok" else "failed" if status == "failed"
-                 else "refused", row["need_met"], row["learning_incorporated"]))
+                 execution, row["need_met"], row["learning_incorporated"]))
             row["result"] = status
-            row["execution_confirmed"] = (
-                "confirmed" if status == "ok" else "failed" if status == "failed"
-                else "refused")
+            row["execution_confirmed"] = execution
         self.cycles[key] = row
         return dict(row)
 
