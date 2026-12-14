@@ -272,7 +272,8 @@ class KnowledgeGapDatabaseMixin:
         dedup_namespace: Optional[str] = None,
     ) -> Optional[int]:
         """Adiciona uma nova lacuna de conhecimento (gap) para o usuÃ¡rio"""
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             instance, resolved_origin, resolved_relation, participant = resolve_cognitive_origin(
                 self,
                 participant_user_id=user_id,
@@ -657,7 +658,8 @@ class KnowledgeGapDatabaseMixin:
         para o escopo global** e sem cair no legado. A recusa e registrada
         com contexto, nunca silenciada (AGENTS.md, regra 5).
         """
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             instance = cognitive_agent_instance(self, agent_instance)
             resolved_relation = None

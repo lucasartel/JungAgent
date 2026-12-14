@@ -340,7 +340,8 @@ class DreamDatabaseMixin:
         agent_instance: Optional[str] = None,
     ) -> List[Dict]:
         """Busca sonhos que ainda nÃ£o passaram pela ruminaÃ§Ã£o"""
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             query = """
                 SELECT id, user_id, dream_content, symbolic_theme,

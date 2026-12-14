@@ -115,7 +115,8 @@ class FactLookupDatabaseMixin:
 
     def _get_current_facts_any(self, user_id: str, relation_id=None) -> List[Dict]:
         """Retorna fatos atuais do usuário com fallback entre V2 e V1."""
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             cursor.execute("""
                 SELECT name FROM sqlite_master

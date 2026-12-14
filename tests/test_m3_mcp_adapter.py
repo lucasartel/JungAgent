@@ -34,7 +34,10 @@ def _setup(tmp_path, generator=None):
     return db, relation, conversation, issued, circuit, adapter, claims
 
 
-@pytest.mark.parametrize("operation", ["dream_read", "relation_scope_flag"])
+@pytest.mark.parametrize("operation", [
+    "dream_read", "relation_scope_flag", "pending_dreams", "add_knowledge_gap",
+    "active_knowledge_gaps", "current_facts", "pending_maturation",
+])
 def test_relation_reads_reenter_memory_db_lock_without_deadlock(operation):
     from core.database import HybridDatabaseManager
 
@@ -55,12 +58,31 @@ def test_relation_reads_reenter_memory_db_lock_without_deadlock(operation):
                 outcome["value"] = db.get_latest_dream_insight(
                     "alice", relation_id=relation, agent_instance=_INSTANCE_A
                 )
-            else:
+            elif operation == "relation_scope_flag":
                 outcome["value"] = db.set_relation_scope_flag(
                     relation_id=relation,
                     flag="global_interiority",
                     enabled=True,
                     admin="test",
+                )
+            elif operation == "pending_dreams":
+                outcome["value"] = db.get_pending_unprocessed_dreams(
+                    "alice", relation_id=relation, agent_instance=_INSTANCE_A
+                )
+            elif operation == "add_knowledge_gap":
+                outcome["value"] = db.add_knowledge_gap(
+                    "alice", "topic", "what is known?", relation_id=relation,
+                    agent_instance=_INSTANCE_A,
+                )
+            elif operation == "active_knowledge_gaps":
+                outcome["value"] = db.get_active_knowledge_gaps(
+                    "alice", relation_id=relation, agent_instance=_INSTANCE_A
+                )
+            elif operation == "current_facts":
+                outcome["value"] = db._get_current_facts_any("alice", relation_id=relation)
+            else:
+                outcome["value"] = db.list_pending_maturation_items(
+                    agent_instance=_INSTANCE_A, user_id="alice", relation_id=relation
                 )
         except Exception as exc:  # surfaced in the main test thread
             outcome["error"] = exc
@@ -73,9 +95,13 @@ def test_relation_reads_reenter_memory_db_lock_without_deadlock(operation):
     assert "error" not in outcome, repr(outcome.get("error"))
     if operation == "dream_read":
         assert outcome["value"] is None
-    else:
+    elif operation == "relation_scope_flag":
         assert outcome["value"]["changed"] is True
         assert outcome["value"]["relation"]["relation_id"] == relation
+    elif operation == "add_knowledge_gap":
+        assert isinstance(outcome["value"], int)
+    else:
+        assert isinstance(outcome["value"], list)
 
 
 def test_mcp_stdio_handshake_lists_tools_and_requires_credential(tmp_path):
