@@ -210,7 +210,8 @@ class MemoryConsolidator:
         except Exception as e:
             logger.warning(f"⚠️ Erro ao reconstruir profile.md para {user_id}: {e}")
 
-    def _progress_table(self, conn):
+    @staticmethod
+    def _progress_table(conn, agent_instance=None):
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS consolidation_progress_v2 (
@@ -236,14 +237,14 @@ class MemoryConsolidator:
                     last_run_at, last_ids_json)
                    SELECT ?, user_id, relation_id, last_max_ts, last_count,
                           last_run_at, last_ids_json FROM consolidation_progress""",
-                (str(AGENT_INSTANCE),),
+                (str(agent_instance or AGENT_INSTANCE),),
             )
         conn.commit()
 
     def _load_progress(self, user_id: str, relation_id) -> Optional[Dict[str, Any]]:
         try:
             conn = self.db.conn
-            self._progress_table(conn)
+            self._progress_table(conn, self.agent_instance)
             row = conn.execute(
                 "SELECT last_max_ts, last_count, last_run_at, last_ids_json"
                 " FROM consolidation_progress_v2 WHERE agent_instance = ? AND user_id = ? AND relation_id = ?",
@@ -270,7 +271,7 @@ class MemoryConsolidator:
     ) -> None:
         try:
             conn = self.db.conn
-            self._progress_table(conn)
+            self._progress_table(conn, self.agent_instance)
             conn.execute(
                 """
                 INSERT INTO consolidation_progress_v2

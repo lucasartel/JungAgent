@@ -50,9 +50,7 @@ class AgentIdentityContextBuilder:
 
     def __init__(self, db_connection, agent_instance: Optional[str] = None):
         self.db = db_connection
-        self.agent_instance = str(
-            agent_instance or getattr(db_connection, "agent_instance", None) or AGENT_INSTANCE
-        ).strip()
+        self.agent_instance = str(agent_instance or AGENT_INSTANCE).strip()
 
     def _identity_table_exists(self, cursor, table_name: str) -> bool:
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name or ""):

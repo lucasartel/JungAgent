@@ -460,7 +460,11 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
         return json.dumps(current)
 
     def _identity_origin(self, extracted: Dict) -> tuple[str, Optional[str], str, str]:
-        instance = self.agent_instance
+        instance = str(
+            getattr(self, "agent_instance", None)
+            or getattr(self.db, "agent_instance", None)
+            or AGENT_INSTANCE
+        ).strip()
         participant = str(extracted.get("participant_user_id") or ADMIN_USER_ID)
         relation_id = extracted.get("relation_id")
         resolver = getattr(self.db, "resolve_relation_id", None)

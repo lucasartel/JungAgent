@@ -94,9 +94,7 @@ PHASE_BY_KEY = {phase.key: phase for phase in PHASES}
 class ConsciousnessLoopManager:
     def __init__(self, db_manager, agent_instance=None):
         self.db = db_manager
-        self.agent_instance = str(
-            agent_instance or getattr(db_manager, "agent_instance", None) or AGENT_INSTANCE
-        ).strip()
+        self.agent_instance = str(agent_instance or AGENT_INSTANCE).strip()
         self.admin_user_id = ADMIN_USER_ID
         from engines.loop_post_commit_integration import ensure_schema
         from engines.loop_failure_post_commit_integration import ensure_schema as ensure_failure_schema
