@@ -385,6 +385,116 @@ def test_exchange_uses_persisted_relation_pressure_and_contains_failed_shadow_in
     }
 
 
+def test_exchange_idempotent_replay_keeps_persisted_will_when_pressure_changes(tmp_path):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="mcp-replay", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(row["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0, dominant_pressure="saber",
+        threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    args = {**claims, "content": "turno repetido", "idempotency_key": "same-will-key"}
+    first = adapter.call("conversation.exchange", args)
+    assert first["will_signal"]["will_name"] == "saber"
+
+    engine._update_state(row["id"], saber_pressure=PRESSURE_THRESHOLD + 2,
+        relacionar_pressure=0, expressar_pressure=PRESSURE_THRESHOLD + 6,
+        dominant_pressure="expressar", threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    replay = adapter.call("conversation.exchange", args)
+    persisted = db.conn.execute(
+        "SELECT intention FROM interiority_mcp_cycles WHERE agent_instance=? "
+        "AND relation_id=? AND cycle_ref LIKE 'mcp:%'",
+        (_INSTANCE_A, relation),
+    ).fetchone()
+    intent = json.loads(persisted["intention"])
+    assert replay["experience"]["reused"] is True
+    # Current dual-pressure conflict blocks either proposal, so replay must
+    # defer instead of returning expressar against the persisted saber intent.
+    assert replay["will_signal"]["status"] == "deferred"
+    assert replay["will_signal"]["reason"] == "will_conflict"
+    assert intent["will"] == "saber"
+    assert replay["will_signal"]["proposal"] is None
+
+
+def test_ordinary_failed_cycle_does_not_contain_independent_shadow_will(tmp_path):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    adapter.call("cycle.record_intention", {**claims, "cycle_ref": "ordinary-failure"})
+    adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": "ordinary-failure", "status": "failed"})
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="independent-will", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(row["id"], saber_pressure=0,
+        relacionar_pressure=PRESSURE_THRESHOLD + 5, expressar_pressure=0,
+        dominant_pressure="relacionar", threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    result = adapter.call("conversation.exchange", {
+        **claims, "content": "retomar tema", "idempotency_key": "independent-will"})
+    assert result["will_signal"]["status"] == "proposed"
+    assert result["will_signal"]["will_name"] == "relacionar"
+
+
+@pytest.mark.parametrize("signal", [
+    {"r3b_diagnostics": {"risk_level": "high"}},
+    {"cost_level": "critical"},
+])
+def test_high_risk_or_cost_defers_will_proposal(tmp_path, monkeypatch, signal):
+    db, relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    from datetime import datetime, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        **signal, "epistemic_status": "validated_deliberation",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 5,
+            "relacionar_pressure": 0, "expressar_pressure": 0,
+            "dominant_pressure": "saber", "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    result = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert result == {
+        "status": "deferred", "reason": "will_risk_or_cost_high", "proposal": None,
+    }
+
+
+def test_exchange_comparison_without_and_with_persisted_interiority(tmp_path):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    baseline = adapter.call("conversation.exchange", {
+        **claims, "content": "mesmo tipo de turno", "idempotency_key": "baseline-no-will"})
+    assert baseline["will_signal"]["status"] == "unavailable"
+
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="paired-will", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(row["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0, dominant_pressure="saber",
+        threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    interiority = adapter.call("conversation.exchange", {
+        **claims, "content": "mesmo tipo de turno", "idempotency_key": "paired-with-will"})
+    assert interiority["will_signal"]["status"] == "proposed"
+    assert interiority["will_signal"]["will_name"] == "saber"
+
+
 def test_shadow_result_does_not_claim_real_execution_and_utc_refractory_is_expired(
     tmp_path, monkeypatch,
 ):

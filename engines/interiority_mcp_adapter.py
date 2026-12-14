@@ -272,6 +272,23 @@ class InteriorityMCPAdapter:
             code = "idempotency_key_required" if not key else "idempotency_key_too_long"
             raise ValueError(code)
         turn_ref = hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
+        cycle_ref = f"mcp:{turn_ref}"
+        with db_lock(self.db):
+            prior_cycle = self.db.conn.execute(
+                """SELECT intention FROM interiority_mcp_cycles
+                   WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""",
+                (agent_instance, relation_id, cycle_ref),
+            ).fetchone()
+        preferred_will = None
+        if prior_cycle:
+            try:
+                prior_intention = json.loads(prior_cycle["intention"] or "")
+            except (TypeError, ValueError):
+                prior_intention = None
+            if (isinstance(prior_intention, dict)
+                    and prior_intention.get("state") == "proposed"
+                    and prior_intention.get("will") in {"saber", "relacionar", "expressar"}):
+                preferred_will = prior_intention["will"]
         # Keep the anchor and its experience atomic: a rejected or failed turn
         # must not leave provenance without the corresponding admitted record.
         with db_write(self.db):
@@ -313,6 +330,7 @@ class InteriorityMCPAdapter:
             participant_user_id=participant_user_id,
             relation_id=relation_id,
             enabled=proactivity_enabled,
+            preferred_will=preferred_will,
         )
         identity_reflection = self._current_identity_reflection(
             agent_instance=agent_instance,
@@ -322,7 +340,6 @@ class InteriorityMCPAdapter:
         if will_signal.get("status") == "proposed":
             # Shadow-only intention record. It has a deterministic host-turn
             # reference and evidence; the adapter never dispatches an action.
-            cycle_ref = f"mcp:{turn_ref}"
             success_criteria = {
                 "saber": "host verifies whether the surfaced question was relevant",
                 "relacionar": "host verifies whether the prior Relation topic was resumed",
@@ -405,7 +422,7 @@ class InteriorityMCPAdapter:
         return reflected
 
     def _current_will_signal(self, *, agent_instance, participant_user_id,
-                             relation_id, enabled):
+                             relation_id, enabled, preferred_will=None):
         """Expose a non-executing, Relation-scoped signal from persisted WILL state."""
         from will_engine import load_latest_will_state
 
@@ -462,6 +479,27 @@ class InteriorityMCPAdapter:
         diagnostics = (state or {}).get("r3b_diagnostics") or {}
         if isinstance(diagnostics, dict) and diagnostics.get("uncertain") is True:
             return {"status": "deferred", "reason": "will_uncertain", "proposal": None}
+        # PW-4: elevated risk or cost is an explicit reason to defer. The
+        # current state has no calibrated numeric scale, so only declared
+        # levels/flags are interpreted; unknown numeric values fail neutral.
+        risk_cost_sources = [state or {}, pressure]
+        if isinstance(diagnostics, dict):
+            risk_cost_sources.append(diagnostics)
+        def elevated(value):
+            if value is True:
+                return True
+            if isinstance(value, str):
+                return value.strip().lower() in {"high", "critical", "excessive", "unacceptable"}
+            if isinstance(value, dict):
+                return any(elevated(value.get(key)) for key in ("level", "status", "band"))
+            return False
+        for source in risk_cost_sources:
+            if any(elevated(source.get(key)) for key in (
+                "risk", "risk_level", "risk_high", "cost", "cost_level",
+                "cost_risk", "cost_high", "estimated_cost_level",
+            )):
+                return {"status": "deferred", "reason": "will_risk_or_cost_high",
+                        "proposal": None}
         scope = {"agent_instance": agent_instance, "relation_id": relation_id,
                  "scope_kind": "relation"}
         from engines.availability import AvailabilityEngine
@@ -484,7 +522,11 @@ class InteriorityMCPAdapter:
                           and now < utc_boundary(pressure.get(f"refractory_until_{name}")))]
         if blocked or not active:
             return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
-        if dominant not in active:
+        if preferred_will is not None:
+            if preferred_will not in active:
+                return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+            dominant = preferred_will
+        elif dominant not in active:
             # A currently eligible competing will may win; ties/absence defer.
             eligible = [(value, name) for name, value in values.items() if name in active]
             eligible.sort(reverse=True)
@@ -545,7 +587,7 @@ class InteriorityMCPAdapter:
         }
 
     def _has_prior_will_failure(self, agent_instance, relation_id, will_name):
-        """Contain another proposal for a will with a failed/refused result."""
+        """Contain failed shadow proposals for their will, not ordinary cycles."""
         with db_lock(self.db):
             rows = self.db.conn.execute(
                 """SELECT intention FROM interiority_mcp_cycles
@@ -557,11 +599,10 @@ class InteriorityMCPAdapter:
             try:
                 intention = json.loads(row["intention"] or "")
             except (TypeError, ValueError):
-                # An unverifiable failure in this scope contains all proposals.
-                return True
-            if not isinstance(intention, dict):
-                return True
-            if intention.get("will") == will_name:
+                continue
+            if (isinstance(intention, dict)
+                    and intention.get("state") == "proposed"
+                    and intention.get("will") == will_name):
                 return True
         return False
 
