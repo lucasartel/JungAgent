@@ -33,7 +33,10 @@ class AgentMetaConsciousnessEngine:
         from core.db.relation_scope import resolve_relation_query_scope
 
         return resolve_relation_query_scope(
-            self.db, user_id, agent_instance=self.agent_instance
+            self.db,
+            user_id,
+            agent_instance=self.agent_instance,
+            bound_instance=self.agent_instance,
         )
 
     def _truncate(self, text: str, limit: int = 220) -> str:
@@ -197,7 +200,9 @@ class AgentMetaConsciousnessEngine:
     def _latest_will(self, user_id: str) -> Optional[Dict[str, str]]:
         from will_engine import load_latest_will_state
 
-        state = load_latest_will_state(self.db, user_id=user_id)
+        state = load_latest_will_state(
+            self.db, user_id=user_id, agent_instance=self.agent_instance
+        )
         if not state:
             return None
         return {

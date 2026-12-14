@@ -22,7 +22,7 @@ def relation_file_scope(db, user_id: str, relation_id=None, agent_instance=None)
         (agent_instance or "").strip()
         or (getattr(db, "agent_instance", None) or "").strip()
         or AGENT_INSTANCE
-    )
+    ).strip()
     resolver = getattr(db, "resolve_relation_id", None)
     getter = getattr(db, "get_agent_relation", None)
     if not callable(resolver) or not callable(getter):

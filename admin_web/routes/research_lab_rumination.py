@@ -43,17 +43,22 @@ async def jung_lab_dashboard(
     )
 
     try:
-        dash_scope = resolve_personal_export_scope(db, ADMIN_USER_ID)
+        dash_scope = resolve_personal_export_scope(
+            db, ADMIN_USER_ID, agent_instance=rumination._agent_instance()
+        )
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     frag_sql, frag_params = personal_scope_clause(
-        cursor, table="rumination_fragments", relation_id=dash_scope.relation_id
+        cursor, table="rumination_fragments", relation_id=dash_scope.relation_id,
+        agent_instance=rumination._agent_instance(),
     )
     tens_sql, tens_params = personal_scope_clause(
-        cursor, table="rumination_tensions", relation_id=dash_scope.relation_id
+        cursor, table="rumination_tensions", relation_id=dash_scope.relation_id,
+        agent_instance=rumination._agent_instance(),
     )
     insi_sql, insi_params = personal_scope_clause(
-        cursor, table="rumination_insights", relation_id=dash_scope.relation_id
+        cursor, table="rumination_insights", relation_id=dash_scope.relation_id,
+        agent_instance=rumination._agent_instance(),
     )
     frag_rel = _col_or_null(_table_columns(cursor, "rumination_fragments"), "relation_id")
     tens_rel = _col_or_null(_table_columns(cursor, "rumination_tensions"), "relation_id")

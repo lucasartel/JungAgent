@@ -241,7 +241,10 @@ class MemoryConsolidator:
                     last_run_at, last_ids_json)
                    SELECT ?, user_id, relation_id, last_max_ts, last_count,
                           last_run_at, last_ids_json FROM consolidation_progress""",
-                (str(agent_instance or AGENT_INSTANCE),),
+                # The legacy table predates instance scoping and belongs only
+                # to the configured default instance. Never copy it into an
+                # arbitrary instance that happens to initialize this table.
+                (str(AGENT_INSTANCE),),
             )
         conn.commit()
 

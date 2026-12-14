@@ -28,7 +28,7 @@ _hybrid_db = None
 def _agent_instance(request, db):
     from instance_config import AGENT_INSTANCE
     requested = str(request.query_params.get("agent_instance") or "").strip()
-    instance = requested or str(getattr(db, "agent_instance", None) or AGENT_INSTANCE).strip()
+    instance = requested or (getattr(db, "agent_instance", None) or "").strip() or AGENT_INSTANCE
     if not instance:
         raise ValueError("agent_instance_required")
     return instance
