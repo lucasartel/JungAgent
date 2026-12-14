@@ -45,8 +45,8 @@ async def jung_lab_dashboard(request: Request, admin: Dict = Depends(require_mas
 
 
 @router.post("/api/jung-lab/digest")
-async def run_manual_digest(admin: Dict = Depends(require_master)):
-    return await research_lab_rumination.run_manual_digest(admin)
+async def run_manual_digest(request: Request, admin: Dict = Depends(require_master)):
+    return await research_lab_rumination.run_manual_digest(request, admin)
 
 
 @router.post("/api/jung-lab/scheduler/{action}")
@@ -55,8 +55,10 @@ async def control_scheduler(action: str, admin: Dict = Depends(require_master)):
 
 
 @router.get("/api/jung-lab/diagnose")
-async def diagnose_rumination(admin: Dict = Depends(require_master)):
-    return await research_lab_rumination.diagnose_rumination(admin)
+async def diagnose_rumination(request: Request, admin: Dict = Depends(require_master)):
+    return await research_lab_rumination.diagnose_rumination(
+        agent_instance=request.query_params.get("agent_instance"), admin=admin
+    )
 
 
 @router.post("/api/jung-lab/fix-platform")

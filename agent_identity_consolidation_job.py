@@ -15,7 +15,7 @@ from anthropic import Anthropic
 import os
 
 from agent_identity_extractor import AgentIdentityExtractor
-from instance_config import ADMIN_USER_ID
+from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
 from identity_config import (
     IDENTITY_EXTRACTION_ENABLED,
     IDENTITY_CONSOLIDATION_INTERVAL_HOURS,
@@ -42,7 +42,7 @@ def find_database():
     return possible_paths[0]
 
 
-async def run_agent_identity_consolidation():
+async def run_agent_identity_consolidation(agent_instance=None):
     """
     Job principal de consolidação de identidade do agente
 
@@ -83,6 +83,7 @@ async def run_agent_identity_consolidation():
 
         # HybridDatabaseManager usa variáveis de ambiente, não aceita path como argumento
         db = HybridDatabaseManager()
+        instance = str((agent_instance or "").strip() or (getattr(db, "agent_instance", None) or "").strip() or AGENT_INSTANCE).strip()
         cursor = db.conn.cursor()
 
         # Buscar conversas do master admin não processadas
@@ -94,7 +95,7 @@ async def run_agent_identity_consolidation():
             cursor,
             table="conversations",
             relation_column="relation_id",
-            agent_instance=getattr(db, "agent_instance", None),
+            agent_instance=instance,
             prefix="c.",
         )
         cursor.execute(f"""
@@ -155,7 +156,7 @@ async def run_agent_identity_consolidation():
                 "errors": ["Nenhuma chave de LLM disponivel"],
             }
 
-        extractor = AgentIdentityExtractor(db, llm_client)
+        extractor = AgentIdentityExtractor(db, llm_client, agent_instance=instance)
 
         # Processar conversas
         processed_count = 0
@@ -242,7 +243,7 @@ async def run_agent_identity_consolidation():
         # HOOK: Gerar/atualizar self_profile.md do agente após consolidação
         try:
             from user_profile_writer import rebuild_agent_profile_md
-            rebuild_agent_profile_md(db)
+            rebuild_agent_profile_md(db, agent_instance=instance)
             logger.info("✅ [IDENTITY JOB] self_profile.md atualizado após consolidação")
         except Exception as profile_err:
             logger.warning(f"⚠️ [IDENTITY JOB] Falha ao gerar self_profile.md: {profile_err}")

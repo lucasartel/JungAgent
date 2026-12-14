@@ -39,16 +39,16 @@ def get_hybrid_db():
     return _hybrid_db
 
 
-def get_loop_manager():
+def get_loop_manager(agent_instance=None):
     from consciousness_loop import ConsciousnessLoopManager
 
-    return ConsciousnessLoopManager(get_hybrid_db())
+    return ConsciousnessLoopManager(get_hybrid_db(), agent_instance=agent_instance)
 
 
 @router.get("/state")
 async def get_loop_state(request: Request, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager()
+        manager = get_loop_manager(request.query_params.get("agent_instance"))
         from consciousness_loop import MAX_PHASE_PULSE_COUNT
 
         return {
@@ -65,7 +65,7 @@ async def get_loop_state(request: Request, admin: Dict = Depends(require_master)
 @router.get("/events")
 async def get_loop_events(request: Request, limit: int = 30, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager()
+        manager = get_loop_manager(request.query_params.get("agent_instance"))
         return {
             "success": True,
             "events": manager.get_recent_events(limit=limit),
@@ -78,7 +78,7 @@ async def get_loop_events(request: Request, limit: int = 30, admin: Dict = Depen
 @router.get("/results")
 async def get_loop_results(request: Request, limit: int = 20, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager()
+        manager = get_loop_manager(request.query_params.get("agent_instance"))
         return {
             "success": True,
             "results": manager.get_recent_phase_results(limit=limit),
@@ -91,7 +91,7 @@ async def get_loop_results(request: Request, limit: int = 20, admin: Dict = Depe
 @router.post("/sync")
 async def sync_loop(request: Request, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager()
+        manager = get_loop_manager(request.query_params.get("agent_instance"))
         result = await asyncio.to_thread(manager.sync_loop, "manual_admin_trigger", True)
         return {"success": True, "result": result}
     except Exception as e:
@@ -102,7 +102,7 @@ async def sync_loop(request: Request, admin: Dict = Depends(require_master)):
 @router.post("/execute-current")
 async def execute_current_phase(request: Request, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager()
+        manager = get_loop_manager(request.query_params.get("agent_instance"))
         result = await asyncio.to_thread(manager.execute_current_phase, "manual_admin_trigger", True)
         return {"success": True, "result": result}
     except Exception as e:
@@ -116,7 +116,7 @@ async def update_phase_pulse_count(request: Request, admin: Dict = Depends(requi
         payload = await request.json()
         phase = payload.get("phase")
         pulse_count = payload.get("pulse_count")
-        manager = get_loop_manager()
+        manager = get_loop_manager(request.query_params.get("agent_instance"))
         result = await asyncio.to_thread(manager.update_phase_pulse_count, phase, pulse_count)
         return {"success": True, "result": result, "phase_config": manager.get_phase_config()}
     except ValueError as exc:

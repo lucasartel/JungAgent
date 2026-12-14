@@ -30,12 +30,18 @@ class MemoryConsolidator:
     Consolida memórias similares em resumos temáticos
     """
 
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, agent_instance: Optional[str] = None):
         """
         Args:
             db_manager: HybridDatabaseManager instance
         """
         self.db = db_manager
+        from instance_config import AGENT_INSTANCE
+        self.agent_instance = str(
+            (agent_instance or "").strip()
+            or (getattr(db_manager, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
 
     def _resolve_relation_scope(self, user_id: str, relation_id=None):
         """Resolve o escopo e valida a elegibilidade ANTES de ler conversas.
@@ -57,7 +63,7 @@ class MemoryConsolidator:
         if not callable(resolver) or not callable(getter):
             raise ValueError("consent_gate_unavailable_for_consolidation")
         relation_id = resolver(
-            agent_instance=getattr(self.db, "agent_instance", None),
+            agent_instance=self.agent_instance,
             participant_user_id=str(user_id),
             relation_id=relation_id,
         )
@@ -104,7 +110,7 @@ class MemoryConsolidator:
             scope_params.append(str(relation_id))
         elif callable(getattr(self.db, "resolve_relation_id", None)) and "relation_id" in columns:
             scope_sql = " AND relation_id IS NULL"
-        instance = getattr(self.db, "agent_instance", None)
+        instance = self.agent_instance
         if instance and "agent_instance" in columns:
             scope_sql += " AND agent_instance = ?"
             scope_params.append(str(instance))
@@ -184,7 +190,9 @@ class MemoryConsolidator:
         try:
             from engines.participant_files import relation_file_scope
             from user_profile_writer import rebuild_profile_md
-            file_instance, file_relation = relation_file_scope(self.db, user_id, relation_id)
+            file_instance, file_relation = relation_file_scope(
+                self.db, user_id, relation_id, agent_instance=self.agent_instance
+            )
             facts = self.db._get_current_facts(user_id, relation_id=file_relation)
             psychometrics = self.db.get_psychometrics(
                 user_id, relation_id=file_relation, agent_instance=file_instance
@@ -207,30 +215,47 @@ class MemoryConsolidator:
             logger.warning(f"⚠️ Erro ao reconstruir profile.md para {user_id}: {e}")
 
     @staticmethod
-    def _progress_table(conn):
+    def _progress_table(conn, agent_instance=None):
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS consolidation_progress (
+            CREATE TABLE IF NOT EXISTS consolidation_progress_v2 (
+                agent_instance TEXT NOT NULL,
                 user_id TEXT NOT NULL,
                 relation_id TEXT NOT NULL,
                 last_max_ts TEXT,
                 last_count INTEGER NOT NULL DEFAULT 0,
                 last_run_at TEXT NOT NULL,
                 last_ids_json TEXT,
-                PRIMARY KEY (user_id, relation_id)
+                PRIMARY KEY (agent_instance, user_id, relation_id)
             )
             """
         )
+        legacy_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidation_progress'"
+        ).fetchone()
+        if legacy_exists:
+            from instance_config import AGENT_INSTANCE
+            conn.execute(
+                """INSERT OR IGNORE INTO consolidation_progress_v2
+                   (agent_instance, user_id, relation_id, last_max_ts, last_count,
+                    last_run_at, last_ids_json)
+                   SELECT ?, user_id, relation_id, last_max_ts, last_count,
+                          last_run_at, last_ids_json FROM consolidation_progress""",
+                # The legacy table predates instance scoping and belongs only
+                # to the configured default instance. Never copy it into an
+                # arbitrary instance that happens to initialize this table.
+                (str(AGENT_INSTANCE),),
+            )
         conn.commit()
 
     def _load_progress(self, user_id: str, relation_id) -> Optional[Dict[str, Any]]:
         try:
             conn = self.db.conn
-            self._progress_table(conn)
+            self._progress_table(conn, self.agent_instance)
             row = conn.execute(
                 "SELECT last_max_ts, last_count, last_run_at, last_ids_json"
-                " FROM consolidation_progress WHERE user_id = ? AND relation_id = ?",
-                (str(user_id), str(relation_id)),
+                " FROM consolidation_progress_v2 WHERE agent_instance = ? AND user_id = ? AND relation_id = ?",
+                (str(self.agent_instance), str(user_id), str(relation_id)),
             ).fetchone()
         except Exception as e:
             logger.warning(f"⚠️ Erro ao ler marca de progresso de {user_id}: {e}")
@@ -253,19 +278,20 @@ class MemoryConsolidator:
     ) -> None:
         try:
             conn = self.db.conn
-            self._progress_table(conn)
+            self._progress_table(conn, self.agent_instance)
             conn.execute(
                 """
-                INSERT INTO consolidation_progress
-                    (user_id, relation_id, last_max_ts, last_count, last_run_at, last_ids_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, relation_id) DO UPDATE SET
+                INSERT INTO consolidation_progress_v2
+                    (agent_instance, user_id, relation_id, last_max_ts, last_count, last_run_at, last_ids_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_instance, user_id, relation_id) DO UPDATE SET
                     last_max_ts = excluded.last_max_ts,
                     last_count = excluded.last_count,
                     last_run_at = excluded.last_run_at,
                     last_ids_json = excluded.last_ids_json
                 """,
                 (
+                    str(self.agent_instance),
                     str(user_id),
                     str(relation_id),
                     str(max_ts or ""),
@@ -417,7 +443,7 @@ MÉTRICAS DO PERÍODO:
             pattern_columns = {
                 row[1] for row in cursor.execute("PRAGMA table_info(user_patterns)")
             }
-            instance = getattr(self.db, "agent_instance", None)
+            instance = self.agent_instance
             scope_sql = ""
             scope_params = []
             if relation_id and "relation_id" in pattern_columns:
@@ -569,7 +595,7 @@ Seja conciso mas informativo. Máximo 200 palavras."""
             raise LLMSummaryError(f"llm_summary_failed: {e}") from e
 
 
-def run_consolidation_job(db_manager):
+def run_consolidation_job(db_manager, agent_instance=None):
     """
     Job para rodar consolidação em todos os usuários (síncrono)
 
@@ -590,7 +616,11 @@ def run_consolidation_job(db_manager):
         )
         return
 
-    consolidator = MemoryConsolidator(db_manager)
+    consolidator = (
+        MemoryConsolidator(db_manager)
+        if agent_instance is None
+        else MemoryConsolidator(db_manager, agent_instance=agent_instance)
+    )
 
     # Buscar todos os usuários
     cursor = db_manager.conn.cursor()
@@ -621,7 +651,7 @@ def run_consolidation_job(db_manager):
     logger.info("✅ Job de consolidação concluído")
 
 
-async def run_consolidation_job_async(db_manager):
+async def run_consolidation_job_async(db_manager, agent_instance=None):
     """
     Versão assíncrona do job de consolidação (para APScheduler AsyncIO)
 
@@ -630,7 +660,7 @@ async def run_consolidation_job_async(db_manager):
     """
     import asyncio
     # Executar a versão síncrona em thread separada para não bloquear event loop
-    await asyncio.to_thread(run_consolidation_job, db_manager)
+    await asyncio.to_thread(run_consolidation_job, db_manager, agent_instance)
 
 
 async def memory_consolidation_scheduler(

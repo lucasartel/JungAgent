@@ -180,9 +180,9 @@ def load_latest_pressure_state_from_sqlite(
 
 
 class WillPressureEngine:
-    def __init__(self, db_manager, threshold: Optional[float] = None):
+    def __init__(self, db_manager, threshold: Optional[float] = None, agent_instance: Optional[str] = None):
         self.db = db_manager
-        self.agent_instance = getattr(db_manager, "agent_instance", None) or os.getenv("AGENT_INSTANCE", "jung_v1")
+        self.agent_instance = str((agent_instance or "").strip() or (getattr(db_manager, "agent_instance", None) or "").strip() or os.getenv("AGENT_INSTANCE", "jung_v1")).strip()
         resolved_threshold = threshold
         if resolved_threshold is None:
             resolved_threshold = get_setting_value("will_pressure_threshold", db_manager)

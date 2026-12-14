@@ -21,15 +21,22 @@ logger = logging.getLogger(__name__)
 
 
 class AgentMetaConsciousnessEngine:
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, agent_instance: Optional[str] = None):
         self.db = db_manager
-        self.agent_instance = AGENT_INSTANCE
+        self.agent_instance = str(
+            (agent_instance or "").strip()
+            or (getattr(db_manager, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
 
     def _query_scope(self, user_id: str):
         from core.db.relation_scope import resolve_relation_query_scope
 
         return resolve_relation_query_scope(
-            self.db, user_id, agent_instance=self.agent_instance
+            self.db,
+            user_id,
+            agent_instance=self.agent_instance,
+            bound_instance=self.agent_instance,
         )
 
     def _truncate(self, text: str, limit: int = 220) -> str:
@@ -62,19 +69,29 @@ class AgentMetaConsciousnessEngine:
                 return {}
         return {}
 
+    def _instance_read_scope(self, cursor, table: str):
+        from engines.will_scope import resolve_instance, table_columns
+
+        if "agent_instance" not in table_columns(cursor, table):
+            return "", []
+        return " AND (agent_instance = ? OR agent_instance IS NULL)", [
+            resolve_instance(self.agent_instance)
+        ]
+
     def _recent_conversations(self, user_id: str, limit: int = 3) -> List[Dict[str, str]]:
         scope = self._query_scope(user_id)
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         cursor = self.db.conn.cursor()
+        instance_clause, instance_params = self._instance_read_scope(cursor, "conversations")
         cursor.execute(
             f"""
             SELECT user_input, ai_response, timestamp
             FROM conversations
-            WHERE user_id = ?{clause}
+            WHERE user_id = ?{instance_clause}{clause}
             ORDER BY timestamp DESC
             LIMIT ?
             """,
-            (user_id, *clause_params, limit),
+            (user_id, *instance_params, *clause_params, limit),
         )
         items: List[Dict[str, str]] = []
         for row in cursor.fetchall():
@@ -91,15 +108,18 @@ class AgentMetaConsciousnessEngine:
         scope = self._query_scope(user_id)
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         cursor = self.db.conn.cursor()
+        instance_clause, instance_params = self._instance_read_scope(
+            cursor, "rumination_insights"
+        )
         cursor.execute(
             f"""
             SELECT full_message
             FROM rumination_insights
-            WHERE user_id = ?{clause}
+            WHERE user_id = ?{instance_clause}{clause}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (user_id, *clause_params, limit),
+            (user_id, *instance_params, *clause_params, limit),
         )
         return [self._truncate(row["full_message"], 200) for row in cursor.fetchall() if row["full_message"]]
 
@@ -193,7 +213,9 @@ class AgentMetaConsciousnessEngine:
     def _latest_will(self, user_id: str) -> Optional[Dict[str, str]]:
         from will_engine import load_latest_will_state
 
-        state = load_latest_will_state(self.db, user_id=user_id)
+        state = load_latest_will_state(
+            self.db, user_id=user_id, agent_instance=self.agent_instance
+        )
         if not state:
             return None
         return {

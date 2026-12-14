@@ -60,12 +60,17 @@ class IdentityRuminationBridge:
     4. Contradições não resolvidas → Novas tensões de ruminação
     """
 
-    def __init__(self, db_connection):
+    def __init__(self, db_connection, agent_instance: Optional[str] = None):
         """
         Args:
             db_connection: Conexão SQLite (HybridDatabaseManager)
         """
         self.db = db_connection
+        self.agent_instance = str(
+            (agent_instance or "").strip()
+            or (getattr(db_connection, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
 
     def _scope(
         self,
@@ -73,7 +78,7 @@ class IdentityRuminationBridge:
         relation_id: Optional[str] = None,
     ) -> tuple[str, Optional[str]]:
         participant = str(user_id or ADMIN_USER_ID)
-        instance = (getattr(self.db, "agent_instance", None) or AGENT_INSTANCE).strip()
+        instance = self.agent_instance
         resolver = getattr(self.db, "resolve_relation_id", None)
         resolved_relation = relation_id
         if callable(resolver):

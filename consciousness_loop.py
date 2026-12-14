@@ -92,9 +92,9 @@ PHASE_BY_KEY = {phase.key: phase for phase in PHASES}
 
 
 class ConsciousnessLoopManager:
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, agent_instance=None):
         self.db = db_manager
-        self.agent_instance = AGENT_INSTANCE
+        self.agent_instance = str((agent_instance or "").strip() or (getattr(db_manager, "agent_instance", None) or "").strip() or AGENT_INSTANCE).strip()
         self.admin_user_id = ADMIN_USER_ID
         from engines.loop_post_commit_integration import ensure_schema
         from engines.loop_failure_post_commit_integration import ensure_schema as ensure_failure_schema
@@ -1506,10 +1506,16 @@ class ConsciousnessLoopManager:
 
     def _count_dream_rumination_fragments(self) -> int:
         try:
+            from engines.will_scope import instance_where_clause
+
+            cursor = self.db.conn.cursor()
+            instance_clause, instance_params = instance_where_clause(
+                cursor, "rumination_fragments", self.agent_instance
+            )
             return self._count_rows(
                 "rumination_fragments",
-                "user_id = ? AND source_kind = ?",
-                (self.admin_user_id, "dream"),
+                f"user_id = ? AND source_kind = ?{instance_clause}",
+                (self.admin_user_id, "dream", *instance_params),
             )
         except Exception as exc:
             logger.debug("LOOP DREAM sem contagem de fragmentos oniricos: %s", exc)
@@ -1582,7 +1588,7 @@ class ConsciousnessLoopManager:
             try:
                 from agent_identity_context_builder import AgentIdentityContextBuilder
 
-                builder = AgentIdentityContextBuilder(self.db)
+                builder = AgentIdentityContextBuilder(self.db, agent_instance=self.agent_instance)
                 current_state = builder.build_current_mind_state(
                     user_id=self.admin_user_id,
                     style="concise",
@@ -2201,14 +2207,14 @@ class ConsciousnessLoopManager:
 
         self._promote_from_placeholder(result)
         extractions_before = self._count_rows("agent_identity_extractions")
-        consolidation_result = asyncio.run(run_agent_identity_consolidation())
-        builder = AgentIdentityContextBuilder(self.db)
+        consolidation_result = asyncio.run(run_agent_identity_consolidation(agent_instance=self.agent_instance))
+        builder = AgentIdentityContextBuilder(self.db, agent_instance=self.agent_instance)
         current_state = builder.build_current_mind_state(
             user_id=self.admin_user_id,
             style="concise",
         )
         current_state = self._inject_working_memory_context(result, current_state)
-        meta_engine = AgentMetaConsciousnessEngine(self.db)
+        meta_engine = AgentMetaConsciousnessEngine(self.db, agent_instance=self.agent_instance)
         meta_reading = meta_engine.generate_cycle_reading(
             user_id=self.admin_user_id,
             cycle_id=result["cycle_id"],
@@ -2216,7 +2222,7 @@ class ConsciousnessLoopManager:
             trigger_source="consciousness_loop_identity",
         )
         relational_snapshot = self._refresh_relational_state_snapshot(result)
-        will_engine = WillEngine(self.db)
+        will_engine = WillEngine(self.db, agent_instance=self.agent_instance)
         preliminary_will = will_engine.refresh_cycle_state(
             user_id=self.admin_user_id,
             cycle_id=result["cycle_id"],
@@ -2528,7 +2534,7 @@ class ConsciousnessLoopManager:
         from identity_rumination_bridge import IdentityRuminationBridge
 
         self._promote_from_placeholder(result)
-        ruminator = RuminationEngine(self.db)
+        ruminator = RuminationEngine(self.db, agent_instance=self.agent_instance)
         before_stats = ruminator.get_stats(self.admin_user_id)
         bridge_metrics = {
             "tensions_to_contradictions": 0,
@@ -2544,7 +2550,7 @@ class ConsciousnessLoopManager:
         )
 
         if phase_mode == "extro":
-            bridge = IdentityRuminationBridge(self.db)
+            bridge = IdentityRuminationBridge(self.db, agent_instance=self.agent_instance)
             bridge_metrics["contradictions_to_rumination"] = bridge.feed_contradictions_to_rumination()
 
         detection_stats = ruminator.drain_detection_backlog(self.admin_user_id)
@@ -2552,7 +2558,7 @@ class ConsciousnessLoopManager:
         after_digest_stats = ruminator.get_stats(self.admin_user_id)
 
         if phase_mode == "extro":
-            bridge = IdentityRuminationBridge(self.db)
+            bridge = IdentityRuminationBridge(self.db, agent_instance=self.agent_instance)
             bridge_metrics["tensions_to_contradictions"] = bridge.sync_mature_tensions_to_contradictions()
             bridge_metrics["insights_to_core"] = bridge.sync_mature_insights_to_core()
             bridge_metrics["fragments_to_possible_selves"] = bridge.sync_fragments_to_possible_selves()
@@ -2566,7 +2572,7 @@ class ConsciousnessLoopManager:
                 if delivered_insight_id:
                     from will_pressure import WillPressureEngine
 
-                    pressure_engine = WillPressureEngine(self.db)
+                    pressure_engine = WillPressureEngine(self.db, agent_instance=self.agent_instance)
                     delivery_relief_state = pressure_engine.apply_rumination_delivery_relief(
                         user_id=self.admin_user_id,
                         cycle_id=result["cycle_id"],
@@ -2722,8 +2728,17 @@ class ConsciousnessLoopManager:
         from world_consciousness import world_consciousness
 
         self._promote_from_placeholder(result)
-        will_before = self._count_rows("agent_will_states", "user_id = ?", (self.admin_user_id,))
-        builder = AgentIdentityContextBuilder(self.db)
+        from engines.will_scope import instance_where_clause
+
+        cursor = self.db.conn.cursor()
+        instance_clause, instance_params = instance_where_clause(
+            cursor, "agent_will_states", self.agent_instance
+        )
+        will_before = self._count_rows(
+            "agent_will_states", f"user_id = ?{instance_clause}",
+            (self.admin_user_id, *instance_params),
+        )
+        builder = AgentIdentityContextBuilder(self.db, agent_instance=self.agent_instance)
         current_state = builder.build_current_mind_state(
             user_id=self.admin_user_id,
             style="concise",
@@ -2731,7 +2746,7 @@ class ConsciousnessLoopManager:
         current_state = self._inject_working_memory_context(result, current_state)
         world_state = world_consciousness.get_world_state(force_refresh=False)
         relational_snapshot = self._refresh_relational_state_snapshot(result)
-        will_engine = WillEngine(self.db)
+        will_engine = WillEngine(self.db, agent_instance=self.agent_instance)
         will_result = will_engine.refresh_cycle_state(
             user_id=self.admin_user_id,
             cycle_id=result["cycle_id"],
@@ -2740,7 +2755,10 @@ class ConsciousnessLoopManager:
             current_state=current_state,
             world_state=world_state,
         )
-        will_after = self._count_rows("agent_will_states", "user_id = ?", (self.admin_user_id,))
+        will_after = self._count_rows(
+            "agent_will_states", f"user_id = ?{instance_clause}",
+            (self.admin_user_id, *instance_params),
+        )
         result["raw_result"]["will_result"] = will_result
         result["metrics"]["will_states_delta"] = max(0, will_after - will_before)
         result["metrics"]["saber_score"] = will_result.get("saber_score", 0.0)
