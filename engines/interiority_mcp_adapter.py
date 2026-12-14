@@ -132,15 +132,15 @@ class InteriorityMCPAdapter:
             "tokens": tokens if type(tokens) is int and tokens >= 0 else None,
             "cost": cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None,
         }
-        self.events.append(event)
         if scope:
-            with db_lock(self.db), self.db.conn:
+            with db_write(self.db):
                 self.db.conn.execute("""INSERT INTO interiority_mcp_events
                     (agent_instance, relation_id, operation, contract_version,
                      duration_ms, status, error_code, tokens, cost)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (scope[0], scope[1], event["operation"], event["contract_version"],
                      event["duration_ms"], status, code, event["tokens"], event["cost"]))
+        self.events.append(event)
 
     def call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         args = {} if arguments is None else arguments

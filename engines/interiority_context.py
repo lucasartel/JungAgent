@@ -95,14 +95,17 @@ def _current_anchor_support(
 def _has_direct_polarity_conflict(item: str, source: str) -> bool:
     """Detect explicit, same-subject reversals without cross-clause matches."""
     def proposition(text: str):
-        normalized = unicodedata.normalize("NFKD", text.casefold())
+        # Preserve the accented copula before accent folding. Otherwise ``é``
+        # becomes ``e`` and is mistaken for the clause conjunction.
+        normalized = text.casefold().replace("é", "__copula__")
+        normalized = unicodedata.normalize("NFKD", normalized)
         normalized = "".join(char for char in normalized if not unicodedata.combining(char))
         normalized = re.sub(r"\s+", " ", normalized)
         patterns = (
-            ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:quitad[oa]s?|pag[oa]s?))\b"),
+            ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:concluid[oa]s?|complet[oa]s?))\b"),
+            ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:quitad[oa]s?|pag[oa]s?))\b"),
             ("paid", r"\b(?:quitad[oa]s?|pag[oa]s?)\b"),
             ("complete", r"\b(?:concluid[oa]s?|complet[oa]s?)\b"),
-            ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:concluid[oa]s?|complet[oa]s?))\b"),
             ("accepted", r"\b(?:aceit[oa]s?|aprovad[oa]s?)\b"),
             ("rejected", r"\b(?:recusad[oa]s?|rejeitad[oa]s?)\b"),
             ("active", r"\bativ[oa]s?\b"),
@@ -118,7 +121,7 @@ def _has_direct_polarity_conflict(item: str, source: str) -> bool:
                     prefix = clause[:match.start()]
                     subject_words = set(re.findall(r"[a-z]+", prefix)) - {
                         "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
-                        "foi", "esta", "e", "nao", "ja", "em", "ficou", "segue",
+                        "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ficou", "segue",
                     }
                     found.append((polarity, subject_words))
                     break
@@ -131,7 +134,11 @@ def _has_direct_polarity_conflict(item: str, source: str) -> bool:
     source_facts = proposition(source)
     for item_polarity, item_subject in item_facts:
         for source_polarity, source_subject in source_facts:
-            same_subject = bool(item_subject and source_subject and item_subject & source_subject)
+            overlap = item_subject & source_subject
+            generic_subjects = {"conta", "pedido", "processo", "caso", "item"}
+            same_subject = bool(overlap) and (
+                len(overlap) >= 2 or not overlap.issubset(generic_subjects)
+            )
             if same_subject and opposites.get(item_polarity) == source_polarity:
                 return True
     return False

@@ -298,11 +298,17 @@ def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp
     ("Aluguel não quitado", "Aluguel quitado", "contradicted", False),
     ("Aluguel quitado e comércio aberto", "Aluguel quitado", "verified", True),
     ("Aluguel em aberto", "Aluguel quitado", "contradicted", False),
+    ("Projeto não foi concluído", "Projeto concluído", "contradicted", False),
+    ("Aluguel não foi quitado", "Aluguel quitado", "contradicted", False),
+    ("Aluguel é pendente", "Aluguel quitado", "contradicted", False),
+    ("Conta de água paga e conta de luz pendente", "Conta de água paga", "verified", True),
 ])
 def test_context_anchor_polarity_is_subject_and_clause_scoped(
     tmp_path, source, claim, expected, supported
 ):
     db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    from core.db.derived_corrections import ensure_schema
+    ensure_schema(db)
     db.conn.execute("UPDATE conversations SET user_input=?, ai_response='' WHERE id=?",
                     (source, conversation))
     exp = adapter.call("experience.intake", {
@@ -320,10 +326,17 @@ def test_context_anchor_polarity_is_subject_and_clause_scoped(
 
 
 @pytest.mark.parametrize("failure_stage", ["after_anchor", "after_experience"])
+@pytest.mark.parametrize("external_transaction", [False, True])
 def test_conversation_exchange_rolls_back_anchor_and_experience_together(
-    tmp_path, monkeypatch, failure_stage
+    tmp_path, monkeypatch, failure_stage, external_transaction
 ):
     db, _relation, _conversation, _proof, circuit, adapter, claims = _setup(tmp_path)
+    if external_transaction:
+        db.conn.execute("BEGIN")
+        db.conn.execute("INSERT INTO interiority_mcp_cycles "
+                        "(agent_instance, relation_id, cycle_ref, intention, result) "
+                        "VALUES (?, ?, 'caller-owned', 'kept', NULL)",
+                        (_INSTANCE_A, claims["relation_id"]))
     original_intake = circuit.intake_experience
 
     def fail_after_anchor(**kwargs):
@@ -339,6 +352,13 @@ def test_conversation_exchange_rolls_back_anchor_and_experience_together(
         })
     assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
     assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+    if external_transaction:
+        assert db.conn.in_transaction
+        assert db.conn.execute("SELECT intention FROM interiority_mcp_cycles "
+                               "WHERE cycle_ref='caller-owned'").fetchone()[0] == "kept"
+        db.conn.rollback()
+        assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_cycles "
+                               "WHERE cycle_ref='caller-owned'").fetchone()[0] == 0
 
 
 def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):
