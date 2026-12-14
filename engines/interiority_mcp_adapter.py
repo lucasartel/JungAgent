@@ -357,6 +357,20 @@ class InteriorityMCPAdapter:
                     (agent_instance, relation_id, cycle_ref, intention, result)
                     VALUES (?, ?, ?, ?, NULL)""",
                     (agent_instance, relation_id, cycle_ref, intention))
+                stored = self.db.conn.execute(
+                    """SELECT intention FROM interiority_mcp_cycles
+                       WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""",
+                    (agent_instance, relation_id, cycle_ref),
+                ).fetchone()
+            # The deterministic exchange reference can already belong to a
+            # regular host cycle. Never return a simulation proposal unless
+            # that exact shadow intention is the row SQLite actually kept.
+            if stored is None or stored["intention"] != intention:
+                will_signal = {
+                    "status": "deferred",
+                    "reason": "will_intention_reference_conflict",
+                    "proposal": None,
+                }
         return {
             "contract_version": CONTRACT_VERSION,
             "operation": "conversation.exchange",

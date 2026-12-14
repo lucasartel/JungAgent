@@ -403,7 +403,7 @@ def test_exchange_idempotent_replay_keeps_persisted_will_when_pressure_changes(t
     first = adapter.call("conversation.exchange", args)
     assert first["will_signal"]["will_name"] == "saber"
 
-    engine._update_state(row["id"], saber_pressure=PRESSURE_THRESHOLD + 2,
+    engine._update_state(row["id"], saber_pressure=0,
         relacionar_pressure=0, expressar_pressure=PRESSURE_THRESHOLD + 6,
         dominant_pressure="expressar", threshold_crossed=1,
         source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
@@ -415,12 +415,61 @@ def test_exchange_idempotent_replay_keeps_persisted_will_when_pressure_changes(t
     ).fetchone()
     intent = json.loads(persisted["intention"])
     assert replay["experience"]["reused"] is True
-    # Current dual-pressure conflict blocks either proposal, so replay must
-    # defer instead of returning expressar against the persisted saber intent.
+    # The dominant will changed completely. Replay must defer instead of
+    # returning expressar against the persisted saber intention.
     assert replay["will_signal"]["status"] == "deferred"
-    assert replay["will_signal"]["reason"] == "will_conflict"
+    assert replay["will_signal"]["reason"] == "will_ineligible"
     assert intent["will"] == "saber"
     assert replay["will_signal"]["proposal"] is None
+
+
+def test_exchange_defers_when_deterministic_cycle_ref_belongs_to_regular_cycle(tmp_path):
+    import hashlib
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    key = "cycle-reference-collision"
+    cycle_ref = "mcp:" + hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
+    # A normal public cycle claims the reference before exchange writes its
+    # shadow row. The ignored INSERT must not leave a proposed response.
+    ordinary = adapter.call("cycle.record_intention", {**claims, "cycle_ref": cycle_ref})
+    assert ordinary["intention"] == "recorded"
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    state = engine._get_or_create_state(
+        "alice", cycle_id="collision-pressure", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(state["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0, dominant_pressure="saber",
+        threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+
+    result = adapter.call("conversation.exchange", {
+        **claims, "content": "turn with occupied cycle reference",
+        "idempotency_key": key,
+    })
+    persisted = db.conn.execute(
+        "SELECT intention, result, execution_confirmed FROM interiority_mcp_cycles "
+        "WHERE agent_instance=? AND relation_id=? AND cycle_ref=?",
+        (_INSTANCE_A, relation, cycle_ref),
+    ).fetchone()
+    assert result["will_signal"] == {
+        "status": "deferred", "reason": "will_intention_reference_conflict",
+        "proposal": None,
+    }
+    assert tuple(persisted) == ("recorded", None, "unknown")
+
+    completed = adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": cycle_ref, "status": "ok"})
+    persisted_after_result = db.conn.execute(
+        "SELECT intention, result, execution_confirmed FROM interiority_mcp_cycles "
+        "WHERE agent_instance=? AND relation_id=? AND cycle_ref=?",
+        (_INSTANCE_A, relation, cycle_ref),
+    ).fetchone()
+    assert tuple(persisted_after_result) == ("recorded", "ok", "confirmed")
+    assert completed["intention"] == "recorded"
 
 
 def test_ordinary_failed_cycle_does_not_contain_independent_shadow_will(tmp_path):
