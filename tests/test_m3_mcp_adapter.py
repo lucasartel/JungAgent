@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import copy
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -276,6 +277,117 @@ def test_context_withholds_content_when_anchor_is_no_longer_available(tmp_path):
     assert experience["content"] is None
 
 
+def test_exchange_uses_scoped_will_signal_and_instance_proactivity_gate(tmp_path, monkeypatch):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from will_pressure import PRESSURE_THRESHOLD
+    from datetime import datetime, timezone
+    import will_engine
+
+    observed = []
+
+    def scoped_will_state(_db, **scope):
+        observed.append(scope)
+        return {"pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 4,
+            "relacionar_pressure": 0,
+            "expressar_pressure": 0,
+            "dominant_pressure": "saber",
+            "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }, "will_conflict": None}
+
+    monkeypatch.setattr(will_engine, "load_latest_will_state", scoped_will_state)
+    args = {**claims, "content": "turno com vontade", "idempotency_key": "will-enabled"}
+    enabled = adapter.call("conversation.exchange", args)
+    assert enabled["will_signal"]["status"] == "proposed"
+    assert enabled["will_signal"]["will_name"] == "saber"
+    assert observed[-1]["agent_instance"] == _INSTANCE_A
+    assert observed[-1]["relation_id"] == relation
+    assert observed[-1]["user_id"] == "alice"
+
+    db.update_agent_instance_proactivity(_INSTANCE_A, False)
+    disabled = adapter.call("conversation.exchange", {
+        **args, "idempotency_key": "will-disabled",
+    })
+    assert disabled["will_signal"] == {"status": "disabled", "proposal": None}
+    assert disabled["context"]["reason"] is None
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 4,
+            "relacionar_pressure": 0,
+            "expressar_pressure": 0,
+            "dominant_pressure": "saber",
+            "threshold_crossed": 1,
+            "last_action_status": "failed",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    after_failure = adapter.call("conversation.exchange", {
+        **args, "idempotency_key": "will-after-failure",
+    })
+    assert after_failure["will_signal"] == {
+        "status": "deferred", "reason": "prior_attempt_not_confirmed",
+        "proposal": None,
+    }
+
+
+def test_exchange_defers_conflicted_will_signal_and_reflects_scoped_identity(
+    tmp_path, monkeypatch
+):
+    db, relation, conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    import will_engine
+    from will_pressure import PRESSURE_THRESHOLD
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "will_conflict": "saber versus expressar",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 3,
+            "relacionar_pressure": 0,
+            "expressar_pressure": PRESSURE_THRESHOLD + 2,
+            "dominant_pressure": "saber",
+            "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    monkeypatch.setattr(
+        "agent_identity_context_builder.AgentIdentityContextBuilder._identity_table_exists",
+        lambda *_a: True,
+    )
+    monkeypatch.setattr(
+        "agent_identity_context_builder.AgentIdentityContextBuilder._resolve_identity_relation",
+        lambda _builder, _user: relation,
+    )
+    monkeypatch.setattr(
+        "agent_identity_context_builder.AgentIdentityContextBuilder._get_nuclear_beliefs",
+        lambda *_a: [{
+            "content": "responde com curiosidade",
+            "certainty": 0.8,
+            "supporting_conversation_ids": json.dumps([conversation]),
+        }],
+    )
+    monkeypatch.setattr(
+        "core.db.knowledge_question_anchors.verify_anchor_support",
+        lambda _db, refs, **_kw: {"refs": {ref: "verified" for ref in refs}},
+    )
+    exchange = adapter.call("conversation.exchange", {
+        **claims, "content": "pedido", "idempotency_key": "identity-and-conflict",
+    })
+    assert exchange["will_signal"] == {
+        "status": "deferred", "reason": "will_conflict", "proposal": None,
+    }
+    assert exchange["identity_reflection"] == [{
+        "content": "responde com curiosidade", "certainty": 0.8,
+        "source_refs": [f"conversation#{conversation}"],
+    }]
+    assert exchange["context"]["scope"]["relation_id"] == relation
+
+
 def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp_path):
     db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
     from core.db.derived_corrections import ensure_schema
@@ -444,8 +556,12 @@ def test_conversation_exchange_keeps_instance_and_relation_context_isolated(tmp_
     relation_b = _register(db, "bob", instance=instance_b)
     _conversation(db, relation_b, instance=instance_b, user="bob")
     issued_b = _issued(db, "bob", relation_b, instance=instance_b)
-    circuit_b = InteriorityCircuit(db, _generator, agent_instance=instance_b)
-    adapter_b = InteriorityMCPAdapter(db, circuit_b, issued_b["secret"])
+    # Each adapter is bound to its own server-side instance over the same
+    # database connection, as the deployed per-instance circuit is configured.
+    db_b = copy.copy(db)
+    db_b.agent_instance = instance_b
+    circuit_b = InteriorityCircuit(db_b, _generator, agent_instance=instance_b)
+    adapter_b = InteriorityMCPAdapter(db_b, circuit_b, issued_b["secret"])
     claims_b = {
         "agent_instance": instance_b,
         "participant_user_id": "bob",

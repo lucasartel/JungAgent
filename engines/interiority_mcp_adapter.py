@@ -6,6 +6,7 @@ import json
 import math
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 from core.db.interiority_store import CONTRACT_VERSION
@@ -290,17 +291,130 @@ class InteriorityMCPAdapter:
             relation_id=relation_id,
         )
         instance = self.db.get_agent_instance(agent_instance)
+        proactivity_enabled = (
+            bool(instance["proactivity_enabled"])
+            if instance is not None and "proactivity_enabled" in instance
+            else False
+        )
+        will_signal = self._current_will_signal(
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+            enabled=proactivity_enabled,
+        )
+        identity_reflection = self._current_identity_reflection(
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+        )
         return {
             "contract_version": CONTRACT_VERSION,
             "operation": "conversation.exchange",
             "experience": experience,
             "context": context,
             "posture": posture,
-            "proactivity_enabled": (
-                bool(instance["proactivity_enabled"])
-                if instance is not None and "proactivity_enabled" in instance
-                else None
-            ),
+            "proactivity_enabled": proactivity_enabled if instance is not None else None,
+            "will_signal": will_signal,
+            "identity_reflection": identity_reflection,
+        }
+
+    def _current_identity_reflection(self, *, agent_instance, participant_user_id,
+                                     relation_id):
+        """Return only relation-visible identity beliefs with live evidence."""
+        from agent_identity_context_builder import AgentIdentityContextBuilder
+        from core.db.knowledge_question_anchors import verify_anchor_support
+
+        builder = AgentIdentityContextBuilder(self.db, agent_instance=agent_instance)
+        cursor = self.db.conn.cursor()
+        if not builder._identity_table_exists(cursor, "agent_identity_core"):
+            return []
+        if builder._resolve_identity_relation(participant_user_id) != relation_id:
+            return []
+        beliefs = builder._get_nuclear_beliefs(cursor, 3, relation_id)
+        reflected = []
+        for belief in beliefs:
+            try:
+                ids = json.loads(belief.get("supporting_conversation_ids") or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ids, list) or not ids:
+                continue
+            refs = [f"conversation#{int(value)}" for value in ids
+                    if str(value).isdigit() and int(value) > 0]
+            if len(refs) != len(ids):
+                continue
+            support = verify_anchor_support(
+                self.db, refs, agent_instance=agent_instance,
+                relation_id=relation_id, participant_user_id=participant_user_id,
+            )
+            if (len(support.get("refs") or {}) != len(refs)
+                    or any(verdict != "verified"
+                           for verdict in support.get("refs", {}).values())):
+                continue
+            reflected.append({
+                "content": belief.get("content"),
+                "certainty": belief.get("certainty"),
+                "source_refs": refs,
+            })
+        return reflected
+
+    def _current_will_signal(self, *, agent_instance, participant_user_id,
+                             relation_id, enabled):
+        """Expose a non-executing, Relation-scoped signal from persisted WILL state."""
+        from will_engine import load_latest_will_state
+
+        state = load_latest_will_state(
+            self.db,
+            user_id=participant_user_id,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+            scope_kind="relation",
+        )
+        pressure = (state or {}).get("pressure_state") or {}
+        values = {
+            name: float(pressure.get(f"{name}_pressure") or 0.0)
+            for name in ("saber", "relacionar", "expressar")
+        }
+        if not pressure:
+            return {"status": "unavailable", "proposal": None}
+        updated_at = str(pressure.get("updated_at") or "")[:10]
+        current_day = datetime.now(timezone.utc).date().isoformat()
+        if updated_at != current_day:
+            return {"status": "deferred", "reason": "will_state_not_current",
+                    "proposal": None}
+
+        # The persisted threshold flag can be true because a non-dominant
+        # pressure crossed it. Require an unambiguous dominant pressure and
+        # withhold under conflict or uncertain state.
+        from will_pressure import PRESSURE_THRESHOLD
+        from instance_settings import get_setting_value
+        try:
+            threshold = float(get_setting_value("will_pressure_threshold", self.db)
+                              or PRESSURE_THRESHOLD)
+        except (TypeError, ValueError):
+            threshold = PRESSURE_THRESHOLD
+        active = [name for name, value in values.items() if value >= threshold]
+        dominant = pressure.get("dominant_pressure")
+        conflict = len(active) > 1 or bool((state or {}).get("will_conflict"))
+        if not enabled:
+            return {"status": "disabled", "proposal": None}
+        if conflict:
+            return {"status": "deferred", "reason": "will_conflict", "proposal": None}
+        last_status = str(pressure.get("last_action_status") or "").lower()
+        if last_status in {"failed", "refused", "delivery_uncertain"}:
+            return {"status": "deferred", "reason": "prior_attempt_not_confirmed",
+                    "proposal": None}
+        if not pressure.get("threshold_crossed") or dominant not in active:
+            return {"status": "quiet", "proposal": None}
+        return {
+            "status": "proposed",
+            "proposal": "review_relevant_question" if dominant == "saber"
+            else "resume_relation_topic" if dominant == "relacionar"
+            else "offer_relevant_expression",
+            "will_name": dominant,
+            "pressure": values[dominant],
+            "threshold": threshold,
+            "source": "scoped_will_pressure_state",
         }
 
     def _current_posture(self, *, agent_instance, participant_user_id, relation_id):
