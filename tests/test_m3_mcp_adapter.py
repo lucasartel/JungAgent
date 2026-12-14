@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -841,6 +842,56 @@ def test_conversation_exchange_rolls_back_anchor_and_experience_together(
         db.conn.rollback()
         assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_cycles "
                                "WHERE cycle_ref='caller-owned'").fetchone()[0] == 0
+
+
+def test_adapter_construction_does_not_commit_concurrent_exchange(tmp_path, monkeypatch):
+    db, _relation, _conversation, issued, circuit, adapter, claims = _setup(tmp_path)
+    anchor_written = threading.Event()
+    competing_schema_entered = threading.Event()
+    errors = []
+    from engines import interiority_mcp_adapter as adapter_module
+    original_ensure_schema = adapter_module.ensure_mcp_schema
+    original_register = circuit.register_mcp_host_anchor
+
+    def signal_schema_entry(database):
+        competing_schema_entered.set()
+        return original_ensure_schema(database)
+
+    monkeypatch.setattr(adapter_module, "ensure_mcp_schema", signal_schema_entry)
+
+    def pause_after_anchor(**kwargs):
+        result = original_register(**kwargs)
+        anchor_written.set()
+        assert competing_schema_entered.wait(5)
+        raise RuntimeError("injected concurrent failure after anchor")
+
+    monkeypatch.setattr(circuit, "register_mcp_host_anchor", pause_after_anchor)
+
+    def exchange():
+        try:
+            adapter.call("conversation.exchange", {
+                **claims, "content": "concurrent transactional turn",
+                "idempotency_key": "concurrent-construction",
+            })
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    def construct_adapter():
+        assert anchor_written.wait(5)
+        InteriorityMCPAdapter(db, circuit, issued["secret"])
+
+    exchange_thread = threading.Thread(target=exchange)
+    constructor_thread = threading.Thread(target=construct_adapter)
+    exchange_thread.start()
+    constructor_thread.start()
+    exchange_thread.join(10)
+    constructor_thread.join(10)
+
+    assert not exchange_thread.is_alive()
+    assert not constructor_thread.is_alive()
+    assert errors == ["injected concurrent failure after anchor"]
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
 
 
 def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):

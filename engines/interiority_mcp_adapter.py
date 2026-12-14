@@ -50,9 +50,9 @@ class InteriorityMCPAdapter:
         )
         self.events = []
         self.cycles: Dict[tuple[str, str, str], Dict[str, Any]] = {}
-        initializer = getattr(db, "_init_availability_schema", None)
-        if callable(initializer):
-            initializer()
+        # Availability tables are part of the database's core schema setup.
+        # Re-running this legacy initializer here commits the shared SQLite
+        # connection and can accidentally confirm another request's writes.
         ensure_mcp_schema(self.db)
         self._load_cycles()
         self._load_events()
