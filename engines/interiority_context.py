@@ -27,6 +27,7 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List
 
 from core.db.db_lock import db_lock
@@ -53,16 +54,48 @@ logger = logging.getLogger(__name__)
 
 
 def _current_anchor_support(
-    db: Any, refs: Any, *, scope: Dict[str, Any], participant_user_id: str
+    db: Any, refs: Any, *, scope: Dict[str, Any], participant_user_id: str,
+    content: Any = "",
 ) -> Dict[str, Any]:
     """Recheck each contextual item's evidence at the moment it is served."""
-    return verify_anchor_support(
+    support = verify_anchor_support(
         db,
         refs,
         agent_instance=str(scope.get("instance") or ""),
         relation_id=str(scope.get("relation") or "") or None,
         participant_user_id=participant_user_id,
     )
+    # Provenance proves where a statement came from, not that an old
+    # paraphrase still matches an edited source. Detect direct polarity
+    # reversals in conversation-backed material and fail closed for that ref.
+    refs = support.get("refs") or {}
+    for ref, verdict in list(refs.items()):
+        if verdict != "verified" or not ref.startswith("conversation#"):
+            continue
+        try:
+            row_id = int(ref.rpartition("#")[2])
+            row = db.conn.execute(
+                "SELECT user_input, ai_response FROM conversations WHERE id=?",
+                (row_id,),
+            ).fetchone()
+            source = " ".join(str(value or "") for value in row) if row else ""
+            if _has_direct_polarity_conflict(str(content or ""), source):
+                refs[ref] = "contradicted"
+        except (TypeError, ValueError, KeyError):
+            refs[ref] = "unverifiable"
+    return support
+
+
+def _has_direct_polarity_conflict(item: str, source: str) -> bool:
+    """Conservative Portuguese polarity check for explicit factual reversals."""
+    item_words = set(re.findall(r"[a-zá-ú]+", item.casefold()))
+    source_words = set(re.findall(r"[a-zá-ú]+", source.casefold()))
+    pairs = (("quitado", "aberto"), ("pago", "pendente"),
+             ("concluido", "incompleto"), ("aceito", "recusado"),
+             ("ativo", "revogado"), ("verdadeiro", "falso"))
+    return any((left in item_words and right in source_words)
+               or (right in item_words and left in source_words)
+               for left, right in pairs)
 
 
 def _anchors_currently_valid(support: Dict[str, Any]) -> bool:
@@ -197,6 +230,7 @@ def _read_scope_context(
         anchor_support = _current_anchor_support(
             db, question.get("source_refs"), scope=scope,
             participant_user_id=participant_user_id,
+            content=question.get("public_question") or question.get("the_gap"),
         )
         anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
@@ -229,6 +263,7 @@ def _read_scope_context(
         anchor_support = _current_anchor_support(
             db, experience.get("source_refs"), scope=scope,
             participant_user_id=participant_user_id,
+            content=experience.get("content"),
         )
         anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
@@ -269,6 +304,7 @@ def _read_scope_context(
         anchor_support = _current_anchor_support(
             db, elaboration.get("source_refs"), scope=scope,
             participant_user_id=participant_user_id,
+            content=coro.get("content"),
         )
         anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(

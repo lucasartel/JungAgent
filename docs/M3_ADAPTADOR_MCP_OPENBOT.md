@@ -134,3 +134,11 @@ com os subcomandos `list --relation-id`, `issue --relation-id` e
 `revoke --credential-id`. O comando `issue` imprime o segredo uma vez em
 stdout, portanto não redirecione essa saída para logs. O `POST /mcp` rejeita
 corpos acima de 1 MiB antes de interpretar JSON.
+
+## Lacuna temporal de compromissos
+
+O contrato M3 ainda não possui um objeto executável de compromisso com prazo
+de validade nem uma regra de expiração para o recorte contextual. A validade
+diária da postura e a expiração de credenciais não equivalem a expiração de
+compromissos. Esse critério temporal permanece pendente para um corte posterior;
+nenhum compromisso é inferido ou acumulado por idade neste adaptador.

@@ -276,6 +276,66 @@ def test_context_withholds_content_when_anchor_is_no_longer_available(tmp_path):
     assert experience["content"] is None
 
 
+def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp_path):
+    db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    from core.db.derived_corrections import ensure_schema
+    ensure_schema(db)
+    exp = adapter.call("experience.intake", {
+        **claims, "content": "Aluguel já quitado", "source_refs": [f"conversation#{conversation}"],
+        "idempotency_key": "rent-claim",
+    })
+    db.conn.execute("UPDATE conversations SET user_input=? WHERE id=?",
+                    ("Aluguel em aberto", conversation))
+    context = adapter.call("context.retrieve", claims)
+    item = next(row for row in context["items"]
+                if row.get("item_id") == exp["experience_id"])
+    assert item["anchor_valid"] is False
+    assert item["anchor_support"]["refs"][f"conversation#{conversation}"] == "contradicted"
+    assert item["content"] is None
+
+
+def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):
+    db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",
+        relation_id=relation, agent_stance="curious", source_refs=[f"conversation#{conversation}"])
+    from core.db import knowledge_question_anchors
+    verify = knowledge_question_anchors.verify_anchor_support
+    monkeypatch.setattr(knowledge_question_anchors, "verify_anchor_support",
+        lambda *_a, **_k: {"refs": {}, "supported": True})
+    assert adapter.call("conversation.exchange", {**claims, "content": "turn",
+        "idempotency_key": "empty-posture-support"})["posture"] is None
+    monkeypatch.setattr(knowledge_question_anchors, "verify_anchor_support",
+        lambda *_a, **_k: {"refs": {f"conversation#{conversation}": "verified"}, "supported": True})
+    assert adapter._current_posture(agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=relation)
+    monkeypatch.setattr(knowledge_question_anchors, "verify_anchor_support",
+        lambda *_a, **_k: {"refs": {f"conversation#{conversation}": "verified",
+                                    "relational_state#999999": "missing"}, "supported": False})
+    assert adapter._current_posture(agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=relation) is None
+
+
+@pytest.mark.parametrize("content,limit", [("", 5), ("valid", 0), ("valid", "bad")])
+def test_invalid_exchange_leaves_no_anchor_or_experience(tmp_path, content, limit):
+    db, _relation, _conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    with pytest.raises(ValueError):
+        adapter.call("conversation.exchange", {**claims, "content": content,
+            "limit": limit, "idempotency_key": f"invalid-{content}-{limit}"})
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+
+
+def test_posture_with_expired_snapshot_is_not_returned(tmp_path):
+    from datetime import date, timedelta
+    db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",
+        relation_id=relation, agent_stance="curious", source_refs=[f"conversation#{conversation}"])
+    db.conn.execute("UPDATE relational_state SET snapshot_date=? WHERE agent_instance=? AND relation_id=?",
+        ((date.today() - timedelta(days=1)).isoformat(), _INSTANCE_A, relation))
+    assert adapter._current_posture(agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=relation) is None
+
+
 def test_conversation_exchange_keeps_instance_and_relation_context_isolated(tmp_path):
     db, relation_a, _conversation_a, _issued_a, _circuit_a, adapter_a, claims_a = _setup(tmp_path)
     instance_b = "jung_m2_b"

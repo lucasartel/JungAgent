@@ -246,26 +246,47 @@ class InteriorityMCPAdapter:
         """Capture one authorized host turn and return its current context."""
         if not isinstance(idempotency_key, str):
             raise ValueError("invalid_arguments")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("experience_content_required")
+        if len(content) > 4000:
+            raise ValueError("experience_content_too_long")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise ValueError("invalid_arguments")
+        if not isinstance(focus, str):
+            raise ValueError("invalid_arguments")
         key = idempotency_key.strip()
         if not key or len(key) > 128:
             code = "idempotency_key_required" if not key else "idempotency_key_too_long"
             raise ValueError(code)
         turn_ref = hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
-        anchor = self.circuit.register_mcp_host_anchor(
-            participant_user_id=participant_user_id,
-            host_operation="conversation.turn",
-            operation_version=turn_ref,
-            relation_id=relation_id,
-            agent_instance=agent_instance,
-        )
-        experience = self.circuit.intake_experience(
-            participant_user_id=participant_user_id,
-            content=content,
-            source_refs=[anchor["source_ref"]],
-            idempotency_key=f"conversation.exchange:{turn_ref}",
-            relation_id=relation_id,
-            agent_instance=agent_instance,
-        )
+        # Keep the anchor and its experience atomic: a rejected or failed turn
+        # must not leave provenance without the corresponding admitted record.
+        with db_lock(self.db), self.db.conn:
+            anchor = self.circuit.register_mcp_host_anchor(
+                participant_user_id=participant_user_id,
+                host_operation="conversation.turn",
+                operation_version=turn_ref,
+                relation_id=relation_id,
+                agent_instance=agent_instance,
+            )
+            try:
+                experience = self.circuit.intake_experience(
+                    participant_user_id=participant_user_id,
+                    content=content,
+                    source_refs=[anchor["source_ref"]],
+                    idempotency_key=f"conversation.exchange:{turn_ref}",
+                    relation_id=relation_id,
+                    agent_instance=agent_instance,
+                )
+            except Exception:
+                if not anchor.get("reused"):
+                    anchor_id = int(anchor["source_ref"].rpartition("#")[2])
+                    with self.db.conn:
+                        self.db.conn.execute(
+                            "DELETE FROM interiority_mcp_host_anchors WHERE id=?",
+                            (anchor_id,),
+                        )
+                raise
         context = self.circuit.retrieve_context(
             participant_user_id=participant_user_id,
             focus=focus,
@@ -315,6 +336,8 @@ class InteriorityMCPAdapter:
         valid = (
             str(state.get("snapshot_date") or "") == date.today().isoformat()
             and bool(refs)
+            and len(support.get("refs") or {}) == len(refs)
+            and set((support.get("refs") or {}).keys()) == set(refs)
             and all(
                 verdict == "verified"
                 for verdict in support.get("refs", {}).values()
