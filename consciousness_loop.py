@@ -1506,10 +1506,16 @@ class ConsciousnessLoopManager:
 
     def _count_dream_rumination_fragments(self) -> int:
         try:
+            from engines.will_scope import instance_where_clause
+
+            cursor = self.db.conn.cursor()
+            instance_clause, instance_params = instance_where_clause(
+                cursor, "rumination_fragments", self.agent_instance
+            )
             return self._count_rows(
                 "rumination_fragments",
-                "user_id = ? AND source_kind = ?",
-                (self.admin_user_id, "dream"),
+                f"user_id = ? AND source_kind = ?{instance_clause}",
+                (self.admin_user_id, "dream", *instance_params),
             )
         except Exception as exc:
             logger.debug("LOOP DREAM sem contagem de fragmentos oniricos: %s", exc)
@@ -2722,7 +2728,16 @@ class ConsciousnessLoopManager:
         from world_consciousness import world_consciousness
 
         self._promote_from_placeholder(result)
-        will_before = self._count_rows("agent_will_states", "user_id = ?", (self.admin_user_id,))
+        from engines.will_scope import instance_where_clause
+
+        cursor = self.db.conn.cursor()
+        instance_clause, instance_params = instance_where_clause(
+            cursor, "agent_will_states", self.agent_instance
+        )
+        will_before = self._count_rows(
+            "agent_will_states", f"user_id = ?{instance_clause}",
+            (self.admin_user_id, *instance_params),
+        )
         builder = AgentIdentityContextBuilder(self.db, agent_instance=self.agent_instance)
         current_state = builder.build_current_mind_state(
             user_id=self.admin_user_id,
@@ -2740,7 +2755,10 @@ class ConsciousnessLoopManager:
             current_state=current_state,
             world_state=world_state,
         )
-        will_after = self._count_rows("agent_will_states", "user_id = ?", (self.admin_user_id,))
+        will_after = self._count_rows(
+            "agent_will_states", f"user_id = ?{instance_clause}",
+            (self.admin_user_id, *instance_params),
+        )
         result["raw_result"]["will_result"] = will_result
         result["metrics"]["will_states_delta"] = max(0, will_after - will_before)
         result["metrics"]["saber_score"] = will_result.get("saber_score", 0.0)

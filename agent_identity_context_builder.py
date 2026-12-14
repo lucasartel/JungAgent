@@ -1584,13 +1584,16 @@ class AgentIdentityContextBuilder:
             from core.db.relation_scope import legacy_quarantine_clause
 
             project_scope, project_scope_params = legacy_quarantine_clause(
-                cursor, table="work_projects", relation_column="origin_relation_id", prefix="p."
+                cursor, table="work_projects", relation_column="origin_relation_id",
+                agent_instance=self.agent_instance, prefix="p."
             )
             artifact_scope, artifact_scope_params = legacy_quarantine_clause(
-                cursor, table="work_artifacts", relation_column="origin_relation_id", prefix="a."
+                cursor, table="work_artifacts", relation_column="origin_relation_id",
+                agent_instance=self.agent_instance, prefix="a."
             )
             event_scope, event_scope_params = legacy_quarantine_clause(
-                cursor, table="work_experience_events", relation_column="origin_relation_id", prefix="e."
+                cursor, table="work_experience_events", relation_column="origin_relation_id",
+                agent_instance=self.agent_instance, prefix="e."
             )
             projects = self._fetch_dict_rows(
                 cursor,
@@ -1679,9 +1682,17 @@ class AgentIdentityContextBuilder:
             return None
 
         try:
+            from core.db.relation_scope import legacy_quarantine_clause
+
+            scope, scope_params = legacy_quarantine_clause(
+                cursor,
+                table="agent_hobby_artifacts",
+                relation_column="relation_id",
+                agent_instance=self.agent_instance,
+            )
             return self._fetch_dict_rows(
                 cursor,
-                """
+                f"""
                 SELECT
                     id,
                     cycle_id,
@@ -1692,11 +1703,11 @@ class AgentIdentityContextBuilder:
                     critique_json,
                     created_at
                 FROM agent_hobby_artifacts
-                WHERE user_id = ?
+                WHERE user_id = ?{scope}
                 ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
-                (user_id, limit),
+                (user_id, *scope_params, limit),
             )
         except Exception:
             return None

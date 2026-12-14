@@ -73,15 +73,20 @@ class AgentMetaConsciousnessEngine:
         scope = self._query_scope(user_id)
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         cursor = self.db.conn.cursor()
+        from engines.will_scope import instance_where_clause
+
+        instance_clause, instance_params = instance_where_clause(
+            cursor, "conversations", self.agent_instance
+        )
         cursor.execute(
             f"""
             SELECT user_input, ai_response, timestamp
             FROM conversations
-            WHERE user_id = ?{clause}
+            WHERE user_id = ?{instance_clause}{clause}
             ORDER BY timestamp DESC
             LIMIT ?
             """,
-            (user_id, *clause_params, limit),
+            (user_id, *instance_params, *clause_params, limit),
         )
         items: List[Dict[str, str]] = []
         for row in cursor.fetchall():
@@ -98,15 +103,20 @@ class AgentMetaConsciousnessEngine:
         scope = self._query_scope(user_id)
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         cursor = self.db.conn.cursor()
+        from engines.will_scope import instance_where_clause
+
+        instance_clause, instance_params = instance_where_clause(
+            cursor, "rumination_insights", self.agent_instance
+        )
         cursor.execute(
             f"""
             SELECT full_message
             FROM rumination_insights
-            WHERE user_id = ?{clause}
+            WHERE user_id = ?{instance_clause}{clause}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (user_id, *clause_params, limit),
+            (user_id, *instance_params, *clause_params, limit),
         )
         return [self._truncate(row["full_message"], 200) for row in cursor.fetchall() if row["full_message"]]
 

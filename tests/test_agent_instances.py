@@ -250,6 +250,140 @@ def test_meta_consciousness_reads_will_and_relation_scope_from_bound_instance(tm
     assert observed["bound_instance"] == "instance-b"
 
 
+def test_meta_consciousness_recent_reads_are_instance_scoped(tmp_path):
+    from agent_meta_consciousness import AgentMetaConsciousnessEngine
+
+    db = _db(tmp_path)
+    db.conn.execute(
+        "INSERT INTO users (user_id, user_name) VALUES ('test_admin_ci', 'Admin')"
+    )
+    db.conn.execute(
+        """INSERT INTO conversations
+           (user_id, user_name, timestamp, user_input, ai_response, relation_id, agent_instance)
+           VALUES ('test_admin_ci', 'Admin', '2026-12-14', 'from-a', 'answer-a', NULL, 'instance-a')"""
+    )
+    db.conn.execute(
+        """INSERT INTO conversations
+           (user_id, user_name, timestamp, user_input, ai_response, relation_id, agent_instance)
+           VALUES ('test_admin_ci', 'Admin', '2026-12-13', 'from-b', 'answer-b', NULL, 'instance-b')"""
+    )
+    db.conn.execute(
+        """CREATE TABLE rumination_insights (
+               id INTEGER PRIMARY KEY, user_id TEXT, full_message TEXT,
+               relation_id TEXT, agent_instance TEXT
+           )"""
+    )
+    db.conn.executemany(
+        "INSERT INTO rumination_insights VALUES (?, ?, ?, NULL, ?)",
+        [(1, "test_admin_ci", "insight-a", "instance-a"),
+         (2, "test_admin_ci", "insight-b", "instance-b")],
+    )
+    db.conn.commit()
+
+    engine = AgentMetaConsciousnessEngine(db, agent_instance="instance-b")
+    assert [row["user_input"] for row in engine._recent_conversations("test_admin_ci")] == ["from-b"]
+    assert engine._recent_rumination_insights("test_admin_ci") == ["insight-b"]
+
+
+def test_identity_hobby_memory_is_instance_scoped(tmp_path):
+    from agent_identity_context_builder import AgentIdentityContextBuilder
+
+    db = _db(tmp_path)
+    db.conn.execute(
+        "INSERT INTO users (user_id, user_name) VALUES ('test_admin_ci', 'Admin')"
+    )
+    db.conn.executemany(
+        """INSERT INTO agent_hobby_artifacts
+           (user_id, agent_instance, relation_id, scope_kind, cycle_id, title,
+            summary, created_at)
+           VALUES (?, ?, NULL, 'global', ?, ?, ?, ?)""",
+        [("test_admin_ci", "instance-a", "cycle-a", "artifact-a", "a", "2026-12-14"),
+         ("test_admin_ci", "instance-b", "cycle-b", "artifact-b", "b", "2026-12-13")],
+    )
+    db.conn.commit()
+
+    builder = AgentIdentityContextBuilder(db, agent_instance="instance-b")
+    rows = builder._get_recent_hobby_art_memory(db.conn.cursor(), "test_admin_ci")
+    assert [row["title"] for row in rows] == ["artifact-b"]
+
+
+def test_work_autobiography_passes_instance_to_legacy_scopes(tmp_path, monkeypatch):
+    import core.db.relation_scope as relation_scope
+    from agent_identity_context_builder import AgentIdentityContextBuilder
+
+    db = _db(tmp_path)
+    captured = []
+    real_clause = relation_scope.legacy_quarantine_clause
+
+    def capture(cursor, **kwargs):
+        captured.append(kwargs.get("agent_instance"))
+        return real_clause(cursor, **kwargs)
+
+    monkeypatch.setattr(relation_scope, "legacy_quarantine_clause", capture)
+    builder = AgentIdentityContextBuilder(db, agent_instance="instance-b")
+    assert builder._get_work_autobiography(db.conn.cursor()) is None
+    assert captured == ["instance-b", "instance-b", "instance-b"]
+
+
+def test_loop_instance_metrics_ignore_other_instance_rows(tmp_path, monkeypatch):
+    from consciousness_loop import ConsciousnessLoopManager
+
+    db = _db(tmp_path)
+    db.conn.execute(
+        """CREATE TABLE rumination_fragments (
+               id INTEGER PRIMARY KEY, user_id TEXT, source_kind TEXT,
+               agent_instance TEXT
+           )"""
+    )
+    db.conn.executemany(
+        "INSERT INTO rumination_fragments (user_id, source_kind, agent_instance) VALUES (?, 'dream', ?)",
+        [("test_admin_ci", "instance-a"), ("test_admin_ci", "instance-b")],
+    )
+    db.conn.execute(
+        """INSERT INTO agent_will_states
+           (user_id, cycle_id, phase, status, created_at, agent_instance, scope_kind)
+           VALUES ('test_admin_ci', 'a', 'will', 'ready', '2026-12-14', 'instance-a', 'global')"""
+    )
+    db.conn.commit()
+
+    manager = ConsciousnessLoopManager(db, agent_instance="instance-b")
+    assert manager._count_dream_rumination_fragments() == 1
+
+    class Builder:
+        def __init__(self, _db, agent_instance):
+            assert agent_instance == "instance-b"
+        def build_current_mind_state(self, **kwargs):
+            return {}
+
+    class Will:
+        def __init__(self, _db, agent_instance):
+            assert agent_instance == "instance-b"
+        def refresh_cycle_state(self, **kwargs):
+            db.conn.execute(
+                """INSERT INTO agent_will_states
+                   (user_id, cycle_id, phase, status, created_at, agent_instance, scope_kind)
+                   VALUES ('test_admin_ci', 'b', 'will', 'ready', '2026-12-14', 'instance-b', 'global')"""
+            )
+            db.conn.commit()
+            return {"id": 2}
+
+    import agent_identity_context_builder
+    import will_engine
+    monkeypatch.setattr(agent_identity_context_builder, "AgentIdentityContextBuilder", Builder)
+    monkeypatch.setattr(will_engine, "WillEngine", Will)
+    monkeypatch.setattr("world_consciousness.world_consciousness.get_world_state", lambda **kwargs: {})
+    monkeypatch.setattr(manager, "_promote_from_placeholder", lambda _result: None)
+    monkeypatch.setattr(manager, "_inject_working_memory_context", lambda _result, state: state)
+    monkeypatch.setattr(manager, "_refresh_relational_state_snapshot", lambda _result: None)
+    monkeypatch.setattr(manager, "_record_virtual_artifact", lambda *args, **kwargs: None)
+    result = {
+        "cycle_id": "b", "raw_result": {}, "warnings": [], "metrics": {},
+        "artifacts_created": [], "errors": [],
+    }
+    manager._run_will_phase(result)
+    assert result["metrics"]["will_states_delta"] == 1
+
+
 def test_loop_instance_b_routes_and_phase_execution_are_isolated(tmp_path, monkeypatch):
     import importlib.util
     import sys
