@@ -21,9 +21,13 @@ logger = logging.getLogger(__name__)
 
 
 class AgentMetaConsciousnessEngine:
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, agent_instance: Optional[str] = None):
         self.db = db_manager
-        self.agent_instance = AGENT_INSTANCE
+        self.agent_instance = str(
+            (agent_instance or "").strip()
+            or (getattr(db_manager, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
 
     def _query_scope(self, user_id: str):
         from core.db.relation_scope import resolve_relation_query_scope

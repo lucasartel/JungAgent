@@ -153,6 +153,53 @@ def test_core_context_and_engines_accept_explicit_instance_without_db_global(tmp
     assert ConsciousnessLoopManager(db, agent_instance=instance).agent_instance == instance
 
 
+def test_explicit_instance_is_propagated_to_loop_child_engines():
+    from agent_meta_consciousness import AgentMetaConsciousnessEngine
+    from identity_rumination_bridge import IdentityRuminationBridge
+    from will_engine import WillEngine
+    from will_pressure import WillPressureEngine
+
+    class DB:
+        agent_instance = "instance-a"
+
+    db = DB()
+    assert AgentMetaConsciousnessEngine(db, agent_instance="instance-b").agent_instance == "instance-b"
+    assert IdentityRuminationBridge(db, agent_instance="instance-b").agent_instance == "instance-b"
+    assert WillEngine(db, agent_instance="instance-b").agent_instance == "instance-b"
+    assert WillPressureEngine(db, threshold=50, agent_instance="instance-b").agent_instance == "instance-b"
+
+
+def test_blank_instance_falls_back_to_database_instance():
+    from agent_identity_context_builder import AgentIdentityContextBuilder
+
+    class DB:
+        agent_instance = "instance-a"
+
+    assert AgentIdentityContextBuilder(DB(), agent_instance="   ").agent_instance == "instance-a"
+
+
+def test_agent_profile_rebuild_is_scoped_to_instance(tmp_path, monkeypatch):
+    import sqlite3
+    import user_profile_writer
+
+    monkeypatch.setattr(user_profile_writer, "AGENT_DIR", str(tmp_path))
+    class DB:
+        agent_instance = "instance-a"
+        conn = sqlite3.connect(":memory:")
+
+    db = DB()
+    db.conn.execute("CREATE TABLE agent_identity_core (agent_instance TEXT, is_current INTEGER, attribute_type TEXT, content TEXT, certainty REAL)")
+    db.conn.executemany(
+        "INSERT INTO agent_identity_core VALUES (?, 1, 'belief', ?, 0.9)",
+        [("instance-a", "private-a"), ("instance-b", "private-b")],
+    )
+    db.conn.commit()
+    user_profile_writer.rebuild_agent_profile_md(db, agent_instance="instance-b")
+    profile = (tmp_path / "instances" / "instance-b" / "self_profile.md").read_text()
+    assert "private-b" in profile
+    assert "private-a" not in profile
+
+
 def test_instances_navigation_does_not_activate_legacy_link():
     template = Path(__file__).resolve().parents[1] / "admin_web" / "templates" / "base_v2.html"
     source = template.read_text(encoding="utf-8")

@@ -14,11 +14,15 @@ def participant_dir(base_dir, *, agent_instance: str, relation_id: str, user_id:
     return Path(base_dir) / "instances" / agent_instance / "relations" / relation_id / "users" / user_id
 
 
-def relation_file_scope(db, user_id: str, relation_id=None) -> tuple[str, str]:
+def relation_file_scope(db, user_id: str, relation_id=None, agent_instance=None) -> tuple[str, str]:
     """Resolve and verify ownership before a private file is read or written."""
     from instance_config import AGENT_INSTANCE
 
-    instance = str(getattr(db, "agent_instance", None) or AGENT_INSTANCE)
+    instance = str(
+        (agent_instance or "").strip()
+        or (getattr(db, "agent_instance", None) or "").strip()
+        or AGENT_INSTANCE
+    )
     resolver = getattr(db, "resolve_relation_id", None)
     getter = getattr(db, "get_agent_relation", None)
     if not callable(resolver) or not callable(getter):

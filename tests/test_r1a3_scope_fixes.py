@@ -116,7 +116,9 @@ class TestRuminationVisibilityScope:
             "agent_identity_context_builder_test",
             REPO_ROOT / "agent_identity_context_builder.py",
         )
-        builder = builder_module.AgentIdentityContextBuilder(db)
+        builder = builder_module.AgentIdentityContextBuilder(
+            db, agent_instance=__import__("os").getenv("AGENT_INSTANCE", "test_jung_v0")
+        )
         cursor = db.conn.cursor()
         cursor.execute(
             "CREATE TABLE IF NOT EXISTS rumination_fragments "

@@ -50,7 +50,11 @@ class AgentIdentityContextBuilder:
 
     def __init__(self, db_connection, agent_instance: Optional[str] = None):
         self.db = db_connection
-        self.agent_instance = str(agent_instance or AGENT_INSTANCE).strip()
+        self.agent_instance = str(
+            (agent_instance or "").strip()
+            or (getattr(db_connection, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
 
     def _identity_table_exists(self, cursor, table_name: str) -> bool:
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name or ""):
@@ -2337,9 +2341,7 @@ class AgentIdentityContextBuilder:
     def get_identity_stats(self) -> Dict:
         from core.db.cockpit_identity_aggregates import internal_identity_stats
 
-        aggregate = internal_identity_stats(
-            self.db, bound_instance=getattr(self.db, "agent_instance", None)
-        )
+        aggregate = internal_identity_stats(self.db, bound_instance=self.agent_instance)
         if not aggregate.get("available"):
             return {"aggregate": aggregate}
         return {**aggregate["counts"], "aggregate": aggregate}
@@ -2613,7 +2615,7 @@ class AgentIdentityContextBuilder:
         Returns a single string (possibly empty) ready to append to the prompt.
         Reads `relational_state` and `action_proposals` if the tables exist.
         """
-        agent_instance = getattr(self.db, "agent_instance", None) or "jung_v1"
+        agent_instance = self.agent_instance
         local_lines: List[str] = []
 
         if user_id and self._identity_table_exists(cursor, "relational_state"):

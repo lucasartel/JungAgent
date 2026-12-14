@@ -773,7 +773,7 @@ class TestRelationalStateLoopClosure:
         manager = ConsciousnessLoopManager(loop_db)
 
         class _FakeBuilder:
-            def __init__(self, db):
+            def __init__(self, db, **kwargs):
                 self.db = db
 
             def build_current_mind_state(self, *, user_id, style):
@@ -790,7 +790,7 @@ class TestRelationalStateLoopClosure:
         monkeypatch.setitem(sys.modules, "world_consciousness", world_module)
 
         class _FakeWillEngine:
-            def __init__(self, db):
+            def __init__(self, db, **kwargs):
                 self.db = db
 
             def refresh_cycle_state(self, **kwargs):

@@ -83,7 +83,7 @@ async def run_agent_identity_consolidation(agent_instance=None):
 
         # HybridDatabaseManager usa variáveis de ambiente, não aceita path como argumento
         db = HybridDatabaseManager()
-        instance = str(agent_instance or getattr(db, "agent_instance", None) or AGENT_INSTANCE).strip()
+        instance = str((agent_instance or "").strip() or (getattr(db, "agent_instance", None) or "").strip() or AGENT_INSTANCE).strip()
         cursor = db.conn.cursor()
 
         # Buscar conversas do master admin não processadas
@@ -243,7 +243,7 @@ async def run_agent_identity_consolidation(agent_instance=None):
         # HOOK: Gerar/atualizar self_profile.md do agente após consolidação
         try:
             from user_profile_writer import rebuild_agent_profile_md
-            rebuild_agent_profile_md(db)
+            rebuild_agent_profile_md(db, agent_instance=instance)
             logger.info("✅ [IDENTITY JOB] self_profile.md atualizado após consolidação")
         except Exception as profile_err:
             logger.warning(f"⚠️ [IDENTITY JOB] Falha ao gerar self_profile.md: {profile_err}")

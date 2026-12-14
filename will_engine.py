@@ -539,9 +539,9 @@ def load_latest_will_state(
 
 
 class WillEngine:
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, agent_instance: Optional[str] = None):
         self.db = db_manager
-        self.agent_instance = getattr(db_manager, "agent_instance", None) or AGENT_INSTANCE
+        self.agent_instance = str((agent_instance or "").strip() or (getattr(db_manager, "agent_instance", None) or "").strip() or AGENT_INSTANCE).strip()
 
     def _truncate(self, text: str, limit: int = 220) -> str:
         cleaned = " ".join((text or "").strip().split())

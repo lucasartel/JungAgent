@@ -85,7 +85,9 @@ class AgentIdentityExtractor:
         """
         self.db = db_connection
         self.agent_instance = str(
-            agent_instance or getattr(db_connection, "agent_instance", None) or AGENT_INSTANCE
+            (agent_instance or "").strip()
+            or (getattr(db_connection, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
         ).strip()
 
         if llm_client is None:
@@ -461,8 +463,8 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
 
     def _identity_origin(self, extracted: Dict) -> tuple[str, Optional[str], str, str]:
         instance = str(
-            getattr(self, "agent_instance", None)
-            or getattr(self.db, "agent_instance", None)
+            (getattr(self, "agent_instance", None) or "").strip()
+            or (getattr(getattr(self, "db", None), "agent_instance", None) or "").strip()
             or AGENT_INSTANCE
         ).strip()
         participant = str(extracted.get("participant_user_id") or ADMIN_USER_ID)

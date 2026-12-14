@@ -49,7 +49,7 @@ def _insert_tension(conn, user_id: str, relation_id: str, status: str = "open"):
 
 
 def test_stats_do_not_mix_relations(rumination_db):
-    engine = RuminationEngine(rumination_db)
+    engine = RuminationEngine(rumination_db, agent_instance="instance-a")
     conn = rumination_db.conn
     user_id = "participant"
     # Fixtures C12g: sem Relation registrada o gate recusa a execucao — o
@@ -99,7 +99,7 @@ def test_stats_do_not_mix_relations(rumination_db):
 
 
 def test_digest_only_updates_the_selected_relation(rumination_db):
-    engine = RuminationEngine(rumination_db)
+    engine = RuminationEngine(rumination_db, agent_instance="instance-a")
     conn = rumination_db.conn
     user_id = "participant"
     _enable_relation_registry(

@@ -174,7 +174,7 @@ def rebuild_profile_md(
         logger.warning(f"⚠️ user_profile_writer: erro ao reconstruir profile.md de {user_id}: {e}")
 
 
-def rebuild_agent_profile_md(db_connection) -> None:
+def rebuild_agent_profile_md(db_connection, agent_instance: Optional[str] = None) -> None:
     """
     Gera/atualiza data/agent/self_profile.md com o estado atual da identidade do agente.
     Lê as 7 tabelas de identidade do SQLite e formata como markdown legível.
@@ -183,23 +183,31 @@ def rebuild_agent_profile_md(db_connection) -> None:
     db_connection: instância de HybridDatabaseManager (ou qualquer objeto com .conn)
     """
     try:
-        os.makedirs(AGENT_DIR, exist_ok=True)
-        profile_path = os.path.join(AGENT_DIR, "self_profile.md")
+        from instance_config import AGENT_INSTANCE
+        instance = str((agent_instance or "").strip() or (getattr(db_connection, "agent_instance", None) or "").strip() or AGENT_INSTANCE).strip()
+        profile_dir = os.path.join(AGENT_DIR, "instances", instance)
+        os.makedirs(profile_dir, exist_ok=True)
+        profile_path = os.path.join(profile_dir, "self_profile.md")
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         cursor = db_connection.conn.cursor()
+
+        def scope(table: str, base: str) -> tuple[str, tuple]:
+            columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            return (f"{base} AND agent_instance = ?", (instance,)) if "agent_instance" in columns else (f"{base} AND 1 = 0", ())
 
         lines = [f"# Perfil de Identidade: Jung — atualizado em {now}\n\n"]
         has_content = False
 
         # ── Crenças Nucleares ────────────────────────────────────────────
         try:
-            cursor.execute("""
+            where, scope_params = scope("agent_identity_core", "is_current = 1")
+            cursor.execute(f"""
                 SELECT attribute_type, content, certainty
                 FROM agent_identity_core
-                WHERE is_current = 1
+                WHERE {where}
                 ORDER BY certainty DESC
                 LIMIT 8
-            """)
+            """, scope_params)
             nuclear = cursor.fetchall()
             if nuclear:
                 has_content = True
@@ -217,13 +225,14 @@ def rebuild_agent_profile_md(db_connection) -> None:
 
         # ── Contradições Internas ────────────────────────────────────────
         try:
-            cursor.execute("""
+            where, scope_params = scope("agent_identity_contradictions", "status IN ('unresolved', 'integrating')")
+            cursor.execute(f"""
                 SELECT pole_a, pole_b, contradiction_type, tension_level
                 FROM agent_identity_contradictions
-                WHERE status IN ('unresolved', 'integrating')
+                WHERE {where}
                 ORDER BY tension_level DESC
                 LIMIT 5
-            """)
+            """, scope_params)
             contradictions = cursor.fetchall()
             if contradictions:
                 has_content = True
@@ -237,13 +246,14 @@ def rebuild_agent_profile_md(db_connection) -> None:
 
         # ── Capítulo Narrativo Atual ─────────────────────────────────────
         try:
-            cursor.execute("""
+            where, scope_params = scope("agent_narrative_chapters", "period_end IS NULL")
+            cursor.execute(f"""
                 SELECT chapter_name, dominant_theme, emotional_tone, dominant_locus, agency_level
                 FROM agent_narrative_chapters
-                WHERE period_end IS NULL
+                WHERE {where}
                 ORDER BY chapter_order DESC
                 LIMIT 1
-            """)
+            """, scope_params)
             chapter = cursor.fetchone()
             if chapter:
                 has_content = True
@@ -255,13 +265,14 @@ def rebuild_agent_profile_md(db_connection) -> None:
 
         # ── Selves Possíveis ─────────────────────────────────────────────
         try:
-            cursor.execute("""
+            where, scope_params = scope("agent_possible_selves", "status = 'active'")
+            cursor.execute(f"""
                 SELECT self_type, description, vividness
                 FROM agent_possible_selves
-                WHERE status = 'active'
+                WHERE {where}
                 ORDER BY vividness DESC
                 LIMIT 4
-            """)
+            """, scope_params)
             selves = cursor.fetchall()
             if selves:
                 has_content = True
@@ -276,13 +287,14 @@ def rebuild_agent_profile_md(db_connection) -> None:
         # ── Métricas de Desenvolvimento ──────────────────────────────────
         try:
             from instance_config import ADMIN_USER_ID
-            cursor.execute("""
+            where, scope_params = scope("agent_development", "user_id = ?")
+            cursor.execute(f"""
                 SELECT phase, total_interactions,
                        self_awareness_score, moral_complexity_score,
                        emotional_depth_score, autonomy_score
                 FROM agent_development
-                WHERE user_id = ?
-            """, (ADMIN_USER_ID,))
+                WHERE {where}
+            """, (ADMIN_USER_ID, *scope_params))
             dev = cursor.fetchone()
             if dev:
                 has_content = True

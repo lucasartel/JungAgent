@@ -24,6 +24,7 @@ import sqlite3
 from rumination_config import *
 from rumination_prompts import *
 from engines.text_quality import has_overlaid_words
+from instance_config import AGENT_INSTANCE
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ class RuminationEngine:
             db_manager: Instância de HybridDatabaseManager
         """
         self.db = db_manager
-        self.agent_instance = str(agent_instance).strip() if agent_instance else None
+        self.agent_instance = str((agent_instance or "").strip() or (getattr(db_manager, "agent_instance", None) or "").strip() or AGENT_INSTANCE).strip()
         self.admin_user_id = ADMIN_USER_ID
 
         # Criar tabelas se não existirem

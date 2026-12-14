@@ -38,7 +38,9 @@ class MemoryConsolidator:
         self.db = db_manager
         from instance_config import AGENT_INSTANCE
         self.agent_instance = str(
-            agent_instance or getattr(db_manager, "agent_instance", None) or AGENT_INSTANCE
+            (agent_instance or "").strip()
+            or (getattr(db_manager, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
         ).strip()
 
     def _resolve_relation_scope(self, user_id: str, relation_id=None):
@@ -188,7 +190,9 @@ class MemoryConsolidator:
         try:
             from engines.participant_files import relation_file_scope
             from user_profile_writer import rebuild_profile_md
-            file_instance, file_relation = relation_file_scope(self.db, user_id, relation_id)
+            file_instance, file_relation = relation_file_scope(
+                self.db, user_id, relation_id, agent_instance=self.agent_instance
+            )
             facts = self.db._get_current_facts(user_id, relation_id=file_relation)
             psychometrics = self.db.get_psychometrics(
                 user_id, relation_id=file_relation, agent_instance=file_instance
@@ -588,7 +592,7 @@ Seja conciso mas informativo. Máximo 200 palavras."""
             raise LLMSummaryError(f"llm_summary_failed: {e}") from e
 
 
-def run_consolidation_job(db_manager):
+def run_consolidation_job(db_manager, agent_instance=None):
     """
     Job para rodar consolidação em todos os usuários (síncrono)
 
@@ -609,7 +613,11 @@ def run_consolidation_job(db_manager):
         )
         return
 
-    consolidator = MemoryConsolidator(db_manager)
+    consolidator = (
+        MemoryConsolidator(db_manager)
+        if agent_instance is None
+        else MemoryConsolidator(db_manager, agent_instance=agent_instance)
+    )
 
     # Buscar todos os usuários
     cursor = db_manager.conn.cursor()
@@ -640,7 +648,7 @@ def run_consolidation_job(db_manager):
     logger.info("✅ Job de consolidação concluído")
 
 
-async def run_consolidation_job_async(db_manager):
+async def run_consolidation_job_async(db_manager, agent_instance=None):
     """
     Versão assíncrona do job de consolidação (para APScheduler AsyncIO)
 
@@ -649,7 +657,7 @@ async def run_consolidation_job_async(db_manager):
     """
     import asyncio
     # Executar a versão síncrona em thread separada para não bloquear event loop
-    await asyncio.to_thread(run_consolidation_job, db_manager)
+    await asyncio.to_thread(run_consolidation_job, db_manager, agent_instance)
 
 
 async def memory_consolidation_scheduler(
