@@ -69,15 +69,20 @@ class AgentMetaConsciousnessEngine:
                 return {}
         return {}
 
+    def _instance_read_scope(self, cursor, table: str):
+        from engines.will_scope import resolve_instance, table_columns
+
+        if "agent_instance" not in table_columns(cursor, table):
+            return "", []
+        return " AND (agent_instance = ? OR agent_instance IS NULL)", [
+            resolve_instance(self.agent_instance)
+        ]
+
     def _recent_conversations(self, user_id: str, limit: int = 3) -> List[Dict[str, str]]:
         scope = self._query_scope(user_id)
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         cursor = self.db.conn.cursor()
-        from engines.will_scope import instance_where_clause
-
-        instance_clause, instance_params = instance_where_clause(
-            cursor, "conversations", self.agent_instance
-        )
+        instance_clause, instance_params = self._instance_read_scope(cursor, "conversations")
         cursor.execute(
             f"""
             SELECT user_input, ai_response, timestamp
@@ -103,10 +108,8 @@ class AgentMetaConsciousnessEngine:
         scope = self._query_scope(user_id)
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         cursor = self.db.conn.cursor()
-        from engines.will_scope import instance_where_clause
-
-        instance_clause, instance_params = instance_where_clause(
-            cursor, "rumination_insights", self.agent_instance
+        instance_clause, instance_params = self._instance_read_scope(
+            cursor, "rumination_insights"
         )
         cursor.execute(
             f"""
