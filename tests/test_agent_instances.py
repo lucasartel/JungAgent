@@ -130,6 +130,27 @@ def test_agent_instance_registration_validation_and_status_lifecycle(tmp_path):
     assert db.update_agent_instance_status("gerente_openbot", "paused")["status"] == "paused"
     assert db.list_agent_instances(status="paused")[0]["instance_id"] == "gerente_openbot"
     assert set(INSTANCE_STATUSES) == {"active", "paused", "archived"}
+    assert db.get_agent_instance("gerente_openbot")["proactivity_enabled"] == 0
+    assert db.update_agent_instance_proactivity("gerente_openbot", True)["proactivity_enabled"] == 1
+    assert db.update_agent_instance_proactivity("gerente_openbot", False)["proactivity_enabled"] == 0
+    db.conn.execute("ALTER TABLE agent_instances DROP COLUMN proactivity_enabled")
+    db.conn.commit()
+    db._init_agent_instances_schema()
+    assert db.get_agent_instance("gerente_openbot")["proactivity_enabled"] == 0
+
+
+def test_core_context_and_engines_accept_explicit_instance_without_db_global(tmp_path):
+    db = _db(tmp_path)
+    from agent_identity_context_builder import AgentIdentityContextBuilder
+    from consciousness_loop import ConsciousnessLoopManager
+    from jung_memory_consolidation import MemoryConsolidator
+    from jung_rumination import RuminationEngine
+
+    instance = "isolated-agent-b"
+    assert AgentIdentityContextBuilder(db, agent_instance=instance).agent_instance == instance
+    assert RuminationEngine(db, agent_instance=instance)._agent_instance() == instance
+    assert MemoryConsolidator(db, agent_instance=instance).agent_instance == instance
+    assert ConsciousnessLoopManager(db, agent_instance=instance).agent_instance == instance
 
 
 def test_instances_navigation_does_not_activate_legacy_link():
@@ -201,6 +222,7 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     assert agent_instances_routes.list_agent_instances.__defaults__[0] is middleware.require_master
     assert agent_instances_routes.create_agent_instance.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
+    assert agent_instances_routes.update_agent_instance_proactivity.__defaults__[-1] is middleware.require_master
     with pytest.raises(RouteTestHTTPException) as denied:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
     assert denied.value.status_code == 403
@@ -231,6 +253,11 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     ))
     assert paused.status_code == 303
     assert db.get_agent_instance("coder_openbot")["status"] == "paused"
+    toggled = asyncio.run(agent_instances_routes.update_agent_instance_proactivity(
+        instance_id="coder_openbot", enabled="true", admin={"role": "master"},
+    ))
+    assert toggled.status_code == 303
+    assert db.get_agent_instance("coder_openbot")["proactivity_enabled"] == 1
     with pytest.raises(RouteTestHTTPException) as denied_update:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
         asyncio.run(agent_instances_routes.update_agent_instance_status(

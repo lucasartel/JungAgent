@@ -116,6 +116,19 @@ def test_consolidation_accepts_active_granted_relation():
     assert consolidator._resolve_relation_scope("user_a") == "rel_1"
 
 
+def test_consolidation_progress_isolated_by_instance_and_relation():
+    conn = sqlite3.connect(":memory:")
+    db = _StubRelationDB(_relation("active", "granted"), conn=conn)
+    first = jmc.MemoryConsolidator(db, agent_instance="instance-a")
+    second = jmc.MemoryConsolidator(db, agent_instance="instance-b")
+
+    first._save_progress("user_a", "rel_1", "2026-12-14", 2, [1, 2])
+
+    assert first._load_progress("user_a", "rel_1")["last_count"] == 2
+    assert second._load_progress("user_a", "rel_1") is None
+    conn.close()
+
+
 # ---------------------------------------------------------------------------
 # P2 — marca de progresso: sem conversas novas, nada de LLM repetido
 # ---------------------------------------------------------------------------

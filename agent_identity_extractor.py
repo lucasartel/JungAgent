@@ -76,13 +76,17 @@ class AgentIdentityExtractor:
     - Senso de agência do agente
     """
 
-    def __init__(self, db_connection, llm_client: Optional[Anthropic] = None):
+    def __init__(self, db_connection, llm_client: Optional[Anthropic] = None,
+                 agent_instance: Optional[str] = None):
         """
         Args:
             db_connection: Conexão SQLite (HybridDatabaseManager)
             llm_client: Cliente Anthropic (opcional, cria novo se None)
         """
         self.db = db_connection
+        self.agent_instance = str(
+            agent_instance or getattr(db_connection, "agent_instance", None) or AGENT_INSTANCE
+        ).strip()
 
         if llm_client is None:
             api_key = os.getenv("ANTHROPIC_API_KEY")
@@ -456,7 +460,7 @@ Analise esta conversa e extraia **APENAS elementos sobre a identidade DO AGENTE 
         return json.dumps(current)
 
     def _identity_origin(self, extracted: Dict) -> tuple[str, Optional[str], str, str]:
-        instance = (getattr(self.db, "agent_instance", None) or AGENT_INSTANCE).strip()
+        instance = self.agent_instance
         participant = str(extracted.get("participant_user_id") or ADMIN_USER_ID)
         relation_id = extracted.get("relation_id")
         resolver = getattr(self.db, "resolve_relation_id", None)

@@ -25,6 +25,15 @@ router = APIRouter(prefix="/admin/agent-identity", tags=["Agent Identity"])
 _hybrid_db = None
 
 
+def _agent_instance(request, db):
+    from instance_config import AGENT_INSTANCE
+    requested = str(request.query_params.get("agent_instance") or "").strip()
+    instance = requested or str(getattr(db, "agent_instance", None) or AGENT_INSTANCE).strip()
+    if not instance:
+        raise ValueError("agent_instance_required")
+    return instance
+
+
 def get_hybrid_db():
     global _hybrid_db
     if _hybrid_db is not None:
@@ -59,7 +68,7 @@ async def get_agent_identity_stats(
         from agent_identity_context_builder import AgentIdentityContextBuilder
 
         db = get_hybrid_db()
-        builder = AgentIdentityContextBuilder(db)
+        builder = AgentIdentityContextBuilder(db, agent_instance=_agent_instance(request, db))
         stats = builder.get_identity_stats()
 
         logger.info(f"📊 Stats de identidade acessadas por master admin: {admin['email']}")
@@ -94,7 +103,7 @@ async def get_agent_identity_context(
         from agent_identity_context_builder import AgentIdentityContextBuilder
 
         db = get_hybrid_db()
-        builder = AgentIdentityContextBuilder(db)
+        builder = AgentIdentityContextBuilder(db, agent_instance=_agent_instance(request, db))
         context = builder.build_identity_context(
             user_id=None,
             include_nuclear=True,
@@ -141,7 +150,7 @@ async def get_current_mind_state(
         from instance_config import ADMIN_USER_ID
 
         db = get_hybrid_db()
-        builder = AgentIdentityContextBuilder(db)
+        builder = AgentIdentityContextBuilder(db, agent_instance=_agent_instance(request, db))
         current_state = builder.build_current_mind_state(
             user_id=ADMIN_USER_ID,
             style="expanded",
@@ -157,9 +166,9 @@ async def get_current_mind_state(
                 narrative_review_cycle_id,
                 last_narrative_review_at
             FROM agent_development
-            WHERE user_id = ?
+            WHERE agent_instance = ? AND user_id = ?
             """,
-            (ADMIN_USER_ID,),
+            (builder.agent_instance, ADMIN_USER_ID),
         )
         development_row = cursor.fetchone()
         if development_row:
@@ -198,9 +207,10 @@ async def get_meta_consciousness_status(
     Restrito ao master admin.
     """
     try:
-        from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
+        from instance_config import ADMIN_USER_ID
 
         db = get_hybrid_db()
+        instance = _agent_instance(request, db)
         cursor = db.conn.cursor()
         cursor.execute(
             """
@@ -223,7 +233,7 @@ async def get_meta_consciousness_status(
             ORDER BY created_at DESC, id DESC
             LIMIT 1
             """,
-            (AGENT_INSTANCE, ADMIN_USER_ID),
+            (instance, ADMIN_USER_ID),
         )
         row = cursor.fetchone()
 
@@ -233,7 +243,7 @@ async def get_meta_consciousness_status(
             FROM agent_meta_consciousness
             WHERE agent_instance = ? AND user_id = ?
             """,
-            (AGENT_INSTANCE, ADMIN_USER_ID),
+            (instance, ADMIN_USER_ID),
         )
         total_readings = int(cursor.fetchone()[0])
 
@@ -244,7 +254,7 @@ async def get_meta_consciousness_status(
             table="agent_meta_consciousness",
             user_id=ADMIN_USER_ID,
             where_clause=" AND agent_instance = ?",
-            where_params=(AGENT_INSTANCE,),
+            where_params=(instance,),
         )
 
         if not row:
@@ -318,9 +328,8 @@ async def get_nuclear_beliefs(
     Restrito ao master admin
     """
     try:
-        from instance_config import AGENT_INSTANCE
-
         db = get_hybrid_db()
+        instance = _agent_instance(request, db)
         cursor = db.conn.cursor()
 
         cursor.execute("""
@@ -339,7 +348,7 @@ async def get_nuclear_beliefs(
             WHERE agent_instance = ? AND is_current = 1
             ORDER BY certainty DESC, stability_score DESC
             LIMIT 10
-        """, (AGENT_INSTANCE,))
+        """, (instance,))
 
         rows = cursor.fetchall()
         beliefs = []
@@ -385,9 +394,8 @@ async def get_active_contradictions(
     Restrito ao master admin
     """
     try:
-        from instance_config import AGENT_INSTANCE
-
         db = get_hybrid_db()
+        instance = _agent_instance(request, db)
         cursor = db.conn.cursor()
 
         cursor.execute("""
@@ -406,7 +414,7 @@ async def get_active_contradictions(
             WHERE agent_instance = ? AND status IN ('unresolved', 'integrating')
             ORDER BY tension_level DESC, salience DESC
             LIMIT 10
-        """, (AGENT_INSTANCE,))
+        """, (instance,))
 
         rows = cursor.fetchall()
         contradictions = []
@@ -452,9 +460,8 @@ async def get_narrative_chapters(
     Restrito ao master admin
     """
     try:
-        from instance_config import AGENT_INSTANCE
-
         db = get_hybrid_db()
+        instance = _agent_instance(request, db)
         cursor = db.conn.cursor()
 
         cursor.execute("""
@@ -473,7 +480,7 @@ async def get_narrative_chapters(
             FROM agent_narrative_chapters
             WHERE agent_instance = ?
             ORDER BY chapter_order DESC
-        """, (AGENT_INSTANCE,))
+        """, (instance,))
 
         rows = cursor.fetchall()
         chapters = []
@@ -521,9 +528,8 @@ async def get_relational_identities(
     Restrito ao master admin
     """
     try:
-        from instance_config import AGENT_INSTANCE
-
         db = get_hybrid_db()
+        instance = _agent_instance(request, db)
         cursor = db.conn.cursor()
 
         cursor.execute("""
@@ -539,7 +545,7 @@ async def get_relational_identities(
             WHERE agent_instance = ? AND is_current = 1
             ORDER BY salience DESC
             LIMIT 20
-        """, (AGENT_INSTANCE,))
+        """, (instance,))
 
         rows = cursor.fetchall()
         identities = []
@@ -573,6 +579,7 @@ async def get_relational_identities(
 
 @router.post("/consolidate")
 async def run_manual_consolidation(
+    request: Request,
     admin: Dict = Depends(require_master)
 ):
     """
@@ -583,7 +590,7 @@ async def run_manual_consolidation(
 
     Requer: Master Admin only
     """
-    from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
+    from instance_config import ADMIN_USER_ID
     from identity_config import MAX_CONVERSATIONS_PER_CONSOLIDATION
     from agent_identity_extractor import AgentIdentityExtractor
 
@@ -592,6 +599,7 @@ async def run_manual_consolidation(
 
         # Conectar ao banco
         db = get_hybrid_db()
+        instance = _agent_instance(request, db)
         cursor = db.conn.cursor()
 
         # Buscar conversas do master admin não processadas (C12c: dialogo
@@ -602,7 +610,7 @@ async def run_manual_consolidation(
             cursor,
             table="conversations",
             relation_column="relation_id",
-            agent_instance=getattr(db, "agent_instance", None),
+            agent_instance=instance,
             prefix="c.",
         )
         cursor.execute(f"""
@@ -629,7 +637,7 @@ async def run_manual_consolidation(
             })
 
         # Inicializar extrator
-        extractor = AgentIdentityExtractor(db)
+        extractor = AgentIdentityExtractor(db, agent_instance=instance)
 
         # Processar cada conversa
         total_elements = 0
@@ -678,7 +686,7 @@ async def run_manual_consolidation(
         from core.db.cockpit_identity_aggregates import internal_identity_stats
 
         identity_aggregate = internal_identity_stats(
-            db, bound_instance=getattr(db, "agent_instance", None)
+            db, bound_instance=instance
         )
         identity_counts = identity_aggregate.get("counts", {})
         current_stats = {

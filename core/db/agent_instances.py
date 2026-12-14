@@ -68,6 +68,12 @@ class AgentInstancesDatabaseMixin:
                 "CREATE INDEX IF NOT EXISTS idx_agent_instances_org "
                 "ON agent_instances(org_id, status)"
             )
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(agent_instances)")}
+            if "proactivity_enabled" not in columns:
+                cursor.execute(
+                    "ALTER TABLE agent_instances ADD COLUMN proactivity_enabled "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
             if not name:
                 logger.warning(
                     "agent_instances: default seed skipped because display name is empty"
@@ -83,8 +89,9 @@ class AgentInstancesDatabaseMixin:
             cursor.execute(
                 """INSERT OR IGNORE INTO agent_instances
                     (instance_id, display_name, org_id, host_kind, description,
-                     status, is_default, metadata_json, created_at, updated_at)
-                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?)""",
+                     status, is_default, metadata_json, created_at, updated_at,
+                     proactivity_enabled)
+                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0)""",
                 (instance_id, name, now, now),
             )
             cursor.execute(
@@ -132,8 +139,9 @@ class AgentInstancesDatabaseMixin:
             self.conn.execute(
                 """INSERT OR IGNORE INTO agent_instances
                     (instance_id, display_name, org_id, host_kind, description,
-                     status, is_default, metadata_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)""",
+                     status, is_default, metadata_json, created_at, updated_at,
+                     proactivity_enabled)
+                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0)""",
                 (instance_id, display_name, org_id, host_kind, description,
                  metadata_json, now, now),
             )
@@ -172,7 +180,7 @@ class AgentInstancesDatabaseMixin:
             )
             query = (
                 "SELECT i.instance_id, i.display_name, i.org_id, i.host_kind, "
-                "i.status, i.is_default, i.created_at, i.updated_at, "
+                "i.status, i.is_default, i.proactivity_enabled, i.created_at, i.updated_at, "
                 f"{relation_count} AS relation_count, "
                 f"{credential_count} AS active_transport_credentials "
                 "FROM agent_instances i"
@@ -204,3 +212,20 @@ class AgentInstancesDatabaseMixin:
                 "SELECT * FROM agent_instances WHERE instance_id = ?", (instance_id,)
             ).fetchone()
             return dict(updated)
+
+    def update_agent_instance_proactivity(self, instance_id: str, enabled: bool) -> Dict[str, Any]:
+        """Set the opt-in proactivity flag for one registered instance."""
+        instance_id = _instance_id(instance_id)
+        if not isinstance(enabled, bool):
+            raise ValueError("agent_instance_proactivity_invalid")
+        with db_lock(self), self.conn:
+            cursor = self.conn.execute(
+                "UPDATE agent_instances SET proactivity_enabled=?, updated_at=? WHERE instance_id=?",
+                (int(enabled), _now(), instance_id),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("agent_instance_not_found")
+            row = self.conn.execute(
+                "SELECT * FROM agent_instances WHERE instance_id=?", (instance_id,)
+            ).fetchone()
+            return dict(row)

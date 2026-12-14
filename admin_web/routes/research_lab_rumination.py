@@ -1,5 +1,5 @@
 """Rumination dashboard and control handlers for legacy research lab routes."""
-from typing import Dict
+from typing import Dict, Optional
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -22,7 +22,7 @@ async def jung_lab_dashboard(
     import os
 
     db = get_db()
-    rumination = RuminationEngine(db)
+    rumination = RuminationEngine(db, agent_instance=request.query_params.get("agent_instance"))
 
     # Buscar estatísticas gerais
     stats = rumination.get_stats(ADMIN_USER_ID)
@@ -132,6 +132,7 @@ async def jung_lab_dashboard(
 
 
 async def run_manual_digest(
+    request: Request,
     admin: Dict = None
 ):
     """Executa digestão manual do sistema de ruminação"""
@@ -140,7 +141,7 @@ async def run_manual_digest(
 
     try:
         db = get_db()
-        rumination = RuminationEngine(db)
+        rumination = RuminationEngine(db, agent_instance=request.query_params.get("agent_instance"))
 
         # Executar digestão
         digest_stats = rumination.digest(ADMIN_USER_ID)
@@ -244,6 +245,7 @@ async def control_scheduler(
 
 
 async def diagnose_rumination(
+    agent_instance: Optional[str] = None,
     admin: Dict = None
 ):
     """
@@ -258,13 +260,14 @@ async def diagnose_rumination(
 
     try:
         db = get_db()
+        instance = agent_instance
         cursor = db.conn.cursor()
 
         # C12c6: quarentena legado nas leituras de conteúdo do diagnóstico.
         from core.db.relation_scope import legacy_quarantine_clause
 
         conv_sql, conv_params = legacy_quarantine_clause(
-            cursor, table="conversations"
+            cursor, table="conversations", agent_instance=instance
         )
 
         diagnosis = {
@@ -383,7 +386,9 @@ async def diagnose_rumination(
             diagnosis["rumination_tables"]["found"] = tables
 
             for table in tables:
-                table_sql, table_params = legacy_quarantine_clause(cursor, table=table)
+                table_sql, table_params = legacy_quarantine_clause(
+                    cursor, table=table, agent_instance=instance
+                )
                 cursor.execute(
                     f'SELECT COUNT(*) FROM {table} WHERE user_id = ?{table_sql}',
                     (ADMIN_USER_ID, *table_params),
