@@ -40,6 +40,7 @@ from core.db.interiority_store import (
     VOICE_CORO,
     list_experiences_in_scope,
 )
+from core.db.knowledge_question_anchors import verify_anchor_support
 from core.db.knowledge_questions import (
     DEFAULT_RETRIEVAL_STATES,
     question_read_scope,
@@ -49,6 +50,24 @@ from core.db.legacy_exports import count_out_of_personal_scope
 from engines.interiority_scope import resolve_verified_origin as _resolve_verified_origin
 
 logger = logging.getLogger(__name__)
+
+
+def _current_anchor_support(
+    db: Any, refs: Any, *, scope: Dict[str, Any], participant_user_id: str
+) -> Dict[str, Any]:
+    """Recheck each contextual item's evidence at the moment it is served."""
+    return verify_anchor_support(
+        db,
+        refs,
+        agent_instance=str(scope.get("instance") or ""),
+        relation_id=str(scope.get("relation") or "") or None,
+        participant_user_id=participant_user_id,
+    )
+
+
+def _anchors_currently_valid(support: Dict[str, Any]) -> bool:
+    refs = support.get("refs") or {}
+    return bool(refs) and all(verdict == "verified" for verdict in refs.values())
 
 
 def _refused(max_items: int, reason: str = SCOPE_REQUIRED) -> Dict[str, Any]:
@@ -175,13 +194,23 @@ def _read_scope_context(
     for question in questions:
         if ("question", int(question["id"])) in blocked:
             continue
+        anchor_support = _current_anchor_support(
+            db, question.get("source_refs"), scope=scope,
+            participant_user_id=participant_user_id,
+        )
+        anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
             {
                 "item_kind": "question",
                 "item_id": question.get("id"),
+                "epistemic_class": "open_question",
                 "question_state": question.get("question_state"),
                 "question_kind": question.get("question_kind"),
-                "content": question.get("public_question") or question.get("the_gap"),
+                "content": (question.get("public_question") or question.get("the_gap"))
+                if anchors_valid else None,
+                "source_refs": question.get("source_refs") or [],
+                "anchor_support": anchor_support,
+                "anchor_valid": anchors_valid,
                 "scope_label": {
                     "origin_class": question.get("origin_class"),
                     "origin_relation_id": question.get("origin_relation_id"),
@@ -197,12 +226,22 @@ def _read_scope_context(
     ):
         if ("experience", int(experience["id"])) in blocked:
             continue
+        anchor_support = _current_anchor_support(
+            db, experience.get("source_refs"), scope=scope,
+            participant_user_id=participant_user_id,
+        )
+        anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
             {
                 "item_kind": "experience",
                 "item_id": experience.get("id"),
+                "epistemic_class": "source_report",
                 "lifecycle_state": experience.get("lifecycle_state"),
-                "content": str(experience.get("content") or "")[:300],
+                "content": str(experience.get("content") or "")[:300]
+                if anchors_valid else None,
+                "source_refs": experience.get("source_refs") or [],
+                "anchor_support": anchor_support,
+                "anchor_valid": anchors_valid,
                 "pending_review": experience.get("pending_review"),
                 "scope_label": {
                     "origin_class": experience.get("origin_class"),
@@ -227,10 +266,16 @@ def _read_scope_context(
             if ("voice", int(item["id"])) in blocked
         ]
         coro_blocked = bool(coro) and ("voice", int(coro["id"])) in blocked
+        anchor_support = _current_anchor_support(
+            db, elaboration.get("source_refs"), scope=scope,
+            participant_user_id=participant_user_id,
+        )
+        anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
             {
                 "item_kind": "elaboration",
                 "item_id": elaboration.get("id"),
+                "epistemic_class": "interpretation",
                 "status": elaboration.get("status"),
                 "warnings": elaboration.get("warnings"),
                 "voices": [
@@ -241,7 +286,10 @@ def _read_scope_context(
                 "synthesis_status": coro.get("status", VOICE_ABSENT),
                 # Voz bloqueada nao entrega conteudo; o status segue o
                 # gravado (nada e fabricado nem silenciosamente omitido).
-                "content": None if coro_blocked else coro.get("content"),
+                "content": None if coro_blocked or not anchors_valid else coro.get("content"),
+                "source_refs": elaboration.get("source_refs") or [],
+                "anchor_support": anchor_support,
+                "anchor_valid": anchors_valid,
                 "correction_withheld_voices": withheld_voices,
                 "scope_label": {
                     "origin_class": elaboration.get("origin_class"),

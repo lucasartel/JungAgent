@@ -169,6 +169,9 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
         "target_kind": "experience", "target_id": exp["experience_id"],
         "reason": "revisar material", "source_refs": [f"conversation#{conversation}"],
     })
+    withheld = adapter.call("context.retrieve", claims)
+    assert withheld["correction_withheld"]["pending"] >= 1
+    assert private not in repr(withheld["items"])
     decision = [{"record_kind": item["record_kind"], "record_id": item["record_id"],
         "decision": "retained", "material_version": item["material_version"]}
         for item in correction["impacts"]]
@@ -186,6 +189,7 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
         **claims, "cycle_ref": "m3-cycle", "status": "ok"})
     assert cycle["result"] == "ok"
     caps = later.call("capabilities", claims)
+    assert caps["explicit_turn_capture"] is True
     assert caps["automatic_turn_capture"] is False
     assert caps["automatic_prompt_injection"] is False
     assert caps["participant_identity_attestation"] is False
@@ -193,6 +197,128 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
                 "tokens", "cost"} <= event.keys() for event in adapter.events + later.events)
     rendered = repr(adapter.events + later.events)
     assert private not in rendered and issued["secret"] not in rendered
+
+
+def test_conversation_exchange_captures_idempotently_and_returns_scoped_context(tmp_path):
+    db, relation, conversation, _issued_info, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, False)
+    db.upsert_relational_state(
+        agent_instance=_INSTANCE_A, user_id="alice", relation_id=relation,
+        agent_stance="curious", source_refs=[f"conversation#{conversation}"],
+    )
+    args = {
+        **claims,
+        "content": "A conversa autorizada desta rodada",
+        "idempotency_key": "host-turn-001",
+        "focus": "conversa autorizada",
+    }
+    first = adapter.call("conversation.exchange", args)
+    replay = adapter.call("conversation.exchange", args)
+
+    assert first["experience"]["operation"] == "experience.intake"
+    assert first["experience"]["lifecycle_state"] == "admitted"
+    assert len(first["experience"]["source_refs"]) == 1
+    assert first["experience"]["source_refs"][0].startswith("mcp_host#")
+    assert first["experience"]["experience_id"] == replay["experience"]["experience_id"]
+    assert replay["experience"]["reused"] is True
+    contextual_experience = next(
+        item for item in first["context"]["items"] if item["item_kind"] == "experience"
+    )
+    assert contextual_experience["epistemic_class"] == "source_report"
+    assert contextual_experience["anchor_valid"] is True
+    with pytest.raises(ValueError, match="idempotency_key_payload_mismatch"):
+        adapter.call("conversation.exchange", {
+            **args, "content": "altered content with the same key",
+        })
+    assert first["posture"]["agent_stance"] == "curious"
+    assert first["proactivity_enabled"] is False
+    assert db.get_agent_instance(_INSTANCE_A)["proactivity_enabled"] == 0
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_experiences"
+    ).fetchone()[0] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_host_anchors"
+    ).fetchone()[0] == 1
+
+    # Noise and a fresh adapter/model object do not mutate the persisted identity
+    # or the explicit proactivity switch.
+    instance_before = db.get_agent_instance(_INSTANCE_A)
+    second_circuit = InteriorityCircuit(db, lambda _voice, _payload: "new model", agent_instance=_INSTANCE_A)
+    restarted = InteriorityMCPAdapter(db, second_circuit, _issued_info["secret"])
+    restarted.call("conversation.exchange", {
+        **claims, "content": "small talk noise", "idempotency_key": "host-turn-noise",
+    })
+    instance_after = db.get_agent_instance(_INSTANCE_A)
+    assert instance_after["instance_id"] == instance_before["instance_id"]
+    assert instance_after["display_name"] == instance_before["display_name"]
+    assert instance_after["proactivity_enabled"] == instance_before["proactivity_enabled"] == 0
+
+
+def test_context_withholds_content_when_anchor_is_no_longer_available(tmp_path):
+    db, _relation, _conversation, _issued_info, _circuit, adapter, claims = _setup(tmp_path)
+    result = adapter.call("conversation.exchange", {
+        **claims,
+        "content": "Não apresentar sem a fonte vigente",
+        "idempotency_key": "host-turn-stale-anchor",
+    })
+    source_ref = result["experience"]["source_refs"][0]
+    source_id = int(source_ref.rpartition("#")[2])
+    db.conn.execute(
+        "DELETE FROM interiority_mcp_host_anchors WHERE id = ?", (source_id,)
+    )
+
+    context = adapter.call("context.retrieve", claims)
+    experience = next(item for item in context["items"] if item["item_kind"] == "experience")
+    assert experience["source_refs"] == [source_ref]
+    assert experience["anchor_valid"] is False
+    assert experience["anchor_support"]["refs"][source_ref] == "missing"
+    assert experience["content"] is None
+
+
+def test_conversation_exchange_keeps_instance_and_relation_context_isolated(tmp_path):
+    db, relation_a, _conversation_a, _issued_a, _circuit_a, adapter_a, claims_a = _setup(tmp_path)
+    instance_b = "jung_m2_b"
+    db.register_agent_instance(instance_id=instance_b, display_name="M2 second test")
+    relation_b = _register(db, "bob", instance=instance_b)
+    _conversation(db, relation_b, instance=instance_b, user="bob")
+    issued_b = _issued(db, "bob", relation_b, instance=instance_b)
+    circuit_b = InteriorityCircuit(db, _generator, agent_instance=instance_b)
+    adapter_b = InteriorityMCPAdapter(db, circuit_b, issued_b["secret"])
+    claims_b = {
+        "agent_instance": instance_b,
+        "participant_user_id": "bob",
+        "relation_id": relation_b,
+    }
+
+    adapter_a.call("conversation.exchange", {
+        **claims_a, "content": "alice private turn", "idempotency_key": "alice-turn",
+    })
+    adapter_b.call("conversation.exchange", {
+        **claims_b, "content": "bob private turn", "idempotency_key": "bob-turn",
+    })
+
+    context_a = adapter_a.call("context.retrieve", claims_a)
+    context_b = adapter_b.call("context.retrieve", claims_b)
+    rendered_a = repr(context_a["items"])
+    rendered_b = repr(context_b["items"])
+    assert "alice private turn" in rendered_a
+    assert "bob private turn" in rendered_b
+    assert "bob private turn" not in rendered_a
+    assert "alice private turn" not in rendered_b
+
+
+def test_conversation_exchange_refuses_after_relation_revocation(tmp_path):
+    db, relation, _conversation_id, _issued_info, circuit, adapter, claims = _setup(tmp_path)
+    circuit.revoke_relation(
+        participant_user_id="alice", relation_id=relation,
+        agent_instance=_INSTANCE_A,
+    )
+    with pytest.raises(ValueError, match="invalid_or_refused_request"):
+        adapter.call("conversation.exchange", {
+            **claims, "content": "não capturar", "idempotency_key": "after-revoke",
+        })
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
 
 
 def test_generator_failure_has_no_fabricated_synthesis_and_records_failure(tmp_path):
