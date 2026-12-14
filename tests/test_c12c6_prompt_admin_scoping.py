@@ -520,7 +520,7 @@ def test_admin_block_routes_use_scoped_readers_at_source_level():
             "personal_scope_clause",
         ],
         "admin_web/routes/research_lab_rumination.py": [
-            "resolve_personal_export_scope(db, ADMIN_USER_ID)",
+            "agent_instance=rumination._agent_instance()",
             "allowed_rumination_tables",
         ],
         "admin_web/routes/research_lab_memory.py": [
