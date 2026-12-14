@@ -386,7 +386,8 @@ class RelationsDatabaseMixin:
         # Entrada pela regra do gate (explicit_flag): bool("false") era
         # True e habilitaria sem querer; string ambigua recusa.
         target = explicit_flag(enabled, param=clean_flag, absent=False)
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             try:
                 for _attempt in range(3):

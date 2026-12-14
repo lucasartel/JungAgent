@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -31,6 +32,50 @@ def _setup(tmp_path, generator=None):
     claims = {"agent_instance": _INSTANCE_A, "participant_user_id": "alice",
               "relation_id": relation}
     return db, relation, conversation, issued, circuit, adapter, claims
+
+
+@pytest.mark.parametrize("operation", ["dream_read", "relation_scope_flag"])
+def test_relation_reads_reenter_memory_db_lock_without_deadlock(operation):
+    from core.database import HybridDatabaseManager
+
+    db = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db.conn = sqlite3.connect(":memory:", check_same_thread=False)
+    db.conn.row_factory = sqlite3.Row
+    db._lock = threading.Lock()
+    db.agent_instance = _INSTANCE_A
+    db._init_sqlite_schema()
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+
+    outcome = {}
+    finished = threading.Event()
+
+    def run_operation():
+        try:
+            if operation == "dream_read":
+                outcome["value"] = db.get_latest_dream_insight(
+                    "alice", relation_id=relation, agent_instance=_INSTANCE_A
+                )
+            else:
+                outcome["value"] = db.set_relation_scope_flag(
+                    relation_id=relation,
+                    flag="global_interiority",
+                    enabled=True,
+                    admin="test",
+                )
+        except Exception as exc:  # surfaced in the main test thread
+            outcome["error"] = exc
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=run_operation, daemon=True)
+    worker.start()
+    assert finished.wait(2), f"{operation} deadlocked on a nested relation read"
+    assert "error" not in outcome, repr(outcome.get("error"))
+    if operation == "dream_read":
+        assert outcome["value"] is None
+    else:
+        assert outcome["value"]["changed"] is True
+        assert outcome["value"]["relation"]["relation_id"] == relation
 
 
 def test_mcp_stdio_handshake_lists_tools_and_requires_credential(tmp_path):
