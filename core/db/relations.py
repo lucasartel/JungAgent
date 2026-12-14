@@ -386,7 +386,8 @@ class RelationsDatabaseMixin:
         # Entrada pela regra do gate (explicit_flag): bool("false") era
         # True e habilitaria sem querer; string ambigua recusa.
         target = explicit_flag(enabled, param=clean_flag, absent=False)
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             try:
                 for _attempt in range(3):
@@ -528,12 +529,14 @@ class RelationsDatabaseMixin:
                 continue
 
     def get_agent_relation(self, relation_id: str) -> Optional[Dict[str, Any]]:
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM agent_relations WHERE relation_id = ? LIMIT 1",
-            ((relation_id or "").strip(),),
-        )
-        row = cursor.fetchone()
+        from core.db.db_lock import db_lock
+        with db_lock(self):
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "SELECT * FROM agent_relations WHERE relation_id = ? LIMIT 1",
+                ((relation_id or "").strip(),),
+            )
+            row = cursor.fetchone()
         return self._agent_relation_row_to_dict(row) if row else None
 
     def get_agent_relation_for_participant(

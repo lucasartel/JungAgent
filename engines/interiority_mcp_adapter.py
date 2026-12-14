@@ -6,6 +6,7 @@ import json
 import math
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 from core.db.interiority_store import CONTRACT_VERSION
@@ -21,7 +22,16 @@ def ensure_mcp_schema(db: Any) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_cycles (
             agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL,
             cycle_ref TEXT NOT NULL, intention TEXT, result TEXT,
+            execution_confirmed TEXT NOT NULL DEFAULT 'unknown',
+            need_met TEXT NOT NULL DEFAULT 'unknown',
+            learning_incorporated TEXT NOT NULL DEFAULT 'unknown',
             PRIMARY KEY(agent_instance, relation_id, cycle_ref))""")
+        cycle_columns = {row[1] for row in conn.execute(
+            "PRAGMA table_info(interiority_mcp_cycles)")}
+        for column in ("execution_confirmed", "need_met", "learning_incorporated"):
+            if column not in cycle_columns:
+                conn.execute(f"ALTER TABLE interiority_mcp_cycles ADD COLUMN {column} "
+                             "TEXT NOT NULL DEFAULT 'unknown'")
         conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT, agent_instance TEXT NOT NULL,
             relation_id TEXT NOT NULL, operation TEXT NOT NULL,
@@ -40,6 +50,9 @@ class InteriorityMCPAdapter:
         )
         self.events = []
         self.cycles: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+        # Availability tables are part of the database's core schema setup.
+        # Re-running this legacy initializer here commits the shared SQLite
+        # connection and can accidentally confirm another request's writes.
         ensure_mcp_schema(self.db)
         self._load_cycles()
         self._load_events()
@@ -259,6 +272,23 @@ class InteriorityMCPAdapter:
             code = "idempotency_key_required" if not key else "idempotency_key_too_long"
             raise ValueError(code)
         turn_ref = hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
+        cycle_ref = f"mcp:{turn_ref}"
+        with db_lock(self.db):
+            prior_cycle = self.db.conn.execute(
+                """SELECT intention FROM interiority_mcp_cycles
+                   WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""",
+                (agent_instance, relation_id, cycle_ref),
+            ).fetchone()
+        preferred_will = None
+        if prior_cycle:
+            try:
+                prior_intention = json.loads(prior_cycle["intention"] or "")
+            except (TypeError, ValueError):
+                prior_intention = None
+            if (isinstance(prior_intention, dict)
+                    and prior_intention.get("state") == "proposed"
+                    and prior_intention.get("will") in {"saber", "relacionar", "expressar"}):
+                preferred_will = prior_intention["will"]
         # Keep the anchor and its experience atomic: a rejected or failed turn
         # must not leave provenance without the corresponding admitted record.
         with db_write(self.db):
@@ -290,17 +320,249 @@ class InteriorityMCPAdapter:
             relation_id=relation_id,
         )
         instance = self.db.get_agent_instance(agent_instance)
+        proactivity_enabled = (
+            bool(instance["proactivity_enabled"])
+            if instance is not None and "proactivity_enabled" in instance
+            else False
+        )
+        will_signal = self._current_will_signal(
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+            enabled=proactivity_enabled,
+            preferred_will=preferred_will,
+        )
+        identity_reflection = self._current_identity_reflection(
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+        )
+        if will_signal.get("status") == "proposed":
+            # Shadow-only intention record. It has a deterministic host-turn
+            # reference and evidence; the adapter never dispatches an action.
+            success_criteria = {
+                "saber": "host verifies whether the surfaced question was relevant",
+                "relacionar": "host verifies whether the prior Relation topic was resumed",
+                "expressar": "host verifies whether the offered expression was accepted",
+            }
+            intention = json.dumps({
+                "state": "proposed", "will": will_signal["will_name"],
+                "goal": will_signal["proposal"],
+                "evidence_refs": [anchor["source_ref"]],
+                "success_criterion": success_criteria[will_signal["will_name"]],
+                "decision_version": CONTRACT_VERSION,
+            }, sort_keys=True)
+            with db_write(self.db):
+                self.db.conn.execute("""INSERT OR IGNORE INTO interiority_mcp_cycles
+                    (agent_instance, relation_id, cycle_ref, intention, result)
+                    VALUES (?, ?, ?, ?, NULL)""",
+                    (agent_instance, relation_id, cycle_ref, intention))
+                stored = self.db.conn.execute(
+                    """SELECT intention FROM interiority_mcp_cycles
+                       WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""",
+                    (agent_instance, relation_id, cycle_ref),
+                ).fetchone()
+            # The deterministic exchange reference can already belong to a
+            # regular host cycle. Never return a simulation proposal unless
+            # that exact shadow intention is the row SQLite actually kept.
+            if stored is None or stored["intention"] != intention:
+                will_signal = {
+                    "status": "deferred",
+                    "reason": "will_intention_reference_conflict",
+                    "proposal": None,
+                }
         return {
             "contract_version": CONTRACT_VERSION,
             "operation": "conversation.exchange",
             "experience": experience,
             "context": context,
             "posture": posture,
-            "proactivity_enabled": (
-                bool(instance["proactivity_enabled"])
-                if instance is not None and "proactivity_enabled" in instance
-                else None
-            ),
+            "proactivity_enabled": proactivity_enabled if instance is not None else None,
+            "will_signal": will_signal,
+            "identity_reflection": identity_reflection,
+        }
+
+    def _current_identity_reflection(self, *, agent_instance, participant_user_id,
+                                     relation_id):
+        """Return only relation-visible identity beliefs with live evidence."""
+        from agent_identity_context_builder import AgentIdentityContextBuilder
+        from core.db.knowledge_question_anchors import verify_anchor_support
+
+        builder = AgentIdentityContextBuilder(self.db, agent_instance=agent_instance)
+        cursor = self.db.conn.cursor()
+        if not builder._identity_table_exists(cursor, "agent_identity_core"):
+            return []
+        if builder._resolve_identity_relation(participant_user_id) != relation_id:
+            return []
+        beliefs = builder._get_nuclear_beliefs(cursor, 3, relation_id)
+        reflected = []
+        for belief in beliefs:
+            try:
+                ids = json.loads(belief.get("supporting_ids") or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ids, list) or not ids:
+                continue
+            refs = [f"conversation#{int(value)}" for value in ids
+                    if str(value).isdigit() and int(value) > 0]
+            if len(refs) != len(ids):
+                continue
+            support = verify_anchor_support(
+                self.db, refs, agent_instance=agent_instance,
+                relation_id=relation_id, participant_user_id=participant_user_id,
+            )
+            if (len(support.get("refs") or {}) != len(refs)
+                    or any(verdict != "verified"
+                           for verdict in support.get("refs", {}).values())):
+                continue
+            # Reuse the contextual reader's current-source checks, including
+            # polarity reversals after an edit or a revoked/corrected source.
+            from engines.interiority_context import _current_anchor_support
+            checked = _current_anchor_support(
+                self.db, refs,
+                scope={"instance": agent_instance, "relation": relation_id},
+                participant_user_id=participant_user_id,
+                content=belief.get("content"),
+            )
+            if not checked.get("supported") or any(
+                verdict != "verified" for verdict in (checked.get("refs") or {}).values()
+            ):
+                continue
+            reflected.append({
+                "content": belief.get("content"),
+                "certainty": belief.get("certainty"),
+                "source_refs": refs,
+            })
+        return reflected
+
+    def _current_will_signal(self, *, agent_instance, participant_user_id,
+                             relation_id, enabled, preferred_will=None):
+        """Expose a non-executing, Relation-scoped signal from persisted WILL state."""
+        from will_engine import load_latest_will_state
+
+        state = load_latest_will_state(
+            self.db,
+            user_id=participant_user_id,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+            scope_kind="relation",
+            # The authenticated transport identity is the server-side binding
+            # for this request. A shared DB object may carry another circuit's
+            # default instance, which must not override this scoped read.
+            bound_instance=agent_instance,
+        )
+        pressure = (state or {}).get("pressure_state") or {}
+        values = {
+            name: float(pressure.get(f"{name}_pressure") or 0.0)
+            for name in ("saber", "relacionar", "expressar")
+        }
+        if not pressure:
+            return {"status": "unavailable", "proposal": None}
+        updated_at = str(pressure.get("updated_at") or "")[:10]
+        current_day = datetime.now(timezone.utc).date().isoformat()
+        if updated_at != current_day:
+            return {"status": "deferred", "reason": "will_state_not_current",
+                    "proposal": None}
+
+        # The persisted threshold flag can be true because a non-dominant
+        # pressure crossed it. Require an unambiguous dominant pressure and
+        # withhold under conflict or uncertain state.
+        from will_pressure import PRESSURE_THRESHOLD
+        from instance_settings import get_setting_value
+        try:
+            threshold = float(get_setting_value("will_pressure_threshold", self.db)
+                              or PRESSURE_THRESHOLD)
+        except (TypeError, ValueError):
+            threshold = PRESSURE_THRESHOLD
+        active = [name for name, value in values.items() if value >= threshold]
+        dominant = pressure.get("dominant_pressure")
+        # will_conflict is descriptive prose. Contention is established from
+        # the structured, persisted competing pressure measurements.
+        conflict = len(active) > 1
+        if not enabled:
+            return {"status": "disabled", "proposal": None}
+        if conflict:
+            return {"status": "deferred", "reason": "will_conflict", "proposal": None}
+        last_status = str(pressure.get("last_action_status") or "").lower()
+        if last_status in {"failed", "refused", "delivery_uncertain"}:
+            return {"status": "deferred", "reason": "prior_attempt_not_confirmed",
+                    "proposal": None}
+        if not pressure.get("threshold_crossed") or dominant not in active:
+            return {"status": "quiet", "proposal": None}
+        # The MCP proposal is a shadow signal. Uncertain/fallback judgments
+        # are withheld; only a validated WILL result can arbitrate a proposal.
+        epistemic_status = (state or {}).get("epistemic_status")
+        if epistemic_status is not None and epistemic_status != "validated_deliberation":
+            return {"status": "deferred", "reason": "will_uncertain", "proposal": None}
+        diagnostics = (state or {}).get("r3b_diagnostics") or {}
+        if isinstance(diagnostics, dict) and diagnostics.get("uncertain") is True:
+            return {"status": "deferred", "reason": "will_uncertain", "proposal": None}
+        # PW-4: elevated risk or cost is an explicit reason to defer. The
+        # current state has no calibrated numeric scale, so only declared
+        # levels/flags are interpreted; unknown numeric values fail neutral.
+        risk_cost_sources = [state or {}, pressure]
+        if isinstance(diagnostics, dict):
+            risk_cost_sources.append(diagnostics)
+        def elevated(value):
+            if value is True:
+                return True
+            if isinstance(value, str):
+                return value.strip().lower() in {"high", "critical", "excessive", "unacceptable"}
+            if isinstance(value, dict):
+                return any(elevated(value.get(key)) for key in ("level", "status", "band"))
+            return False
+        for source in risk_cost_sources:
+            if any(elevated(source.get(key)) for key in (
+                "risk", "risk_level", "risk_high", "cost", "cost_level",
+                "cost_risk", "cost_high", "estimated_cost_level",
+            )):
+                return {"status": "deferred", "reason": "will_risk_or_cost_high",
+                        "proposal": None}
+        scope = {"agent_instance": agent_instance, "relation_id": relation_id,
+                 "scope_kind": "relation"}
+        from engines.availability import AvailabilityEngine
+        eligibility = AvailabilityEngine(self.db).evaluate(scope)
+        from engines.availability import _parse_time
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        blocked = not eligibility.get("allowed")
+        def utc_boundary(value):
+            boundary = _parse_time(value)
+            if boundary is None:
+                return None
+            try:
+                parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+            except ValueError:
+                return boundary
+            return (parsed.astimezone(timezone.utc).replace(tzinfo=None)
+                    if parsed.tzinfo is not None else parsed)
+        active = [name for name in active
+                  if not (utc_boundary(pressure.get(f"refractory_until_{name}"))
+                          and now < utc_boundary(pressure.get(f"refractory_until_{name}")))]
+        if blocked or not active:
+            return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+        if preferred_will is not None:
+            if preferred_will not in active:
+                return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+            dominant = preferred_will
+        elif dominant not in active:
+            # A currently eligible competing will may win; ties/absence defer.
+            eligible = [(value, name) for name, value in values.items() if name in active]
+            eligible.sort(reverse=True)
+            if not eligible or (len(eligible) > 1 and eligible[0][0] == eligible[1][0]):
+                return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+            dominant = eligible[0][1]
+        if self._has_prior_will_failure(agent_instance, relation_id, dominant):
+            return {"status": "deferred", "reason": "prior_attempt_not_confirmed",
+                    "proposal": None}
+        return {
+            "status": "proposed",
+            "proposal": "review_relevant_question" if dominant == "saber"
+            else "resume_relation_topic" if dominant == "relacionar"
+            else "offer_relevant_expression",
+            "will_name": dominant,
+            "pressure": values[dominant],
+            "threshold": threshold,
+            "source": "scoped_will_pressure_state",
         }
 
     def _current_posture(self, *, agent_instance, participant_user_id, relation_id):
@@ -342,6 +604,26 @@ class InteriorityMCPAdapter:
             "anchor_support": support,
         }
 
+    def _has_prior_will_failure(self, agent_instance, relation_id, will_name):
+        """Contain failed shadow proposals for their will, not ordinary cycles."""
+        with db_lock(self.db):
+            rows = self.db.conn.execute(
+                """SELECT intention FROM interiority_mcp_cycles
+                   WHERE agent_instance=? AND relation_id=?
+                     AND result IN ('failed', 'refused')""",
+                (agent_instance, relation_id),
+            ).fetchall()
+        for row in rows:
+            try:
+                intention = json.loads(row["intention"] or "")
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(intention, dict)
+                    and intention.get("state") == "proposed"
+                    and intention.get("will") == will_name):
+                return True
+        return False
+
     def _intake(self, **a): return self.circuit.intake_experience(**a)
     def _register_host_anchor(self, **a): return self.circuit.register_mcp_host_anchor(**a)
     def _propose(self, **a): return self.circuit.propose_question(**a)
@@ -363,7 +645,8 @@ class InteriorityMCPAdapter:
             self.db.conn.execute("""INSERT OR IGNORE INTO interiority_mcp_cycles
                 (agent_instance, relation_id, cycle_ref, intention, result)
                 VALUES (?, ?, ?, 'recorded', NULL)""", key)
-            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result
+            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result,
+                execution_confirmed, need_met, learning_incorporated
                 FROM interiority_mcp_cycles WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""", key).fetchone()
         row = dict(stored)
         self.cycles[key] = row
@@ -379,17 +662,38 @@ class InteriorityMCPAdapter:
         cycle_ref = cycle_ref.strip()
         key = (agent_instance, relation_id, cycle_ref)
         with db_lock(self.db), self.db.conn:
-            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result
+            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result,
+                execution_confirmed, need_met, learning_incorporated
                 FROM interiority_mcp_cycles WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""", key).fetchone()
-            row = dict(stored) if stored else {"cycle_ref": cycle_ref, "intention": None, "result": None}
+            row = dict(stored) if stored else {
+                "cycle_ref": cycle_ref, "intention": None, "result": None,
+                "execution_confirmed": "unknown", "need_met": "unknown",
+                "learning_incorporated": "unknown"}
             if row["result"] is not None and row["result"] != status:
                 raise ValueError("cycle_result_conflict")
+            shadow_intention = False
+            try:
+                parsed_intention = json.loads(row["intention"] or "")
+                shadow_intention = (isinstance(parsed_intention, dict)
+                                    and parsed_intention.get("state") == "proposed")
+            except (TypeError, ValueError):
+                pass
+            # record_result reports the host's bookkeeping status. A shadow
+            # proposal did not execute anything, so an "ok" cannot confirm an
+            # external effect; only a later evidence-bearing contract can.
+            execution = ("unknown" if shadow_intention else
+                         "confirmed" if status == "ok" else "failed"
+                         if status == "failed" else "refused")
             self.db.conn.execute("""INSERT INTO interiority_mcp_cycles
-                (agent_instance, relation_id, cycle_ref, intention, result)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_instance, relation_id, cycle_ref)
-                DO UPDATE SET result=excluded.result""",
-                (agent_instance, relation_id, cycle_ref, row["intention"], status))
+                (agent_instance, relation_id, cycle_ref, intention, result,
+                 execution_confirmed, need_met, learning_incorporated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_instance, relation_id, cycle_ref)
+                DO UPDATE SET result=excluded.result,
+                    execution_confirmed=excluded.execution_confirmed""",
+                (agent_instance, relation_id, cycle_ref, row["intention"], status,
+                 execution, row["need_met"], row["learning_incorporated"]))
             row["result"] = status
+            row["execution_confirmed"] = execution
         self.cycles[key] = row
         return dict(row)
 

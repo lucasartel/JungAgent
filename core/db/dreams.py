@@ -74,7 +74,8 @@ class DreamDatabaseMixin:
         provenance: Optional[Dict[str, Any]] = None,
     ) -> Optional[int]:
         """Salva um sonho global preservando a origem privada ou agregada."""
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             instance, resolved_origin, resolved_relation, participant = resolve_cognitive_origin(
                 self,
                 participant_user_id=user_id,
@@ -294,7 +295,8 @@ class DreamDatabaseMixin:
         agent_instance: Optional[str] = None,
     ) -> Optional[Dict]:
         """Busca residuo visivel no escopo sem atravessar outra Relation."""
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             scope_sql, scope_params = self._dream_read_scope(
                 user_id=user_id,
@@ -338,7 +340,8 @@ class DreamDatabaseMixin:
         agent_instance: Optional[str] = None,
     ) -> List[Dict]:
         """Busca sonhos que ainda nÃ£o passaram pela ruminaÃ§Ã£o"""
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             query = """
                 SELECT id, user_id, dream_content, symbolic_theme,

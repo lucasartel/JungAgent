@@ -4,8 +4,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -30,6 +32,76 @@ def _setup(tmp_path, generator=None):
     claims = {"agent_instance": _INSTANCE_A, "participant_user_id": "alice",
               "relation_id": relation}
     return db, relation, conversation, issued, circuit, adapter, claims
+
+
+@pytest.mark.parametrize("operation", [
+    "dream_read", "relation_scope_flag", "pending_dreams", "add_knowledge_gap",
+    "active_knowledge_gaps", "current_facts", "pending_maturation",
+])
+def test_relation_reads_reenter_memory_db_lock_without_deadlock(operation):
+    from core.database import HybridDatabaseManager
+
+    db = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db.conn = sqlite3.connect(":memory:", check_same_thread=False)
+    db.conn.row_factory = sqlite3.Row
+    db._lock = threading.Lock()
+    db.agent_instance = _INSTANCE_A
+    db._init_sqlite_schema()
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+
+    outcome = {}
+    finished = threading.Event()
+
+    def run_operation():
+        try:
+            if operation == "dream_read":
+                outcome["value"] = db.get_latest_dream_insight(
+                    "alice", relation_id=relation, agent_instance=_INSTANCE_A
+                )
+            elif operation == "relation_scope_flag":
+                outcome["value"] = db.set_relation_scope_flag(
+                    relation_id=relation,
+                    flag="global_interiority",
+                    enabled=True,
+                    admin="test",
+                )
+            elif operation == "pending_dreams":
+                outcome["value"] = db.get_pending_unprocessed_dreams(
+                    "alice", relation_id=relation, agent_instance=_INSTANCE_A
+                )
+            elif operation == "add_knowledge_gap":
+                outcome["value"] = db.add_knowledge_gap(
+                    "alice", "topic", "what is known?", relation_id=relation,
+                    agent_instance=_INSTANCE_A,
+                )
+            elif operation == "active_knowledge_gaps":
+                outcome["value"] = db.get_active_knowledge_gaps(
+                    "alice", relation_id=relation, agent_instance=_INSTANCE_A
+                )
+            elif operation == "current_facts":
+                outcome["value"] = db._get_current_facts_any("alice", relation_id=relation)
+            else:
+                outcome["value"] = db.list_pending_maturation_items(
+                    agent_instance=_INSTANCE_A, user_id="alice", relation_id=relation
+                )
+        except Exception as exc:  # surfaced in the main test thread
+            outcome["error"] = exc
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=run_operation, daemon=True)
+    worker.start()
+    assert finished.wait(2), f"{operation} deadlocked on a nested relation read"
+    assert "error" not in outcome, repr(outcome.get("error"))
+    if operation == "dream_read":
+        assert outcome["value"] is None
+    elif operation == "relation_scope_flag":
+        assert outcome["value"]["changed"] is True
+        assert outcome["value"]["relation"]["relation_id"] == relation
+    elif operation == "add_knowledge_gap":
+        assert isinstance(outcome["value"], int)
+    else:
+        assert isinstance(outcome["value"], list)
 
 
 def test_mcp_stdio_handshake_lists_tools_and_requires_credential(tmp_path):
@@ -276,6 +348,454 @@ def test_context_withholds_content_when_anchor_is_no_longer_available(tmp_path):
     assert experience["content"] is None
 
 
+def test_exchange_uses_scoped_will_signal_and_instance_proactivity_gate(tmp_path, monkeypatch):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from will_pressure import PRESSURE_THRESHOLD
+    from datetime import datetime, timezone
+    import will_engine
+
+    observed = []
+
+    def scoped_will_state(_db, **scope):
+        observed.append(scope)
+        return {"pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 4,
+            "relacionar_pressure": 0,
+            "expressar_pressure": 0,
+            "dominant_pressure": "saber",
+            "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }, "will_conflict": None}
+
+    monkeypatch.setattr(will_engine, "load_latest_will_state", scoped_will_state)
+    args = {**claims, "content": "turno com vontade", "idempotency_key": "will-enabled"}
+    enabled = adapter.call("conversation.exchange", args)
+    assert enabled["will_signal"]["status"] == "proposed"
+    assert enabled["will_signal"]["will_name"] == "saber"
+    shadow = db.conn.execute("""SELECT intention, execution_confirmed,
+        need_met, learning_incorporated FROM interiority_mcp_cycles
+        WHERE agent_instance=? AND relation_id=?""", (_INSTANCE_A, relation)).fetchone()
+    intent = json.loads(shadow["intention"])
+    assert intent["will"] == "saber"
+    assert intent["goal"] == "review_relevant_question"
+    assert intent["evidence_refs"]
+    assert intent["success_criterion"]
+    assert tuple(shadow)[1:] == ("unknown", "unknown", "unknown")
+    assert observed[-1]["agent_instance"] == _INSTANCE_A
+    assert observed[-1]["relation_id"] == relation
+    assert observed[-1]["user_id"] == "alice"
+
+    db.update_agent_instance_proactivity(_INSTANCE_A, False)
+    disabled = adapter.call("conversation.exchange", {
+        **args, "idempotency_key": "will-disabled",
+    })
+    assert disabled["will_signal"] == {"status": "disabled", "proposal": None}
+    assert db.conn.execute("""SELECT COUNT(*) FROM interiority_mcp_cycles
+        WHERE agent_instance=? AND relation_id=?""", (_INSTANCE_A, relation)).fetchone()[0] == 1
+    assert disabled["context"]["reason"] is None
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 4,
+            "relacionar_pressure": 0,
+            "expressar_pressure": 0,
+            "dominant_pressure": "saber",
+            "threshold_crossed": 1,
+            "last_action_status": "failed",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    after_failure = adapter.call("conversation.exchange", {
+        **args, "idempotency_key": "will-after-failure",
+    })
+    assert after_failure["will_signal"] == {
+        "status": "deferred", "reason": "prior_attempt_not_confirmed",
+        "proposal": None,
+    }
+
+
+@pytest.mark.parametrize("status", ["failed", "refused"])
+def test_exchange_uses_persisted_relation_pressure_and_contains_failed_shadow_intent(
+    tmp_path, status,
+):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="mcp-persisted", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(
+        row["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0,
+        dominant_pressure="saber", threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}),
+    )
+    assert adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)["status"] == "proposed"
+
+    # A prior failed proposal is looked up from persisted scoped cycle rows.
+    adapter._record_intention(cycle_ref="old-shadow", agent_instance=_INSTANCE_A,
+                              relation_id=relation)
+    db.conn.execute("""UPDATE interiority_mcp_cycles SET intention=?
+        WHERE agent_instance=? AND relation_id=? AND cycle_ref='old-shadow'""",
+        (json.dumps({"state": "proposed", "will": "saber"}), _INSTANCE_A, relation))
+    adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": "old-shadow", "status": status})
+    contained = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert contained == {
+        "status": "deferred", "reason": "prior_attempt_not_confirmed",
+        "proposal": None,
+    }
+
+
+def test_exchange_idempotent_replay_keeps_persisted_will_when_pressure_changes(tmp_path):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="mcp-replay", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(row["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0, dominant_pressure="saber",
+        threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    args = {**claims, "content": "turno repetido", "idempotency_key": "same-will-key"}
+    first = adapter.call("conversation.exchange", args)
+    assert first["will_signal"]["will_name"] == "saber"
+
+    engine._update_state(row["id"], saber_pressure=0,
+        relacionar_pressure=0, expressar_pressure=PRESSURE_THRESHOLD + 6,
+        dominant_pressure="expressar", threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    replay = adapter.call("conversation.exchange", args)
+    persisted = db.conn.execute(
+        "SELECT intention FROM interiority_mcp_cycles WHERE agent_instance=? "
+        "AND relation_id=? AND cycle_ref LIKE 'mcp:%'",
+        (_INSTANCE_A, relation),
+    ).fetchone()
+    intent = json.loads(persisted["intention"])
+    assert replay["experience"]["reused"] is True
+    # The dominant will changed completely. Replay must defer instead of
+    # returning expressar against the persisted saber intention.
+    assert replay["will_signal"]["status"] == "deferred"
+    assert replay["will_signal"]["reason"] == "will_ineligible"
+    assert intent["will"] == "saber"
+    assert replay["will_signal"]["proposal"] is None
+
+
+def test_exchange_defers_when_deterministic_cycle_ref_belongs_to_regular_cycle(tmp_path):
+    import hashlib
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    key = "cycle-reference-collision"
+    cycle_ref = "mcp:" + hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
+    # A normal public cycle claims the reference before exchange writes its
+    # shadow row. The ignored INSERT must not leave a proposed response.
+    ordinary = adapter.call("cycle.record_intention", {**claims, "cycle_ref": cycle_ref})
+    assert ordinary["intention"] == "recorded"
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    state = engine._get_or_create_state(
+        "alice", cycle_id="collision-pressure", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(state["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0, dominant_pressure="saber",
+        threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+
+    result = adapter.call("conversation.exchange", {
+        **claims, "content": "turn with occupied cycle reference",
+        "idempotency_key": key,
+    })
+    persisted = db.conn.execute(
+        "SELECT intention, result, execution_confirmed FROM interiority_mcp_cycles "
+        "WHERE agent_instance=? AND relation_id=? AND cycle_ref=?",
+        (_INSTANCE_A, relation, cycle_ref),
+    ).fetchone()
+    assert result["will_signal"] == {
+        "status": "deferred", "reason": "will_intention_reference_conflict",
+        "proposal": None,
+    }
+    assert tuple(persisted) == ("recorded", None, "unknown")
+
+    completed = adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": cycle_ref, "status": "ok"})
+    persisted_after_result = db.conn.execute(
+        "SELECT intention, result, execution_confirmed FROM interiority_mcp_cycles "
+        "WHERE agent_instance=? AND relation_id=? AND cycle_ref=?",
+        (_INSTANCE_A, relation, cycle_ref),
+    ).fetchone()
+    assert tuple(persisted_after_result) == ("recorded", "ok", "confirmed")
+    assert completed["intention"] == "recorded"
+
+
+def test_ordinary_failed_cycle_does_not_contain_independent_shadow_will(tmp_path):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    adapter.call("cycle.record_intention", {**claims, "cycle_ref": "ordinary-failure"})
+    adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": "ordinary-failure", "status": "failed"})
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="independent-will", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(row["id"], saber_pressure=0,
+        relacionar_pressure=PRESSURE_THRESHOLD + 5, expressar_pressure=0,
+        dominant_pressure="relacionar", threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    result = adapter.call("conversation.exchange", {
+        **claims, "content": "retomar tema", "idempotency_key": "independent-will"})
+    assert result["will_signal"]["status"] == "proposed"
+    assert result["will_signal"]["will_name"] == "relacionar"
+
+
+@pytest.mark.parametrize("signal", [
+    {"r3b_diagnostics": {"risk_level": "high"}},
+    {"cost_level": "critical"},
+])
+def test_high_risk_or_cost_defers_will_proposal(tmp_path, monkeypatch, signal):
+    db, relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    from datetime import datetime, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        **signal, "epistemic_status": "validated_deliberation",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 5,
+            "relacionar_pressure": 0, "expressar_pressure": 0,
+            "dominant_pressure": "saber", "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    result = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert result == {
+        "status": "deferred", "reason": "will_risk_or_cost_high", "proposal": None,
+    }
+
+
+def test_exchange_comparison_without_and_with_persisted_interiority(tmp_path):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    baseline = adapter.call("conversation.exchange", {
+        **claims, "content": "mesmo tipo de turno", "idempotency_key": "baseline-no-will"})
+    assert baseline["will_signal"]["status"] == "unavailable"
+
+    from will_pressure import PRESSURE_THRESHOLD, WillPressureEngine
+    engine = WillPressureEngine(db, agent_instance=_INSTANCE_A)
+    row = engine._get_or_create_state(
+        "alice", cycle_id="paired-will", relation_id=relation,
+        agent_instance=_INSTANCE_A, scope_kind="relation")
+    engine._update_state(row["id"], saber_pressure=PRESSURE_THRESHOLD + 5,
+        relacionar_pressure=0, expressar_pressure=0, dominant_pressure="saber",
+        threshold_crossed=1,
+        source_markers_json=json.dumps({"last_gap_conversation_id": 1}))
+    interiority = adapter.call("conversation.exchange", {
+        **claims, "content": "mesmo tipo de turno", "idempotency_key": "paired-with-will"})
+    assert interiority["will_signal"]["status"] == "proposed"
+    assert interiority["will_signal"]["will_name"] == "saber"
+
+
+def test_shadow_result_does_not_claim_real_execution_and_utc_refractory_is_expired(
+    tmp_path, monkeypatch,
+):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    from datetime import datetime, timedelta, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "epistemic_status": "validated_deliberation",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2,
+            "relacionar_pressure": 0, "expressar_pressure": 0,
+            "dominant_pressure": "saber", "threshold_crossed": 1,
+            "updated_at": now.isoformat(),
+            "refractory_until_saber": (now - timedelta(hours=1)).isoformat(),
+        },
+    })
+    assert adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)["status"] == "proposed"
+
+    cycle_ref = "mcp:shadow-result"
+    db.conn.execute("""INSERT INTO interiority_mcp_cycles
+        (agent_instance, relation_id, cycle_ref, intention, result)
+        VALUES (?, ?, ?, ?, NULL)""",
+        (_INSTANCE_A, relation, cycle_ref,
+         json.dumps({"state": "proposed", "will": "saber"})))
+    result = adapter.call("cycle.record_result", {
+        **claims, "cycle_ref": cycle_ref, "status": "ok"})
+    assert result["execution_confirmed"] == "unknown"
+    assert result["need_met"] == result["learning_incorporated"] == "unknown"
+
+
+def test_uncertain_will_judgment_is_deferred(tmp_path, monkeypatch):
+    db, relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    from datetime import datetime, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "epistemic_status": "preliminary_deliberation",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2,
+            "relacionar_pressure": 0, "expressar_pressure": 0,
+            "dominant_pressure": "saber", "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    assert adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True) == {
+            "status": "deferred", "reason": "will_uncertain", "proposal": None,
+        }
+
+
+def test_exchange_defers_conflicted_will_signal_and_reflects_scoped_identity(
+    tmp_path, monkeypatch
+):
+    db, relation, conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    import will_engine
+    from will_pressure import PRESSURE_THRESHOLD
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "will_conflict": "saber versus expressar",
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 3,
+            "relacionar_pressure": 0,
+            "expressar_pressure": PRESSURE_THRESHOLD + 2,
+            "dominant_pressure": "saber",
+            "threshold_crossed": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    })
+    monkeypatch.setattr(
+        "agent_identity_context_builder.AgentIdentityContextBuilder._identity_table_exists",
+        lambda *_a: True,
+    )
+    monkeypatch.setattr(
+        "agent_identity_context_builder.AgentIdentityContextBuilder._resolve_identity_relation",
+        lambda _builder, _user: relation,
+    )
+    monkeypatch.setattr(
+        "agent_identity_context_builder.AgentIdentityContextBuilder._get_nuclear_beliefs",
+        lambda *_a: [{
+            "content": "responde com curiosidade",
+            "certainty": 0.8,
+            "supporting_ids": json.dumps([conversation]),
+        }],
+    )
+    monkeypatch.setattr(
+        "core.db.knowledge_question_anchors.verify_anchor_support",
+        lambda _db, refs, **_kw: {"refs": {ref: "verified" for ref in refs}},
+    )
+    exchange = adapter.call("conversation.exchange", {
+        **claims, "content": "pedido", "idempotency_key": "identity-and-conflict",
+    })
+    assert exchange["will_signal"] == {
+        "status": "deferred", "reason": "will_conflict", "proposal": None,
+    }
+    assert exchange["identity_reflection"] == [{
+        "content": "responde com curiosidade", "certainty": 0.8,
+        "source_refs": [f"conversation#{conversation}"],
+    }]
+    assert exchange["context"]["scope"]["relation_id"] == relation
+
+
+def test_identity_reflection_uses_real_builder_and_drops_revoked_source(tmp_path):
+    db, relation, conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    db.conn.execute("""CREATE TABLE agent_identity_core (
+        id INTEGER PRIMARY KEY, agent_instance TEXT, attribute_type TEXT,
+        content TEXT, certainty REAL, stability_score REAL,
+        first_crystallized_at TEXT, last_reaffirmed_at TEXT,
+        emerged_in_relation_to TEXT, supporting_conversation_ids TEXT,
+        contradiction_count INTEGER, updated_at TEXT, is_current INTEGER,
+        ownership_class TEXT, origin_class TEXT, origin_relation_id TEXT,
+        origin_participant_user_id TEXT)""")
+    db.conn.execute("""INSERT INTO agent_identity_core (
+        agent_instance, attribute_type, content, certainty, stability_score,
+        supporting_conversation_ids, is_current, ownership_class, origin_class,
+        origin_relation_id, origin_participant_user_id)
+        VALUES (?, 'trait', 'responde com curiosidade', .8, .7, ?, 1,
+                'instance_global', 'relation_private', ?, 'alice')""",
+        (_INSTANCE_A, json.dumps([conversation]), relation))
+    db.conn.commit()
+    first = adapter._current_identity_reflection(
+        agent_instance=_INSTANCE_A, participant_user_id="alice", relation_id=relation)
+    assert first == [{"content": "responde com curiosidade", "certainty": .8,
+                      "source_refs": [f"conversation#{conversation}"]}]
+    db.conn.execute("DELETE FROM conversations WHERE id=?", (conversation,))
+    db.conn.commit()
+    assert adapter._current_identity_reflection(
+        agent_instance=_INSTANCE_A, participant_user_id="alice", relation_id=relation) == []
+
+
+def test_exchange_defers_will_during_relation_refractory_from_persisted_state(
+    tmp_path, monkeypatch
+):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from datetime import datetime, timedelta, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2, "relacionar_pressure": 0,
+            "expressar_pressure": 0, "dominant_pressure": "saber",
+            "threshold_crossed": 1, "updated_at": now.isoformat(),
+            "refractory_until_saber": (now + timedelta(hours=1)).isoformat(),
+        }})
+    result = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert result == {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+
+
+def test_will_conflict_text_is_descriptive_and_does_not_veto_single_pressure(
+    tmp_path, monkeypatch
+):
+    _db_obj, relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    from datetime import datetime, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "will_conflict": "avaliação textual antiga", "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2, "relacionar_pressure": 0,
+            "expressar_pressure": 0, "dominant_pressure": "saber",
+            "threshold_crossed": 1, "updated_at": datetime.now(timezone.utc).isoformat(),
+        }})
+    result = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert result["status"] == "proposed"
+    assert result["will_name"] == "saber"
+
+
 def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp_path):
     db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
     from core.db.derived_corrections import ensure_schema
@@ -395,6 +915,116 @@ def test_conversation_exchange_rolls_back_anchor_and_experience_together(
                                "WHERE cycle_ref='caller-owned'").fetchone()[0] == 0
 
 
+def test_adapter_construction_does_not_commit_concurrent_exchange(tmp_path, monkeypatch):
+    db, _relation, _conversation, issued, circuit, adapter, claims = _setup(tmp_path)
+    anchor_written = threading.Event()
+    competing_schema_entered = threading.Event()
+    errors = []
+    from engines import interiority_mcp_adapter as adapter_module
+    original_ensure_schema = adapter_module.ensure_mcp_schema
+    original_register = circuit.register_mcp_host_anchor
+
+    def signal_schema_entry(database):
+        competing_schema_entered.set()
+        return original_ensure_schema(database)
+
+    monkeypatch.setattr(adapter_module, "ensure_mcp_schema", signal_schema_entry)
+
+    def pause_after_anchor(**kwargs):
+        result = original_register(**kwargs)
+        anchor_written.set()
+        assert competing_schema_entered.wait(5)
+        raise RuntimeError("injected concurrent failure after anchor")
+
+    monkeypatch.setattr(circuit, "register_mcp_host_anchor", pause_after_anchor)
+
+    def exchange():
+        try:
+            adapter.call("conversation.exchange", {
+                **claims, "content": "concurrent transactional turn",
+                "idempotency_key": "concurrent-construction",
+            })
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    def construct_adapter():
+        assert anchor_written.wait(5)
+        InteriorityMCPAdapter(db, circuit, issued["secret"])
+
+    exchange_thread = threading.Thread(target=exchange)
+    constructor_thread = threading.Thread(target=construct_adapter)
+    exchange_thread.start()
+    constructor_thread.start()
+    exchange_thread.join(10)
+    constructor_thread.join(10)
+
+    assert not exchange_thread.is_alive()
+    assert not constructor_thread.is_alive()
+    assert errors == ["injected concurrent failure after anchor"]
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+
+
+def test_availability_engine_construction_does_not_commit_other_exchange(
+    tmp_path, monkeypatch
+):
+    db, _relation, _conversation, _proof, circuit, adapter, claims = _setup(tmp_path)
+    anchor_written = threading.Event()
+    engine_constructed = threading.Event()
+    errors = []
+    original_register = circuit.register_mcp_host_anchor
+
+    def pause_failed_exchange(**kwargs):
+        anchor = original_register(**kwargs)
+        if threading.current_thread().name == "failing-exchange":
+            anchor_written.set()
+            assert engine_constructed.wait(5)
+            raise RuntimeError("injected concurrent failure after anchor")
+        return anchor
+
+    monkeypatch.setattr(circuit, "register_mcp_host_anchor", pause_failed_exchange)
+
+    def fail_exchange():
+        try:
+            adapter.call("conversation.exchange", {
+                **claims, "content": "rolled back concurrent turn",
+                "idempotency_key": "availability-concurrent-failure",
+            })
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    def evaluate_availability():
+        assert anchor_written.wait(5)
+        from engines.availability import AvailabilityEngine
+        AvailabilityEngine(db).evaluate({
+            "agent_instance": _INSTANCE_A, "relation_id": claims["relation_id"],
+            "scope_kind": "relation",
+        })
+        engine_constructed.set()
+
+    failed = threading.Thread(target=fail_exchange, name="failing-exchange")
+    evaluator = threading.Thread(target=evaluate_availability, name="availability-evaluator")
+    failed.start()
+    evaluator.start()
+    failed.join(10)
+    evaluator.join(10)
+    assert not failed.is_alive()
+    assert not evaluator.is_alive()
+    assert errors == ["injected concurrent failure after anchor"]
+
+    # A later successful exchange must be the only persisted anchor/experience.
+    adapter.call("conversation.exchange", {
+        **claims, "content": "successful concurrent turn",
+        "idempotency_key": "availability-concurrent-success",
+    })
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_host_anchors"
+    ).fetchone()[0] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_experiences"
+    ).fetchone()[0] == 1
+
+
 def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):
     db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
     db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",
@@ -444,6 +1074,7 @@ def test_conversation_exchange_keeps_instance_and_relation_context_isolated(tmp_
     relation_b = _register(db, "bob", instance=instance_b)
     _conversation(db, relation_b, instance=instance_b, user="bob")
     issued_b = _issued(db, "bob", relation_b, instance=instance_b)
+    # Both request adapters share the same DB object, as the HTTP route does.
     circuit_b = InteriorityCircuit(db, _generator, agent_instance=instance_b)
     adapter_b = InteriorityMCPAdapter(db, circuit_b, issued_b["secret"])
     claims_b = {

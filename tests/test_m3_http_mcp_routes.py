@@ -514,3 +514,50 @@ def test_http_mcp_elaboration_is_nonblocking_and_generator_metrics_are_isolated(
     assert sorted(row["tokens"] for row in events) == [3, 30]
     assert sorted(round(row["cost"], 2) for row in events) == [0.03, 0.3]
     assert ticks > 10
+
+
+def test_http_conversation_exchange_authenticates_two_instances_on_shared_db(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    instance_b = "jung_m2_http_b"
+    db.register_agent_instance(instance_id=instance_b, display_name="HTTP second instance")
+    relation_a = _register(db, "alice", instance=_INSTANCE_A)
+    relation_b = _register(db, "bob", instance=instance_b)
+    token_a = _issued(db, "alice", relation_a, instance=_INSTANCE_A)["secret"]
+    token_b = _issued(db, "bob", relation_b, instance=instance_b)["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_http_mcp_routes:create_voice_generator")
+
+    def exchange(token, request_id, content, key):
+        return asyncio.run(routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "conversation.exchange", "arguments": {
+                "content": content, "idempotency_key": key,
+            }},
+        })))
+
+    async def exchange_concurrently(token, request_id, content, key):
+        return await routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "conversation.exchange", "arguments": {
+                "content": content, "idempotency_key": key,
+            }},
+        }))
+
+    async def run_concurrent_exchanges():
+        return await asyncio.gather(
+            exchange_concurrently(token_a, 1, "alice HTTP private turn", "alice-http-turn"),
+            exchange_concurrently(token_b, 2, "bob HTTP private turn", "bob-http-turn"),
+        )
+
+    result_a, result_b = asyncio.run(run_concurrent_exchanges())
+    assert result_a["result"]["isError"] is False
+    assert result_b["result"]["isError"] is False
+    rows = db.conn.execute(
+        "SELECT agent_instance, origin_relation_id, content FROM interiority_experiences "
+        "WHERE content LIKE '%HTTP private turn' ORDER BY content"
+    ).fetchall()
+    assert {(row["agent_instance"], row["origin_relation_id"], row["content"]) for row in rows} == {
+        (_INSTANCE_A, relation_a, "alice HTTP private turn"),
+        (instance_b, relation_b, "bob HTTP private turn"),
+    }

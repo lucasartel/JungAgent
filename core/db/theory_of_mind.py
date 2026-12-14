@@ -300,7 +300,8 @@ class TheoryOfMindDatabaseMixin:
     ) -> List[Dict[str, Any]]:
         """Lists pending maturation messages whose relational threshold has been reached."""
         self._init_theory_of_mind_schema()
-        with self._lock:
+        from core.db.db_lock import db_lock
+        with db_lock(self):
             cursor = self.conn.cursor()
             query = """
                 SELECT id, agent_instance, user_id, inbound_message_text,
