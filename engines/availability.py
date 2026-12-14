@@ -204,9 +204,6 @@ class AvailabilityEngine:
 
     def __init__(self, db_manager: Any):
         self.db = db_manager
-        initializer = getattr(db_manager, "_init_availability_schema", None)
-        if callable(initializer):
-            initializer()
 
     @staticmethod
     def _now(now: Optional[datetime] = None) -> datetime:

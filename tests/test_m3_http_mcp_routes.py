@@ -536,8 +536,21 @@ def test_http_conversation_exchange_authenticates_two_instances_on_shared_db(mon
             }},
         })))
 
-    result_a = exchange(token_a, 1, "alice HTTP private turn", "alice-http-turn")
-    result_b = exchange(token_b, 2, "bob HTTP private turn", "bob-http-turn")
+    async def exchange_concurrently(token, request_id, content, key):
+        return await routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "conversation.exchange", "arguments": {
+                "content": content, "idempotency_key": key,
+            }},
+        }))
+
+    async def run_concurrent_exchanges():
+        return await asyncio.gather(
+            exchange_concurrently(token_a, 1, "alice HTTP private turn", "alice-http-turn"),
+            exchange_concurrently(token_b, 2, "bob HTTP private turn", "bob-http-turn"),
+        )
+
+    result_a, result_b = asyncio.run(run_concurrent_exchanges())
     assert result_a["result"]["isError"] is False
     assert result_b["result"]["isError"] is False
     rows = db.conn.execute(

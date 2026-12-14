@@ -894,6 +894,66 @@ def test_adapter_construction_does_not_commit_concurrent_exchange(tmp_path, monk
     assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
 
 
+def test_availability_engine_construction_does_not_commit_other_exchange(
+    tmp_path, monkeypatch
+):
+    db, _relation, _conversation, _proof, circuit, adapter, claims = _setup(tmp_path)
+    anchor_written = threading.Event()
+    engine_constructed = threading.Event()
+    errors = []
+    original_register = circuit.register_mcp_host_anchor
+
+    def pause_failed_exchange(**kwargs):
+        anchor = original_register(**kwargs)
+        if threading.current_thread().name == "failing-exchange":
+            anchor_written.set()
+            assert engine_constructed.wait(5)
+            raise RuntimeError("injected concurrent failure after anchor")
+        return anchor
+
+    monkeypatch.setattr(circuit, "register_mcp_host_anchor", pause_failed_exchange)
+
+    def fail_exchange():
+        try:
+            adapter.call("conversation.exchange", {
+                **claims, "content": "rolled back concurrent turn",
+                "idempotency_key": "availability-concurrent-failure",
+            })
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    def evaluate_availability():
+        assert anchor_written.wait(5)
+        from engines.availability import AvailabilityEngine
+        AvailabilityEngine(db).evaluate({
+            "agent_instance": _INSTANCE_A, "relation_id": claims["relation_id"],
+            "scope_kind": "relation",
+        })
+        engine_constructed.set()
+
+    failed = threading.Thread(target=fail_exchange, name="failing-exchange")
+    evaluator = threading.Thread(target=evaluate_availability, name="availability-evaluator")
+    failed.start()
+    evaluator.start()
+    failed.join(10)
+    evaluator.join(10)
+    assert not failed.is_alive()
+    assert not evaluator.is_alive()
+    assert errors == ["injected concurrent failure after anchor"]
+
+    # A later successful exchange must be the only persisted anchor/experience.
+    adapter.call("conversation.exchange", {
+        **claims, "content": "successful concurrent turn",
+        "idempotency_key": "availability-concurrent-success",
+    })
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_host_anchors"
+    ).fetchone()[0] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_experiences"
+    ).fetchone()[0] == 1
+
+
 def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):
     db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
     db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",

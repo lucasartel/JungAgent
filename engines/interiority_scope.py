@@ -156,26 +156,32 @@ def verify_relation_claim(
         # Sem o resolvedor canonico a posse (participante/instancia) ficaria
         # SEM conferencia — o id existente jamais resolve so por existir.
         raise ValueError("consent_gate_unavailable_for_relation_scope")
-    if reader(claim) is None:
-        logger.warning(
-            "interiority_scope: relation_id sem cadastro recusado user=%s",
-            participant,
-        )
-        raise ValueError(SCOPE_REQUIRED)
-    try:
-        resolved = resolver(
-            agent_instance=instance,
-            participant_user_id=participant,
-            relation_id=claim,
-        )
-    except ValueError:
-        # Mismatch de posse (participante/instancia): mesma sentinela da
-        # ausencia de cadastro — resposta externa uniforme.
-        logger.warning(
-            "interiority_scope: relation_id sem posse recusado user=%s",
-            participant,
-        )
-        raise ValueError(SCOPE_REQUIRED) from None
+    # These two reads must observe one coherent Relation row. HTTP requests
+    # can share the same SQLite connection across worker threads; without the
+    # database guard, another cursor can interleave between the lookup and
+    # canonical ownership check and make a valid claim appear unregistered.
+    from core.db.db_lock import db_lock
+    with db_lock(db):
+        if reader(claim) is None:
+            logger.warning(
+                "interiority_scope: relation_id sem cadastro recusado user=%s",
+                participant,
+            )
+            raise ValueError(SCOPE_REQUIRED)
+        try:
+            resolved = resolver(
+                agent_instance=instance,
+                participant_user_id=participant,
+                relation_id=claim,
+            )
+        except ValueError:
+            # Mismatch de posse (participante/instancia): mesma sentinela da
+            # ausencia de cadastro — resposta externa uniforme.
+            logger.warning(
+                "interiority_scope: relation_id sem posse recusado user=%s",
+                participant,
+            )
+            raise ValueError(SCOPE_REQUIRED) from None
     if str(resolved or "").strip() != claim:
         logger.warning(
             "interiority_scope: relation_id nao resolvido recusado user=%s",

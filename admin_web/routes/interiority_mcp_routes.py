@@ -27,10 +27,15 @@ def _authenticate(request: Request):
     if scheme.lower() != "bearer" or not separator or not secret or secret.strip() != secret or _db is None:
         raise ValueError("unauthorized")
     try:
-        identity = admit_transport_request(
-            _db, credential=secret, claimed_instance=None,
-            claimed_participant=None, claimed_relation_id=None,
-        )
+        # Authentication is a read/verify sequence over one shared SQLite
+        # connection. Keep credential lookup and Relation ownership checks in
+        # one guarded snapshot while other HTTP workers use that connection.
+        from core.db.db_lock import db_lock
+        with db_lock(_db):
+            identity = admit_transport_request(
+                _db, credential=secret, claimed_instance=None,
+                claimed_participant=None, claimed_relation_id=None,
+            )
     except Exception as exc:
         raise ValueError("unauthorized") from exc
     return secret, identity
