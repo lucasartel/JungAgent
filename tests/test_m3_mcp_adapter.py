@@ -302,6 +302,11 @@ def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp
     ("Aluguel não foi quitado", "Aluguel quitado", "contradicted", False),
     ("Aluguel é pendente", "Aluguel quitado", "contradicted", False),
     ("Conta de água paga e conta de luz pendente", "Conta de água paga", "verified", True),
+    ("Proposta não foi aprovada", "Proposta aprovada", "contradicted", False),
+    ("Pedido rejeitado", "Pedido aprovado", "contradicted", False),
+    ("Conta pendente", "Conta paga", "contradicted", False),
+    ("Projeto Alfa concluído e projeto Beta incompleto", "Projeto Alfa concluído",
+     "verified", True),
 ])
 def test_context_anchor_polarity_is_subject_and_clause_scoped(
     tmp_path, source, claim, expected, supported

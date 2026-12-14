@@ -94,6 +94,11 @@ def _current_anchor_support(
 
 def _has_direct_polarity_conflict(item: str, source: str) -> bool:
     """Detect explicit, same-subject reversals without cross-clause matches."""
+    opposites = {"paid": "unpaid", "unpaid": "paid", "complete": "incomplete",
+                 "incomplete": "complete", "accepted": "rejected",
+                 "rejected": "accepted", "active": "revoked",
+                 "revoked": "active", "true": "false", "false": "true"}
+
     def proposition(text: str):
         # Preserve the accented copula before accent folding. Otherwise ``é``
         # becomes ``e`` and is mistaken for the clause conjunction.
@@ -123,22 +128,21 @@ def _has_direct_polarity_conflict(item: str, source: str) -> bool:
                         "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
                         "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ficou", "segue",
                     }
+                    # Negation belongs to the polarity predicate, including
+                    # auxiliary constructions such as "nao foi aprovado".
+                    negated = re.search(r"\bnao\b(?:\s+\w+){0,2}\s*$", prefix)
+                    if negated:
+                        polarity = opposites.get(polarity, polarity)
                     found.append((polarity, subject_words))
                     break
         return found
-
-    opposites = {"paid": "unpaid", "unpaid": "paid", "complete": "incomplete",
-                 "incomplete": "complete", "accepted": "rejected", "rejected": "accepted",
-                 "active": "revoked", "revoked": "active", "true": "false", "false": "true"}
     item_facts = proposition(item)
     source_facts = proposition(source)
     for item_polarity, item_subject in item_facts:
         for source_polarity, source_subject in source_facts:
-            overlap = item_subject & source_subject
-            generic_subjects = {"conta", "pedido", "processo", "caso", "item"}
-            same_subject = bool(overlap) and (
-                len(overlap) >= 2 or not overlap.issubset(generic_subjects)
-            )
+            # Exact normalized subject sets treat an unqualified generic noun
+            # as the same entity while keeping distinct qualifiers separate.
+            same_subject = bool(item_subject) and item_subject == source_subject
             if same_subject and opposites.get(item_polarity) == source_polarity:
                 return True
     return False
