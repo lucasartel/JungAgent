@@ -1,6 +1,7 @@
 """Explicit, authenticated MCP tool adapter for the local M3 circuit."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -8,7 +9,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from core.db.interiority_store import CONTRACT_VERSION
-from core.db.db_lock import db_lock
+from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.transport_identity import admit_transport_request
 
@@ -44,6 +45,7 @@ class InteriorityMCPAdapter:
         self._load_events()
         self._active_scope = None
         self.tools: Dict[str, Callable[..., Any]] = {
+            "conversation.exchange": self._exchange,
             "experience.intake": self._intake,
             "provenance.register_host_anchor": self._register_host_anchor,
             "question.propose": self._propose,
@@ -65,6 +67,7 @@ class InteriorityMCPAdapter:
         return {
             "tools_invocable": True,
             "explicit_cycle_flow": True,
+            "explicit_turn_capture": True,
             "automatic_turn_capture": False,
             "automatic_prompt_injection": False,
             "participant_identity_attestation": False,
@@ -80,6 +83,12 @@ class InteriorityMCPAdapter:
         }
         string_array = {"type": "array", "items": {"type": "string"}}
         fields = {
+            "conversation.exchange": {
+                "content": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+                "focus": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
             "experience.intake": {"content": {"type": "string"}, "source_refs": string_array, "idempotency_key": {"type": "string"}},
             "provenance.register_host_anchor": {"host_operation": {"type": "string"}, "operation_version": {"type": "string"}},
             "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string", "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS), "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing."}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
@@ -123,15 +132,15 @@ class InteriorityMCPAdapter:
             "tokens": tokens if type(tokens) is int and tokens >= 0 else None,
             "cost": cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None,
         }
-        self.events.append(event)
         if scope:
-            with db_lock(self.db), self.db.conn:
+            with db_write(self.db):
                 self.db.conn.execute("""INSERT INTO interiority_mcp_events
                     (agent_instance, relation_id, operation, contract_version,
                      duration_ms, status, error_code, tokens, cost)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (scope[0], scope[1], event["operation"], event["contract_version"],
                      event["duration_ms"], status, code, event["tokens"], event["cost"]))
+        self.events.append(event)
 
     def call(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         args = {} if arguments is None else arguments
@@ -229,6 +238,110 @@ class InteriorityMCPAdapter:
             return reason if reason == "relation_scope_required_for_production" else "scope_refused"
         return None
 
+    def _exchange(
+        self, *, content: str, idempotency_key: str, focus: str = "",
+        limit: int = 5, agent_instance: str, participant_user_id: str,
+        relation_id: str, **_,
+    ) -> Dict[str, Any]:
+        """Capture one authorized host turn and return its current context."""
+        if not isinstance(idempotency_key, str):
+            raise ValueError("invalid_arguments")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("experience_content_required")
+        if len(content) > 4000:
+            raise ValueError("experience_content_too_long")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise ValueError("invalid_arguments")
+        if not isinstance(focus, str):
+            raise ValueError("invalid_arguments")
+        key = idempotency_key.strip()
+        if not key or len(key) > 128:
+            code = "idempotency_key_required" if not key else "idempotency_key_too_long"
+            raise ValueError(code)
+        turn_ref = hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
+        # Keep the anchor and its experience atomic: a rejected or failed turn
+        # must not leave provenance without the corresponding admitted record.
+        with db_write(self.db):
+            anchor = self.circuit.register_mcp_host_anchor(
+                participant_user_id=participant_user_id,
+                host_operation="conversation.turn",
+                operation_version=turn_ref,
+                relation_id=relation_id,
+                agent_instance=agent_instance,
+            )
+            experience = self.circuit.intake_experience(
+                participant_user_id=participant_user_id,
+                content=content,
+                source_refs=[anchor["source_ref"]],
+                idempotency_key=f"conversation.exchange:{turn_ref}",
+                relation_id=relation_id,
+                agent_instance=agent_instance,
+            )
+        context = self.circuit.retrieve_context(
+            participant_user_id=participant_user_id,
+            focus=focus,
+            limit=limit,
+            relation_id=relation_id,
+            agent_instance=agent_instance,
+        )
+        posture = self._current_posture(
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+        )
+        instance = self.db.get_agent_instance(agent_instance)
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "operation": "conversation.exchange",
+            "experience": experience,
+            "context": context,
+            "posture": posture,
+            "proactivity_enabled": (
+                bool(instance["proactivity_enabled"])
+                if instance is not None and "proactivity_enabled" in instance
+                else None
+            ),
+        }
+
+    def _current_posture(self, *, agent_instance, participant_user_id, relation_id):
+        """Expose only a current-day stance with currently verified sources."""
+        getter = getattr(self.db, "get_latest_relational_state", None)
+        if not callable(getter):
+            return None
+        state = getter(
+            agent_instance=agent_instance,
+            user_id=participant_user_id,
+            relation_id=relation_id,
+        )
+        if not state:
+            return None
+        from datetime import date
+        from core.db.knowledge_question_anchors import verify_anchor_support
+
+        refs = state.get("source_refs") or []
+        support = verify_anchor_support(
+            self.db, refs, agent_instance=agent_instance,
+            relation_id=relation_id, participant_user_id=participant_user_id,
+        )
+        valid = (
+            str(state.get("snapshot_date") or "") == date.today().isoformat()
+            and bool(refs)
+            and len(support.get("refs") or {}) == len(refs)
+            and set((support.get("refs") or {}).keys()) == set(refs)
+            and all(
+                verdict == "verified"
+                for verdict in support.get("refs", {}).values()
+            )
+        )
+        if not valid:
+            return None
+        return {
+            "agent_stance": state.get("agent_stance"),
+            "snapshot_date": state.get("snapshot_date"),
+            "source_refs": refs,
+            "anchor_support": support,
+        }
+
     def _intake(self, **a): return self.circuit.intake_experience(**a)
     def _register_host_anchor(self, **a): return self.circuit.register_mcp_host_anchor(**a)
     def _propose(self, **a): return self.circuit.propose_question(**a)
@@ -307,6 +420,7 @@ class InteriorityMCPAdapter:
             result = {}
         elif method == "tools/list":
             descriptions = {
+                "conversation.exchange": "Capture an explicitly submitted authorized turn and return its current scoped context and posture.",
                 "experience.intake": "Admit an anchored experience into the authenticated Relation scope.",
                 "provenance.register_host_anchor": "Register a versioned host MCP operation as an evidence anchor in this authenticated Relation.",
                 "question.propose": "Propose a knowledge question with its relevance and source anchors.",

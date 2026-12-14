@@ -28,7 +28,7 @@ from core.db.knowledge_questions import (
 )
 from core.db.source_kinds import validate_gap_source_kind
 from core.db.derived_corrections import blocked_records
-from core.db.db_lock import db_lock
+from core.db.db_lock import db_lock, db_write
 from core.db.relations import require_eligible_relation
 from engines.interiority_context import retrieve_context as _retrieve_context
 from engines.interiority_export import (
@@ -213,7 +213,7 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
         if not relation or origin != "relation_private":
             raise ValueError(SCOPE_REQUIRED)
         require_eligible_relation(self.db, relation)
-        with db_lock(self.db), self.db.conn:
+        with db_write(self.db):
             inserted = self.db.conn.execute(
                 "INSERT OR IGNORE INTO interiority_mcp_host_anchors "
                 "(agent_instance, origin_relation_id, participant_user_id, "

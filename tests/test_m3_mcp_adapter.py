@@ -169,6 +169,9 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
         "target_kind": "experience", "target_id": exp["experience_id"],
         "reason": "revisar material", "source_refs": [f"conversation#{conversation}"],
     })
+    withheld = adapter.call("context.retrieve", claims)
+    assert withheld["correction_withheld"]["pending"] >= 1
+    assert private not in repr(withheld["items"])
     decision = [{"record_kind": item["record_kind"], "record_id": item["record_id"],
         "decision": "retained", "material_version": item["material_version"]}
         for item in correction["impacts"]]
@@ -186,6 +189,7 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
         **claims, "cycle_ref": "m3-cycle", "status": "ok"})
     assert cycle["result"] == "ok"
     caps = later.call("capabilities", claims)
+    assert caps["explicit_turn_capture"] is True
     assert caps["automatic_turn_capture"] is False
     assert caps["automatic_prompt_injection"] is False
     assert caps["participant_identity_attestation"] is False
@@ -193,6 +197,289 @@ def test_explicit_m3_flow_persists_and_retrieves_without_private_observability(t
                 "tokens", "cost"} <= event.keys() for event in adapter.events + later.events)
     rendered = repr(adapter.events + later.events)
     assert private not in rendered and issued["secret"] not in rendered
+
+
+def test_conversation_exchange_captures_idempotently_and_returns_scoped_context(tmp_path):
+    db, relation, conversation, _issued_info, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, False)
+    db.upsert_relational_state(
+        agent_instance=_INSTANCE_A, user_id="alice", relation_id=relation,
+        agent_stance="curious", source_refs=[f"conversation#{conversation}"],
+    )
+    args = {
+        **claims,
+        "content": "A conversa autorizada desta rodada",
+        "idempotency_key": "host-turn-001",
+        "focus": "conversa autorizada",
+    }
+    first = adapter.call("conversation.exchange", args)
+    replay = adapter.call("conversation.exchange", args)
+
+    assert first["experience"]["operation"] == "experience.intake"
+    assert first["experience"]["lifecycle_state"] == "admitted"
+    assert len(first["experience"]["source_refs"]) == 1
+    assert first["experience"]["source_refs"][0].startswith("mcp_host#")
+    assert first["experience"]["experience_id"] == replay["experience"]["experience_id"]
+    assert replay["experience"]["reused"] is True
+    contextual_experience = next(
+        item for item in first["context"]["items"] if item["item_kind"] == "experience"
+    )
+    assert contextual_experience["epistemic_class"] == "source_report"
+    assert contextual_experience["anchor_valid"] is True
+    with pytest.raises(ValueError, match="idempotency_key_payload_mismatch"):
+        adapter.call("conversation.exchange", {
+            **args, "content": "altered content with the same key",
+        })
+    assert first["posture"]["agent_stance"] == "curious"
+    assert first["proactivity_enabled"] is False
+    assert db.get_agent_instance(_INSTANCE_A)["proactivity_enabled"] == 0
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_experiences"
+    ).fetchone()[0] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_host_anchors"
+    ).fetchone()[0] == 1
+
+    # Noise and a fresh adapter/model object do not mutate the persisted identity
+    # or the explicit proactivity switch.
+    instance_before = db.get_agent_instance(_INSTANCE_A)
+    second_circuit = InteriorityCircuit(db, lambda _voice, _payload: "new model", agent_instance=_INSTANCE_A)
+    restarted = InteriorityMCPAdapter(db, second_circuit, _issued_info["secret"])
+    restarted.call("conversation.exchange", {
+        **claims, "content": "small talk noise", "idempotency_key": "host-turn-noise",
+    })
+    instance_after = db.get_agent_instance(_INSTANCE_A)
+    assert instance_after["instance_id"] == instance_before["instance_id"]
+    assert instance_after["display_name"] == instance_before["display_name"]
+    assert instance_after["proactivity_enabled"] == instance_before["proactivity_enabled"] == 0
+
+
+def test_context_withholds_content_when_anchor_is_no_longer_available(tmp_path):
+    db, _relation, _conversation, _issued_info, _circuit, adapter, claims = _setup(tmp_path)
+    result = adapter.call("conversation.exchange", {
+        **claims,
+        "content": "Não apresentar sem a fonte vigente",
+        "idempotency_key": "host-turn-stale-anchor",
+    })
+    source_ref = result["experience"]["source_refs"][0]
+    source_id = int(source_ref.rpartition("#")[2])
+    db.conn.execute(
+        "DELETE FROM interiority_mcp_host_anchors WHERE id = ?", (source_id,)
+    )
+
+    context = adapter.call("context.retrieve", claims)
+    experience = next(item for item in context["items"] if item["item_kind"] == "experience")
+    assert experience["source_refs"] == [source_ref]
+    assert experience["anchor_valid"] is False
+    assert experience["anchor_support"]["refs"][source_ref] == "missing"
+    assert experience["content"] is None
+
+
+def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp_path):
+    db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    from core.db.derived_corrections import ensure_schema
+    ensure_schema(db)
+    exp = adapter.call("experience.intake", {
+        **claims, "content": "Aluguel já quitado", "source_refs": [f"conversation#{conversation}"],
+        "idempotency_key": "rent-claim",
+    })
+    db.conn.execute("UPDATE conversations SET user_input=? WHERE id=?",
+                    ("Aluguel em aberto", conversation))
+    context = adapter.call("context.retrieve", claims)
+    item = next(row for row in context["items"]
+                if row.get("item_id") == exp["experience_id"])
+    assert item["anchor_valid"] is False
+    assert item["anchor_support"]["refs"][f"conversation#{conversation}"] == "contradicted"
+    assert item["content"] is None
+
+
+@pytest.mark.parametrize(("source", "claim", "expected", "supported"), [
+    ("Aluguel não quitado", "Aluguel quitado", "contradicted", False),
+    ("Aluguel quitado e comércio aberto", "Aluguel quitado", "verified", True),
+    ("Aluguel em aberto", "Aluguel quitado", "contradicted", False),
+    ("Projeto não foi concluído", "Projeto concluído", "contradicted", False),
+    ("Aluguel não foi quitado", "Aluguel quitado", "contradicted", False),
+    ("Aluguel é pendente", "Aluguel quitado", "contradicted", False),
+    ("Conta de água paga e conta de luz pendente", "Conta de água paga", "verified", True),
+    ("Proposta não foi aprovada", "Proposta aprovada", "contradicted", False),
+    ("Pedido rejeitado", "Pedido aprovado", "contradicted", False),
+    ("Conta pendente", "Conta paga", "contradicted", False),
+    ("Projeto Alfa concluído e projeto Beta incompleto", "Projeto Alfa concluído",
+     "verified", True),
+    ("Pedido 456 rejeitado", "Pedido 123 aprovado", "verified", True),
+    ("Proposta ainda não foi aprovada", "Proposta aprovada", "contradicted", False),
+    ("Pedido 12-34 aprovado", "Pedido 34-12 rejeitado", "verified", True),
+    ("Projeto concluído\nPedido rejeitado", "Pedido aprovado", "contradicted", False),
+    ("Pedido aprovado\nPagamento pendente", "Pedido rejeitado", "contradicted", False),
+])
+def test_context_anchor_polarity_is_subject_and_clause_scoped(
+    tmp_path, source, claim, expected, supported
+):
+    db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    from core.db.derived_corrections import ensure_schema
+    ensure_schema(db)
+    db.conn.execute("UPDATE conversations SET user_input=?, ai_response='' WHERE id=?",
+                    (source, conversation))
+    exp = adapter.call("experience.intake", {
+        **claims, "content": claim, "source_refs": [f"conversation#{conversation}"],
+        "idempotency_key": f"polarity-{conversation}-{expected}-{supported}",
+    })
+    context = adapter.call("context.retrieve", claims)
+    item = next(row for row in context["items"]
+                if row.get("item_id") == exp["experience_id"])
+    source_ref = f"conversation#{conversation}"
+    assert item["anchor_support"]["refs"][source_ref] == expected
+    assert item["anchor_support"]["supported"] is supported
+    assert item["anchor_valid"] is supported
+    assert (item["content"] is None) is (not supported)
+
+
+def test_context_checks_user_and_assistant_conversation_fields_separately(tmp_path):
+    db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    from core.db.derived_corrections import ensure_schema
+    ensure_schema(db)
+    # Put the independent propositions in their respective conversation fields.
+    db.conn.execute(
+        "UPDATE conversations SET user_input=?, ai_response=? WHERE id=?",
+        ("Projeto concluído", "Pedido rejeitado", conversation),
+    )
+    exp = adapter.call("experience.intake", {
+        **claims, "content": "Pedido aprovado",
+        "source_refs": [f"conversation#{conversation}"],
+        "idempotency_key": f"split-propositions-{conversation}",
+    })
+    context = adapter.call("context.retrieve", claims)
+    item = next(row for row in context["items"]
+                if row.get("item_id") == exp["experience_id"])
+    source_ref = f"conversation#{conversation}"
+    assert item["anchor_support"]["refs"][source_ref] == "contradicted"
+    assert item["anchor_support"]["supported"] is False
+    assert item["anchor_valid"] is False
+    assert item["content"] is None
+
+
+@pytest.mark.parametrize("failure_stage", ["after_anchor", "after_experience"])
+@pytest.mark.parametrize("external_transaction", [False, True])
+def test_conversation_exchange_rolls_back_anchor_and_experience_together(
+    tmp_path, monkeypatch, failure_stage, external_transaction
+):
+    db, _relation, _conversation, _proof, circuit, adapter, claims = _setup(tmp_path)
+    if external_transaction:
+        db.conn.execute("BEGIN")
+        db.conn.execute("INSERT INTO interiority_mcp_cycles "
+                        "(agent_instance, relation_id, cycle_ref, intention, result) "
+                        "VALUES (?, ?, 'caller-owned', 'kept', NULL)",
+                        (_INSTANCE_A, claims["relation_id"]))
+    original_intake = circuit.intake_experience
+
+    def fail_after_anchor(**kwargs):
+        if failure_stage == "after_anchor":
+            raise RuntimeError("injected failure after anchor write")
+        result = original_intake(**kwargs)
+        raise RuntimeError("injected failure after experience write")
+
+    monkeypatch.setattr(circuit, "intake_experience", fail_after_anchor)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        adapter.call("conversation.exchange", {
+            **claims, "content": "transactional turn", "idempotency_key": failure_stage,
+        })
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+    if external_transaction:
+        assert db.conn.in_transaction
+        assert db.conn.execute("SELECT intention FROM interiority_mcp_cycles "
+                               "WHERE cycle_ref='caller-owned'").fetchone()[0] == "kept"
+        db.conn.rollback()
+        assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_cycles "
+                               "WHERE cycle_ref='caller-owned'").fetchone()[0] == 0
+
+
+def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):
+    db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",
+        relation_id=relation, agent_stance="curious", source_refs=[f"conversation#{conversation}"])
+    from core.db import knowledge_question_anchors
+    verify = knowledge_question_anchors.verify_anchor_support
+    monkeypatch.setattr(knowledge_question_anchors, "verify_anchor_support",
+        lambda *_a, **_k: {"refs": {}, "supported": True})
+    assert adapter.call("conversation.exchange", {**claims, "content": "turn",
+        "idempotency_key": "empty-posture-support"})["posture"] is None
+    monkeypatch.setattr(knowledge_question_anchors, "verify_anchor_support",
+        lambda *_a, **_k: {"refs": {f"conversation#{conversation}": "verified"}, "supported": True})
+    assert adapter._current_posture(agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=relation)
+    monkeypatch.setattr(knowledge_question_anchors, "verify_anchor_support",
+        lambda *_a, **_k: {"refs": {f"conversation#{conversation}": "verified",
+                                    "relational_state#999999": "missing"}, "supported": False})
+    assert adapter._current_posture(agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=relation) is None
+
+
+@pytest.mark.parametrize("content,limit", [("", 5), ("valid", 0), ("valid", "bad")])
+def test_invalid_exchange_leaves_no_anchor_or_experience(tmp_path, content, limit):
+    db, _relation, _conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    with pytest.raises(ValueError):
+        adapter.call("conversation.exchange", {**claims, "content": content,
+            "limit": limit, "idempotency_key": f"invalid-{content}-{limit}"})
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+
+
+def test_posture_with_expired_snapshot_is_not_returned(tmp_path):
+    from datetime import date, timedelta
+    db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",
+        relation_id=relation, agent_stance="curious", source_refs=[f"conversation#{conversation}"])
+    db.conn.execute("UPDATE relational_state SET snapshot_date=? WHERE agent_instance=? AND relation_id=?",
+        ((date.today() - timedelta(days=1)).isoformat(), _INSTANCE_A, relation))
+    assert adapter._current_posture(agent_instance=_INSTANCE_A,
+        participant_user_id="alice", relation_id=relation) is None
+
+
+def test_conversation_exchange_keeps_instance_and_relation_context_isolated(tmp_path):
+    db, relation_a, _conversation_a, _issued_a, _circuit_a, adapter_a, claims_a = _setup(tmp_path)
+    instance_b = "jung_m2_b"
+    db.register_agent_instance(instance_id=instance_b, display_name="M2 second test")
+    relation_b = _register(db, "bob", instance=instance_b)
+    _conversation(db, relation_b, instance=instance_b, user="bob")
+    issued_b = _issued(db, "bob", relation_b, instance=instance_b)
+    circuit_b = InteriorityCircuit(db, _generator, agent_instance=instance_b)
+    adapter_b = InteriorityMCPAdapter(db, circuit_b, issued_b["secret"])
+    claims_b = {
+        "agent_instance": instance_b,
+        "participant_user_id": "bob",
+        "relation_id": relation_b,
+    }
+
+    adapter_a.call("conversation.exchange", {
+        **claims_a, "content": "alice private turn", "idempotency_key": "alice-turn",
+    })
+    adapter_b.call("conversation.exchange", {
+        **claims_b, "content": "bob private turn", "idempotency_key": "bob-turn",
+    })
+
+    context_a = adapter_a.call("context.retrieve", claims_a)
+    context_b = adapter_b.call("context.retrieve", claims_b)
+    rendered_a = repr(context_a["items"])
+    rendered_b = repr(context_b["items"])
+    assert "alice private turn" in rendered_a
+    assert "bob private turn" in rendered_b
+    assert "bob private turn" not in rendered_a
+    assert "alice private turn" not in rendered_b
+
+
+def test_conversation_exchange_refuses_after_relation_revocation(tmp_path):
+    db, relation, _conversation_id, _issued_info, circuit, adapter, claims = _setup(tmp_path)
+    circuit.revoke_relation(
+        participant_user_id="alice", relation_id=relation,
+        agent_instance=_INSTANCE_A,
+    )
+    with pytest.raises(ValueError, match="invalid_or_refused_request"):
+        adapter.call("conversation.exchange", {
+            **claims, "content": "não capturar", "idempotency_key": "after-revoke",
+        })
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
 
 
 def test_generator_failure_has_no_fabricated_synthesis_and_records_failure(tmp_path):

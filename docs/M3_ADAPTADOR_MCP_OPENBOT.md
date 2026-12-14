@@ -7,7 +7,7 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 
 ## Ferramentas
 
-`experience.intake`, `provenance.register_host_anchor`, `question.propose`, `question.query`, `question.revise`,
+`conversation.exchange`, `experience.intake`, `provenance.register_host_anchor`, `question.propose`, `question.query`, `question.revise`,
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention` e `cycle.record_result`.
@@ -54,11 +54,28 @@ JSON por linha. Não há dependência MCP externa.
 
 ## Capacidades e observabilidade
 
-`capabilities` declara ferramentas invocáveis e ciclo explícito como
-disponíveis. Captura automática de turno, injeção automática no prompt e
-atestação da identidade do participante são `false`/não comprovadas. Um
-gerador só roda quando `elaboration.elaborate` é chamado e fornecido pelo
-hospedeiro.
+`capabilities` declara ferramentas invocáveis, captura de turno explícita e
+ciclo explícito como disponíveis. Captura automática de turno, injeção
+automática no prompt e atestação da identidade do participante continuam
+`false`/não comprovadas. Um gerador só roda quando `elaboration.elaborate` é
+chamado e fornecido pelo hospedeiro.
+
+`conversation.exchange` é o caminho do hospedeiro para cada turno autorizado:
+recebe o texto e uma chave idempotente, registra uma âncora `mcp_host#<id>`
+vinculada à Relation autenticada, admite a experiência e devolve o recorte
+contextual atual e a postura relacional disponível. O gate de Relation valida
+instância, participante e consentimento antes da escrita e da leitura; uma
+repetição com a mesma chave e conteúdo reutiliza a experiência, e conteúdo
+diferente é recusado. O hospedeiro ainda precisa chamar a ferramenta por turno;
+este contrato não afirma captura automática nem injeta o retorno na resposta.
+
+Cada item do recorte é classificado como questão aberta, relato de fonte ou
+interpretação e carrega suas referências `tipo#id`. As âncoras são verificadas
+novamente no momento da leitura, incluindo existência e escopo atual; conteúdo
+com âncora ausente, não autorizada ou sem verificação suficiente é retido.
+Uma postura relacional só é exposta quando vem de um snapshot do dia com fontes
+verificadas. `proactivity_enabled` é apenas reportado, nunca alterado nem
+acionado por `conversation.exchange`.
 
 O adaptador persiste ciclos e eventos em tabelas SQLite aditivas. Ciclos são
 idempotentes por `cycle_ref` dentro de `(agent_instance, relation_id)` e
@@ -117,3 +134,11 @@ com os subcomandos `list --relation-id`, `issue --relation-id` e
 `revoke --credential-id`. O comando `issue` imprime o segredo uma vez em
 stdout, portanto não redirecione essa saída para logs. O `POST /mcp` rejeita
 corpos acima de 1 MiB antes de interpretar JSON.
+
+## Lacuna temporal de compromissos
+
+O contrato M3 ainda não possui um objeto executável de compromisso com prazo
+de validade nem uma regra de expiração para o recorte contextual. A validade
+diária da postura e a expiração de credenciais não equivalem a expiração de
+compromissos. Esse critério temporal permanece pendente para um corte posterior;
+nenhum compromisso é inferido ou acumulado por idade neste adaptador.

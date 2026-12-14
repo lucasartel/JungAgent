@@ -57,6 +57,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from threading import Lock, RLock, local
+from itertools import count
 from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ _GUARD_SUFFIX = ".guard"
 _GUARD_TIMEOUT_S = 30.0
 _GUARD_RETRY_SLEEP_S = 0.02
 _process_registry: Dict[str, "_ProcessGuard"] = {}
+_savepoint_ids = count(1)
 
 
 def _database_key(db: Any) -> Optional[str]:
@@ -281,14 +283,31 @@ def db_write(db: Any) -> Iterator[bool]:
     de quem transaciona e NADA e confirmado aqui: um `commit()` daqui
     confirmaria a transacao de quem transaciona — o mesmo criterio do
     `ensure_schema` do ledger (`core/db/derived_corrections`).
+    Se ja existe transacao do chamador, cada escrita fica isolada em um
+    SAVEPOINT. Assim uma falha desfaz apenas o trabalho local e o sucesso
+    libera as alteracoes para a transacao externa sem confirma-la.
     """
     with db_lock(db):
         owned = not _in_transaction(db)
+        savepoint = None
+        if owned:
+            # Establish ownership before yielding. Otherwise a nested db_write
+            # entered before the first INSERT also sees an idle connection and
+            # may commit the outer operation's first write prematurely.
+            db.conn.execute("BEGIN IMMEDIATE")
+        else:
+            savepoint = f"db_write_{next(_savepoint_ids)}"
+            db.conn.execute(f"SAVEPOINT {savepoint}")
         try:
             yield owned
         except BaseException:
-            if owned and _in_transaction(db):
+            if savepoint is not None:
+                db.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                db.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            elif owned and _in_transaction(db):
                 db.conn.rollback()
             raise
-        if owned and _in_transaction(db):
+        if savepoint is not None:
+            db.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        elif owned and _in_transaction(db):
             db.conn.commit()
