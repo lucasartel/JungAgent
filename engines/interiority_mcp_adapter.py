@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from core.db.interiority_store import CONTRACT_VERSION
-from core.db.db_lock import db_lock
+from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.transport_identity import admit_transport_request
 
@@ -261,7 +261,7 @@ class InteriorityMCPAdapter:
         turn_ref = hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
         # Keep the anchor and its experience atomic: a rejected or failed turn
         # must not leave provenance without the corresponding admitted record.
-        with db_lock(self.db), self.db.conn:
+        with db_write(self.db):
             anchor = self.circuit.register_mcp_host_anchor(
                 participant_user_id=participant_user_id,
                 host_operation="conversation.turn",
@@ -269,24 +269,14 @@ class InteriorityMCPAdapter:
                 relation_id=relation_id,
                 agent_instance=agent_instance,
             )
-            try:
-                experience = self.circuit.intake_experience(
-                    participant_user_id=participant_user_id,
-                    content=content,
-                    source_refs=[anchor["source_ref"]],
-                    idempotency_key=f"conversation.exchange:{turn_ref}",
-                    relation_id=relation_id,
-                    agent_instance=agent_instance,
-                )
-            except Exception:
-                if not anchor.get("reused"):
-                    anchor_id = int(anchor["source_ref"].rpartition("#")[2])
-                    with self.db.conn:
-                        self.db.conn.execute(
-                            "DELETE FROM interiority_mcp_host_anchors WHERE id=?",
-                            (anchor_id,),
-                        )
-                raise
+            experience = self.circuit.intake_experience(
+                participant_user_id=participant_user_id,
+                content=content,
+                source_refs=[anchor["source_ref"]],
+                idempotency_key=f"conversation.exchange:{turn_ref}",
+                relation_id=relation_id,
+                agent_instance=agent_instance,
+            )
         context = self.circuit.retrieve_context(
             participant_user_id=participant_user_id,
             focus=focus,

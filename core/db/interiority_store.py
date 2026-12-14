@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
-from core.db.db_lock import db_lock
+from core.db.db_lock import db_lock, db_write
 
 logger = logging.getLogger(__name__)
 
@@ -348,8 +348,6 @@ def create_experience(
         raise ValueError(f"experience_state_unknown:{lifecycle_state}")
     ensure_schema(db)
     now = _now_iso()
-    lock = getattr(db, "_lock", None)
-
     def _write() -> Dict[str, Any]:
         cursor = db.conn.cursor()
         try:
@@ -394,9 +392,7 @@ def create_experience(
                     """,
                     (experience_id, origin_relation_id, from_state, to_state, reason, now),
                 )
-            db.conn.commit()
         except sqlite3.Error:
-            db.conn.rollback()
             logger.exception(
                 "interiority_store: falha ao gravar experiencia instance=%s",
                 agent_instance,
@@ -407,9 +403,9 @@ def create_experience(
         ).fetchone()
         return experience_item(dict(row))
 
-    if lock is None:
-        return _write()
-    with lock:
+    # Join an enclosing transaction (for example the host-turn handshake).
+    # Committing here would split its anchor and experience into two writes.
+    with db_write(db):
         return _write()
 
 

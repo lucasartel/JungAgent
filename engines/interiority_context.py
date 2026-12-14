@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any, Dict, List
 
 from core.db.db_lock import db_lock
@@ -83,19 +84,57 @@ def _current_anchor_support(
                 refs[ref] = "contradicted"
         except (TypeError, ValueError, KeyError):
             refs[ref] = "unverifiable"
+    blocking = any(value in {"missing", "unauthorized", "contradicted"}
+                   for value in refs.values())
+    unverified = any(value == "unverifiable" for value in refs.values())
+    support["supported"] = bool(refs) and not blocking and not unverified
+    support["pending_review"] = not blocking and unverified
     return support
 
 
 def _has_direct_polarity_conflict(item: str, source: str) -> bool:
-    """Conservative Portuguese polarity check for explicit factual reversals."""
-    item_words = set(re.findall(r"[a-zá-ú]+", item.casefold()))
-    source_words = set(re.findall(r"[a-zá-ú]+", source.casefold()))
-    pairs = (("quitado", "aberto"), ("pago", "pendente"),
-             ("concluido", "incompleto"), ("aceito", "recusado"),
-             ("ativo", "revogado"), ("verdadeiro", "falso"))
-    return any((left in item_words and right in source_words)
-               or (right in item_words and left in source_words)
-               for left, right in pairs)
+    """Detect explicit, same-subject reversals without cross-clause matches."""
+    def proposition(text: str):
+        normalized = unicodedata.normalize("NFKD", text.casefold())
+        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+        normalized = re.sub(r"\s+", " ", normalized)
+        patterns = (
+            ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:quitad[oa]s?|pag[oa]s?))\b"),
+            ("paid", r"\b(?:quitad[oa]s?|pag[oa]s?)\b"),
+            ("complete", r"\b(?:concluid[oa]s?|complet[oa]s?)\b"),
+            ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:concluid[oa]s?|complet[oa]s?))\b"),
+            ("accepted", r"\b(?:aceit[oa]s?|aprovad[oa]s?)\b"),
+            ("rejected", r"\b(?:recusad[oa]s?|rejeitad[oa]s?)\b"),
+            ("active", r"\bativ[oa]s?\b"),
+            ("revoked", r"\b(?:revogad[oa]s?|cancelad[oa]s?)\b"),
+            ("true", r"\bverdadeir[oa]s?\b"),
+            ("false", r"\bfals[oa]s?\b"),
+        )
+        found = []
+        for clause in re.split(r"\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
+            for polarity, pattern in patterns:
+                match = re.search(pattern, clause)
+                if match:
+                    prefix = clause[:match.start()]
+                    subject_words = set(re.findall(r"[a-z]+", prefix)) - {
+                        "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
+                        "foi", "esta", "e", "nao", "ja", "em", "ficou", "segue",
+                    }
+                    found.append((polarity, subject_words))
+                    break
+        return found
+
+    opposites = {"paid": "unpaid", "unpaid": "paid", "complete": "incomplete",
+                 "incomplete": "complete", "accepted": "rejected", "rejected": "accepted",
+                 "active": "revoked", "revoked": "active", "true": "false", "false": "true"}
+    item_facts = proposition(item)
+    source_facts = proposition(source)
+    for item_polarity, item_subject in item_facts:
+        for source_polarity, source_subject in source_facts:
+            same_subject = bool(item_subject and source_subject and item_subject & source_subject)
+            if same_subject and opposites.get(item_polarity) == source_polarity:
+                return True
+    return False
 
 
 def _anchors_currently_valid(support: Dict[str, Any]) -> bool:

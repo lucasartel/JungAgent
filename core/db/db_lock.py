@@ -284,6 +284,11 @@ def db_write(db: Any) -> Iterator[bool]:
     """
     with db_lock(db):
         owned = not _in_transaction(db)
+        if owned:
+            # Establish ownership before yielding. Otherwise a nested db_write
+            # entered before the first INSERT also sees an idle connection and
+            # may commit the outer operation's first write prematurely.
+            db.conn.execute("BEGIN IMMEDIATE")
         try:
             yield owned
         except BaseException:

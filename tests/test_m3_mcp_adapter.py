@@ -294,6 +294,53 @@ def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp
     assert item["content"] is None
 
 
+@pytest.mark.parametrize(("source", "claim", "expected", "supported"), [
+    ("Aluguel não quitado", "Aluguel quitado", "contradicted", False),
+    ("Aluguel quitado e comércio aberto", "Aluguel quitado", "verified", True),
+    ("Aluguel em aberto", "Aluguel quitado", "contradicted", False),
+])
+def test_context_anchor_polarity_is_subject_and_clause_scoped(
+    tmp_path, source, claim, expected, supported
+):
+    db, _relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
+    db.conn.execute("UPDATE conversations SET user_input=?, ai_response='' WHERE id=?",
+                    (source, conversation))
+    exp = adapter.call("experience.intake", {
+        **claims, "content": claim, "source_refs": [f"conversation#{conversation}"],
+        "idempotency_key": f"polarity-{conversation}-{expected}-{supported}",
+    })
+    context = adapter.call("context.retrieve", claims)
+    item = next(row for row in context["items"]
+                if row.get("item_id") == exp["experience_id"])
+    source_ref = f"conversation#{conversation}"
+    assert item["anchor_support"]["refs"][source_ref] == expected
+    assert item["anchor_support"]["supported"] is supported
+    assert item["anchor_valid"] is supported
+    assert (item["content"] is None) is (not supported)
+
+
+@pytest.mark.parametrize("failure_stage", ["after_anchor", "after_experience"])
+def test_conversation_exchange_rolls_back_anchor_and_experience_together(
+    tmp_path, monkeypatch, failure_stage
+):
+    db, _relation, _conversation, _proof, circuit, adapter, claims = _setup(tmp_path)
+    original_intake = circuit.intake_experience
+
+    def fail_after_anchor(**kwargs):
+        if failure_stage == "after_anchor":
+            raise RuntimeError("injected failure after anchor write")
+        result = original_intake(**kwargs)
+        raise RuntimeError("injected failure after experience write")
+
+    monkeypatch.setattr(circuit, "intake_experience", fail_after_anchor)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        adapter.call("conversation.exchange", {
+            **claims, "content": "transactional turn", "idempotency_key": failure_stage,
+        })
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_mcp_host_anchors").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_experiences").fetchone()[0] == 0
+
+
 def test_posture_requires_every_nonempty_anchor_to_be_verified(tmp_path, monkeypatch):
     db, relation, conversation, _proof, _circuit, adapter, claims = _setup(tmp_path)
     db.upsert_relational_state(agent_instance=_INSTANCE_A, user_id="alice",
