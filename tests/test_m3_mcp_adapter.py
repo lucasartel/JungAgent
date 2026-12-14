@@ -309,6 +309,9 @@ def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp
      "verified", True),
     ("Pedido 456 rejeitado", "Pedido 123 aprovado", "verified", True),
     ("Proposta ainda não foi aprovada", "Proposta aprovada", "contradicted", False),
+    ("Pedido 12-34 aprovado", "Pedido 34-12 rejeitado", "verified", True),
+    ("Projeto concluído\nPedido rejeitado", "Pedido aprovado", "contradicted", False),
+    ("Pedido aprovado\nPagamento pendente", "Pedido rejeitado", "contradicted", False),
 ])
 def test_context_anchor_polarity_is_subject_and_clause_scoped(
     tmp_path, source, claim, expected, supported

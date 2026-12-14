@@ -109,7 +109,10 @@ def _has_direct_polarity_conflict(item: str, source: str) -> bool:
         normalized = text.casefold().replace("é", "__copula__")
         normalized = unicodedata.normalize("NFKD", normalized)
         normalized = "".join(char for char in normalized if not unicodedata.combining(char))
-        normalized = re.sub(r"\s+", " ", normalized)
+        # A line break separates independent propositions. Preserve it until
+        # after clause splitting so facts on adjacent lines cannot share a
+        # subject or polarity.
+        normalized = re.sub(r"[ \t\r\f\v]+", " ", normalized)
         patterns = (
             ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:concluid[oa]s?|complet[oa]s?))\b"),
             ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:quitad[oa]s?|pag[oa]s?))\b"),
@@ -123,15 +126,16 @@ def _has_direct_polarity_conflict(item: str, source: str) -> bool:
             ("false", r"\bfals[oa]s?\b"),
         )
         found = []
-        for clause in re.split(r"\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
+        for clause in re.split(r"\n+|\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
             for polarity, pattern in patterns:
                 match = re.search(pattern, clause)
                 if match:
                     prefix = clause[:match.start()]
-                    subject_words = set(re.findall(r"[a-z0-9]+", prefix)) - {
+                    subject_words = [word for word in re.findall(r"[a-z0-9]+", prefix)
+                                     if word not in {
                         "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
                         "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ainda", "ficou", "segue",
-                    }
+                    }]
                     # Negation belongs to the polarity predicate, including
                     # auxiliary constructions such as "nao foi aprovado".
                     negated = re.search(r"\bnao\b(?:\s+\w+){0,2}\s*$", prefix)
