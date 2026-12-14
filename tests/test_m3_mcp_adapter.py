@@ -303,6 +303,15 @@ def test_exchange_uses_scoped_will_signal_and_instance_proactivity_gate(tmp_path
     enabled = adapter.call("conversation.exchange", args)
     assert enabled["will_signal"]["status"] == "proposed"
     assert enabled["will_signal"]["will_name"] == "saber"
+    shadow = db.conn.execute("""SELECT intention, execution_confirmed,
+        need_met, learning_incorporated FROM interiority_mcp_cycles
+        WHERE agent_instance=? AND relation_id=?""", (_INSTANCE_A, relation)).fetchone()
+    intent = json.loads(shadow["intention"])
+    assert intent["will"] == "saber"
+    assert intent["goal"] == "review_relevant_question"
+    assert intent["evidence_refs"]
+    assert intent["success_criterion"]
+    assert tuple(shadow)[1:] == ("unknown", "unknown", "unknown")
     assert observed[-1]["agent_instance"] == _INSTANCE_A
     assert observed[-1]["relation_id"] == relation
     assert observed[-1]["user_id"] == "alice"
@@ -312,6 +321,8 @@ def test_exchange_uses_scoped_will_signal_and_instance_proactivity_gate(tmp_path
         **args, "idempotency_key": "will-disabled",
     })
     assert disabled["will_signal"] == {"status": "disabled", "proposal": None}
+    assert db.conn.execute("""SELECT COUNT(*) FROM interiority_mcp_cycles
+        WHERE agent_instance=? AND relation_id=?""", (_INSTANCE_A, relation)).fetchone()[0] == 1
     assert disabled["context"]["reason"] is None
     db.update_agent_instance_proactivity(_INSTANCE_A, True)
     monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
@@ -368,7 +379,7 @@ def test_exchange_defers_conflicted_will_signal_and_reflects_scoped_identity(
         lambda *_a: [{
             "content": "responde com curiosidade",
             "certainty": 0.8,
-            "supporting_conversation_ids": json.dumps([conversation]),
+            "supporting_ids": json.dumps([conversation]),
         }],
     )
     monkeypatch.setattr(
@@ -386,6 +397,77 @@ def test_exchange_defers_conflicted_will_signal_and_reflects_scoped_identity(
         "source_refs": [f"conversation#{conversation}"],
     }]
     assert exchange["context"]["scope"]["relation_id"] == relation
+
+
+def test_identity_reflection_uses_real_builder_and_drops_revoked_source(tmp_path):
+    db, relation, conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    db.conn.execute("""CREATE TABLE agent_identity_core (
+        id INTEGER PRIMARY KEY, agent_instance TEXT, attribute_type TEXT,
+        content TEXT, certainty REAL, stability_score REAL,
+        first_crystallized_at TEXT, last_reaffirmed_at TEXT,
+        emerged_in_relation_to TEXT, supporting_conversation_ids TEXT,
+        contradiction_count INTEGER, updated_at TEXT, is_current INTEGER,
+        ownership_class TEXT, origin_class TEXT, origin_relation_id TEXT,
+        origin_participant_user_id TEXT)""")
+    db.conn.execute("""INSERT INTO agent_identity_core (
+        agent_instance, attribute_type, content, certainty, stability_score,
+        supporting_conversation_ids, is_current, ownership_class, origin_class,
+        origin_relation_id, origin_participant_user_id)
+        VALUES (?, 'trait', 'responde com curiosidade', .8, .7, ?, 1,
+                'instance_global', 'relation_private', ?, 'alice')""",
+        (_INSTANCE_A, json.dumps([conversation]), relation))
+    db.conn.commit()
+    first = adapter._current_identity_reflection(
+        agent_instance=_INSTANCE_A, participant_user_id="alice", relation_id=relation)
+    assert first == [{"content": "responde com curiosidade", "certainty": .8,
+                      "source_refs": [f"conversation#{conversation}"]}]
+    db.conn.execute("DELETE FROM conversations WHERE id=?", (conversation,))
+    db.conn.commit()
+    assert adapter._current_identity_reflection(
+        agent_instance=_INSTANCE_A, participant_user_id="alice", relation_id=relation) == []
+
+
+def test_exchange_defers_will_during_relation_refractory_from_persisted_state(
+    tmp_path, monkeypatch
+):
+    db, relation, _conversation, _issued, _circuit, adapter, claims = _setup(tmp_path)
+    db.register_agent_instance(instance_id=_INSTANCE_A, display_name="M2 test")
+    db.update_agent_instance_proactivity(_INSTANCE_A, True)
+    from datetime import datetime, timedelta, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2, "relacionar_pressure": 0,
+            "expressar_pressure": 0, "dominant_pressure": "saber",
+            "threshold_crossed": 1, "updated_at": now.isoformat(),
+            "refractory_until_saber": (now + timedelta(hours=1)).isoformat(),
+        }})
+    result = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert result == {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+
+
+def test_will_conflict_text_is_descriptive_and_does_not_veto_single_pressure(
+    tmp_path, monkeypatch
+):
+    _db_obj, relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+    from datetime import datetime, timezone
+    from will_pressure import PRESSURE_THRESHOLD
+    import will_engine
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_a, **_k: {
+        "will_conflict": "avaliação textual antiga", "pressure_state": {
+            "saber_pressure": PRESSURE_THRESHOLD + 2, "relacionar_pressure": 0,
+            "expressar_pressure": 0, "dominant_pressure": "saber",
+            "threshold_crossed": 1, "updated_at": datetime.now(timezone.utc).isoformat(),
+        }})
+    result = adapter._current_will_signal(
+        agent_instance=_INSTANCE_A, participant_user_id="alice",
+        relation_id=relation, enabled=True)
+    assert result["status"] == "proposed"
+    assert result["will_name"] == "saber"
 
 
 def test_context_withholds_conversation_backed_claim_after_direct_correction(tmp_path):

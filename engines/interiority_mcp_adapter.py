@@ -22,7 +22,16 @@ def ensure_mcp_schema(db: Any) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_cycles (
             agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL,
             cycle_ref TEXT NOT NULL, intention TEXT, result TEXT,
+            execution_confirmed TEXT NOT NULL DEFAULT 'unknown',
+            need_met TEXT NOT NULL DEFAULT 'unknown',
+            learning_incorporated TEXT NOT NULL DEFAULT 'unknown',
             PRIMARY KEY(agent_instance, relation_id, cycle_ref))""")
+        cycle_columns = {row[1] for row in conn.execute(
+            "PRAGMA table_info(interiority_mcp_cycles)")}
+        for column in ("execution_confirmed", "need_met", "learning_incorporated"):
+            if column not in cycle_columns:
+                conn.execute(f"ALTER TABLE interiority_mcp_cycles ADD COLUMN {column} "
+                             "TEXT NOT NULL DEFAULT 'unknown'")
         conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT, agent_instance TEXT NOT NULL,
             relation_id TEXT NOT NULL, operation TEXT NOT NULL,
@@ -41,6 +50,9 @@ class InteriorityMCPAdapter:
         )
         self.events = []
         self.cycles: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+        initializer = getattr(db, "_init_availability_schema", None)
+        if callable(initializer):
+            initializer()
         ensure_mcp_schema(self.db)
         self._load_cycles()
         self._load_events()
@@ -307,6 +319,22 @@ class InteriorityMCPAdapter:
             participant_user_id=participant_user_id,
             relation_id=relation_id,
         )
+        if will_signal.get("status") == "proposed":
+            # Shadow-only intention record. It has a deterministic host-turn
+            # reference and evidence; the adapter never dispatches an action.
+            cycle_ref = f"mcp:{turn_ref}"
+            intention = json.dumps({
+                "state": "proposed", "will": will_signal["will_name"],
+                "goal": will_signal["proposal"],
+                "evidence_refs": [anchor["source_ref"]],
+                "success_criterion": "host records a verifiable result",
+                "decision_version": CONTRACT_VERSION,
+            }, sort_keys=True)
+            with db_write(self.db):
+                self.db.conn.execute("""INSERT OR IGNORE INTO interiority_mcp_cycles
+                    (agent_instance, relation_id, cycle_ref, intention, result)
+                    VALUES (?, ?, ?, ?, NULL)""",
+                    (agent_instance, relation_id, cycle_ref, intention))
         return {
             "contract_version": CONTRACT_VERSION,
             "operation": "conversation.exchange",
@@ -334,7 +362,7 @@ class InteriorityMCPAdapter:
         reflected = []
         for belief in beliefs:
             try:
-                ids = json.loads(belief.get("supporting_conversation_ids") or "[]")
+                ids = json.loads(belief.get("supporting_ids") or "[]")
             except (TypeError, ValueError):
                 continue
             if not isinstance(ids, list) or not ids:
@@ -350,6 +378,19 @@ class InteriorityMCPAdapter:
             if (len(support.get("refs") or {}) != len(refs)
                     or any(verdict != "verified"
                            for verdict in support.get("refs", {}).values())):
+                continue
+            # Reuse the contextual reader's current-source checks, including
+            # polarity reversals after an edit or a revoked/corrected source.
+            from engines.interiority_context import _current_anchor_support
+            checked = _current_anchor_support(
+                self.db, refs,
+                scope={"instance": agent_instance, "relation": relation_id},
+                participant_user_id=participant_user_id,
+                content=belief.get("content"),
+            )
+            if not checked.get("supported") or any(
+                verdict != "verified" for verdict in (checked.get("refs") or {}).values()
+            ):
                 continue
             reflected.append({
                 "content": belief.get("content"),
@@ -395,7 +436,9 @@ class InteriorityMCPAdapter:
             threshold = PRESSURE_THRESHOLD
         active = [name for name, value in values.items() if value >= threshold]
         dominant = pressure.get("dominant_pressure")
-        conflict = len(active) > 1 or bool((state or {}).get("will_conflict"))
+        # will_conflict is descriptive prose. Contention is established from
+        # the structured, persisted competing pressure measurements.
+        conflict = len(active) > 1
         if not enabled:
             return {"status": "disabled", "proposal": None}
         if conflict:
@@ -406,6 +449,37 @@ class InteriorityMCPAdapter:
                     "proposal": None}
         if not pressure.get("threshold_crossed") or dominant not in active:
             return {"status": "quiet", "proposal": None}
+        scope = {"agent_instance": agent_instance, "relation_id": relation_id,
+                 "scope_kind": "relation"}
+        from engines.availability import AvailabilityEngine
+        eligibility = AvailabilityEngine(self.db).evaluate(scope)
+        availability = eligibility.get("state") or {}
+        from engines.availability import _parse_time
+        now = datetime.now()
+        blocked = not eligibility.get("allowed")
+        for key in ("contact_window_start_at", "contact_window_end_at",
+                    "refractory_until"):
+            boundary = _parse_time(availability.get(key))
+            if not boundary:
+                continue
+            if key == "contact_window_start_at" and now < boundary:
+                blocked = True
+            elif key == "contact_window_end_at" and now >= boundary:
+                blocked = True
+            elif key == "refractory_until" and now < boundary:
+                blocked = True
+        active = [name for name in active
+                  if not (_parse_time(pressure.get(f"refractory_until_{name}"))
+                          and now < _parse_time(pressure.get(f"refractory_until_{name}")))]
+        if blocked or not active:
+            return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+        if dominant not in active:
+            # A currently eligible competing will may win; ties/absence defer.
+            eligible = [(value, name) for name, value in values.items() if name in active]
+            eligible.sort(reverse=True)
+            if not eligible or (len(eligible) > 1 and eligible[0][0] == eligible[1][0]):
+                return {"status": "deferred", "reason": "will_ineligible", "proposal": None}
+            dominant = eligible[0][1]
         return {
             "status": "proposed",
             "proposal": "review_relevant_question" if dominant == "saber"
@@ -477,7 +551,8 @@ class InteriorityMCPAdapter:
             self.db.conn.execute("""INSERT OR IGNORE INTO interiority_mcp_cycles
                 (agent_instance, relation_id, cycle_ref, intention, result)
                 VALUES (?, ?, ?, 'recorded', NULL)""", key)
-            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result
+            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result,
+                execution_confirmed, need_met, learning_incorporated
                 FROM interiority_mcp_cycles WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""", key).fetchone()
         row = dict(stored)
         self.cycles[key] = row
@@ -493,17 +568,28 @@ class InteriorityMCPAdapter:
         cycle_ref = cycle_ref.strip()
         key = (agent_instance, relation_id, cycle_ref)
         with db_lock(self.db), self.db.conn:
-            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result
+            stored = self.db.conn.execute("""SELECT cycle_ref, intention, result,
+                execution_confirmed, need_met, learning_incorporated
                 FROM interiority_mcp_cycles WHERE agent_instance=? AND relation_id=? AND cycle_ref=?""", key).fetchone()
-            row = dict(stored) if stored else {"cycle_ref": cycle_ref, "intention": None, "result": None}
+            row = dict(stored) if stored else {
+                "cycle_ref": cycle_ref, "intention": None, "result": None,
+                "execution_confirmed": "unknown", "need_met": "unknown",
+                "learning_incorporated": "unknown"}
             if row["result"] is not None and row["result"] != status:
                 raise ValueError("cycle_result_conflict")
             self.db.conn.execute("""INSERT INTO interiority_mcp_cycles
-                (agent_instance, relation_id, cycle_ref, intention, result)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_instance, relation_id, cycle_ref)
-                DO UPDATE SET result=excluded.result""",
-                (agent_instance, relation_id, cycle_ref, row["intention"], status))
+                (agent_instance, relation_id, cycle_ref, intention, result,
+                 execution_confirmed, need_met, learning_incorporated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_instance, relation_id, cycle_ref)
+                DO UPDATE SET result=excluded.result,
+                    execution_confirmed=excluded.execution_confirmed""",
+                (agent_instance, relation_id, cycle_ref, row["intention"], status,
+                 "confirmed" if status == "ok" else "failed" if status == "failed"
+                 else "refused", row["need_met"], row["learning_incorporated"]))
             row["result"] = status
+            row["execution_confirmed"] = (
+                "confirmed" if status == "ok" else "failed" if status == "failed"
+                else "refused")
         self.cycles[key] = row
         return dict(row)
 
