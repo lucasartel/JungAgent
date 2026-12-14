@@ -481,6 +481,7 @@ def load_latest_will_state(
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
     scope_kind: Optional[str] = None,
+    bound_instance: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     cursor = db_manager.conn.cursor()
     scope = scope_context(
@@ -489,6 +490,7 @@ def load_latest_will_state(
         relation_id=relation_id,
         scope_kind=scope_kind,
         resolve_participant_user_id=user_id if relation_id else None,
+        bound_instance=bound_instance,
     )
     query = """
         SELECT *
@@ -523,6 +525,7 @@ def load_latest_will_state(
             relation_id=scope.get("relation_id"),
             agent_instance=scope.get("agent_instance"),
             scope_kind=scope.get("scope_kind"),
+            bound_instance=bound_instance or scope.get("agent_instance"),
         )
         if pressure_state is None and cycle_id is not None:
             pressure_state = load_latest_pressure_state(
@@ -532,6 +535,7 @@ def load_latest_will_state(
                 relation_id=scope.get("relation_id"),
                 agent_instance=scope.get("agent_instance"),
                 scope_kind=scope.get("scope_kind"),
+                bound_instance=bound_instance or scope.get("agent_instance"),
             )
     except Exception:
         pressure_state = None

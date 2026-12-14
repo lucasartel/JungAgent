@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import copy
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -893,12 +892,9 @@ def test_conversation_exchange_keeps_instance_and_relation_context_isolated(tmp_
     relation_b = _register(db, "bob", instance=instance_b)
     _conversation(db, relation_b, instance=instance_b, user="bob")
     issued_b = _issued(db, "bob", relation_b, instance=instance_b)
-    # Each adapter is bound to its own server-side instance over the same
-    # database connection, as the deployed per-instance circuit is configured.
-    db_b = copy.copy(db)
-    db_b.agent_instance = instance_b
-    circuit_b = InteriorityCircuit(db_b, _generator, agent_instance=instance_b)
-    adapter_b = InteriorityMCPAdapter(db_b, circuit_b, issued_b["secret"])
+    # Both request adapters share the same DB object, as the HTTP route does.
+    circuit_b = InteriorityCircuit(db, _generator, agent_instance=instance_b)
+    adapter_b = InteriorityMCPAdapter(db, circuit_b, issued_b["secret"])
     claims_b = {
         "agent_instance": instance_b,
         "participant_user_id": "bob",

@@ -446,6 +446,10 @@ class InteriorityMCPAdapter:
             relation_id=relation_id,
             agent_instance=agent_instance,
             scope_kind="relation",
+            # The authenticated transport identity is the server-side binding
+            # for this request. A shared DB object may carry another circuit's
+            # default instance, which must not override this scoped read.
+            bound_instance=agent_instance,
         )
         pressure = (state or {}).get("pressure_state") or {}
         values = {
