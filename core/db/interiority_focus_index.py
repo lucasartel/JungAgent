@@ -10,12 +10,17 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.db.cognitive_provenance import normalize_source_refs
+from core.db.interiority_anchor_eval import (
+    anchor_valid_sql,
+    evaluate_anchor_row_valid,
+    sync_stale_anchor_refs,
+)
 from core.db.knowledge_question_anchors import _ANCHOR_TABLES
 
-ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs"
+ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs_v2"
 
 ANCHOR_REFS_STATEMENT = (
     "CREATE TABLE IF NOT EXISTS interiority_experience_anchor_refs ("
@@ -24,6 +29,7 @@ ANCHOR_REFS_STATEMENT = (
     " anchor_table TEXT NOT NULL,"
     " anchor_row_id INTEGER NOT NULL,"
     " valid INTEGER NOT NULL DEFAULT 1,"
+    " stale INTEGER NOT NULL DEFAULT 0,"
     " PRIMARY KEY (anchor_table, anchor_row_id, experience_id))"
 )
 
@@ -46,91 +52,6 @@ def _table_columns(cursor: sqlite3.Cursor, table: str) -> set[str]:
         str(row[1])
         for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()
     }
-
-
-def _anchor_valid_sql(
-    table: str,
-    cols: set[str],
-    *,
-    alias: str,
-    has_corrections: bool,
-) -> str:
-    """Expressao SQL equivalente a ``_anchor_verdict`` para a tabela de ancora."""
-    if table == "interiority_mcp_host_anchors":
-        return (
-            f"CAST({alias}.agent_instance AS TEXT) = e.agent_instance"
-            " AND e.origin_relation_id IS NOT NULL AND e.origin_relation_id != ''"
-            f" AND CAST({alias}.origin_relation_id AS TEXT) = e.origin_relation_id"
-            f" AND CAST({alias}.participant_user_id AS TEXT) = e.user_id"
-            f" AND {alias}.origin_class = 'relation_private'"
-        )
-    if table == "interiority_experiences":
-        parts = [
-            f"CAST({alias}.agent_instance AS TEXT) = e.agent_instance",
-            "e.origin_relation_id IS NOT NULL AND e.origin_relation_id != ''",
-            f"CAST({alias}.origin_relation_id AS TEXT) = e.origin_relation_id",
-            f"{alias}.lifecycle_state = 'admitted'",
-        ]
-        if "origin_quarantined" in cols:
-            parts.append(f"COALESCE({alias}.origin_quarantined, 0) = 0")
-        if has_corrections:
-            parts.append(
-                "NOT EXISTS ("
-                " SELECT 1 FROM derived_correction_impacts dci"
-                " WHERE dci.agent_instance = e.agent_instance"
-                " AND COALESCE(dci.origin_relation_id, '') = COALESCE(e.origin_relation_id, '')"
-                " AND dci.record_kind = 'experience'"
-                f" AND dci.record_id = {alias}.id"
-                " AND dci.state IN ('pending', 'retracted')"
-                ")"
-            )
-        return " AND ".join(parts)
-
-    has_inst = "agent_instance" in cols
-    has_quar = "origin_quarantined" in cols
-    rel_col = (
-        "origin_relation_id"
-        if "origin_relation_id" in cols
-        else ("relation_id" if "relation_id" in cols else None)
-    )
-    has_class = "origin_class" in cols
-
-    parts: List[str] = []
-    if has_inst:
-        parts.append(
-            f"({alias}.agent_instance IS NULL"
-            f" OR CAST({alias}.agent_instance AS TEXT) = e.agent_instance)"
-        )
-        inst_ok = (
-            f"({alias}.agent_instance IS NOT NULL"
-            f" AND CAST({alias}.agent_instance AS TEXT) = e.agent_instance)"
-        )
-    else:
-        inst_ok = "0"
-    if has_quar:
-        parts.append(f"COALESCE({alias}.origin_quarantined, 0) = 0")
-    if has_class:
-        no_rel_valid = (
-            f"(({alias}.origin_class = 'instance_global' AND {inst_ok})"
-            f" OR {alias}.origin_class = 'authorized_aggregate')"
-        )
-    else:
-        no_rel_valid = inst_ok
-    if rel_col:
-        rel_present = (
-            f"({alias}.{rel_col} IS NOT NULL"
-            f" AND CAST({alias}.{rel_col} AS TEXT) != '')"
-        )
-        rel_match = (
-            "((e.origin_relation_id IS NULL OR e.origin_relation_id = '')"
-            f" OR CAST({alias}.{rel_col} AS TEXT) = e.origin_relation_id)"
-        )
-        parts.append(
-            f"(CASE WHEN {rel_present} THEN ({rel_match}) ELSE ({no_rel_valid}) END)"
-        )
-    else:
-        parts.append(f"({no_rel_valid})")
-    return " AND ".join(parts)
 
 
 def _sync_trigger(
@@ -165,7 +86,7 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
         del_name = f"trg_int_anc_del_{table}"
         del_sql = (
             f"CREATE TRIGGER {del_name} AFTER DELETE ON {table} BEGIN"
-            " UPDATE interiority_experience_anchor_refs SET valid = 0"
+            " UPDATE interiority_experience_anchor_refs SET valid = 0, stale = 0"
             f" WHERE anchor_table = '{table}' AND anchor_row_id = OLD.id;"
             " UPDATE interiority_experience_tokens SET anchor_eligible = 0"
             " WHERE experience_id IN ("
@@ -189,38 +110,63 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
             watch_candidates = (
                 "agent_instance", "origin_relation_id", "relation_id",
                 "origin_quarantined", "origin_class",
+                "source_kind", "source_refs_json", "provenance_json",
+                "user_input", "ai_response",
             )
         watch_cols = [col for col in watch_candidates if col in cols]
         if not watch_cols:
             continue
-        valid_expr = _anchor_valid_sql(
+        valid_expr = anchor_valid_sql(
             table, cols, alias="NEW", has_corrections=has_corrections
         )
         upd_name = f"trg_int_anc_upd_{table}"
-        upd_sql = (
-            f"CREATE TRIGGER {upd_name}"
-            f" AFTER UPDATE OF {', '.join(watch_cols)} ON {table} BEGIN"
-            " UPDATE interiority_experience_anchor_refs SET valid = CASE WHEN EXISTS ("
-            " SELECT 1 FROM interiority_experiences e"
-            " WHERE e.id = interiority_experience_anchor_refs.experience_id"
-            f" AND ({valid_expr})"
-            " ) THEN 1 ELSE 0 END"
-            f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id;"
-            " UPDATE interiority_experience_tokens SET anchor_eligible = CASE WHEN EXISTS ("
-            " SELECT 1 FROM interiority_experience_anchor_refs r"
-            " WHERE r.experience_id = interiority_experience_tokens.experience_id"
-            " AND r.valid = 0"
-            " ) THEN 0 ELSE 1 END"
-            " WHERE experience_id IN ("
-            " SELECT experience_id FROM interiority_experience_anchor_refs"
-            f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id"
-            " ); END"
-        )
+        if table == "conversations" and (
+            "user_input" in cols or "ai_response" in cols
+        ):
+            struct_exists = (
+                "EXISTS (SELECT 1 FROM interiority_experiences e"
+                " WHERE e.id = interiority_experience_anchor_refs.experience_id"
+                f" AND ({valid_expr}))"
+            )
+            upd_sql = (
+                f"CREATE TRIGGER {upd_name}"
+                f" AFTER UPDATE OF {', '.join(watch_cols)} ON {table} BEGIN"
+                " UPDATE interiority_experience_anchor_refs"
+                f" SET valid = CASE WHEN {struct_exists} THEN valid ELSE 0 END,"
+                f" stale = CASE WHEN {struct_exists} THEN 1 ELSE 0 END"
+                f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id;"
+                " UPDATE interiority_experience_tokens SET anchor_eligible = 0"
+                " WHERE experience_id IN ("
+                " SELECT experience_id FROM interiority_experience_anchor_refs"
+                f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id"
+                " AND valid = 0 AND stale = 0"
+                " ); END"
+            )
+        else:
+            upd_sql = (
+                f"CREATE TRIGGER {upd_name}"
+                f" AFTER UPDATE OF {', '.join(watch_cols)} ON {table} BEGIN"
+                " UPDATE interiority_experience_anchor_refs SET valid = CASE WHEN EXISTS ("
+                " SELECT 1 FROM interiority_experiences e"
+                " WHERE e.id = interiority_experience_anchor_refs.experience_id"
+                f" AND ({valid_expr})"
+                " ) THEN 1 ELSE 0 END, stale = 0"
+                f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id;"
+                " UPDATE interiority_experience_tokens SET anchor_eligible = CASE WHEN EXISTS ("
+                " SELECT 1 FROM interiority_experience_anchor_refs r"
+                " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+                " AND (r.valid = 0 OR r.stale = 1)"
+                " ) THEN 0 ELSE 1 END"
+                " WHERE experience_id IN ("
+                " SELECT experience_id FROM interiority_experience_anchor_refs"
+                f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id"
+                " ); END"
+            )
         _sync_trigger(cursor, existing_triggers, upd_name, upd_sql)
 
     if has_corrections and "interiority_experiences" in tables:
         exp_cols = _table_columns(cursor, "interiority_experiences")
-        exp_valid_expr = _anchor_valid_sql(
+        exp_valid_expr = anchor_valid_sql(
             "interiority_experiences", exp_cols, alias="a", has_corrections=True
         )
         for suffix, event, ref_row in (
@@ -238,13 +184,13 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
                 " ON a.id = interiority_experience_anchor_refs.anchor_row_id"
                 " WHERE e.id = interiority_experience_anchor_refs.experience_id"
                 f" AND ({exp_valid_expr})"
-                " ) THEN 1 ELSE 0 END"
+                " ) THEN 1 ELSE 0 END, stale = 0"
                 " WHERE anchor_table = 'interiority_experiences'"
                 f" AND anchor_row_id = {ref_row}.record_id;"
                 " UPDATE interiority_experience_tokens SET anchor_eligible = CASE WHEN EXISTS ("
                 " SELECT 1 FROM interiority_experience_anchor_refs r"
                 " WHERE r.experience_id = interiority_experience_tokens.experience_id"
-                " AND r.valid = 0"
+                " AND (r.valid = 0 OR r.stale = 1)"
                 " ) THEN 0 ELSE 1 END"
                 " WHERE experience_id IN ("
                 " SELECT experience_id FROM interiority_experience_anchor_refs"
@@ -258,6 +204,12 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
 def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
     """Cria tabela reversa de ancoras, coluna ``anchor_eligible``, indices e triggers."""
     cursor.execute(ANCHOR_REFS_STATEMENT)
+    ref_cols = _table_columns(cursor, "interiority_experience_anchor_refs")
+    if "stale" not in ref_cols:
+        cursor.execute(
+            "ALTER TABLE interiority_experience_anchor_refs"
+            " ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"
+        )
     tok_cols = _table_columns(cursor, "interiority_experience_tokens")
     if "anchor_eligible" not in tok_cols:
         cursor.execute(
@@ -267,6 +219,11 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_exp ON "
         "interiority_experience_anchor_refs(experience_id, valid)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_stale ON "
+        "interiority_experience_anchor_refs(experience_id)"
+        " WHERE stale = 1"
     )
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_erase ON "
@@ -329,6 +286,7 @@ def index_experience_anchor_refs(
     experience_id: int,
     origin_relation_id: Optional[str],
     source_refs: Sequence[str],
+    exp_row: Optional[Dict[str, Any]] = None,
     tables_cache: Optional[set[str]] = None,
     cols_cache: Optional[Dict[str, set[str]]] = None,
 ) -> int:
@@ -336,10 +294,25 @@ def index_experience_anchor_refs(
     refs = normalize_source_refs(source_refs)
     if not refs:
         return 0
+    if exp_row is None:
+        loaded = cursor.execute(
+            "SELECT id, agent_instance, user_id, origin_relation_id, content"
+            " FROM interiority_experiences WHERE id = ?",
+            (int(experience_id),),
+        ).fetchone()
+        if loaded is None:
+            return 0
+        exp_row = {
+            "id": int(loaded[0]),
+            "agent_instance": loaded[1],
+            "user_id": loaded[2],
+            "origin_relation_id": loaded[3],
+            "content": loaded[4],
+        }
     tables = tables_cache if tables_cache is not None else _existing_tables(cursor)
     has_corrections = "derived_correction_impacts" in tables
     all_valid = True
-    rows_to_insert: List[Tuple[int, Optional[str], str, int, int]] = []
+    rows_to_insert: List[Tuple[int, Optional[str], str, int, int, int]] = []
     for ref in refs:
         prefix, _, raw_id = ref.rpartition("#")
         table = _ANCHOR_TABLES.get(prefix)
@@ -360,26 +333,23 @@ def index_experience_anchor_refs(
                 if cols_cache is not None:
                     cols_cache[table] = cols
             if "id" in cols:
-                valid_expr = _anchor_valid_sql(
-                    table, cols, alias="a", has_corrections=has_corrections
+                valid = evaluate_anchor_row_valid(
+                    cursor,
+                    exp_row=exp_row,
+                    table=table,
+                    row_id=row_id,
+                    has_corrections=has_corrections,
                 )
-                matched = cursor.execute(
-                    f"SELECT 1 FROM interiority_experiences e"
-                    f" JOIN {table} a ON a.id = ?"
-                    f" WHERE e.id = ? AND ({valid_expr}) LIMIT 1",
-                    (row_id, int(experience_id)),
-                ).fetchone()
-                valid = 1 if matched is not None else 0
         if valid == 0:
             all_valid = False
         rows_to_insert.append(
-            (int(experience_id), origin_relation_id, table, row_id, valid)
+            (int(experience_id), origin_relation_id, table, row_id, valid, 0)
         )
     if rows_to_insert:
         cursor.executemany(
             "INSERT OR REPLACE INTO interiority_experience_anchor_refs"
-            " (experience_id, origin_relation_id, anchor_table, anchor_row_id, valid)"
-            " VALUES (?, ?, ?, ?, ?)",
+            " (experience_id, origin_relation_id, anchor_table, anchor_row_id, valid, stale)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
             rows_to_insert,
         )
     return 1 if all_valid else 0
@@ -400,13 +370,14 @@ def backfill_experience_anchor_refs(
         (ANCHOR_ELIGIBILITY_INDEX_NAME,),
     ).fetchone()
     if state_row is not None and int(state_row[1]) == 1:
+        sync_stale_anchor_refs(conn)
         return
     last_id = int(state_row[0]) if state_row is not None else 0
     tables_cache = _existing_tables(cursor)
     cols_cache: Dict[str, set[str]] = {}
     while True:
         rows = cursor.execute(
-            "SELECT id, origin_relation_id, source_refs_json"
+            "SELECT id, agent_instance, user_id, origin_relation_id, content, source_refs_json"
             " FROM interiority_experiences"
             " WHERE lifecycle_state = ? AND id > ?"
             " ORDER BY id ASC LIMIT ?",
@@ -416,12 +387,20 @@ def backfill_experience_anchor_refs(
             batch_last_id = last_id
             for existing in rows:
                 exp_id = int(existing[0])
-                refs = json.loads(existing[2] or "[]")
+                refs = json.loads(existing[5] or "[]")
+                exp_row = {
+                    "id": exp_id,
+                    "agent_instance": existing[1],
+                    "user_id": existing[2],
+                    "origin_relation_id": existing[3],
+                    "content": existing[4],
+                }
                 eligible = index_experience_anchor_refs(
                     cursor,
                     experience_id=exp_id,
-                    origin_relation_id=existing[1],
+                    origin_relation_id=existing[3],
                     source_refs=refs,
+                    exp_row=exp_row,
                     tables_cache=tables_cache,
                     cols_cache=cols_cache,
                 )
@@ -446,3 +425,4 @@ def backfill_experience_anchor_refs(
             raise
         if done:
             break
+    sync_stale_anchor_refs(conn)

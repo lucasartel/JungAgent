@@ -7,6 +7,7 @@ de aplicar o filtro de visibilidade.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -208,32 +209,66 @@ def build_token_streams(
     ]
 
 
+def encode_excluded_ids_json(excluded_ids: Sequence[int]) -> Optional[str]:
+    """Serializa IDs excluidos em um unico parametro JSON para ``json_each(?)``."""
+    unique_ids = sorted({int(item) for item in excluded_ids})
+    if not unique_ids:
+        return None
+    return json.dumps(unique_ids, separators=(",", ":"))
+
+
 def fetch_recency_experiences_in_scope(
     conn: sqlite3.Connection,
     visibility: str,
     params: Sequence[Any],
     *,
     admitted_state: str,
-    sql_excluded: Sequence[int],
-    excluded_clause: str,
+    excluded_ids: Sequence[int] = (),
     fetch_limit: int,
 ) -> List[Any]:
-    """Busca experiencias recentes usando faixas indexadas do escopo em uma unica query."""
+    """Busca experiencias recentes usando faixas indexadas e exclusoes em SQL.
+
+    Usa ``json_each(?)`` em um unico parametro (CTE compartilhada entre os
+    ramos) para aplicar exclusoes ANTES de ``LIMIT`` mesmo com >500 IDs e sem
+    estourar o limite de 999 variaveis SQL do SQLite.
+    """
     instance = params[0]
     vis_params = tuple(params[1:])
+    excluded_json = encode_excluded_ids_json(excluded_ids)
     branches = parse_visibility_branches(visibility, vis_params)
     if branches is None:
+        if excluded_json is None:
+            return conn.execute(
+                f"""
+                SELECT * FROM interiority_experiences
+                WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (*params, admitted_state, fetch_limit),
+            ).fetchall()
         return conn.execute(
             f"""
             SELECT * FROM interiority_experiences
-            WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?{excluded_clause}
+            WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?
+              AND id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
             ORDER BY id DESC LIMIT ?
             """,
-            (*params, admitted_state, *sql_excluded, fetch_limit),
+            (*params, admitted_state, excluded_json, fetch_limit),
         ).fetchall()
 
-    subqueries: List[str] = []
+    cte_prefix = ""
+    excluded_clause = ""
     query_params: List[Any] = []
+    if excluded_json is not None:
+        cte_prefix = (
+            "WITH excluded_ids(id) AS ("
+            "SELECT CAST(value AS INTEGER) FROM json_each(?)"
+            ") "
+        )
+        excluded_clause = " AND id NOT IN (SELECT id FROM excluded_ids)"
+        query_params.append(excluded_json)
+
+    subqueries: List[str] = []
     for kind, val in branches:
         if kind == "origin_relation_id":
             pred = "origin_relation_id = ?"
@@ -250,14 +285,15 @@ def fetch_recency_experiences_in_scope(
             ")"
         )
         query_params.extend(
-            [instance, val, admitted_state, *vis_params, *sql_excluded, fetch_limit]
+            [instance, val, admitted_state, *vis_params, fetch_limit]
         )
 
     if len(subqueries) == 1:
-        sql = subqueries[0]
+        sql = cte_prefix + subqueries[0]
     else:
         sql = (
-            "SELECT * FROM ("
+            cte_prefix
+            + "SELECT * FROM ("
             + " UNION ".join(subqueries)
             + ") ORDER BY id DESC LIMIT ?"
         )

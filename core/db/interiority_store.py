@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
 from core.db.db_lock import db_lock, db_write
+from core.db.interiority_anchor_eval import sync_stale_anchor_refs
 from core.db.interiority_focus_index import (
     ANCHOR_ELIGIBILITY_INDEX_NAME,
     backfill_experience_anchor_refs,
@@ -47,6 +48,7 @@ from core.db.interiority_focus_index import (
 )
 from core.db.interiority_focus_scopes import (
     build_token_streams,
+    encode_excluded_ids_json,
     fetch_recency_experiences_in_scope,
 )
 
@@ -251,6 +253,13 @@ def _index_experience_tokens(
             experience_id=int(experience_id),
             origin_relation_id=origin_relation_id,
             source_refs=source_refs,
+            exp_row={
+                "id": int(experience_id),
+                "agent_instance": str(agent_instance),
+                "user_id": str(user_id),
+                "origin_relation_id": origin_relation_id,
+                "content": str(content or ""),
+            },
             tables_cache=tables_cache,
             cols_cache=cols_cache,
         )
@@ -692,16 +701,14 @@ def _select_focus_candidate_hits(
     conteudo retido nunca desloque nem altere a ordem dos resultados
     autorizados.
     """
+    if focus_validator is not None:
+        sync_stale_anchor_refs(conn)
     instance = params[0]
     vis_params = tuple(params[1:])
-    sql_excluded = (
-        tuple(sorted(excluded))
-        if 0 < len(excluded) <= _SQL_NOT_IN_LIMIT
-        else ()
-    )
+    excluded_json = encode_excluded_ids_json(sorted(excluded)) if excluded else None
     excluded_clause = (
-        f" AND experience_id NOT IN ({','.join('?' for _ in sql_excluded)})"
-        if sql_excluded
+        " AND experience_id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))"
+        if excluded_json is not None
         else ""
     )
 
@@ -822,7 +829,8 @@ def _select_focus_candidate_hits(
                 query_params: List[Any] = list(stream["base_params"])
                 if stream["cursor_id"] is not None:
                     query_params.append(stream["cursor_id"])
-                query_params.extend(sql_excluded)
+                if excluded_json is not None:
+                    query_params.append(excluded_json)
                 query_params.append(batch_limit)
                 rows = conn.execute(
                     f"""
@@ -929,6 +937,8 @@ def list_experiences_in_scope(
 
     focus_text = str(focus or "").strip()
     if focus_text:
+        if focus_validator is not None:
+            sync_stale_anchor_refs(db)
         from core.db.knowledge_unit_index import search_tokens
 
         ordered_query_tokens = search_tokens(focus_text)
@@ -988,29 +998,13 @@ def list_experiences_in_scope(
     if remaining <= 0:
         return selected
 
-    sql_excluded = (
-        tuple(sorted(excluded))
-        if 0 < len(excluded) <= _SQL_NOT_IN_LIMIT
-        else ()
-    )
-    excluded_clause = (
-        f" AND id NOT IN ({','.join('?' for _ in sql_excluded)})"
-        if sql_excluded
-        else ""
-    )
-    recency_fetch = (
-        max_limit + len(selected_ids)
-        if sql_excluded or not excluded
-        else max_limit + len(selected_ids) + len(excluded)
-    )
     rows = fetch_recency_experiences_in_scope(
         db.conn,
         visibility,
         params,
         admitted_state=EXPERIENCE_ADMITTED,
-        sql_excluded=sql_excluded,
-        excluded_clause=excluded_clause,
-        fetch_limit=recency_fetch,
+        excluded_ids=sorted(excluded | selected_ids),
+        fetch_limit=remaining,
     )
     for row in rows:
         item = experience_item(dict(row))

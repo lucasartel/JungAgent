@@ -27,12 +27,13 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
 from __future__ import annotations
 
 import logging
-import re
-import unicodedata
 from typing import Any, Dict, List
 
 from core.db.db_lock import db_lock
 from core.db.derived_corrections import blocked_records
+from core.db.interiority_anchor_eval import (
+    has_direct_polarity_conflict as _has_direct_polarity_conflict,
+)
 from core.db.interiority_elaborations import list_elaborations_in_scope, voices_for
 from core.db.interiority_store import (
     DEFAULT_CONTEXT_LIMIT,
@@ -124,66 +125,6 @@ def _current_anchor_support(
     support["supported"] = bool(refs) and not blocking and not unverified
     support["pending_review"] = not blocking and unverified
     return support
-
-
-def _has_direct_polarity_conflict(item: str, source: str) -> bool:
-    """Detect explicit, same-subject reversals without cross-clause matches."""
-    opposites = {"paid": "unpaid", "unpaid": "paid", "complete": "incomplete",
-                 "incomplete": "complete", "accepted": "rejected",
-                 "rejected": "accepted", "active": "revoked",
-                 "revoked": "active", "true": "false", "false": "true"}
-
-    def proposition(text: str):
-        # Preserve the accented copula before accent folding. Otherwise ``é``
-        # becomes ``e`` and is mistaken for the clause conjunction.
-        normalized = text.casefold().replace("é", "__copula__")
-        normalized = unicodedata.normalize("NFKD", normalized)
-        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
-        # A line break separates independent propositions. Preserve it until
-        # after clause splitting so facts on adjacent lines cannot share a
-        # subject or polarity.
-        normalized = re.sub(r"[ \t\r\f\v]+", " ", normalized)
-        patterns = (
-            ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:concluid[oa]s?|complet[oa]s?))\b"),
-            ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:quitad[oa]s?|pag[oa]s?))\b"),
-            ("paid", r"\b(?:quitad[oa]s?|pag[oa]s?)\b"),
-            ("complete", r"\b(?:concluid[oa]s?|complet[oa]s?)\b"),
-            ("accepted", r"\b(?:aceit[oa]s?|aprovad[oa]s?)\b"),
-            ("rejected", r"\b(?:recusad[oa]s?|rejeitad[oa]s?)\b"),
-            ("active", r"\bativ[oa]s?\b"),
-            ("revoked", r"\b(?:revogad[oa]s?|cancelad[oa]s?)\b"),
-            ("true", r"\bverdadeir[oa]s?\b"),
-            ("false", r"\bfals[oa]s?\b"),
-        )
-        found = []
-        for clause in re.split(r"\n+|\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
-            for polarity, pattern in patterns:
-                match = re.search(pattern, clause)
-                if match:
-                    prefix = clause[:match.start()]
-                    subject_words = [word for word in re.findall(r"[a-z0-9]+", prefix)
-                                     if word not in {
-                        "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
-                        "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ainda", "ficou", "segue",
-                    }]
-                    # Negation belongs to the polarity predicate, including
-                    # auxiliary constructions such as "nao foi aprovado".
-                    negated = re.search(r"\bnao\b(?:\s+\w+){0,2}\s*$", prefix)
-                    if negated:
-                        polarity = opposites.get(polarity, polarity)
-                    found.append((polarity, subject_words))
-                    break
-        return found
-    item_facts = proposition(item)
-    source_facts = proposition(source)
-    for item_polarity, item_subject in item_facts:
-        for source_polarity, source_subject in source_facts:
-            # Exact normalized subject sets treat an unqualified generic noun
-            # as the same entity while keeping distinct qualifiers separate.
-            same_subject = bool(item_subject) and item_subject == source_subject
-            if same_subject and opposites.get(item_polarity) == source_polarity:
-                return True
-    return False
 
 
 def _anchors_currently_valid(support: Dict[str, Any]) -> bool:
