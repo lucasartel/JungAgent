@@ -15,28 +15,27 @@ class ConversationDatabaseMixin:
     # CONVERSAS (SQLite + mem0/Qdrant)
     # ========================================
 
-    def _resolve_relation_id(self, user_id: str, relation_id: Optional[str]) -> Optional[str]:
+    def _resolve_relation_id(
+        self,
+        user_id: str,
+        relation_id: Optional[str],
+        agent_instance: Optional[str] = None,
+    ) -> Optional[str]:
+        resolved_instance = agent_instance or self._conversation_agent_instance()
         scope_resolver = getattr(self, "resolve_relation_id", None)
         if callable(scope_resolver):
             return scope_resolver(
-                agent_instance=self._conversation_agent_instance(),
+                agent_instance=resolved_instance,
                 participant_user_id=str(user_id),
                 relation_id=relation_id,
             )
         if relation_id:
             return str(relation_id)
         resolver = getattr(self, "get_agent_relation_for_participant", None)
-        if not callable(resolver):
+        if not callable(resolver) or not resolved_instance:
             return None
-        agent_instance = getattr(self, "agent_instance", None)
-        if not agent_instance:
-            try:
-                from instance_config import AGENT_INSTANCE
-                agent_instance = AGENT_INSTANCE
-            except ImportError:
-                return None
         relation = resolver(
-            agent_instance=agent_instance,
+            agent_instance=resolved_instance,
             participant_user_id=str(user_id),
         )
         if not relation:
@@ -80,7 +79,8 @@ class ConversationDatabaseMixin:
                          keywords: List[str] = None,
                          platform: str = "telegram",
                          chat_history: List[Dict] = None,
-                         relation_id: Optional[str] = None) -> int:
+                         relation_id: Optional[str] = None,
+                         agent_instance: Optional[str] = None) -> int:
         """
         Salva conversa em SQLite e, quando habilitado, em memÃ³ria semÃ¢ntica
         via mem0/Qdrant.
@@ -89,7 +89,10 @@ class ConversationDatabaseMixin:
             int: ID da conversa no SQLite
         """
 
-        relation_id = self._resolve_relation_id(user_id, relation_id)
+        resolved_agent_instance = agent_instance or self._conversation_agent_instance()
+        relation_id = self._resolve_relation_id(
+            user_id, relation_id, agent_instance=resolved_agent_instance
+        )
         if relation_id:
             # Revogacao C12g: nada e gravado nem derivado para uma Relation que
             # nao esteja ativa com consentimento concedido (fail-closed).
@@ -101,7 +104,7 @@ class ConversationDatabaseMixin:
             if not self._conversation_scope_api_available():
                 raise ValueError("consent_gate_unavailable_for_relation_scope")
             raise ValueError("relation_scope_required_for_conversation")
-        agent_instance = self._conversation_agent_instance()
+        agent_instance = resolved_agent_instance
 
         # Log minimal metadata only. Avoid writing user content to application logs.
         logger.info(
@@ -278,6 +281,7 @@ class ConversationDatabaseMixin:
         limit: int = 10,
         include_proactive: bool = False,
         relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
     ) -> List[Dict]:
         """
         Busca Ãºltimas conversas do usuÃ¡rio (SQLite)
@@ -295,21 +299,23 @@ class ConversationDatabaseMixin:
         conversation_columns = {
             row[1] for row in cursor.execute("PRAGMA table_info(conversations)").fetchall()
         }
-        relation_id = self._resolve_relation_id(user_id, relation_id)
+        resolved_agent_instance = agent_instance or self._conversation_agent_instance()
+        relation_id = self._resolve_relation_id(
+            user_id, relation_id, agent_instance=resolved_agent_instance
+        )
         if relation_id:
             from core.db.relations import require_eligible_relation
 
             require_eligible_relation(self, relation_id)
-        agent_instance = self._conversation_agent_instance()
         clauses = ["user_id = ?"]
         params: List[Any] = [user_id]
         if relation_id and "relation_id" in conversation_columns:
             clauses.append("relation_id = ?")
             params.append(relation_id)
         elif relation_id or self._legacy_admin_conversation_allowed(user_id):
-            if agent_instance and "agent_instance" in conversation_columns:
+            if resolved_agent_instance and "agent_instance" in conversation_columns:
                 clauses.append("agent_instance = ?")
-                params.append(agent_instance)
+                params.append(resolved_agent_instance)
         else:
             # Participante sem Relation resolvida: leitura vazia (fail-closed).
             clauses.append("1 = 0")
@@ -341,20 +347,27 @@ class ConversationDatabaseMixin:
 
         return conversations
     
-    def count_conversations(self, user_id: str, relation_id: Optional[str] = None) -> int:
+    def count_conversations(
+        self,
+        user_id: str,
+        relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
+    ) -> int:
         """Conta conversas do usuario, opcionalmente dentro de uma relacao."""
         cursor = self.conn.cursor()
         clauses = ["user_id = ?"]
         params: List[Any] = [user_id]
         columns = {row[1] for row in cursor.execute("PRAGMA table_info(conversations)").fetchall()}
-        relation_id = self._resolve_relation_id(user_id, relation_id)
-        agent_instance = self._conversation_agent_instance()
+        resolved_agent_instance = agent_instance or self._conversation_agent_instance()
+        relation_id = self._resolve_relation_id(
+            user_id, relation_id, agent_instance=resolved_agent_instance
+        )
         if relation_id and "relation_id" in columns:
             clauses.append("relation_id = ?")
             params.append(relation_id)
-        elif agent_instance and "agent_instance" in columns:
+        elif resolved_agent_instance and "agent_instance" in columns:
             clauses.append("agent_instance = ?")
-            params.append(agent_instance)
+            params.append(resolved_agent_instance)
         cursor.execute(
             f"SELECT COUNT(*) AS count FROM conversations WHERE {' AND '.join(clauses)}",
             tuple(params),

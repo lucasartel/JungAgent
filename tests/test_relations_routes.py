@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -104,6 +105,7 @@ class FakeDB:
             {"instance_id": "org_a_agent", "display_name": "Org A", "org_id": "org-a"},
             {"instance_id": "org_b_agent", "display_name": "Org B", "org_id": "org-b"},
         ]
+        self.count_calls = []
 
     def list_agent_instances(self, status=None):
         return list(self.instances)
@@ -112,7 +114,8 @@ class FakeDB:
         row = self.conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
         return dict(row) if row else None
 
-    def count_conversations(self, user_id, relation_id=None):
+    def count_conversations(self, user_id, relation_id=None, agent_instance=None):
+        self.count_calls.append((user_id, relation_id, agent_instance))
         return 2 if relation_id else 0
 
 
@@ -166,7 +169,8 @@ def test_legacy_registry_fallback_uses_configured_instance():
 
 
 def test_relation_rows_expose_metadata_but_not_conversation_content():
-    rows = relations_routes._relation_rows(FakeDB(), [{
+    db = FakeDB()
+    rows = relations_routes._relation_rows(db, [{
         "relation_id": "rel-a", "agent_instance": "jung_v1", "org_id": "org-a",
         "participant_user_id": "user-a", "relation_type": "participant",
         "role": "employee", "status": "active", "consent_status": "granted",
@@ -174,6 +178,7 @@ def test_relation_rows_expose_metadata_but_not_conversation_content():
     }])
     assert rows[0]["participant_name"] == "Alice"
     assert rows[0]["conversation_count"] == 2
+    assert db.count_calls == [("user-a", "rel-a", "jung_v1")]
     assert rows[0]["availability_status"] == "not_configured"
     assert rows[0]["availability_disposition"] == "not_configured"
     assert "user_input" not in rows[0]
@@ -345,4 +350,149 @@ def test_transport_credential_issue_and_revoke_keep_instance_scope(monkeypatch):
         asyncio.run(relations_routes.revoke_relation_transport_credential(
             "rel-a", "cred-a", {"role": "master"}, "jung_v1",
         ))
+    assert exc_info.value.status_code == 404
+
+
+def test_non_default_instance_dashboard_and_lifecycle_with_default_db_instance(tmp_path, monkeypatch):
+    import asyncio
+
+    if "openai" in sys.modules:
+        if not hasattr(sys.modules["openai"], "OpenAI"):
+            sys.modules["openai"].OpenAI = object
+    else:
+        oai = types.ModuleType("openai")
+        oai.OpenAI = object
+        sys.modules["openai"] = oai
+
+    from core.database import HybridDatabaseManager
+
+    db = HybridDatabaseManager.__new__(HybridDatabaseManager)
+    db.conn = sqlite3.connect(str(tmp_path / "relations_non_default.db"), check_same_thread=False)
+    db.conn.row_factory = sqlite3.Row
+    db._lock = threading.RLock()
+    db.mem0 = None
+    db.agent_instance = "jung_v1"
+    db._init_sqlite_schema()
+    db.register_agent_instance(
+        instance_id="jung_v1",
+        display_name="Jung Default",
+        host_kind="native",
+    )
+    db.register_agent_instance(
+        instance_id="jung_openbot",
+        display_name="Jung OpenBot",
+        host_kind="openbot",
+    )
+    db.conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS organizations (org_id TEXT PRIMARY KEY, org_name TEXT);
+        CREATE TABLE IF NOT EXISTS user_organization_mapping (user_id TEXT, org_id TEXT, status TEXT);
+        """
+    )
+    db.conn.execute(
+        "INSERT INTO users (user_id, user_name, first_name, platform) "
+        "VALUES ('user-openbot', 'OpenBot User', 'OpenBot', 'telegram')"
+    )
+    db.conn.commit()
+    relations_routes.init_relations_routes(db)
+
+    class _Request:
+        def __init__(self, params):
+            self.query_params = params
+
+    monkeypatch.setattr(
+        relations_routes.templates,
+        "TemplateResponse",
+        lambda template, context: types.SimpleNamespace(
+            status_code=200, template=template, context=context
+        ),
+        raising=False,
+    )
+
+    master = {"role": "master", "admin_id": "master-1"}
+    saved_default = asyncio.run(relations_routes.create_or_update_relation(
+        _Request({}), master, "user-openbot", None, "participant", None,
+        "granted", "private", "human", "jung_v1",
+    ))
+    saved_openbot = asyncio.run(relations_routes.create_or_update_relation(
+        _Request({}), master, "user-openbot", None, "participant", None,
+        "granted", "private", "human", "jung_openbot",
+    ))
+    assert saved_default.status_code == 303
+    assert saved_openbot.status_code == 303
+    assert "?agent_instance=jung_openbot" in saved_openbot.url
+
+    default_rel = db.get_agent_relation_for_participant(
+        agent_instance="jung_v1", participant_user_id="user-openbot"
+    )
+    openbot_rel = db.get_agent_relation_for_participant(
+        agent_instance="jung_openbot", participant_user_id="user-openbot"
+    )
+    assert default_rel is not None and openbot_rel is not None
+
+    db.conn.execute(
+        "INSERT INTO conversations (user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("user-openbot", "OpenBot User", "u0", "a0", default_rel["relation_id"], "jung_v1"),
+    )
+    for idx in range(3):
+        db.conn.execute(
+            "INSERT INTO conversations (user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("user-openbot", "OpenBot User", f"u{idx}", f"a{idx}", openbot_rel["relation_id"], "jung_openbot"),
+        )
+    db.conn.commit()
+
+    # Negative: un-scoped count_conversations against default db.agent_instance fails closed.
+    with pytest.raises(ValueError, match="relation_agent_instance_mismatch"):
+        db.count_conversations("user-openbot", relation_id=openbot_rel["relation_id"])
+
+    # Positive: GET /admin/relations?agent_instance=jung_openbot returns 200 with exact count.
+    dashboard = asyncio.run(
+        relations_routes.relations_dashboard(_Request({"agent_instance": "jung_openbot"}), master)
+    )
+    assert dashboard.status_code == 200
+    assert dashboard.template == "relations.html"
+    assert dashboard.context["agent_instance"] == "jung_openbot"
+    assert len(dashboard.context["relations"]) == 1
+    assert dashboard.context["relations"][0]["relation_id"] == openbot_rel["relation_id"]
+    assert dashboard.context["relations"][0]["conversation_count"] == 3
+
+    state_resp = asyncio.run(relations_routes.update_relation_state(
+        openbot_rel["relation_id"], master, "active", "granted", "jung_openbot",
+    ))
+    assert state_resp.status_code == 303
+    assert "?agent_instance=jung_openbot" in state_resp.url
+
+    optin_resp = asyncio.run(relations_routes.update_global_interiority(
+        openbot_rel["relation_id"], master, "true", "jung_openbot",
+    ))
+    assert optin_resp.status_code == 303
+    assert "?agent_instance=jung_openbot" in optin_resp.url
+
+    issued_resp = asyncio.run(relations_routes.issue_relation_transport_credential(
+        openbot_rel["relation_id"], master, None, "jung_openbot",
+    ))
+    assert "/admin/relations?agent_instance=jung_openbot" in issued_resp.body
+    credential_id = db.conn.execute(
+        "SELECT credential_id FROM transport_credentials WHERE relation_id = ?",
+        (openbot_rel["relation_id"],),
+    ).fetchone()[0]
+    revoked_resp = asyncio.run(relations_routes.revoke_relation_transport_credential(
+        openbot_rel["relation_id"], credential_id, master, "jung_openbot",
+    ))
+    assert revoked_resp.status_code == 303
+    assert "?agent_instance=jung_openbot" in revoked_resp.url
+
+    dashboard_after = asyncio.run(
+        relations_routes.relations_dashboard(_Request({"agent_instance": "jung_openbot"}), master)
+    )
+    assert dashboard_after.status_code == 200
+    assert dashboard_after.context["relations"][0]["conversation_count"] == 3
+    assert dashboard_after.context["relations"][0]["global_interiority"] is True
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            relations_routes.relations_dashboard(_Request({"agent_instance": "jung_missing"}), master)
+        )
     assert exc_info.value.status_code == 404
