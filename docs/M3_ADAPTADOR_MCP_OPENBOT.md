@@ -135,6 +135,205 @@ com os subcomandos `list --relation-id`, `issue --relation-id` e
 stdout, portanto não redirecione essa saída para logs. O `POST /mcp` rejeita
 corpos acima de 1 MiB antes de interpretar JSON.
 
+## Roteiro de aceite remoto no OpenBot (Seção 5.1)
+
+Este roteiro prepara a primeira validação ao vivo do adaptador M3 por URL
+remota (`POST /mcp` em host HTTPS autorizado pelo mantenedor) a partir do
+cliente MCP do OpenBot. Nenhum segredo real, dado pessoal ou conteúdo de
+produção entra no ensaio: toda chamada usa `agent_instance` e `Relation`
+dedicadas ao teste, `idempotency_key` própria e texto exclusivamente sintético.
+
+### Etapas que exigem autorização explícita do mantenedor
+
+Este corte documenta o protocolo e o confronta com os testes locais offline; ele
+não executa o ensaio ao vivo nem altera configuração real. Antes de iniciar a
+validação remota, o mantenedor precisa autorizar explicitamente:
+
+1. **Vínculo de ensaio no servidor remoto:** selecionar ou criar uma
+   `agent_instance` dedicada em `/admin/instances` e uma `Relation` elegível
+   (`status="active"`, `consent_status="granted"`) em `/admin/relations` (nunca
+   usar vínculos reais de participantes em produção).
+2. **Emissão da credencial de transporte:** emitir uma credencial opaca para
+   essa `Relation` via `POST /admin/relations/{relation_id}/transport-credentials/issue`
+   ou `scripts/operations/transport_credentials.py --db-path ... issue --relation-id ...`,
+   copiando o segredo diretamente para a configuração protegida do cliente MCP
+   sem gravá-lo em arquivos do repositório ou logs.
+3. **Configuração do gerador e teto de custo (quando validar `elaboration.elaborate`):**
+   confirmar `JUNGAGENT_VOICE_GENERATOR=engines.interiority_voice_generator:generate_voice`
+   e a chave do provedor correspondente (`OPENROUTER_API_KEY` + `INTERNAL_MODEL`
+   ou `JUNGAGENT_LLM_PROVIDER=anthropic` + `ANTHROPIC_API_KEY`) no serviço
+   remoto, definindo previamente o teto de chamadas e custo do ensaio.
+4. **Registro e ativação do servidor MCP no OpenBot:** cadastrar a URL remota
+   `https://<host-autorizado>/mcp` e o cabeçalho `Authorization: Bearer <credencial>`
+   no OpenBot e executar a bateria sintética abaixo.
+5. **Encerramento e limpeza pós-ensaio:** revogar a credencial de teste emitida
+   (`revoke` no cockpit ou CLI) após o fechamento do roteiro.
+6. **Fora deste escopo:** alterações em política de segurança, captura/injeção
+   automática de turnos, execução autônoma, envio real a usuários, merge e deploy.
+
+### Sequência de validação ao vivo (dados sintéticos)
+
+Em todas as chamadas de ferramenta abaixo, o cliente envia `tools/call` em JSON-RPC 2.0 sobre `POST /mcp` com `Authorization: Bearer <credencial>` e lê o retorno parseando `result.content[0].text` como JSON quando `result.isError == false` (quando `result.isError == true`, `result.content[0].text` traz o código de erro estável, como `idempotency_key_payload_mismatch` ou `invalid_or_refused_request`).
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "conversation.exchange",
+    "arguments": {
+      "content": "Turno sintetico de aceite remoto M3 sem dados privados.",
+      "idempotency_key": "m3-remote-turn-01",
+      "focus": "aceite remoto",
+      "limit": 5
+    }
+  }
+}
+```
+
+1. **Conexão autenticada e descoberta de capacidades**
+   - Configurar o cliente MCP do OpenBot com `POST https://<host-autorizado>/mcp`
+     e `Authorization: Bearer <credencial>`.
+   - Executar `initialize`: esperar HTTP `200`, `protocolVersion == "2024-11-05"`,
+     `serverInfo.name == "jungagent-interiority"` e `capabilities.tools`.
+   - Enviar `notifications/initialized` (sem `id`): esperar HTTP `202` e corpo `{}`.
+   - Executar `ping` (`result == {}`) e `tools/list`: conferir as 15 ferramentas
+     do contrato `0.1`, com menção explícita de que os claims opcionais
+     (`agent_instance`, `participant_user_id`, `relation_id`) devem coincidir
+     com a credencial Bearer.
+   - Chamar `capabilities` via `tools/call` e conferir no JSON de
+     `result.content[0].text`: `tools_invocable == true`,
+     `explicit_cycle_flow == true`, `explicit_turn_capture == true`,
+     `automatic_turn_capture == false`, `automatic_prompt_injection == false`,
+     `participant_identity_attestation == false` e
+     `model_generation == "explicit_injected_generator_only"`.
+
+2. **Turno explícito com `conversation.exchange` (dados sintéticos)**
+   - Abrir ciclo explícito com `cycle.record_intention` usando `cycle_ref`
+     sintético (ex.: `m3-remote-acceptance-01`, até 128 caracteres).
+   - Chamar `conversation.exchange` via `tools/call` (como no exemplo acima) com
+     texto sintético (1 a 4.000 caracteres, sem dados privados),
+     `idempotency_key` única (1 a 128 caracteres), `focus` sintético e `limit`
+     entre `1` e `20`.
+   - Parsear `result.content[0].text` e conferir no retorno:
+     - `experience.operation == "experience.intake"`,
+       `experience.lifecycle_state == "admitted"`, `experience.experience_id`
+       e `experience.source_refs` contendo uma referência `mcp_host#<id>`
+       registrada atomicamente na mesma transação;
+     - `context.scope` com `agent_instance` e `relation_id` iguais ao vínculo
+       da credencial, e `context.items` com item `epistemic_class == "source_report"`,
+       `anchor_valid == true`, `anchor_support.refs` com veredito `"verified"` e
+       `scope_label` (`origin_class`, `origin_relation_id`) compatível com a
+       `Relation` da credencial;
+     - `posture` (chave sempre presente; seu valor é `null` quando falta um
+       snapshot do dia com fontes verificadas — retorno esperado em um vínculo
+       novo de ensaio — e traz o objeto da postura apenas quando esse snapshot
+       existe e tem fontes verificadas), `proactivity_enabled`, `will_signal`
+       (passivo/não executor) e `identity_reflection` (apenas crenças nucleares
+       com fontes vigentes).
+   - Validar idempotência:
+     - Repetir `conversation.exchange` com a **mesma** `idempotency_key` e o
+       **mesmo** `content`: esperar `experience.reused == true` e o mesmo
+       `experience.experience_id`, sem duplicar a experiência nem a âncora
+       `mcp_host#<id>`.
+     - Repetir a mesma `idempotency_key` com `content` diferente: esperar
+       `result.isError == true` e `result.content[0].text == "idempotency_key_payload_mismatch"`.
+
+3. **Elaboração explícita e fechamento de ciclo**
+   - (Opcional) Chamar `question.propose` via `tools/call` informando todos os
+     argumentos obrigatórios: `topic`, `the_gap`, `question_kind` (ex.:
+     `"sense_question"`), `source_kind` no conjunto fechado (`"conversation"`,
+     `"world"`, `"goal_manager"`, `"work_reading"`), `relevance_justification` e
+     `source_refs: ["experience#<experience_id>"]`, esperando `accepted == true`
+     e o `gap_id` retornado em `result.content[0].text`.
+   - Chamar `elaboration.elaborate` via `tools/call` com:
+     - `idempotency_key` dedicada (ex.: `"m3-remote-elab-01"`);
+     - `source_refs: ["experience#<experience_id>"]` (ou as âncoras vigentes
+       correspondentes);
+     - `experience_id: <experience.experience_id>` retornado pelo turno se a
+       elaboração deve usar o conteúdo da experiência;
+     - `gap_id: <gap_id>` quando houver questão criada na etapa anterior (e
+       `subject` sintético opcional).
+   - Esperar no JSON de `result.content[0].text`: `status == "completed"`, `voices`
+     com `canto`, `contracanto` e `coro` (`status == "recorded"` em cada voz) e
+     `anchor_support` gravado. A resposta da ferramenta não expõe contagem de
+     tokens por voz; o teto de 2.000 tokens de saída (`max_tokens=2000` por voz)
+     é imposto pelo gerador nas chamadas enviadas ao provedor LLM (enquanto o
+     agregado total da operação pode ser conferido depois em `tokens` de
+     `observability.query`).
+   - Fechar o ciclo com `cycle.record_result` (`cycle_ref` igual ao da Etapa 2,
+     `status: "ok"`), esperando `result == "ok"` e
+     `execution_confirmed == "confirmed"`.
+
+4. **Recuperação com âncora em conversa posterior**
+   - Iniciar uma **nova conversa/sessão** no OpenBot (sem depender do histórico
+     volátil da sessão anterior) usando o mesmo servidor MCP autenticado.
+   - Chamar `context.retrieve` (com `focus` sintético e `limit`), `question.query`
+     e, quando aplicável, um novo `conversation.exchange`.
+   - Conferir em `context.retrieve` (parseando `result.content[0].text`):
+     - `scope` (`agent_instance`, `relation_id`) igual ao vínculo da credencial e
+       `scope_label` (`origin_class`, `origin_relation_id`) compatível em cada item;
+     - `items[]` retornando os registros da sessão anterior identificados por
+       `item_kind` e `item_id`, conferindo `source_refs` por tipo: a experiência
+       (`item_kind == "experience"`, `item_id == <experience_id>`) conserva
+       `mcp_host#<id>`; a questão opcional (`item_kind == "question"`,
+       `item_id == <gap_id>`) referencia `experience#<experience_id>` conforme
+       enviado em `question.propose`; e a elaboração (`item_kind == "elaboration"`,
+       `item_id == <elaboration_id>`) preserva as âncoras válidas já enviadas em
+       `source_refs` (bem como as âncoras da experiência quando `experience_id`
+       é informado) e acrescenta automaticamente `knowledge_gap#<gap_id>` quando
+       `gap_id` é passado em `elaboration.elaborate`. No exemplo que envia
+       apenas `experience#<experience_id>` em `source_refs` (sem `gap_id`), a
+       existência de uma questão aberta, por si só, não acrescenta essa
+       referência;
+     - em cada item, `anchor_valid == true` e `anchor_support.refs` com veredito
+       `"verified"` reavaliado na leitura;
+     - `epistemic_class` (`source_report`, `open_question`, `interpretation`),
+       `out_of_personal_scope` e `correction_withheld`.
+   - Conferir em `question.query`: procurar o ID da questão (`items[].id == <gap_id>`)
+     somente se `question.propose` tiver criado a questão na Etapa 3.
+   - Chamar `observability.query` e limitar a conferência aos eventos persistidos
+     para o vínculo autenticado (`agent_instance`, `relation_id`) anteriores à
+     própria chamada de `observability.query`, dentro do `limit` informado
+     (1 a 500, padrão 100, em ordem do mais recente para o mais antigo), com
+     `operation`, `contract_version`, `duration_ms`, `status`, `error_code`,
+     `tokens` e `cost`, sem vazar texto privado, prompts, claims ou segredos.
+     Chamadas de handshake/controle (`initialize`, `notifications/initialized`,
+     `ping`, `tools/list`), recusas anteriores ao adaptador (HTTP `401`,
+     parse/método inválido ou claims divergentes recusados com `-32602` na rota)
+     e chamadas `tools/call` que falham no adaptador antes de definir o escopo
+     (como `unknown_operation`, `invalid_arguments` ou falha prévia de identidade,
+     cujo registro fica apenas em memória) não aparecem nessa consulta.
+
+### Resultados esperados para cenários negativos, custo e falhas
+
+| Cenário | Comportamento esperado | Evidência offline confrontada |
+|---|---|---|
+| Credencial ausente, desconhecida, revogada ou expirada | HTTP `401` `{"error": "Unauthorized"}` idêntico em todos os casos (sem oráculo). A ausência de cabeçalho `Authorization: Bearer` válido é recusada na rota antes de `transport_access_events`; credencial Bearer desconhecida, revogada ou expirada é auditada em `transport_access_events` apenas com presença de claims, nunca segredo | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_requires_bearer_and_handles_jsonrpc`, `test_http_mcp_revoked_and_expired_credentials_share_401`), `tests/test_m2_transport_identity.py`, `tests/test_m2_transport_identity_claims.py` |
+| Vínculo divergente (claims falsificados no payload) | Em `POST /mcp`, `agent_instance`, `participant_user_id` ou `relation_id` diferente do vínculo da credencial retorna JSON-RPC `-32602` (`"Invalid params"`) antes de chamar o circuito (sem registro em `observability.query`) | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_requires_bearer_and_handles_jsonrpc`, `test_http_mcp_null_params_and_arguments_and_claims`), `tests/test_m3_mcp_adapter.py` (`test_adapter_rejects_forged_claims_and_revoked_credentials`) |
+| Âncora de outra `Relation` ou outra instância | `experience.intake` grava `lifecycle_state: "refused"`; `question.propose` e `elaboration.elaborate` bloqueiam ou recusam mesmo dentro da mesma instância | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_scoped_host_and_admitted_experience_anchors`), `tests/test_m3_mcp_adapter.py` (`test_conversation_exchange_keeps_instance_and_relation_context_isolated`) |
+| `Relation` revogada em `conversation.exchange` | `conversation.exchange` falha fechado (`result.isError: true`, `result.content[0].text == "invalid_or_refused_request"` no adaptador após recusa da Relation), sem gravar experiência | `tests/test_m3_mcp_adapter.py` (`test_conversation_exchange_refuses_after_relation_revocation`) |
+| Âncora ausente/removida vs. correção pendente | Âncora ausente/removida em `context.retrieve` pode devolver o item sem conteúdo (`anchor_valid: false`, `anchor_support.refs[ref] == "missing"`, `content: null`). Já uma correção pendente retira o item bloqueado do recorte e incrementa `correction_withheld` (ou bloqueia a voz `coro` com `content: null` e `correction_withheld_voices`); em ambos os casos `elaboration.elaborate` recusa gerar derivação nova | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_scoped_host_and_admitted_experience_anchors`), `tests/test_m3_mcp_adapter.py` (`test_context_withholds_content_when_anchor_is_no_longer_available`, `test_explicit_m3_flow_persists_and_retrieves_without_private_observability`) |
+| Gerador de voz ausente ou mal configurado | Sem `JUNGAGENT_VOICE_GENERATOR`, handshake, `conversation.exchange` e `context.retrieve` funcionam; `elaboration.elaborate` falha fechado com `voice_generator_required`. Se malformado, `POST /mcp` retorna JSON-RPC `-32603` (`"Server configuration error"`) sem traceback | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_generator_is_opt_in_for_other_operations`, `test_http_mcp_invalid_generator_configuration_is_controlled`), `tests/test_m3_mcp_adapter.py` (`test_elaboration_fails_closed_without_configured_generator`) |
+| Falha do provedor LLM, chave ausente ou resposta truncada | Chave ausente registra `voice_provider_credentials_required` no detalhe da voz (`voices[].error_detail`, com voz `status: "failed"` e `content: null`); resposta com `finish_reason == "length"` ou `stop_reason == "max_tokens"` vira voz ausente; `elaboration.elaborate` fecha com `status: "partial"` ou `"failed"` sem fabricar `coro`/`synthesis`; `observability.query` grava `status: "failed"` e `error_code: "generation_incomplete"` sem logar texto privado | `tests/test_m3_mcp_adapter.py` (`test_generator_failure_has_no_fabricated_synthesis_and_records_failure`, `test_partial_voice_failure_keeps_prior_usage_without_logging_private_text`, `test_voice_generator_fails_closed_when_provider_key_is_missing`, `test_voice_generator_anthropic_extract_and_missing_key`) |
+| Custo e contabilização em `observability.query` | Soma `tokens` e `cost` por elaboração a partir do retorno do provedor; valores ausentes/inválidos ficam `null`; replay sem nova geração registra `tokens: null` e `cost: null`; retentativa após `partial` registra apenas o uso novo | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_elaboration_is_nonblocking_and_generator_metrics_are_isolated`), `tests/test_m3_mcp_adapter.py` (`test_adapter_records_explicit_generator_metrics_without_payload`, `test_metrics_none_and_replay_do_not_reuse_stale_metrics`, `test_elaboration_retry_records_generation_metrics_after_partial_replay`) |
+| Indisponibilidade remota (`5xx`/timeout) e limites de protocolo | Corpo > 1 MiB retorna HTTP `413` (`-32600`, `"Request too large"`) antes do parse JSON; método != `POST` não é aceito; JSON inválido `-32700`, método desconhecido `-32601`, `source_kind` inválido `question_source_kind_invalid`, conflito de ciclo `cycle_result_conflict`. Em timeout ou `5xx`, tratar o resultado como incerto; autorizar a retomada dentro do orçamento, com a mesma `idempotency_key` e o mesmo payload, somente após confirmar que a primeira chamada terminou (a chave evita duplicar o registro, mas uma retomada concorrente pode repetir chamadas pagas ao provedor) | `tests/test_m3_http_mcp_routes.py` (`test_http_mcp_rejects_oversized_body_before_json_parse`, `test_http_mcp_invalid_content_length_and_generic_notification`, `test_http_mcp_scoped_host_and_admitted_experience_anchors`), `tests/test_m3_mcp_adapter.py` (`test_cycle_records_are_scoped_copied_and_idempotent`, `test_adapter_validates_arguments_and_json_rpc_params`) |
+
+### Confronto com a cobertura local e lacunas de validação ao vivo
+
+Os testes locais executados offline em Python 3.12 (`tests/test_m3_http_mcp_routes.py`,
+`tests/test_m3_mcp_adapter.py`, `tests/test_m2_transport_identity.py` e
+`tests/test_m2_transport_identity_claims.py`, com SQLite temporário e geradores
+injetados/determinísticos) cobrem todo o contrato de protocolo JSON-RPC,
+autenticação Bearer, isolamento concorrente entre instâncias e `Relations`,
+âncoras `mcp_host#<id>` e `experience#<id>`, recorte contextual, idempotência,
+contabilização de tokens/custo e falhas fechadas. Permanecem dependentes do
+ensaio ao vivo autorizado: (a) conectividade HTTPS/TLS entre o OpenBot e a URL
+remota no Railway, (b) cadastro e disparo manual das ferramentas pelo cliente
+MCP real do OpenBot e (c) resposta e uso reais de provedor LLM externo na
+elaboração.
+
 ## Lacuna temporal de compromissos
 
 O contrato M3 ainda não possui um objeto executável de compromisso com prazo
