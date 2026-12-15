@@ -188,7 +188,7 @@ class _ScopedConversationRelationDB(RelationsDatabaseMixin, ConversationDatabase
         return []
 
 
-def test_explicit_agent_instance_scopes_conversations_while_default_stays_strict(monkeypatch):
+def test_count_conversations_scopes_explicit_agent_instance_while_writes_stay_isolated(monkeypatch):
     writer = types.ModuleType("user_profile_writer")
     writer.write_session_entry = lambda **kwargs: None
     monkeypatch.setitem(sys.modules, "user_profile_writer", writer)
@@ -207,27 +207,19 @@ def test_explicit_agent_instance_scopes_conversations_while_default_stays_strict
     )
 
     db.save_conversation("user_a", "A", "hello default", "hi")
-    db.save_conversation(
-        "user_a",
-        "A",
-        "hello openbot 1",
-        "hi",
-        relation_id=rel_openbot,
-        agent_instance="jung_openbot",
-    )
-    db.save_conversation(
-        "user_a",
-        "A",
-        "hello openbot 2",
-        "hi",
-        agent_instance="jung_openbot",
-    )
+    for idx in range(2):
+        db.conn.execute(
+            "INSERT INTO conversations "
+            "(user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("user_a", "A", f"hello openbot {idx}", "hi", rel_openbot, "jung_openbot"),
+        )
+    db.conn.commit()
 
     assert db.count_conversations("user_a", relation_id=rel_default) == 1
     assert db.count_conversations("user_a", relation_id=rel_openbot, agent_instance="jung_openbot") == 2
     assert db.count_conversations("user_a", agent_instance="jung_openbot") == 2
-    assert len(db.get_user_conversations("user_a", relation_id=rel_openbot, agent_instance="jung_openbot")) == 2
-    assert len(db.get_user_conversations("user_a", agent_instance="jung_openbot")) == 2
+    assert [row["user_input"] for row in db.get_user_conversations("user_a", relation_id=rel_default)] == ["hello default"]
 
     with pytest.raises(ValueError, match="relation_agent_instance_mismatch"):
         db.count_conversations("user_a", relation_id=rel_openbot)
@@ -235,3 +227,7 @@ def test_explicit_agent_instance_scopes_conversations_while_default_stays_strict
         db.get_user_conversations("user_a", relation_id=rel_openbot)
     with pytest.raises(ValueError, match="relation_agent_instance_mismatch"):
         db.count_conversations("user_a", relation_id=rel_default, agent_instance="jung_openbot")
+    with pytest.raises(TypeError):
+        db.save_conversation("user_a", "A", "cross", "hi", agent_instance="jung_openbot")
+    with pytest.raises(TypeError):
+        db.get_user_conversations("user_a", agent_instance="jung_openbot")

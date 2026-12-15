@@ -358,11 +358,11 @@ def test_non_default_instance_dashboard_and_lifecycle_with_default_db_instance(t
 
     if "openai" in sys.modules:
         if not hasattr(sys.modules["openai"], "OpenAI"):
-            sys.modules["openai"].OpenAI = object
+            monkeypatch.setattr(sys.modules["openai"], "OpenAI", object, raising=False)
     else:
         oai = types.ModuleType("openai")
         oai.OpenAI = object
-        sys.modules["openai"] = oai
+        monkeypatch.setitem(sys.modules, "openai", oai)
 
     from core.database import HybridDatabaseManager
 
@@ -394,7 +394,7 @@ def test_non_default_instance_dashboard_and_lifecycle_with_default_db_instance(t
         "VALUES ('user-openbot', 'OpenBot User', 'OpenBot', 'telegram')"
     )
     db.conn.commit()
-    relations_routes.init_relations_routes(db)
+    monkeypatch.setattr(relations_routes, "_db_manager", db)
 
     class _Request:
         def __init__(self, params):
