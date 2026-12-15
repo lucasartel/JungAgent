@@ -170,3 +170,206 @@ def test_initial_token_index_backfill_recovers_after_interruption_and_reopen(
         assert [item["id"] for item in last_hit] == [admitted_ids[-1]]
     finally:
         db_recovered.close()
+
+
+def test_anchor_stale_migration_recovers_after_interruption_and_revalidation_finds_pending(
+    tmp_path,
+):
+    """Interrupting ensure_focus_index_schema after ADD COLUMN anchor_stale resumes cleanly on retry."""
+    from core.db.derived_corrections import ensure_schema as ensure_correction_schema
+    from core.db.interiority_focus_index import (
+        ANCHOR_STALE_MIGRATION_NAME,
+        ensure_focus_index_schema,
+    )
+
+    db_path = str(tmp_path / "anchor_stale_interrupt.db")
+    db = OfflineSQLiteDatabase(db_path, agent_instance="inst_mig")
+    try:
+        ensure_correction_schema(db)
+        alice = setup_scope(db, instance_id="inst_mig", participant="alice")
+        adapter, claims = alice["adapter"], alice["claims"]
+        base_ref = f"conversation#{alice['conversation_id']}"
+
+        auth_base = adapter.call("experience.intake", {
+            **claims,
+            "content": "Registro base autorizado sobre prisma selenita.",
+            "source_refs": [base_ref],
+            "idempotency_key": "mig-auth-base",
+        })
+
+        # Create two newer experiences backed by distinct conversations: one will become
+        # contradicted and one will remain valid after a benign conversation edit.
+        cid_contra = int(
+            db.conn.execute(
+                "INSERT INTO conversations "
+                "(user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+                "VALUES ('alice', 'alice', 'O contrato foi aceito.', 'Confirmado.', ?, 'inst_mig')",
+                (alice["relation_id"],),
+            ).lastrowid
+        )
+        exp_contra = create_experience(
+            db,
+            agent_instance="inst_mig",
+            user_id="alice",
+            origin_relation_id=alice["relation_id"],
+            origin_class="relation_private",
+            idempotency_key="mig-exp-contra",
+            content="O contrato foi aceito sobre prisma selenita.",
+            source_refs=[f"conversation#{cid_contra}"],
+            anchor_support={"supported": True, "refs": {f"conversation#{cid_contra}": "verified"}},
+            lifecycle_state=EXPERIENCE_ADMITTED,
+            refusal_reason=None,
+            pending_review=False,
+        )
+        cid_valid = int(
+            db.conn.execute(
+                "INSERT INTO conversations "
+                "(user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+                "VALUES ('alice', 'alice', 'O prazo foi mantido.', 'Confirmado.', ?, 'inst_mig')",
+                (alice["relation_id"],),
+            ).lastrowid
+        )
+        exp_valid = create_experience(
+            db,
+            agent_instance="inst_mig",
+            user_id="alice",
+            origin_relation_id=alice["relation_id"],
+            origin_class="relation_private",
+            idempotency_key="mig-exp-valid",
+            content="O prazo foi mantido sobre prisma selenita.",
+            source_refs=[f"conversation#{cid_valid}"],
+            anchor_support={"supported": True, "refs": {f"conversation#{cid_valid}": "verified"}},
+            lifecycle_state=EXPERIENCE_ADMITTED,
+            refusal_reason=None,
+            pending_review=False,
+        )
+
+        # Edit both source conversations so both refs are stale = 1.
+        db.conn.execute(
+            "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+            ("O contrato foi recusado e nao foi aceito.", "Cancelado.", cid_contra),
+        )
+        db.conn.execute(
+            "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+            ("O prazo foi mantido sem alteracao.", "Confirmado novamente.", cid_valid),
+        )
+        db.conn.commit()
+
+        # Simulate a pre-anchor_stale schema where refs already have stale = 1,
+        # but interiority_experience_tokens lacks the anchor_stale column and migration state.
+        for (trig_name,) in db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_int_anc_%'"
+        ).fetchall():
+            db.conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
+        db.conn.execute(
+            "CREATE TABLE interiority_experience_tokens_old ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " experience_id INTEGER NOT NULL REFERENCES interiority_experiences(id),"
+            " agent_instance TEXT NOT NULL,"
+            " user_id TEXT NOT NULL,"
+            " origin_class TEXT NOT NULL,"
+            " origin_relation_id TEXT,"
+            " token TEXT NOT NULL,"
+            " anchor_eligible INTEGER NOT NULL DEFAULT 1,"
+            " UNIQUE(experience_id, token))"
+        )
+        db.conn.execute(
+            "INSERT INTO interiority_experience_tokens_old"
+            " (id, experience_id, agent_instance, user_id, origin_class, origin_relation_id, token, anchor_eligible)"
+            " SELECT id, experience_id, agent_instance, user_id, origin_class, origin_relation_id, token, 1"
+            " FROM interiority_experience_tokens"
+        )
+        db.conn.execute("DROP TABLE interiority_experience_tokens")
+        db.conn.execute(
+            "ALTER TABLE interiority_experience_tokens_old RENAME TO interiority_experience_tokens"
+        )
+        db.conn.execute(
+            "DELETE FROM interiority_index_state WHERE index_name = ?",
+            (ANCHOR_STALE_MIGRATION_NAME,),
+        )
+        db.conn.commit()
+
+        # Phase 1: interrupt ensure_focus_index_schema right after ADD COLUMN anchor_stale
+        # (when the UPDATE backfill runs).
+        class _InterruptOnStaleBackfillCursor:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, params=()):
+                if (
+                    "UPDATE interiority_experience_tokens" in sql
+                    and "anchor_stale = 1" in sql
+                ):
+                    raise RuntimeError("simulated_interrupt_after_add_column_anchor_stale")
+                return self._inner.execute(sql, params) if params else self._inner.execute(sql)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        proxy = _InterruptOnStaleBackfillCursor(db.conn.cursor())
+        try:
+            ensure_focus_index_schema(proxy)
+            assert False, "expected simulated interruption after ADD COLUMN anchor_stale"
+        except RuntimeError as exc:
+            assert "simulated_interrupt_after_add_column_anchor_stale" in str(exc)
+        db.conn.rollback()
+
+        # Verify the broken mid-migration state: column exists, ref is stale=1, token has anchor_stale=0.
+        cols = {
+            row[1]
+            for row in db.conn.execute("PRAGMA table_info(interiority_experience_tokens)").fetchall()
+        }
+        assert "anchor_stale" in cols
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
+        ).fetchone()[0] == 2
+        assert db.conn.execute(
+            "SELECT MAX(anchor_stale) FROM interiority_experience_tokens WHERE experience_id IN (?, ?)",
+            (int(exp_contra["id"]), int(exp_valid["id"])),
+        ).fetchone()[0] == 0
+
+        # Phase 2: rerun migration (via ensure_schema) and confirm recovery.
+        ensure_schema(db)
+        assert tuple(
+            db.conn.execute(
+                "SELECT MIN(anchor_stale), MAX(anchor_eligible) FROM interiority_experience_tokens"
+                " WHERE experience_id IN (?, ?)",
+                (int(exp_contra["id"]), int(exp_valid["id"])),
+            ).fetchone()
+        ) == (1, 0)
+        assert db.conn.execute(
+            "SELECT completed FROM interiority_index_state WHERE index_name = ?",
+            (ANCHOR_STALE_MIGRATION_NAME,),
+        ).fetchone()[0] == 1
+
+        # Phase 3: focus search finds both pending rows through the anchor_stale index,
+        # revalidates them, withholds the contradicted one, and returns the valid ones in order.
+        ctx = adapter.call(
+            "context.retrieve",
+            {**claims, "focus": "prisma selenita", "limit": 2},
+        )
+        exp_items = [it for it in ctx["items"] if it["item_kind"] == "experience"]
+        assert [it["item_id"] for it in exp_items] == [
+            int(exp_valid["id"]),
+            int(auth_base["experience_id"]),
+        ]
+        assert all(it["anchor_valid"] is True for it in exp_items)
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
+        ).fetchone()[0] == 0
+        assert tuple(
+            db.conn.execute(
+                "SELECT MAX(anchor_eligible), MAX(anchor_stale) FROM interiority_experience_tokens"
+                " WHERE experience_id = ?",
+                (int(exp_contra["id"]),),
+            ).fetchone()
+        ) == (0, 0)
+        assert tuple(
+            db.conn.execute(
+                "SELECT MIN(anchor_eligible), MAX(anchor_stale) FROM interiority_experience_tokens"
+                " WHERE experience_id = ?",
+                (int(exp_valid["id"]),),
+            ).fetchone()
+        ) == (1, 0)
+    finally:
+        db.close()

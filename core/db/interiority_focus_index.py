@@ -21,6 +21,7 @@ from core.db.interiority_anchor_eval import (
 from core.db.knowledge_question_anchors import _ANCHOR_TABLES
 
 ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs_v3"
+ANCHOR_STALE_MIGRATION_NAME = "experience_tokens_anchor_stale_v1"
 
 ANCHOR_REFS_STATEMENT = (
     "CREATE TABLE IF NOT EXISTS interiority_experience_anchor_refs ("
@@ -148,8 +149,8 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
                 " SET anchor_eligible = CASE WHEN EXISTS ("
                 " SELECT 1 FROM interiority_experience_anchor_refs r"
                 " WHERE r.experience_id = interiority_experience_tokens.experience_id"
-                " AND r.valid = 0 AND r.stale = 0"
-                " ) THEN 0 ELSE anchor_eligible END,"
+                " AND (r.valid = 0 OR r.stale = 1)"
+                " ) THEN 0 ELSE 1 END,"
                 f" anchor_stale = {stale_tok_expr}"
                 " WHERE experience_id IN ("
                 " SELECT experience_id FROM interiority_experience_anchor_refs"
@@ -223,6 +224,13 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
 
 def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
     """Cria tabela reversa de ancoras, coluna ``anchor_eligible``, indices e triggers."""
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS interiority_index_state ("
+        " index_name TEXT PRIMARY KEY,"
+        " last_experience_id INTEGER NOT NULL DEFAULT 0,"
+        " completed INTEGER NOT NULL DEFAULT 0,"
+        " updated_at DATETIME NOT NULL)"
+    )
     cursor.execute(ANCHOR_REFS_STATEMENT)
     ref_cols = _table_columns(cursor, "interiority_experience_anchor_refs")
     if "stale" not in ref_cols:
@@ -262,13 +270,6 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
             "ALTER TABLE interiority_experience_tokens"
             " ADD COLUMN anchor_stale INTEGER NOT NULL DEFAULT 0"
         )
-        cursor.execute(
-            "UPDATE interiority_experience_tokens SET anchor_stale = 1"
-            " WHERE experience_id IN ("
-            "  SELECT DISTINCT experience_id FROM interiority_experience_anchor_refs"
-            "  WHERE stale = 1"
-            " )"
-        )
     for ddl in (
         "idx_interiority_exp_anchor_refs_exp ON interiority_experience_anchor_refs(experience_id, valid)",
         "idx_interiority_exp_anchor_refs_stale ON interiority_experience_anchor_refs(experience_id) WHERE stale = 1",
@@ -280,17 +281,36 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
         "idx_interiority_exp_tokens_class_elig ON interiority_experience_tokens(agent_instance, origin_class, token, experience_id DESC, origin_relation_id, user_id) WHERE anchor_eligible = 1",
         "idx_interiority_exp_tokens_unlinked_elig ON interiority_experience_tokens(agent_instance, user_id, token, experience_id DESC, origin_class, origin_relation_id) WHERE origin_relation_id IS NULL AND anchor_eligible = 1",
         "idx_interiority_exp_tokens_scope_elig ON interiority_experience_tokens(agent_instance, token, experience_id DESC, origin_relation_id, origin_class, user_id) WHERE anchor_eligible = 1",
-        "idx_interiority_exp_tokens_rel_stale ON interiority_experience_tokens(agent_instance, origin_relation_id, token, experience_id) WHERE anchor_stale = 1",
-        "idx_interiority_exp_tokens_class_stale ON interiority_experience_tokens(agent_instance, origin_class, token, experience_id) WHERE anchor_stale = 1",
-        "idx_interiority_exp_tokens_unlinked_stale ON interiority_experience_tokens(agent_instance, user_id, token, experience_id) WHERE origin_relation_id IS NULL AND anchor_stale = 1",
-        "idx_interiority_exp_tokens_scope_stale ON interiority_experience_tokens(agent_instance, token, experience_id, origin_relation_id, origin_class, user_id) WHERE anchor_stale = 1",
-        "idx_interiority_exp_tokens_tok_stale ON interiority_experience_tokens(token, experience_id) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_rel_stale ON interiority_experience_tokens(agent_instance, origin_relation_id, token, experience_id DESC) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_class_stale ON interiority_experience_tokens(agent_instance, origin_class, token, experience_id DESC) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_unlinked_stale ON interiority_experience_tokens(agent_instance, user_id, token, experience_id DESC, origin_relation_id) WHERE origin_relation_id IS NULL AND anchor_stale = 1",
+        "idx_interiority_exp_tokens_scope_stale ON interiority_experience_tokens(agent_instance, token, experience_id DESC, origin_relation_id, origin_class, user_id) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_tok_stale ON interiority_experience_tokens(token, experience_id DESC) WHERE anchor_stale = 1",
         "idx_interiority_experiences_rel_id ON interiority_experiences(agent_instance, origin_relation_id, lifecycle_state, id DESC)",
         "idx_interiority_experiences_class_id ON interiority_experiences(agent_instance, origin_class, lifecycle_state, id DESC)",
         "idx_interiority_experiences_unlinked_id ON interiority_experiences(agent_instance, user_id, lifecycle_state, id DESC) WHERE origin_relation_id IS NULL",
     ):
         cursor.execute(f"CREATE INDEX IF NOT EXISTS {ddl}")
     _ensure_anchor_triggers(cursor)
+    stale_state = cursor.execute(
+        "SELECT completed FROM interiority_index_state WHERE index_name = ?",
+        (ANCHOR_STALE_MIGRATION_NAME,),
+    ).fetchone()
+    if stale_state is None or int(stale_state[0]) != 1:
+        cursor.execute(
+            "UPDATE interiority_experience_tokens"
+            " SET anchor_stale = 1, anchor_eligible = 0"
+            " WHERE experience_id IN ("
+            "  SELECT DISTINCT experience_id FROM interiority_experience_anchor_refs"
+            "  WHERE stale = 1"
+            " )"
+        )
+        cursor.execute(
+            "INSERT OR REPLACE INTO interiority_index_state"
+            " (index_name, last_experience_id, completed, updated_at)"
+            " VALUES (?, 0, 1, ?)",
+            (ANCHOR_STALE_MIGRATION_NAME, _now_iso()),
+        )
 
 
 def index_experience_anchor_refs(

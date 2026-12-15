@@ -27,7 +27,10 @@ from core.db.cognitive_ownership import (
 )
 from core.db.cognitive_provenance import AUTHORIZED_AGGREGATE, INSTANCE_GLOBAL
 from core.db.db_lock import db_write
-from core.db.interiority_focus_scopes import build_stale_ref_queries
+from core.db.interiority_focus_scopes import (
+    build_stale_ref_queries,
+    select_stale_experience_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -389,57 +392,39 @@ def evaluate_anchor_row_valid(
 
 def _reconcile_stale_rows(
     conn: sqlite3.Connection,
-    queries: Sequence[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]],
+    query_groups: Sequence[Sequence[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]]],
+    *,
+    max_experiences: Optional[int] = None,
 ) -> None:
     cursor = conn.cursor()
-    tables = {
-        str(row[0])
-        for row in cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()
-    }
-    has_corrections = "derived_correction_impacts" in tables
-    stale_rows: List[Tuple[Any, ...]] = []
-    seen_keys: set[Tuple[int, str, int]] = set()
-    for _, _, select_sql, select_params in queries:
-        for row in cursor.execute(select_sql, select_params).fetchall():
-            key = (int(row[0]), str(row[1]), int(row[2]))
-            if key not in seen_keys:
-                seen_keys.add(key)
-                stale_rows.append(row)
-    if not stale_rows:
+    selected_ids = select_stale_experience_ids(cursor, query_groups, max_experiences=max_experiences)
+    if not selected_ids:
         return
-    affected_exp_ids: set[int] = set()
+    tables = {str(r[0]) for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    has_corrections = "derived_correction_impacts" in tables
     updates: List[Tuple[int, str, int, int]] = []
-    for row in stale_rows:
-        exp_id = int(row[0])
-        table = str(row[1])
-        row_id = int(row[2])
-        exp_row = {
-            "id": exp_id,
-            "agent_instance": row[3],
-            "user_id": row[4],
-            "origin_relation_id": row[5],
-            "content": row[6],
-        }
-        if table in tables:
-            valid = evaluate_anchor_row_valid(
-                cursor,
-                exp_row=exp_row,
-                table=table,
-                row_id=row_id,
-                has_corrections=has_corrections,
-            )
-        else:
-            valid = 0
-        updates.append((valid, table, row_id, exp_id))
-        affected_exp_ids.add(exp_id)
-    cursor.executemany(
-        "UPDATE interiority_experience_anchor_refs"
-        " SET valid = ?, stale = 0"
-        " WHERE anchor_table = ? AND anchor_row_id = ? AND experience_id = ?",
-        updates,
-    )
+    for start in range(0, len(selected_ids), 500):
+        chunk = selected_ids[start : start + 500]
+        ph = ",".join("?" for _ in chunk)
+        rows = cursor.execute(
+            "SELECT r.experience_id, r.anchor_table, r.anchor_row_id,"
+            " e.agent_instance, e.user_id, e.origin_relation_id, e.content"
+            " FROM interiority_experience_anchor_refs r"
+            " JOIN interiority_experiences e ON e.id = r.experience_id"
+            f" WHERE r.stale = 1 AND r.experience_id IN ({ph})",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            exp_id, table, row_id = int(row[0]), str(row[1]), int(row[2])
+            exp_row = {"id": exp_id, "agent_instance": row[3], "user_id": row[4], "origin_relation_id": row[5], "content": row[6]}
+            valid = evaluate_anchor_row_valid(cursor, exp_row=exp_row, table=table, row_id=row_id, has_corrections=has_corrections) if table in tables else 0
+            updates.append((valid, table, row_id, exp_id))
+    if updates:
+        cursor.executemany(
+            "UPDATE interiority_experience_anchor_refs SET valid = ?, stale = 0"
+            " WHERE anchor_table = ? AND anchor_row_id = ? AND experience_id = ?",
+            updates,
+        )
     cursor.executemany(
         "UPDATE interiority_experience_tokens"
         " SET anchor_eligible = CASE WHEN EXISTS ("
@@ -451,9 +436,8 @@ def _reconcile_stale_rows(
         " SELECT 1 FROM interiority_experience_anchor_refs r"
         " WHERE r.experience_id = interiority_experience_tokens.experience_id"
         " AND r.stale = 1"
-        " ) THEN 1 ELSE 0 END"
-        " WHERE experience_id = ?",
-        [(exp_id,) for exp_id in sorted(affected_exp_ids)],
+        " ) THEN 1 ELSE 0 END WHERE experience_id = ?",
+        [(exp_id,) for exp_id in sorted(selected_ids)],
     )
 
 
@@ -463,26 +447,32 @@ def sync_stale_anchor_refs(
     visibility: Optional[str] = None,
     params: Sequence[Any] = (),
     tokens: Optional[Sequence[str]] = None,
+    max_experiences: Optional[int] = None,
 ) -> bool:
-    """Reconcilia referencias ``stale = 1`` dentro do escopo e tokens informados."""
-    queries = build_stale_ref_queries(visibility, params, tokens=tokens)
-    if not queries:
+    """Reconcilia referencias ``stale = 1`` no escopo/tokens sob teto opcional."""
+    query_groups = build_stale_ref_queries(visibility, params, tokens=tokens)
+    if not query_groups:
         return True
     has_db = hasattr(db_or_conn, "conn")
     conn = db_or_conn.conn if has_db else db_or_conn
     has_pending = any(
-        conn.execute(pending_sql, pending_params).fetchone() is not None
-        for pending_sql, pending_params, _, _ in queries
+        conn.execute(p_sql, p_params).fetchone() is not None
+        for group in query_groups
+        for p_sql, p_params, _, _ in group
     )
     if not has_pending:
         return True
     try:
         if has_db:
             with db_write(db_or_conn):
-                _reconcile_stale_rows(db_or_conn.conn, queries)
+                _reconcile_stale_rows(
+                    db_or_conn.conn, query_groups, max_experiences=max_experiences
+                )
         else:
             was_in_tx = bool(getattr(conn, "in_transaction", False))
-            _reconcile_stale_rows(conn, queries)
+            _reconcile_stale_rows(
+                conn, query_groups, max_experiences=max_experiences
+            )
             if not was_in_tx and getattr(conn, "in_transaction", False):
                 conn.commit()
         return True

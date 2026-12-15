@@ -264,3 +264,172 @@ def test_indexed_focus_search_recovers_old_record_with_bounded_work_in_large_his
         assert carol_tokens > 0
     finally:
         db.close()
+
+
+def _measure_vm_steps(conn, fn):
+    steps = [0]
+
+    def _on_step() -> int:
+        steps[0] += 1
+        return 0
+
+    conn.set_progress_handler(_on_step, 1)
+    try:
+        result = fn()
+    finally:
+        conn.set_progress_handler(None, 0)
+    return result, steps[0]
+
+
+def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_contradicted(
+    tmp_path, monkeypatch
+):
+    """Same-relation, same-topic stale backlog scales O(1) under caps=8 while withholding contradicted rows."""
+    import core.db.interiority_store as store
+    from core.db.derived_corrections import ensure_schema as ensure_correction_schema
+    from core.db.interiority_store import (
+        EXPERIENCE_ADMITTED,
+        create_experience,
+        list_experiences_in_scope,
+    )
+    from engines.m4_offline_helpers import setup_scope
+
+    monkeypatch.setattr(store, "_MAX_TOKEN_SCAN_ROWS", 8)
+    monkeypatch.setattr(store, "_MAX_TOTAL_VALIDATED_ROWS", 8)
+
+    metrics = {}
+    for stale_count in (16, 256):
+        db = OfflineSQLiteDatabase(
+            str(tmp_path / f"same_topic_stale_{stale_count}.db"),
+            agent_instance="inst_stale_cap",
+        )
+        try:
+            ensure_correction_schema(db)
+            alice = setup_scope(db, instance_id="inst_stale_cap", participant="alice")
+            adapter, claims = alice["adapter"], alice["claims"]
+            valid_ref = f"conversation#{alice['conversation_id']}"
+
+            auth_second = adapter.call("experience.intake", {
+                **claims,
+                "content": "Registro autorizado secundario sobre prisma comum.",
+                "source_refs": [valid_ref],
+                "idempotency_key": "cap-stale-auth-second",
+            })
+            auth_best = adapter.call("experience.intake", {
+                **claims,
+                "content": "Registro autorizado principal sobre prisma selenita.",
+                "source_refs": [valid_ref],
+                "idempotency_key": "cap-stale-auth-best",
+            })
+
+            conv_ids = []
+            contra_exp_ids = []
+            for idx in range(stale_count):
+                cid = int(
+                    db.conn.execute(
+                        "INSERT INTO conversations "
+                        "(user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+                        "VALUES ('alice', 'alice', 'O contrato foi aceito.', 'Confirmado.', ?, 'inst_stale_cap')",
+                        (alice["relation_id"],),
+                    ).lastrowid
+                )
+                exp = create_experience(
+                    db,
+                    agent_instance="inst_stale_cap",
+                    user_id="alice",
+                    origin_relation_id=alice["relation_id"],
+                    origin_class="relation_private",
+                    idempotency_key=f"cap-stale-contra-{idx}",
+                    content=f"O contrato foi aceito sobre prisma selenita registro {idx}.",
+                    source_refs=[f"conversation#{cid}"],
+                    anchor_support={"supported": True, "refs": {f"conversation#{cid}": "verified"}},
+                    lifecycle_state=EXPERIENCE_ADMITTED,
+                    refusal_reason=None,
+                    pending_review=False,
+                )
+                conv_ids.append(cid)
+                contra_exp_ids.append(int(exp["id"]))
+
+            # Edit all conversations in the same relation & topic to contradict their experiences.
+            db.conn.executemany(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                [
+                    ("O contrato foi recusado e nao foi aceito.", "Contrato cancelado.", cid)
+                    for cid in conv_ids
+                ],
+            )
+            db.conn.commit()
+            assert db.conn.execute(
+                "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
+            ).fetchone()[0] == stale_count
+
+            ctx_res, ctx_steps = _measure_vm_steps(
+                db.conn,
+                lambda: adapter.call(
+                    "context.retrieve",
+                    {**claims, "focus": "prisma selenita", "limit": 2},
+                ),
+            )
+            expected_ids = [int(auth_best["experience_id"]), int(auth_second["experience_id"])]
+            exp_ctx = [it for it in ctx_res["items"] if it["item_kind"] == "experience"]
+            assert [it["item_id"] for it in exp_ctx] == expected_ids
+            assert all(it["anchor_valid"] is True for it in exp_ctx)
+            assert set(contra_exp_ids).isdisjoint({it["item_id"] for it in exp_ctx})
+
+            # At most cap (8) stale refs were reconciled on this single query.
+            remaining_stale = db.conn.execute(
+                "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
+            ).fetchone()[0]
+            reconciled = stale_count - remaining_stale
+            assert 1 <= reconciled <= 8
+
+            # All contradicted rows stay ineligible in the partial index (fail-closed).
+            assert db.conn.execute(
+                "SELECT COUNT(*) FROM interiority_experience_tokens"
+                " WHERE anchor_eligible = 1 AND experience_id NOT IN (?, ?)",
+                (expected_ids[0], expected_ids[1]),
+            ).fetchone()[0] == 0
+
+            # list_experiences_in_scope also stays O(1) on subsequent query with remaining stale backlog.
+            vis = "(origin_relation_id = ? OR origin_class IN (?, ?))"
+            params = ("inst_stale_cap", alice["relation_id"], "instance_global", "authorized_aggregate")
+            list_res, list_steps = _measure_vm_steps(
+                db.conn,
+                lambda: list_experiences_in_scope(
+                    db,
+                    vis,
+                    params,
+                    2,
+                    focus="prisma selenita",
+                    relation_id=alice["relation_id"],
+                    focus_validator=lambda _item: True,
+                ),
+            )
+            assert [int(it["id"]) for it in list_res] == expected_ids
+
+            # Restoring the newest conversation to non-contradicting recovers it immediately at #1.
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato foi aceito.", "Confirmado que o contrato foi aceito.", conv_ids[-1]),
+            )
+            db.conn.commit()
+            restored = adapter.call(
+                "context.retrieve",
+                {**claims, "focus": "prisma selenita", "limit": 2},
+            )
+            restored_exp = [it for it in restored["items"] if it["item_kind"] == "experience"]
+            assert restored_exp[0]["item_id"] == contra_exp_ids[-1]
+            assert restored_exp[0]["anchor_valid"] is True
+
+            metrics[stale_count] = {
+                "ids": [it["item_id"] for it in exp_ctx],
+                "ctx_steps": ctx_steps,
+                "list_steps": list_steps,
+            }
+        finally:
+            db.close()
+
+    small, large = metrics[16], metrics[256]
+    assert small["ids"] == large["ids"]
+    assert large["ctx_steps"] <= small["ctx_steps"] * 1.3 + 500
+    assert large["list_steps"] <= small["list_steps"] * 1.3 + 500

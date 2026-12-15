@@ -713,12 +713,15 @@ def _select_focus_candidate_hits(
             if len(unique_tokens) >= _MAX_FOCUS_TOKENS:
                 break
 
+    scan_cap = max(1, int(_MAX_TOKEN_SCAN_ROWS))
+    val_cap = max(1, int(_MAX_TOTAL_VALIDATED_ROWS))
     if focus_validator is not None and sync_stale and unique_tokens:
         sync_stale_anchor_refs(
             conn,
             visibility=visibility,
             params=params,
             tokens=unique_tokens,
+            max_experiences=min(scan_cap, val_cap),
         )
     instance = params[0]
     vis_params = tuple(params[1:])
@@ -752,8 +755,6 @@ def _select_focus_candidate_hits(
     valid_cache: Dict[int, bool] = {}
     items_cache = validated_items if validated_items is not None else {}
     total_validated = 0
-    scan_cap = max(1, int(_MAX_TOKEN_SCAN_ROWS))
-    val_cap = max(1, int(_MAX_TOTAL_VALIDATED_ROWS))
     effective_per_token = min(per_token_limit, scan_cap, val_cap)
     token_count = max(1, len(token_states))
     fair_share = max(1, val_cap // token_count)
@@ -954,11 +955,15 @@ def list_experiences_in_scope(
         if lookup_tokens:
             deduped_tokens = list(dict.fromkeys(lookup_tokens))[:_MAX_FOCUS_TOKENS]
             if focus_validator is not None:
+                reconcile_cap = max(
+                    1, min(int(_MAX_TOKEN_SCAN_ROWS), int(_MAX_TOTAL_VALIDATED_ROWS))
+                )
                 sync_stale_anchor_refs(
                     db,
                     visibility=visibility,
                     params=params,
                     tokens=deduped_tokens,
+                    max_experiences=reconcile_cap,
                 )
             per_token_limit = min(_MAX_TOKEN_CANDIDATES, max(32, max_limit * 4))
             validated_items: Dict[int, Dict[str, Any]] = {}
