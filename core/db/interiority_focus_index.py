@@ -20,12 +20,14 @@ from core.db.interiority_anchor_eval import (
 )
 from core.db.knowledge_question_anchors import _ANCHOR_TABLES
 
-ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs_v2"
+ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs_v3"
 
 ANCHOR_REFS_STATEMENT = (
     "CREATE TABLE IF NOT EXISTS interiority_experience_anchor_refs ("
     " experience_id INTEGER NOT NULL REFERENCES interiority_experiences(id),"
+    " agent_instance TEXT,"
     " origin_relation_id TEXT,"
+    " origin_class TEXT,"
     " anchor_table TEXT NOT NULL,"
     " anchor_row_id INTEGER NOT NULL,"
     " valid INTEGER NOT NULL DEFAULT 1,"
@@ -210,6 +212,27 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
             "ALTER TABLE interiority_experience_anchor_refs"
             " ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"
         )
+    added_scope = False
+    for scope_col in ("agent_instance", "origin_class"):
+        if scope_col not in ref_cols:
+            cursor.execute(
+                "ALTER TABLE interiority_experience_anchor_refs"
+                f" ADD COLUMN {scope_col} TEXT"
+            )
+            added_scope = True
+    if added_scope:
+        cursor.execute(
+            "UPDATE interiority_experience_anchor_refs"
+            " SET agent_instance = COALESCE(agent_instance, ("
+            "  SELECT e.agent_instance FROM interiority_experiences e"
+            "  WHERE e.id = interiority_experience_anchor_refs.experience_id"
+            " )),"
+            " origin_class = COALESCE(origin_class, ("
+            "  SELECT e.origin_class FROM interiority_experiences e"
+            "  WHERE e.id = interiority_experience_anchor_refs.experience_id"
+            " ))"
+            " WHERE agent_instance IS NULL OR origin_class IS NULL"
+        )
     tok_cols = _table_columns(cursor, "interiority_experience_tokens")
     if "anchor_eligible" not in tok_cols:
         cursor.execute(
@@ -223,6 +246,16 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_stale ON "
         "interiority_experience_anchor_refs(experience_id)"
+        " WHERE stale = 1"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_inst_rel_stale ON "
+        "interiority_experience_anchor_refs(agent_instance, origin_relation_id, experience_id)"
+        " WHERE stale = 1"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_inst_class_stale ON "
+        "interiority_experience_anchor_refs(agent_instance, origin_class, experience_id)"
         " WHERE stale = 1"
     )
     cursor.execute(
@@ -296,7 +329,7 @@ def index_experience_anchor_refs(
         return 0
     if exp_row is None:
         loaded = cursor.execute(
-            "SELECT id, agent_instance, user_id, origin_relation_id, content"
+            "SELECT id, agent_instance, user_id, origin_relation_id, origin_class, content"
             " FROM interiority_experiences WHERE id = ?",
             (int(experience_id),),
         ).fetchone()
@@ -307,12 +340,15 @@ def index_experience_anchor_refs(
             "agent_instance": loaded[1],
             "user_id": loaded[2],
             "origin_relation_id": loaded[3],
-            "content": loaded[4],
+            "origin_class": loaded[4],
+            "content": loaded[5],
         }
     tables = tables_cache if tables_cache is not None else _existing_tables(cursor)
     has_corrections = "derived_correction_impacts" in tables
     all_valid = True
-    rows_to_insert: List[Tuple[int, Optional[str], str, int, int, int]] = []
+    rows_to_insert: List[Tuple[int, Optional[str], Optional[str], Optional[str], str, int, int, int]] = []
+    exp_inst = str(exp_row.get("agent_instance") or "") or None
+    exp_class = str(exp_row.get("origin_class") or "") or None
     for ref in refs:
         prefix, _, raw_id = ref.rpartition("#")
         table = _ANCHOR_TABLES.get(prefix)
@@ -343,13 +379,14 @@ def index_experience_anchor_refs(
         if valid == 0:
             all_valid = False
         rows_to_insert.append(
-            (int(experience_id), origin_relation_id, table, row_id, valid, 0)
+            (int(experience_id), exp_inst, origin_relation_id, exp_class, table, row_id, valid, 0)
         )
     if rows_to_insert:
         cursor.executemany(
             "INSERT OR REPLACE INTO interiority_experience_anchor_refs"
-            " (experience_id, origin_relation_id, anchor_table, anchor_row_id, valid, stale)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
+            " (experience_id, agent_instance, origin_relation_id, origin_class,"
+            "  anchor_table, anchor_row_id, valid, stale)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rows_to_insert,
         )
     return 1 if all_valid else 0
@@ -370,14 +407,13 @@ def backfill_experience_anchor_refs(
         (ANCHOR_ELIGIBILITY_INDEX_NAME,),
     ).fetchone()
     if state_row is not None and int(state_row[1]) == 1:
-        sync_stale_anchor_refs(conn)
         return
     last_id = int(state_row[0]) if state_row is not None else 0
     tables_cache = _existing_tables(cursor)
     cols_cache: Dict[str, set[str]] = {}
     while True:
         rows = cursor.execute(
-            "SELECT id, agent_instance, user_id, origin_relation_id, content, source_refs_json"
+            "SELECT id, agent_instance, user_id, origin_relation_id, origin_class, content, source_refs_json"
             " FROM interiority_experiences"
             " WHERE lifecycle_state = ? AND id > ?"
             " ORDER BY id ASC LIMIT ?",
@@ -387,13 +423,14 @@ def backfill_experience_anchor_refs(
             batch_last_id = last_id
             for existing in rows:
                 exp_id = int(existing[0])
-                refs = json.loads(existing[5] or "[]")
+                refs = json.loads(existing[6] or "[]")
                 exp_row = {
                     "id": exp_id,
                     "agent_instance": existing[1],
                     "user_id": existing[2],
                     "origin_relation_id": existing[3],
-                    "content": existing[4],
+                    "origin_class": existing[4],
+                    "content": existing[5],
                 }
                 eligible = index_experience_anchor_refs(
                     cursor,

@@ -17,7 +17,7 @@ import logging
 import re
 import sqlite3
 import unicodedata
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.db.cognitive_ownership import (
     ANCHOR_PREFIXES,
@@ -26,6 +26,7 @@ from core.db.cognitive_ownership import (
 )
 from core.db.cognitive_provenance import AUTHORIZED_AGGREGATE, INSTANCE_GLOBAL
 from core.db.db_lock import db_write
+from core.db.interiority_focus_scopes import build_stale_ref_queries
 
 logger = logging.getLogger(__name__)
 
@@ -141,15 +142,17 @@ def authorized_aggregate_sql(cols: set[str], *, alias: str) -> str:
     prefix_ok = " OR ".join(
         f"{trimmed_ref} GLOB '{name}#*'" for name in ANCHOR_PREFIXES
     )
+    refs_col = f"{alias}.source_refs_json"
     refs_ok = (
-        f"(json_valid({alias}.source_refs_json)"
-        f" AND json_type({alias}.source_refs_json) = 'array'"
-        f" AND EXISTS (SELECT 1 FROM json_each({alias}.source_refs_json) AS anchor_ref"
+        f"(CASE WHEN typeof({refs_col}) = 'text' AND json_valid({refs_col}) THEN"
+        f" CASE WHEN json_type({refs_col}) = 'array' THEN"
+        f" EXISTS (SELECT 1 FROM json_each({refs_col}) AS anchor_ref"
         " WHERE typeof(anchor_ref.value) = 'text'"
         f" AND {trimmed_ref} != ''"
         f" AND ({prefix_ok})"
         f" AND {trimmed_ref} GLOB '*#[0-9]*'"
-        f" AND NOT {trimmed_ref} GLOB '*#*[^0-9]*'))"
+        f" AND NOT {trimmed_ref} GLOB '*#*[^0-9]*')"
+        " ELSE 0 END ELSE 0 END)"
     )
     parts = [
         "TRIM(COALESCE(e.agent_instance, '')) != ''",
@@ -159,12 +162,17 @@ def authorized_aggregate_sql(cols: set[str], *, alias: str) -> str:
     if "provenance_json" in cols:
         prov = f"{alias}.provenance_json"
         parts.append(
-            f"({prov} IS NULL OR {prov} = '' OR ("
-            f"json_valid({prov}) AND json_type({prov}) = 'object'"
-            f" AND (json_type({prov}, '$.private_derived') IS NULL"
-            f" OR json_type({prov}, '$.private_derived') = 'false'"
-            f" OR (json_type({prov}, '$.private_derived') = 'integer'"
-            f" AND json_extract({prov}, '$.private_derived') = 0))))"
+            f"(CASE WHEN {prov} IS NULL OR {prov} = '' THEN 1"
+            f" WHEN typeof({prov}) = 'text' AND json_valid({prov}) THEN"
+            f" CASE WHEN json_type({prov}) = 'object' THEN"
+            " COALESCE((SELECT CASE"
+            " WHEN j.type = 'false' THEN 1"
+            " WHEN j.type = 'integer' AND j.value = 0 THEN 1"
+            " ELSE 0 END"
+            f" FROM json_each({prov}) AS j"
+            " WHERE j.key = 'private_derived'"
+            " ORDER BY j.id DESC LIMIT 1), 1)"
+            " ELSE 0 END ELSE 0 END)"
         )
     return "(" + " AND ".join(parts) + ")"
 
@@ -375,7 +383,10 @@ def evaluate_anchor_row_valid(
     return 1
 
 
-def _reconcile_stale_rows(conn: sqlite3.Connection) -> None:
+def _reconcile_stale_rows(
+    conn: sqlite3.Connection,
+    queries: Sequence[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]],
+) -> None:
     cursor = conn.cursor()
     tables = {
         str(row[0])
@@ -384,13 +395,14 @@ def _reconcile_stale_rows(conn: sqlite3.Connection) -> None:
         ).fetchall()
     }
     has_corrections = "derived_correction_impacts" in tables
-    stale_rows = cursor.execute(
-        "SELECT r.experience_id, r.anchor_table, r.anchor_row_id,"
-        " e.agent_instance, e.user_id, e.origin_relation_id, e.content"
-        " FROM interiority_experience_anchor_refs r"
-        " JOIN interiority_experiences e ON e.id = r.experience_id"
-        " WHERE r.stale = 1"
-    ).fetchall()
+    stale_rows: List[Tuple[Any, ...]] = []
+    seen_keys: set[Tuple[int, str, int]] = set()
+    for _, _, select_sql, select_params in queries:
+        for row in cursor.execute(select_sql, select_params).fetchall():
+            key = (int(row[0]), str(row[1]), int(row[2]))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                stale_rows.append(row)
     if not stale_rows:
         return
     affected_exp_ids: set[int] = set()
@@ -436,22 +448,32 @@ def _reconcile_stale_rows(conn: sqlite3.Connection) -> None:
     )
 
 
-def sync_stale_anchor_refs(db_or_conn: Any) -> bool:
-    """Reconcilia referencias marcadas como ``stale = 1`` antes da busca por foco."""
+def sync_stale_anchor_refs(
+    db_or_conn: Any,
+    *,
+    visibility: Optional[str] = None,
+    params: Sequence[Any] = (),
+    tokens: Optional[Sequence[str]] = None,
+) -> bool:
+    """Reconcilia referencias ``stale = 1`` dentro do escopo e tokens informados."""
+    queries = build_stale_ref_queries(visibility, params, tokens=tokens)
+    if not queries:
+        return True
     has_db = hasattr(db_or_conn, "conn")
     conn = db_or_conn.conn if has_db else db_or_conn
-    pending = conn.execute(
-        "SELECT 1 FROM interiority_experience_anchor_refs WHERE stale = 1 LIMIT 1"
-    ).fetchone()
-    if pending is None:
+    has_pending = any(
+        conn.execute(pending_sql, pending_params).fetchone() is not None
+        for pending_sql, pending_params, _, _ in queries
+    )
+    if not has_pending:
         return True
     try:
         if has_db:
             with db_write(db_or_conn):
-                _reconcile_stale_rows(db_or_conn.conn)
+                _reconcile_stale_rows(db_or_conn.conn, queries)
         else:
             was_in_tx = bool(getattr(conn, "in_transaction", False))
-            _reconcile_stale_rows(conn)
+            _reconcile_stale_rows(conn, queries)
             if not was_in_tx and getattr(conn, "in_transaction", False):
                 conn.commit()
         return True

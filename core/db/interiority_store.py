@@ -258,6 +258,7 @@ def _index_experience_tokens(
                 "agent_instance": str(agent_instance),
                 "user_id": str(user_id),
                 "origin_relation_id": origin_relation_id,
+                "origin_class": str(origin_class),
                 "content": str(content or ""),
             },
             tables_cache=tables_cache,
@@ -691,6 +692,7 @@ def _select_focus_candidate_hits(
     excluded: set[int],
     focus_validator: Optional[Callable[[Dict[str, Any]], bool]] = None,
     validated_items: Optional[Dict[int, Dict[str, Any]]] = None,
+    sync_stale: bool = True,
 ) -> Dict[int, int]:
     """Coleta IDs candidatos autorizados via indice coberto (trabalho limitado).
 
@@ -701,17 +703,6 @@ def _select_focus_candidate_hits(
     conteudo retido nunca desloque nem altere a ordem dos resultados
     autorizados.
     """
-    if focus_validator is not None:
-        sync_stale_anchor_refs(conn)
-    instance = params[0]
-    vis_params = tuple(params[1:])
-    excluded_json = encode_excluded_ids_json(sorted(excluded)) if excluded else None
-    excluded_clause = (
-        " AND experience_id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))"
-        if excluded_json is not None
-        else ""
-    )
-
     unique_tokens: List[str] = []
     seen_tokens: set[str] = set()
     for tok in tokens:
@@ -720,6 +711,22 @@ def _select_focus_candidate_hits(
             unique_tokens.append(tok)
             if len(unique_tokens) >= _MAX_FOCUS_TOKENS:
                 break
+
+    if focus_validator is not None and sync_stale and unique_tokens:
+        sync_stale_anchor_refs(
+            conn,
+            visibility=visibility,
+            params=params,
+            tokens=unique_tokens,
+        )
+    instance = params[0]
+    vis_params = tuple(params[1:])
+    excluded_json = encode_excluded_ids_json(sorted(excluded)) if excluded else None
+    excluded_clause = (
+        " AND experience_id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))"
+        if excluded_json is not None
+        else ""
+    )
 
     token_states: List[Dict[str, Any]] = []
     for tok in unique_tokens:
@@ -937,8 +944,6 @@ def list_experiences_in_scope(
 
     focus_text = str(focus or "").strip()
     if focus_text:
-        if focus_validator is not None:
-            sync_stale_anchor_refs(db)
         from core.db.knowledge_unit_index import search_tokens
 
         ordered_query_tokens = search_tokens(focus_text)
@@ -946,6 +951,14 @@ def list_experiences_in_scope(
         ordered_sig = [tok for tok in ordered_query_tokens if len(tok) >= 3]
         lookup_tokens = ordered_sig or ordered_query_tokens
         if lookup_tokens:
+            deduped_tokens = list(dict.fromkeys(lookup_tokens))[:_MAX_FOCUS_TOKENS]
+            if focus_validator is not None:
+                sync_stale_anchor_refs(
+                    db,
+                    visibility=visibility,
+                    params=params,
+                    tokens=deduped_tokens,
+                )
             per_token_limit = min(_MAX_TOKEN_CANDIDATES, max(32, max_limit * 4))
             validated_items: Dict[int, Dict[str, Any]] = {}
             candidate_hits = _select_focus_candidate_hits(
@@ -953,11 +966,12 @@ def list_experiences_in_scope(
                 visibility,
                 params,
                 relation_id=relation_id,
-                tokens=lookup_tokens,
+                tokens=deduped_tokens,
                 per_token_limit=per_token_limit,
                 excluded=excluded,
                 focus_validator=focus_validator,
                 validated_items=validated_items,
+                sync_stale=False,
             )
             ranked_ids = sorted(
                 candidate_hits,
