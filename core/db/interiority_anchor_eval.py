@@ -422,7 +422,11 @@ def _reconcile_stale_rows(
         " SELECT 1 FROM interiority_experience_anchor_refs r"
         " WHERE r.experience_id = interiority_experience_tokens.experience_id"
         " AND r.stale = 1"
-        " ) THEN 1 ELSE 0 END WHERE experience_id = ?",
+        " ) THEN CASE WHEN EXISTS ("
+        " SELECT 1 FROM interiority_experience_anchor_refs r"
+        " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+        " AND r.valid = 0"
+        " ) THEN 2 ELSE 1 END ELSE 0 END WHERE experience_id = ?",
         [(exp_id,) for exp_id in sorted(selected_ids)],
     )
 

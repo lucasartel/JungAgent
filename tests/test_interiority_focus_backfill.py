@@ -303,7 +303,8 @@ def test_anchor_stale_migration_recovers_after_interruption_and_revalidation_fin
             def execute(self, sql, params=()):
                 if (
                     "UPDATE interiority_experience_tokens" in sql
-                    and "anchor_stale = 1" in sql
+                    and "SET anchor_stale =" in sql
+                    and "CREATE TRIGGER" not in sql
                 ):
                     raise RuntimeError("simulated_interrupt_after_add_column_anchor_stale")
                 return self._inner.execute(sql, params) if params else self._inner.execute(sql)
@@ -411,6 +412,16 @@ def test_polarity_sql_trigger_parity_and_interrupted_claims_migration(tmp_path):
             ("O contrato foi aceito.", "O contrato foi aceito 👍🏽 hoje.", "Ok 👨‍👩‍👧‍👦."),
             ("A tarefa foi concluida.", "A tarefa nao 😀 concluida.", ""),
             ("O prazo foi mantido.", "O contrato foi recusado \u00df.", ""),
+            ("O contrato foi aceito.", "O contrato foi recusado Weiß.", "Ok."),
+            ("O contrato foi aceito.", "O contrato foi aceito Weiß.", "Sem pendencia."),
+            ("O contrato foi aceito.", "O contrato foi recusadoß.", ""),
+            ("O contrato foi aceito.", "O contrato nao Привет foi aceito.", ""),
+            ("O contrato foi aceito.", "O contrato foi recusadoЯ.", ""),
+            ("O contrato foi aceito.", "O contrato foi recusado 日本語.", ""),
+            ("O contrato foi aceito.", "O contrato foi recusado ﬁnal\u00a0e\u00a0a multa foi paga.", ""),
+            ("O contrato foi aceito.", "O contrato nao\u2028foi aceito.", ""),
+            ("O contrato foi aceito.", "O contrato foi 𝐫𝐞𝐜𝐮𝐬𝐚𝐝𝐨.", ""),
+            ("O contrato foi aceito.", "O contrato foi ᴬceito.", ""),
         ]
         for idx, (exp_text, u_in, ai_out) in enumerate(cases):
             cid = int(db.conn.execute(

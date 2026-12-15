@@ -279,9 +279,13 @@ def _insert_stale_conv_exp(
         refusal_reason=None,
         pending_review=False,
     )
-    # Exotic Unicode outside the SQLite fast-path produces a genuine stale=1 ref.
+    # Unmigrated polarity_claims_json=NULL produces a genuine stale=1 ref on conversation update.
     db.conn.execute(
-        "UPDATE conversations SET user_input = 'O contrato foi aceito novamente \u00df.' WHERE id = ?",
+        "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE experience_id = ?",
+        (int(exp["id"]),),
+    )
+    db.conn.execute(
+        "UPDATE conversations SET user_input = 'O contrato foi aceito novamente Weiß.' WHERE id = ?",
         (cid,),
     )
     return int(exp["id"])

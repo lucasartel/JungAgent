@@ -284,14 +284,11 @@ def _measure_vm_steps(conn, fn):
 def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_contradicted(
     tmp_path, monkeypatch
 ):
-    """Benign-edited valid rows keep exact IDs/order on query #1 under caps=8 despite newer/older contradicted rows."""
+    """Benign-edited valid rows keep exact IDs/order on query #1 under caps=8 across Unicode & stale=1 batches."""
     import core.db.interiority_store as store
     from core.db.derived_corrections import ensure_schema as ensure_correction_schema
-    from core.db.interiority_store import (
-        EXPERIENCE_ADMITTED,
-        create_experience,
-        list_experiences_in_scope,
-    )
+    from core.db.interiority_polarity_sql import encode_polarity_claims_json
+    from core.db.interiority_store import EXPERIENCE_ADMITTED, create_experience
     from engines.m4_offline_helpers import setup_scope
 
     monkeypatch.setattr(store, "_MAX_TOKEN_SCAN_ROWS", 8)
@@ -307,20 +304,24 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
             ).lastrowid
         )
         exp = create_experience(
-            db,
-            agent_instance="inst_stale_cap",
-            user_id="alice",
-            origin_relation_id=rel_id,
-            origin_class="relation_private",
-            idempotency_key=key,
-            content=content,
-            source_refs=[f"conversation#{cid}"],
+            db, agent_instance="inst_stale_cap", user_id="alice",
+            origin_relation_id=rel_id, origin_class="relation_private",
+            idempotency_key=key, content=content, source_refs=[f"conversation#{cid}"],
             anchor_support={"supported": True, "refs": {f"conversation#{cid}": "verified"}},
-            lifecycle_state=EXPERIENCE_ADMITTED,
-            refusal_reason=None,
-            pending_review=False,
+            lifecycle_state=EXPERIENCE_ADMITTED, refusal_reason=None, pending_review=False,
         )
         return cid, int(exp["id"])
+
+    def _assert_ctx_query(db, adapter, claims, expected_ids, contra_set):
+        res, steps = _measure_vm_steps(
+            db.conn,
+            lambda: adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2}),
+        )
+        exp_items = [it for it in res["items"] if it["item_kind"] == "experience"]
+        assert [it["item_id"] for it in exp_items] == expected_ids
+        assert all(it["anchor_valid"] is True and it["content"] for it in exp_items)
+        assert contra_set.isdisjoint({it["item_id"] for it in exp_items})
+        return exp_items, steps
 
     metrics = {}
     for stale_count in (16, 256):
@@ -331,17 +332,13 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
         try:
             ensure_correction_schema(db)
             alice = setup_scope(db, instance_id="inst_stale_cap", participant="alice")
-            adapter, claims = alice["adapter"], alice["claims"]
-            rel_id = alice["relation_id"]
+            adapter, claims, rel_id = alice["adapter"], alice["claims"], alice["relation_id"]
             valid_ref = f"conversation#{alice['conversation_id']}"
 
             auth_second = adapter.call("experience.intake", {
-                **claims,
-                "content": "Registro autorizado secundario sobre prisma comum.",
-                "source_refs": [valid_ref],
-                "idempotency_key": "cap-stale-auth-second",
+                **claims, "content": "Registro autorizado secundario sobre prisma comum.",
+                "source_refs": [valid_ref], "idempotency_key": "cap-stale-auth-second",
             })
-            # Older contradicted rows before the benign-edited valid row (tests surrounding backlog).
             older_cids, older_eids = [], []
             for idx in range(10):
                 cid, eid = _insert_conv_exp(
@@ -351,8 +348,6 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
                 older_cids.append(cid)
                 older_eids.append(eid)
 
-            # Valid experience with a polarity claim whose source receives a benign edit
-            # (including an unrelated opposite-polarity clause on another subject).
             benign_cid, auth_best_id = _insert_conv_exp(
                 db, rel_id, "cap-stale-auth-best",
                 "O contrato foi aceito sobre prisma selenita principal.",
@@ -367,17 +362,11 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
             )
             db.conn.commit()
 
-            # Baseline BEFORE adding newer contradicted backlog: auth_best ranks #1.
-            baseline = adapter.call(
-                "context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2}
-            )
             expected_ids = [auth_best_id, int(auth_second["experience_id"])]
-            base_exp = [it for it in baseline["items"] if it["item_kind"] == "experience"]
-            assert [it["item_id"] for it in base_exp] == expected_ids
+            baseline = adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2})
+            assert [it["item_id"] for it in baseline["items"] if it["item_kind"] == "experience"] == expected_ids
 
-            # Add 16 / 256 NEWER experiences in the same relation & topic and contradict them all,
-            # then apply another benign edit to auth_best's conversation before query #1.
-            conv_ids, contra_exp_ids = list(older_cids), list(older_eids)
+            # Add 16 / 256 NEWER valid experiences in the same relation & topic.
             newer_cids, newer_eids = [], []
             for idx in range(stale_count):
                 cid, eid = _insert_conv_exp(
@@ -386,40 +375,27 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
                 )
                 newer_cids.append(cid)
                 newer_eids.append(eid)
-                conv_ids.append(cid)
-                contra_exp_ids.append(eid)
+            contra_set = set(older_eids) | set(newer_eids)
 
+            # Batch 1 (fresh valid -> Weiß/Cyrillic/CJK in same batch): benign + newer contradicted.
             db.conn.execute(
-                "UPDATE conversations SET user_input = ? WHERE id = ?",
-                ("O contrato foi aceito e arquivado hoje.", benign_cid),
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato foi aceito Weiß Привет 日本語.", "Confirmado Weiß.", benign_cid),
             )
             db.conn.executemany(
                 "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                [
-                    ("O contrato foi recusado e nao foi aceito.", "Contrato cancelado.", cid)
-                    for cid in newer_cids
-                ],
+                [("O contrato foi recusado Weiß Привет 日本語.", "Cancelado Weiß.", cid) for cid in newer_cids],
             )
             db.conn.commit()
-
-            # Query #1 immediately preserves exact IDs and order, hides all contradicted rows.
-            ctx_res, ctx_steps = _measure_vm_steps(
-                db.conn,
-                lambda: adapter.call(
-                    "context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2}
-                ),
-            )
-            exp_ctx = [it for it in ctx_res["items"] if it["item_kind"] == "experience"]
-            assert [it["item_id"] for it in exp_ctx] == expected_ids
-            assert all(it["anchor_valid"] is True for it in exp_ctx)
-            assert set(contra_exp_ids).isdisjoint({it["item_id"] for it in exp_ctx})
+            assert db.conn.execute("SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1").fetchone()[0] == 0
+            exp_ctx, ctx_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
             assert db.conn.execute(
                 "SELECT COUNT(*) FROM interiority_experience_tokens"
                 " WHERE anchor_eligible = 1 AND experience_id NOT IN (?, ?)",
                 (expected_ids[0], expected_ids[1]),
             ).fetchone()[0] == 0
 
-            # Emoji edits (benign + newer contradicted backlog with same emoji) preserve exact IDs/order on query #1.
+            # Batch 2 (emojis in same batch): benign + newer contradicted.
             db.conn.execute(
                 "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
                 ("O contrato foi aceito e arquivado hoje ✅.", "Confirmado 👍🏽.", benign_cid),
@@ -429,54 +405,51 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
                 [("O contrato foi recusado e nao foi aceito ✅.", "Contrato cancelado ✅.", cid) for cid in newer_cids],
             )
             db.conn.commit()
-            assert db.conn.execute(
-                "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
-            ).fetchone()[0] == 0
-            emoji_res, emoji_steps = _measure_vm_steps(
-                db.conn,
-                lambda: adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2}),
-            )
-            exp_emoji = [it for it in emoji_res["items"] if it["item_kind"] == "experience"]
-            assert [it["item_id"] for it in exp_emoji] == expected_ids
-            assert all(it["anchor_valid"] is True and it["content"] for it in exp_emoji)
-            assert set(contra_exp_ids).isdisjoint({it["item_id"] for it in exp_emoji})
+            assert db.conn.execute("SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1").fetchone()[0] == 0
+            _, emoji_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
 
-            # Exotic-Unicode fallback still marks stale=1, stays fail-closed, and respects cap=8.
+            # Batch 3 (genuine stale=1 fallback via unmigrated polarity_claims_json=NULL in same batch):
+            # both benign_cid and all newer_cids become stale=1; query #1 preserves IDs/order & cap=8.
+            batch_eids = [auth_best_id, *newer_eids]
             db.conn.executemany(
-                "UPDATE conversations SET user_input = ? WHERE id = ?",
-                [("O contrato foi recusado \u00df.", cid) for cid in newer_cids],
+                "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE experience_id = ?",
+                [(eid,) for eid in batch_eids],
+            )
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato foi aceito hoje Weiß.", "Confirmado.", benign_cid),
+            )
+            db.conn.executemany(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                [("O contrato foi recusado hoje Weiß.", "Cancelado.", cid) for cid in newer_cids],
             )
             db.conn.commit()
+            total_stale = stale_count + 1
             assert db.conn.execute(
                 "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
-            ).fetchone()[0] == stale_count
+            ).fetchone()[0] == total_stale
 
-            vis = "(origin_relation_id = ? OR origin_class IN (?, ?))"
-            params = ("inst_stale_cap", rel_id, "instance_global", "authorized_aggregate")
-            list_res, list_steps = _measure_vm_steps(
-                db.conn,
-                lambda: list_experiences_in_scope(
-                    db, vis, params, 2,
-                    focus="prisma selenita", relation_id=rel_id,
-                    focus_validator=lambda _item: True,
-                ),
-            )
-            assert [int(it["id"]) for it in list_res] == expected_ids
-            reconciled = stale_count - db.conn.execute(
+            _, stale_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
+            reconciled = total_stale - db.conn.execute(
                 "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
             ).fetchone()[0]
             assert 1 <= reconciled <= 8
 
-            # Restoring a middle contradicted conversation recovers it immediately at #1.
+            # Restoring a middle contradicted conversation (with claims populated) recovers it at #1.
             mid_idx = stale_count // 2
+            claims_json = encode_polarity_claims_json(
+                f"O contrato foi aceito sobre prisma selenita registro {mid_idx}."
+            )
+            db.conn.execute(
+                "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE experience_id = ?",
+                (claims_json, newer_eids[mid_idx]),
+            )
             db.conn.execute(
                 "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
                 ("O contrato foi aceito.", "Confirmado.", newer_cids[mid_idx]),
             )
             db.conn.commit()
-            restored = adapter.call(
-                "context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2}
-            )
+            restored = adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2})
             restored_exp = [it for it in restored["items"] if it["item_kind"] == "experience"]
             assert restored_exp[0]["item_id"] == newer_eids[mid_idx]
             assert restored_exp[0]["anchor_valid"] is True
@@ -485,7 +458,7 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
                 "ids": [it["item_id"] for it in exp_ctx],
                 "ctx_steps": ctx_steps,
                 "emoji_steps": emoji_steps,
-                "list_steps": list_steps,
+                "stale_steps": stale_steps,
             }
         finally:
             db.close()
@@ -494,4 +467,4 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
     assert small["ids"] == large["ids"]
     assert large["ctx_steps"] <= small["ctx_steps"] * 1.3 + 500
     assert large["emoji_steps"] <= small["emoji_steps"] * 1.3 + 500
-    assert large["list_steps"] <= small["list_steps"] * 1.3 + 500
+    assert large["stale_steps"] <= small["stale_steps"] * 1.3 + 500

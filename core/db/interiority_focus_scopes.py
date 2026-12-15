@@ -307,26 +307,26 @@ def build_stale_ref_queries(
     *,
     tokens: Optional[Sequence[str]] = None,
 ) -> List[List[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]]]:
-    """Constroi grupos de consultas de ``experience_id`` com ``stale = 1``.
+    """Constroi consultas indexadas agrupadas para localizar ancoras ``stale = 1``.
 
-    Cada grupo corresponde a um token do foco (ou ao escopo global quando
-    ``tokens`` e omitido), permitindo limitar o trabalho de revalidacao por
-    consulta com divisao justa entre tokens usando os indices parciais
-    ``WHERE anchor_stale = 1`` em ordem ``experience_id DESC`` sem TEMP B-TREE.
+    Quando ``tokens`` e informado, consulta ``interiority_experience_tokens``
+    via indices parciais ``WHERE anchor_stale > 0`` em ordem
+    ``anchor_stale ASC, experience_id DESC`` (priorizando registros antes
+    validos, ``anchor_stale = 1``, sobre previamente invalidos, ``2``) sem TEMP B-TREE.
     """
     if tokens is not None:
-        unique_tokens = list(dict.fromkeys(str(tok) for tok in tokens if tok))
+        unique_tokens = list(dict.fromkeys(str(t) for t in tokens if t))
         if not unique_tokens:
             return []
         if visibility is None:
             return [
                 [(
                     "SELECT 1 FROM interiority_experience_tokens t"
-                    " WHERE t.anchor_stale = 1 AND t.token = ? LIMIT 1",
+                    " WHERE t.anchor_stale > 0 AND t.token = ? LIMIT 1",
                     (tok,),
-                    "SELECT t.experience_id FROM interiority_experience_tokens t"
-                    " WHERE t.anchor_stale = 1 AND t.token = ?"
-                    " ORDER BY t.experience_id DESC",
+                    "SELECT t.experience_id, t.anchor_stale FROM interiority_experience_tokens t"
+                    " WHERE t.anchor_stale > 0 AND t.token = ?"
+                    " ORDER BY t.anchor_stale ASC, t.experience_id DESC",
                     (tok,),
                 )]
                 for tok in unique_tokens
@@ -341,7 +341,7 @@ def build_stale_ref_queries(
             for tok in unique_tokens:
                 q_params = (instance, tok, instance, *vis_params)
                 where_sql = (
-                    "t.anchor_stale = 1 AND t.agent_instance = ? AND t.token = ?"
+                    "t.anchor_stale > 0 AND t.agent_instance = ? AND t.token = ?"
                     f" AND e.agent_instance = ? AND ({visibility})"
                 )
                 groups.append([(
@@ -349,9 +349,9 @@ def build_stale_ref_queries(
                     " CROSS JOIN interiority_experiences e ON e.id = t.experience_id"
                     f" WHERE {where_sql} LIMIT 1",
                     q_params,
-                    "SELECT t.experience_id FROM interiority_experience_tokens t"
+                    "SELECT t.experience_id, t.anchor_stale FROM interiority_experience_tokens t"
                     " CROSS JOIN interiority_experiences e ON e.id = t.experience_id"
-                    f" WHERE {where_sql} ORDER BY t.experience_id DESC",
+                    f" WHERE {where_sql} ORDER BY t.anchor_stale ASC, t.experience_id DESC",
                     q_params,
                 )])
             return groups
@@ -361,27 +361,28 @@ def build_stale_ref_queries(
             group: List[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]] = []
             for kind, val in branches:
                 if kind == "origin_relation_id":
-                    t_where = "t.anchor_stale = 1 AND t.agent_instance = ? AND t.origin_relation_id = ? AND t.token = ?"
+                    t_where = "t.anchor_stale > 0 AND t.agent_instance = ? AND t.origin_relation_id = ? AND t.token = ?"
                 elif kind == "origin_class":
-                    t_where = "t.anchor_stale = 1 AND t.agent_instance = ? AND t.origin_class = ? AND t.token = ?"
+                    t_where = "t.anchor_stale > 0 AND t.agent_instance = ? AND t.origin_class = ? AND t.token = ?"
                 else:
-                    t_where = "t.anchor_stale = 1 AND t.agent_instance = ? AND t.origin_relation_id IS NULL AND t.user_id = ? AND t.token = ?"
+                    t_where = "t.anchor_stale > 0 AND t.agent_instance = ? AND t.origin_relation_id IS NULL AND t.user_id = ? AND t.token = ?"
                 q_params = (instance, val, tok)
                 group.append((
                     f"SELECT 1 FROM interiority_experience_tokens t WHERE {t_where} LIMIT 1",
                     q_params,
-                    f"SELECT t.experience_id FROM interiority_experience_tokens t WHERE {t_where} ORDER BY t.experience_id DESC",
+                    f"SELECT t.experience_id, t.anchor_stale FROM interiority_experience_tokens t WHERE {t_where} ORDER BY t.anchor_stale ASC, t.experience_id DESC",
                     q_params,
                 ))
             groups.append(group)
         return groups
 
+    prio_expr = "MAX(CASE WHEN r.valid = 0 THEN 2 ELSE 1 END)"
     if visibility is None:
         return [[(
             "SELECT 1 FROM interiority_experience_anchor_refs r WHERE r.stale = 1 LIMIT 1",
             (),
-            "SELECT DISTINCT r.experience_id FROM interiority_experience_anchor_refs r"
-            " WHERE r.stale = 1 ORDER BY r.experience_id DESC",
+            f"SELECT r.experience_id, {prio_expr} AS prio FROM interiority_experience_anchor_refs r"
+            " WHERE r.stale = 1 GROUP BY r.experience_id ORDER BY prio ASC, r.experience_id DESC",
             (),
         )]]
     if not params:
@@ -401,9 +402,9 @@ def build_stale_ref_queries(
             " JOIN interiority_experiences e ON e.id = r.experience_id"
             f" WHERE {where_sql} LIMIT 1",
             q_params,
-            "SELECT DISTINCT r.experience_id FROM interiority_experience_anchor_refs r"
+            f"SELECT r.experience_id, {prio_expr} AS prio FROM interiority_experience_anchor_refs r"
             " JOIN interiority_experiences e ON e.id = r.experience_id"
-            f" WHERE {where_sql} ORDER BY r.experience_id DESC",
+            f" WHERE {where_sql} GROUP BY r.experience_id ORDER BY prio ASC, r.experience_id DESC",
             q_params,
         )]]
 
@@ -413,12 +414,12 @@ def build_stale_ref_queries(
             r_where = "r.stale = 1 AND r.agent_instance = ? AND r.origin_relation_id = ?"
             q_params = (instance, val)
             p_sql = f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE {r_where} LIMIT 1"
-            s_sql = f"SELECT DISTINCT r.experience_id FROM interiority_experience_anchor_refs r WHERE {r_where} ORDER BY r.experience_id DESC"
+            s_sql = f"SELECT r.experience_id, {prio_expr} AS prio FROM interiority_experience_anchor_refs r WHERE {r_where} GROUP BY r.experience_id ORDER BY prio ASC, r.experience_id DESC"
         elif kind == "origin_class":
             r_where = "r.stale = 1 AND r.agent_instance = ? AND r.origin_class = ?"
             q_params = (instance, val)
             p_sql = f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE {r_where} LIMIT 1"
-            s_sql = f"SELECT DISTINCT r.experience_id FROM interiority_experience_anchor_refs r WHERE {r_where} ORDER BY r.experience_id DESC"
+            s_sql = f"SELECT r.experience_id, {prio_expr} AS prio FROM interiority_experience_anchor_refs r WHERE {r_where} GROUP BY r.experience_id ORDER BY prio ASC, r.experience_id DESC"
         else:
             r_where = "r.stale = 1 AND r.agent_instance = ? AND r.origin_relation_id IS NULL"
             q_params = (instance, val)
@@ -428,9 +429,9 @@ def build_stale_ref_queries(
                 f" WHERE {r_where} AND e.user_id = ? LIMIT 1"
             )
             s_sql = (
-                "SELECT DISTINCT r.experience_id FROM interiority_experience_anchor_refs r"
+                f"SELECT r.experience_id, {prio_expr} AS prio FROM interiority_experience_anchor_refs r"
                 " JOIN interiority_experiences e ON e.id = r.experience_id"
-                f" WHERE {r_where} AND e.user_id = ? ORDER BY r.experience_id DESC"
+                f" WHERE {r_where} AND e.user_id = ? GROUP BY r.experience_id ORDER BY prio ASC, r.experience_id DESC"
             )
         group.append((p_sql, q_params, s_sql, q_params))
     return [group]
@@ -442,14 +443,14 @@ def select_stale_experience_ids(
     *,
     max_experiences: Optional[int] = None,
 ) -> List[int]:
-    """Seleciona ``experience_id``s com ``stale = 1`` sob teto justo por grupo."""
+    """Seleciona ``experience_id``s com ``stale = 1`` sob teto justo e prioridade."""
     selected: List[int] = []
     seen: set[int] = set()
     if max_experiences is None:
         for group in query_groups:
             for _, _, id_sql, id_params in group:
-                for (raw_id,) in cursor.execute(id_sql, id_params).fetchall():
-                    exp_id = int(raw_id)
+                for row in cursor.execute(id_sql, id_params).fetchall():
+                    exp_id = int(row[0])
                     if exp_id not in seen:
                         seen.add(exp_id)
                         selected.append(exp_id)
@@ -466,16 +467,22 @@ def select_stale_experience_ids(
         group_budget = min(
             remaining, max(fair_share, remaining - groups_left * fair_share)
         )
-        group_ids: set[int] = set()
+        group_candidates: Dict[int, int] = {}
         for _, _, id_sql, id_params in group:
             rows = cursor.execute(
                 f"{id_sql} LIMIT ?", (*id_params, group_budget)
             ).fetchall()
-            for (raw_id,) in rows:
-                exp_id = int(raw_id)
+            for row in rows:
+                exp_id = int(row[0])
+                prio = int(row[1]) if len(row) > 1 else 1
                 if exp_id not in seen:
-                    group_ids.add(exp_id)
-        for exp_id in sorted(group_ids, reverse=True)[:group_budget]:
+                    prev = group_candidates.get(exp_id)
+                    if prev is None or prio < prev:
+                        group_candidates[exp_id] = prio
+        ranked = sorted(
+            group_candidates.items(), key=lambda pair: (pair[1], -pair[0])
+        )[:group_budget]
+        for exp_id, _ in ranked:
             seen.add(exp_id)
             selected.append(exp_id)
     return selected

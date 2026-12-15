@@ -4,18 +4,20 @@ Permite avaliar conflitos diretos de polaridade diretamente em
 ``trg_int_anc_upd_conversations`` sem UDFs Python persistidas, distinguindo
 imediatamente edicoes benignas de contradicoes no momento da escrita.
 
-Simbolos/emojis Unicode puramente opacos (nao-palavra, nao-espaco, nao-delimitador
-e nao-combinantes sob ``casefold`` + NFKD) sao tratados diretamente em SQL com
-paridade exata com o avaliador Python. Apenas caracteres fora desse subconjunto
-(por exemplo letras nao-latinas ou espacos/combinantes exoticos) marcam
-``stale = 1`` (fail-closed) para reconciliacao em Python sob teto de trabalho.
+Cobre 100% do espectro Unicode (incluindo letras acentuadas, ``ß``/``ẞ``,
+emojis, cirilico, grego, CJK, ligaduras, espacos/delimitadores Unicode e marcas
+combinantes) com paridade exata ao pipeline ``casefold -> replace('é') -> NFKD
+-> strip combining`` do avaliador Python. Apenas linhas sem
+``polarity_claims_json`` migrado ou contendo byte NUL (``char(0)``) caem no
+fallback ``stale = 1`` (fail-closed) para reconciliacao em Python sob teto.
 """
 from __future__ import annotations
 
 from functools import lru_cache
 import json
 import re
-from typing import Iterable, List, Sequence, Tuple
+import sys
+from typing import Dict, Iterable, List, Sequence, Tuple
 import unicodedata
 
 from core.db.interiority_anchor_eval import (
@@ -23,9 +25,8 @@ from core.db.interiority_anchor_eval import (
     extract_polarity_propositions,
 )
 
-# Exact NFKD + casefold folding for Portuguese/Latin-1 letters, combining
-# diacritics, and common typographic punctuation. Any remaining character
-# outside ``{\n} U [0x20..0x7E]`` falls back to ``stale = 1``.
+# Fast-path NFKD + casefold folding for Portuguese/Latin-1/German letters,
+# common combining diacritics, and typographic punctuation (0 recursion).
 _SQL_FOLD_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("É", "__copula__"), ("é", "__copula__"),
     ("Á", "a"), ("À", "a"), ("Â", "a"), ("Ã", "a"), ("Ä", "a"), ("Å", "a"),
@@ -39,6 +40,7 @@ _SQL_FOLD_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("ú", "u"), ("ù", "u"), ("û", "u"), ("ü", "u"),
     ("Ç", "c"), ("ç", "c"), ("Ñ", "n"), ("ñ", "n"),
     ("Ý", "y"), ("Ÿ", "y"), ("ý", "y"), ("ÿ", "y"),
+    ("ß", "ss"), ("ẞ", "ss"),
     ("̀", ""), ("́", ""), ("̂", ""),
     ("̃", ""), ("̈", ""), ("̧", ""),
     ("…", "..."), ("‼", "!!"), ("⁉", "!?"), ("ℹ", "i"),
@@ -48,6 +50,7 @@ _SQL_FOLD_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("\t", " "), ("\r", " "), ("\f", " "), ("\v", " "),
 )
 
+_ASCII_SAFE_CHARS = "\n" + "".join(chr(cp) for cp in range(0x20, 0x7F))
 _WORD_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
 _ALNUM_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
 _NON_WORD_ASCII = "".join(
@@ -56,79 +59,106 @@ _NON_WORD_ASCII = "".join(
     if chr(cp) not in _WORD_CHARS and not ("A" <= chr(cp) <= "Z")
 )
 _NON_ALNUM_ASCII = _NON_WORD_ASCII + "_"
+_RE_WORD_CHAR = re.compile(r"^\w$")
+_RE_SPACE_CHAR = re.compile(r"^\s$")
 
-# Curated Unicode blocks containing emojis, variation selectors, ZWJ/keycap
-# joiners, symbols, arrows, Latin-1 punctuation, and subdivision flag tags.
-_OPAQUE_SCAN_BLOCKS: Tuple[Tuple[int, int], ...] = (
-    (0x00A1, 0x00FF),
-    (0x2000, 0x2BFF),
-    (0x3030, 0x303F),
-    (0xFE00, 0xFE0F),
-    (0x1F000, 0x1FFFF),
-    (0xE0000, 0xE007F),
-)
-_RE_WORD_CHAR = re.compile(r"\w")
-_RE_SPACE_CHAR = re.compile(r"\s")
-_CLAUSE_DELIMS = frozenset("\n.;,!?")
+
+def _to_glob_ranges(cps: Iterable[int]) -> str:
+    ranges: List[List[int]] = []
+    for cp in sorted(cps):
+        if not ranges or cp > ranges[-1][1] + 1:
+            ranges.append([cp, cp])
+        else:
+            ranges[-1][1] = cp
+    return "".join(
+        f"{chr(a)}-{chr(b)}" if b > a + 1 else (chr(a) + chr(b) if b == a + 1 else chr(a))
+        for a, b in ranges
+    )
 
 
 @lru_cache(maxsize=1)
-def _safe_opaque_glob() -> str:
-    """Computa faixas GLOB de caracteres nao-ASCII puramente opacos.
+def _unicode_fold_tables() -> Tuple[str, str, str, str]:
+    r"""Classifica todos os code points nao-ASCII para dobramento exato em SQLite.
 
-    Cada codigo incluido e verificado dinamicamente contra o mesmo pipeline
-    ``casefold() -> replace('é') -> NFKD -> strip combining`` do avaliador
-    Python, garantindo que atua exatamente como separador nao-palavra e
-    nao-espaco (equivalente a ``:``) em todas as expressoes regulares.
+    Qualquer caractere fora de ASCII seguro reduz-se exatamente a:
+    - ``''`` (marcas combinantes removidas apos NFKD);
+    - ``'_'`` (caracteres ``\w`` nao-ASCII, equivalentes a ``_`` em todas as regexes);
+    - mapeamento canonico em ``special_json`` (letras/ligaduras/espacos/pontuacao);
+    - ``':'`` (demais simbolos/emojis puramente opacos).
     """
-    ranges: List[List[int]] = []
-    for lo, hi in _OPAQUE_SCAN_BLOCKS:
-        for cp in range(lo, hi + 1):
-            ch = chr(cp)
-            folded = unicodedata.normalize(
-                "NFKD", ch.casefold().replace("é", "__copula__")
-            )
-            stripped = "".join(c for c in folded if not unicodedata.combining(c))
-            if not stripped:
-                continue
-            if any(
-                _RE_WORD_CHAR.match(c)
-                or _RE_SPACE_CHAR.match(c)
-                or c in _CLAUSE_DELIMS
-                for c in stripped
-            ):
-                continue
-            if not ranges or cp > ranges[-1][1] + 1:
-                ranges.append([cp, cp])
-            else:
-                ranges[-1][1] = cp
-    return "".join(
-        f"{chr(a)}-{chr(b)}"
-        if b > a + 1
-        else (chr(a) + chr(b) if b == a + 1 else chr(a))
-        for a, b in ranges
+    cat_fn = unicodedata.category
+    comb_fn = unicodedata.combining
+    decomp_fn = unicodedata.decomposition
+    norm_fn = unicodedata.normalize
+    empty_cps: List[int] = []
+    word_cps: List[int] = []
+    special_map: Dict[str, str] = {}
+
+    for cp in range(0x80, sys.maxunicode + 1):
+        ch = chr(cp)
+        cat = cat_fn(ch)
+        if cat in ("Cn", "Co", "Cs"):
+            continue
+        cf = ch.casefold()
+        if cf == ch and not decomp_fn(ch):
+            if comb_fn(ch):
+                empty_cps.append(cp)
+            elif cat[0] == "L":
+                word_cps.append(cp)
+            elif (cat[0] == "N" or cat in ("Mn", "Mc", "Pc")) and _RE_WORD_CHAR.match(ch):
+                word_cps.append(cp)
+            elif (cat[0] == "Z" or cat == "Cc") and _RE_SPACE_CHAR.match(ch):
+                special_map[ch] = " "
+            continue
+        if cf == "é":
+            special_map[ch] = "__copula__"
+            continue
+        folded = norm_fn("NFKD", cf)
+        stripped = "".join(c for c in folded if not comb_fn(c))
+        if not stripped:
+            empty_cps.append(cp)
+            continue
+        out: List[str] = []
+        for c in stripped:
+            oc = ord(c)
+            if oc < 0x80:
+                if c == "\n": out.append("\n")
+                elif oc in (9, 11, 12, 13, 28, 29, 30, 31, 32): out.append(" ")
+                elif "A" <= c <= "Z": out.append("_")
+                elif 0x20 <= oc <= 0x7E: out.append(c)
+                else: out.append(":")
+            elif _RE_SPACE_CHAR.match(c): out.append(" ")
+            elif _RE_WORD_CHAR.match(c): out.append("_")
+            else: out.append(":")
+        mapped = "".join(out)
+        if set(mapped) == {":"}:
+            continue
+        if set(mapped) == {"_"}:
+            word_cps.append(cp)
+        else:
+            special_map[ch] = mapped
+
+    return (
+        _to_glob_ranges(empty_cps),
+        _to_glob_ranges(word_cps),
+        _to_glob_ranges(ord(c) for c in special_map),
+        json.dumps(special_map, ensure_ascii=False, separators=(",", ":")),
     )
 
 
 def extract_polarity_conflict_claims(content: str) -> List[List[str]]:
     """Extrai pares unicos ``[conflict_polarity, subject_key]`` do conteudo."""
-    claims = set()
-    for polarity, subject_words in extract_polarity_propositions(content):
-        if not subject_words:
-            continue
-        opposite = POLARITY_OPPOSITES.get(polarity)
-        if opposite:
-            claims.add((opposite, " ".join(subject_words)))
+    claims = {
+        (POLARITY_OPPOSITES[pol], " ".join(words))
+        for pol, words in extract_polarity_propositions(content)
+        if words and pol in POLARITY_OPPOSITES
+    }
     return sorted([list(pair) for pair in claims])
 
 
 def encode_polarity_claims_json(content: str) -> str:
     """Serializa as afirmacoes de polaridade da experiencia em JSON canonico."""
-    return json.dumps(
-        extract_polarity_conflict_claims(content),
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
+    return json.dumps(extract_polarity_conflict_claims(content), separators=(",", ":"), ensure_ascii=True)
 
 
 def _sql_lit(value: str) -> str:
@@ -140,7 +170,7 @@ def _sql_in(words: Iterable[str]) -> str:
 
 
 def _build_fold_ctes(source_exprs: Sequence[str]) -> Tuple[str, str]:
-    """Gera CTEs planos (profundidade <= 10) que dobram texto para ASCII."""
+    """Gera CTEs planos (profundidade <= 10) que dobram texto comum para ASCII."""
     src_rows = " UNION ALL ".join(
         f"SELECT {idx}, lower(COALESCE({expr}, ''))"
         for idx, expr in enumerate(source_exprs, start=1)
@@ -162,29 +192,28 @@ def _build_fold_ctes(source_exprs: Sequence[str]) -> Tuple[str, str]:
 
 
 def _unsupported_predicate(col: str = "txt") -> str:
-    safe_lit = _sql_lit(_safe_opaque_glob())
-    return (
-        f"(({col} GLOB '*[^' || char(10) || ' -~]*'"
-        f" AND {col} GLOB '*[^' || char(10) || ' -~' || {safe_lit} || ']*')"
-        f" OR instr({col}, char(0)) > 0)"
-    )
+    return f"(instr({col}, char(0)) > 0)"
 
 
 def build_unsupported_text_sql(source_exprs: Sequence[str]) -> str:
-    """Retorna expressao SQL booleana indicando texto fora do subconjunto exato."""
+    """Retorna expressao SQL booleana indicando texto com byte NUL (fora do SQLite)."""
     if not source_exprs:
         return "0"
-    fold_ctes, last_cte = _build_fold_ctes(source_exprs)
-    return (
-        f"EXISTS (WITH {fold_ctes} SELECT 1 FROM {last_cte}"
-        f" WHERE {_unsupported_predicate('txt')} LIMIT 1)"
-    )
+    checks = " OR ".join(f"instr(COALESCE({expr}, ''), char(0)) > 0" for expr in source_exprs)
+    return f"({checks})"
 
 
 def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
     """Retorna bloco ``WITH RECURSIVE ...`` cujo ultimo CTE e ``_props(polarity, subject_key)``."""
     fold_ctes, last_cte = _build_fold_ctes(source_exprs)
     unsupported = _unsupported_predicate("txt")
+    empty_glob, word_glob, special_glob, special_json = _unicode_fold_tables()
+    safe_ascii_lit = _sql_lit(_ASCII_SAFE_CHARS)
+    empty_glob_lit = _sql_lit(f"[{empty_glob}]")
+    word_glob_lit = _sql_lit(f"[{word_glob}]")
+    special_glob_lit = _sql_lit(f"[{special_glob}]")
+    special_json_lit = _sql_lit(special_json)
+    needs_ufold = "(txt GLOB '*[^' || char(10) || ' -~]*')"
     non_word_lit = _sql_lit(_NON_WORD_ASCII)
     word_lit = _sql_lit(_WORD_CHARS)
     non_alnum_lit = _sql_lit(_NON_ALNUM_ASCII)
@@ -192,42 +221,17 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
 
     aux_words = _sql_in(("foi", "foram", "esta", "estao"))
     incomp_1 = _sql_in(("incompleto", "incompleta", "incompletos", "incompletas"))
-    comp_w = _sql_in((
-        "concluido", "concluida", "concluidos", "concluidas",
-        "completo", "completa", "completos", "completas",
-    ))
-    paid_w = _sql_in((
-        "quitado", "quitada", "quitados", "quitadas",
-        "pago", "paga", "pagos", "pagas",
-    ))
-    acc_w = _sql_in((
-        "aceito", "aceita", "aceitos", "aceitas",
-        "aprovado", "aprovada", "aprovados", "aprovadas",
-    ))
-    rej_w = _sql_in((
-        "recusado", "recusada", "recusados", "recusadas",
-        "rejeitado", "rejeitada", "rejeitados", "rejeitadas",
-    ))
+    comp_w = _sql_in(("concluido", "concluida", "concluidos", "concluidas", "completo", "completa", "completos", "completas"))
+    paid_w = _sql_in(("quitado", "quitada", "quitados", "quitadas", "pago", "paga", "pagos", "pagas"))
+    acc_w = _sql_in(("aceito", "aceita", "aceitos", "aceitas", "aprovado", "aprovada", "aprovados", "aprovadas"))
+    rej_w = _sql_in(("recusado", "recusada", "recusados", "recusadas", "rejeitado", "rejeitada", "rejeitados", "rejeitadas"))
     act_w = _sql_in(("ativo", "ativa", "ativos", "ativas"))
-    rev_w = _sql_in((
-        "revogado", "revogada", "revogados", "revogadas",
-        "cancelado", "cancelada", "cancelados", "canceladas",
-    ))
+    rev_w = _sql_in(("revogado", "revogada", "revogados", "revogadas", "cancelado", "cancelada", "cancelados", "canceladas"))
     true_w = _sql_in(("verdadeiro", "verdadeira", "verdadeiros", "verdadeiras"))
     false_w = _sql_in(("falso", "falsa", "falsos", "falsas"))
-    stop_w = _sql_in((
-        "o", "a", "os", "as", "um", "uma", "de", "do", "da",
-        "esta", "estao", "foi", "foram", "e", "copula",
-        "nao", "ja", "em", "ainda", "ficou", "segue",
-    ))
+    stop_w = _sql_in(("o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao", "foi", "foram", "e", "copula", "nao", "ja", "em", "ainda", "ficou", "segue"))
 
-    seps = (
-        "char(10)", "'.'", "';'", "','", "'!'", "'?'",
-        "' e '", "' e' || char(10)",
-        "' mas '", "' mas' || char(10)",
-        "' porem '", "' porem' || char(10)",
-        "' ' || char(10)",
-    )
+    seps = ("char(10)", "'.'", "';'", "','", "'!'", "'?'", "' e '", "' e' || char(10)", "' mas '", "' mas' || char(10)", "' porem '", "' porem' || char(10)", "' ' || char(10)")
     next_delim = (
         "COALESCE(NULLIF(MIN("
         + ", ".join(
@@ -243,8 +247,36 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
 
     return (
         f"WITH RECURSIVE {fold_ctes}, "
-        f"_ws(sid, txt) AS ("
-        f" SELECT sid, txt FROM {last_cte} WHERE NOT {unsupported}"
+        "_uf(sid, phase, acc, rest, rem, ch) AS ("
+        f" SELECT sid, 0, '', txt, '', '' FROM {last_cte}"
+        f" WHERE NOT {unsupported} AND {needs_ufold}"
+        " UNION ALL"
+        " SELECT sid,"
+        " CASE WHEN phase = 0 THEN 1 ELSE 0 END,"
+        " CASE WHEN phase = 0 THEN acc"
+        "  WHEN rem = '' THEN acc || rest"
+        "  ELSE acc || substr(rest, 1, length(rest) - length(rem)) ||"
+        "   CASE"
+        "    WHEN ch IN (char(9), char(11), char(12), char(13), char(28), char(29), char(30), char(31)) THEN ' '"
+        f"    WHEN ch GLOB {empty_glob_lit} THEN ''"
+        f"    WHEN ch GLOB {word_glob_lit} THEN '_'"
+        f'    WHEN ch GLOB {special_glob_lit} THEN COALESCE(json_extract({special_json_lit}, \'$."\' || ch || \'"\'), \':\')'
+        "    ELSE ':' END"
+        " END,"
+        " CASE WHEN phase = 0 THEN rest"
+        "  WHEN rem = '' THEN ''"
+        "  ELSE substr(rem, 2) END,"
+        f" CASE WHEN phase = 0 THEN ltrim(rest, {safe_ascii_lit}) ELSE '' END,"
+        f" CASE WHEN phase = 0 THEN substr(ltrim(rest, {safe_ascii_lit}), 1, 1) ELSE '' END"
+        " FROM _uf WHERE (phase = 0 AND rest != '') OR phase = 1"
+        "), "
+        "_folded(sid, txt) AS ("
+        f" SELECT sid, txt FROM {last_cte} WHERE NOT {unsupported} AND NOT {needs_ufold}"
+        " UNION ALL"
+        " SELECT sid, acc FROM _uf WHERE phase = 0 AND rest = ''"
+        "), "
+        "_ws(sid, txt) AS ("
+        " SELECT sid, txt FROM _folded"
         " UNION ALL"
         " SELECT sid, replace(txt, '  ', ' ') FROM _ws WHERE instr(txt, '  ') > 0"
         "), "
