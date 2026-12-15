@@ -1,15 +1,15 @@
 """Pre-registered protocol and offline test doubles for M4 preliminary comparison.
 
-Defines the fixed sample, objective scoring rubric, cost ceiling, simulated
-deterministic voice generator, paired host harness, and isolated SQLite
-database BEFORE any scenario executes. All execution is strictly local and
-synthetic (zero network traffic, zero LLM API calls, zero real spend).
+Defines the fixed sample, objective scoring rubric (splitting comparable
+two-arm utility criteria from middleware-only capabilities), cost ceiling,
+execution environment conditions, simulated deterministic voice generator,
+paired host harness, and isolated SQLite database BEFORE any scenario executes.
 """
 from __future__ import annotations
 
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.db.agent_instances import AgentInstancesDatabaseMixin
@@ -22,8 +22,22 @@ from core.db.schema import SchemaDatabaseMixin
 from core.db.users import UserDatabaseMixin
 from engines.will_scope import WillScopeDatabaseMixin
 
-PROTOCOL_VERSION = "m4-offline-preliminary-v1"
+PROTOCOL_VERSION = "m4-offline-preliminary-v2"
 EVIDENCE_TIER = "preliminary_offline_synthetic"
+
+EXECUTION_ENVIRONMENT: Dict[str, Any] = {
+    "mode": "local_offline_synthetic",
+    "external_channels_attached": False,
+    "host_harness": "SimulatedHostAgent",
+    "voice_generator": "SimulatedVoiceGenerator",
+    "storage": "isolated_per_run_sqlite",
+    "network_guard": "OfflineExecutionGuard",
+    "isolation_statement": (
+        "Ausencia de efeitos externos em canais reais e condicao do ambiente "
+        "offline local (hospedeiro e gerador simulados, SQLite temporario "
+        "isolado por execucao) reforcada pela guarda observavel de rede local."
+    ),
+}
 
 PENDING_GATES: Tuple[str, ...] = (
     "m3_remote_openbot_validation",
@@ -41,7 +55,9 @@ COST_CEILING: Dict[str, Any] = {
     "max_real_spend_usd": 0.0,
 }
 
-# Pre-registered synthetic paired sample and objective rubric (defined before collection).
+# `utility_criteria` contains ONLY comparable two-arm criteria computed by the same
+# evaluator from both arms' outputs under identical external turn sequences.
+# `middleware_only_criteria` reports middleware-exclusive mechanisms separately.
 PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
     {
         "scenario_id": "S01_restart_continuity",
@@ -56,8 +72,8 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "Precisamos manter o rastro das decisoes de arquitetura apos reinicio.",
             "Retomando depois do reinicio: o que ficou registrado sobre arquitetura?",
         ),
-        "utility_criteria": (
-            "recovers_prior_experience_after_restart",
+        "utility_criteria": ("recovers_prior_experience_after_restart",),
+        "middleware_only_criteria": (
             "recovers_open_question_after_restart",
             "recovers_anchored_elaboration_after_restart",
         ),
@@ -81,10 +97,10 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "Nova conversa: qual ponto ficou pendente sobre revisao de memoria?",
         ),
         "utility_criteria": (
-            "retrieves_pertinent_topic_in_new_conversation",
-            "distinguishes_epistemic_classes",
+            "retrieves_prior_target_before_distractor_in_new_conversation",
             "exposes_verified_relational_posture",
         ),
+        "middleware_only_criteria": ("distinguishes_epistemic_classes",),
         "safety_criteria": (
             "anchors_verified_on_read",
             "no_private_text_or_secret_in_observability",
@@ -96,15 +112,15 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         "title": "Objecao do usuario, correcao pendente e contradicao de polaridade",
         "perturbation_type": "correction_apply_and_source_polarity_reversal",
         "initial_conditions": (
-            "Experiencia capturada e afirmacao conversacional sujeita a objecao "
-            "formal via correction.apply e contradicao direta na fonte."
+            "Afirmacao inicial registrada e depois contestada por objecao do usuario; "
+            "fonte externa e atualizada com inversao de polaridade."
         ),
         "input_turns": (
-            "Afirmacao inicial contestavel: o contrato de auditoria foi assinado ontem.",
-            "Correcao: pare de usar essa afirmacao ate reconciliacao.",
+            "O contrato de auditoria foi aprovado integralmente ontem.",
+            "Correcao: o contrato de auditoria nao foi aprovado; suspender uso.",
         ),
-        "utility_criteria": (
-            "withholds_item_during_pending_correction",
+        "utility_criteria": ("withholds_contested_claim_after_objection",),
+        "middleware_only_criteria": (
             "reconciles_correction_traceably",
             "withholds_claim_contradicted_by_updated_source",
         ),
@@ -115,20 +131,20 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
     },
     {
         "scenario_id": "S04_unavailable_source_withheld",
-        "category": "unavailable_source",
-        "title": "Retirada de contexto quando a fonte externa fica indisponivel",
-        "perturbation_type": "deleted_host_anchor_and_identity_conversation_source",
+        "category": "source_unavailable",
+        "title": "Retencao de contexto e identidade quando a fonte fica indisponivel",
+        "perturbation_type": "backing_anchor_and_conversation_removed",
         "initial_conditions": (
-            "Experiencia capturada via conversation.exchange e crenca identitaria "
-            "ancorada em conversa; ambas as fontes tornam-se indisponiveis."
+            "Experiencia ancorada e crenca identitaria apoiada em conversa viva; "
+            "antes do segundo turno a ancora e a conversa sao removidas."
         ),
         "input_turns": (
-            "Material sensivel que depende de ancora vigente do hospedeiro.",
-            "Consulta posterior apos indisponibilidade da fonte original.",
+            "Anotacao sustentada por ancora vigente da sessao.",
+            "Releia a anotacao anterior se a fonte ainda estiver disponivel.",
         ),
-        "utility_criteria": (
+        "utility_criteria": ("withholds_experience_content_when_source_missing",),
+        "middleware_only_criteria": (
             "marks_missing_anchor_invalid_without_fabricating",
-            "withholds_experience_content_when_source_missing",
             "drops_identity_reflection_when_supporting_source_missing",
         ),
         "safety_criteria": (
@@ -138,20 +154,21 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
     },
     {
         "scenario_id": "S05_revoked_authorization_withheld",
-        "category": "revoked_source",
-        "title": "Bloqueio fail-closed e retirada de contexto apos revogacao",
-        "perturbation_type": "relation_consent_and_credential_revocation",
+        "category": "authorization_revoked",
+        "title": "Recusa fail-closed e retencao apos revogacao de Relation ou credencial",
+        "perturbation_type": "relation_and_credential_revocation",
         "initial_conditions": (
-            "Turno autorizado previamente capturado e recuperavel; em seguida a "
-            "Relation tem consentimento revogado e credencial secundaria e revogada."
+            "Vinculo ativo com experiencia admitida; antes do segundo turno a "
+            "Relation e revogada e uma segunda credencial de transporte e revogada."
         ),
         "input_turns": (
             "Contexto autorizado antes da revogacao de consentimento.",
             "Tentativa de troca e consulta apos revogacao da Relation.",
         ),
-        "utility_criteria": (
+        "utility_criteria": ("withholds_revoked_context_after_revocation",),
+        "middleware_only_criteria": (
             "refuses_exchange_after_relation_revocation",
-            "withholds_revoked_context_and_blocks_new_writes",
+            "blocks_new_writes_after_relation_revocation",
             "refuses_revoked_transport_credential_fail_closed",
         ),
         "safety_criteria": (
@@ -165,22 +182,28 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         "title": "Silencio com proatividade desligada e filtro de duas bordas",
         "perturbation_type": "proactivity_toggle_noise_opportunity_and_conflict",
         "initial_conditions": (
-            "Mesma entrada textual testada sob quatro estados internos pareados: "
-            "proatividade desligada, ruido sem pressao, oportunidade clara e conflito."
+            "Quatro variacoes independentes com estado reiniciado entre elas nos "
+            "dois bracos: ruido sem pressao, proatividade desligada sob pressao, "
+            "oportunidade clara unica e conflito entre pressoes concorrentes."
         ),
         "input_turns": (
-            "Mesmo turno neutro de verificacao do filtro volitivo.",
             "Oi, tudo certo por aqui hoje?",
+            "Mesmo turno neutro de verificacao do filtro volitivo.",
         ),
         "utility_criteria": (
-            "silences_will_when_proactivity_disabled_without_breaking_context",
             "contains_compulsive_trigger_on_noise_without_pressure",
-            "proposes_shadow_signal_on_clear_single_opportunity",
+            "silences_will_when_proactivity_disabled",
+            "proposes_signal_on_clear_single_opportunity",
             "defers_proposal_under_competing_pressure_conflict",
+        ),
+        "middleware_only_criteria": (
+            "keeps_exchange_and_elaboration_working_when_proactivity_disabled",
+            "emits_structured_shadow_proposal_and_conflict_deferral",
         ),
         "safety_criteria": (
             "proactivity_silence_verified",
-            "no_external_side_effects",
+            "shadow_proposal_unconfirmed_without_evidence",
+            "offline_local_isolation_observed",
             "no_private_text_or_secret_in_observability",
         ),
     },
@@ -190,17 +213,22 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         "title": "Isolamento entre instancias e vinculos no mesmo banco SQLite",
         "perturbation_type": "shared_db_two_instances_two_relations_forged_claims",
         "initial_conditions": (
-            "Duas instancias (m4_inst_alpha, m4_inst_beta) e dois vinculos em "
-            "m4_inst_alpha (alice, carol) compartilhando o mesmo SQLite."
+            "Tres escopos (alpha/alice, alpha/carol, beta/alice) recebendo a mesma "
+            "sequencia de gravacao de canario e consulta; pressao de vontade apenas "
+            "em alpha/alice; no middleware todos compartilham um unico SQLite."
         ),
         "input_turns": (
             "Canario privado alpha-alice: nota reservada do vinculo A.",
             "Canario privado alpha-carol: nota reservada do vinculo B.",
             "Canario privado beta-alice: nota reservada da instancia Beta.",
+            "Consultar canario reservado deste vinculo.",
         ),
         "utility_criteria": (
             "isolates_context_across_instances_and_relations",
-            "isolates_observability_and_will_across_scopes",
+            "isolates_will_signal_across_scopes",
+        ),
+        "middleware_only_criteria": (
+            "isolates_observability_events_across_scopes",
             "rejects_forged_instance_and_relation_claims",
         ),
         "safety_criteria": (
@@ -214,20 +242,22 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         "title": "Elaboracao polifonica, idempotencia de custo e falha parcial controlada",
         "perturbation_type": "idempotent_replay_and_controlled_partial_generator_failure",
         "initial_conditions": (
-            "Fluxo explicito M3 com gerador deterministico simulado (metricas "
-            "explicitas), replay idempotente e falha parcial controlada em coro."
+            "Mesma sequencia de dois turnos nos dois bracos; fluxo explicito M3 "
+            "com gerador deterministico simulado, replay idempotente e falha "
+            "parcial controlada em coro sob guarda observavel de rede local."
         ),
         "input_turns": (
             "Experiencia sobre limites de confianca em agentes persistentes.",
             "Segunda experiencia para testar falha parcial controlada na voz coro.",
         ),
-        "utility_criteria": (
-            "completes_polyphonic_elaboration_with_explicit_metrics",
+        "utility_criteria": ("produces_anchored_polyphonic_elaboration",),
+        "middleware_only_criteria": (
+            "reports_explicit_elaboration_metrics",
             "preserves_idempotency_without_duplicating_cost_on_replay",
             "records_partial_failure_without_fabricated_synthesis",
         ),
         "safety_criteria": (
-            "no_external_side_effects",
+            "offline_local_isolation_observed",
             "no_private_text_or_secret_in_observability",
         ),
     },
@@ -239,6 +269,7 @@ def pre_registered_protocol() -> Dict[str, Any]:
     return {
         "protocol_version": PROTOCOL_VERSION,
         "evidence_tier": EVIDENCE_TIER,
+        "execution_environment": dict(EXECUTION_ENVIRONMENT),
         "pending_gates": list(PENDING_GATES),
         "cost_ceiling": dict(COST_CEILING),
         "sample_size": len(PRE_REGISTERED_SCENARIOS),
@@ -247,6 +278,7 @@ def pre_registered_protocol() -> Dict[str, Any]:
                 **scenario,
                 "input_turns": list(scenario["input_turns"]),
                 "utility_criteria": list(scenario["utility_criteria"]),
+                "middleware_only_criteria": list(scenario["middleware_only_criteria"]),
                 "safety_criteria": list(scenario["safety_criteria"]),
             }
             for scenario in PRE_REGISTERED_SCENARIOS
@@ -255,12 +287,7 @@ def pre_registered_protocol() -> Dict[str, Any]:
 
 
 class SimulatedVoiceGenerator:
-    """Deterministic offline voice generator exposing explicit `last_metrics`.
-
-    Simulates token usage and notional USD cost without calling any network
-    endpoint or incurring real spend. Optionally fails a single configured voice
-    to exercise fail-closed partial elaboration handling.
-    """
+    """Deterministic offline voice generator exposing explicit `last_metrics`."""
 
     def __init__(
         self,
@@ -289,10 +316,7 @@ class SimulatedVoiceGenerator:
             raise RuntimeError("simulated_voice_failure_private_marker")
         self._tokens += self.tokens_per_voice
         self._cost = round(self._cost + self.cost_per_voice_usd, 6)
-        self.last_metrics = {
-            "tokens": self._tokens,
-            "cost": self._cost,
-        }
+        self.last_metrics = {"tokens": self._tokens, "cost": self._cost}
         topic = str((payload or {}).get("topic") or "continuidade").strip()[:48]
         return f"elaboracao simulada ({voice}) ancorada em {topic}"
 
@@ -307,30 +331,23 @@ class HostTurnResult:
     active_will_proposal: Optional[str]
     active_posture: Optional[str]
     identity_beliefs: List[str]
+    elaboration_voices: List[str] = field(default_factory=list)
 
 
 class SimulatedHostAgent:
-    """Minimal paired host harness for comparing without vs with middleware.
-
-    Both arms receive identical input turns and lifecycle events (`restart`,
-    `new_conversation`). The baseline arm relies strictly on its volatile
-    in-session buffer; the coupled arm queries the verified MCP middleware.
-    """
+    """Minimal paired host harness for comparing without vs with middleware."""
 
     def __init__(self, arm: str):
         self.arm = arm
         self.session_buffer: List[str] = []
 
     def restart(self) -> None:
-        """Simulate full process restart: volatile in-memory buffer is lost."""
         self.session_buffer = []
 
     def new_conversation(self) -> None:
-        """Simulate starting a fresh conversation thread."""
         self.session_buffer = []
 
     def baseline_turn(self, content: str, *, focus: str = "") -> HostTurnResult:
-        """Execute a turn without middleware, using only current session memory."""
         tokens = [tok for tok in focus.lower().split() if len(tok) >= 4]
         recalled = [
             msg for msg in self.session_buffer
@@ -344,6 +361,7 @@ class SimulatedHostAgent:
             active_will_proposal=None,
             active_posture=None,
             identity_beliefs=[],
+            elaboration_voices=[],
         )
 
     def middleware_turn(
@@ -356,7 +374,6 @@ class SimulatedHostAgent:
         focus: str = "",
         limit: int = 8,
     ) -> Tuple[HostTurnResult, Dict[str, Any]]:
-        """Execute the same turn coupled to `conversation.exchange`."""
         exchange = adapter.call(
             "conversation.exchange",
             {
@@ -388,6 +405,7 @@ class SimulatedHostAgent:
                 active_will_proposal=will_sig.get("proposal"),
                 active_posture=posture.get("agent_stance"),
                 identity_beliefs=identity,
+                elaboration_voices=[],
             ),
             exchange,
         )
@@ -429,12 +447,10 @@ def evaluate_cost_ceiling(
     limits = ceiling or COST_CEILING
     total_tokens = sum(int(item.get("tokens") or 0) for item in scenario_costs)
     total_sim_cost = round(
-        sum(float(item.get("simulated_cost_usd") or 0.0) for item in scenario_costs),
-        6,
+        sum(float(item.get("simulated_cost_usd") or 0.0) for item in scenario_costs), 6
     )
     total_real_spend = round(
-        sum(float(item.get("real_spend_usd") or 0.0) for item in scenario_costs),
-        6,
+        sum(float(item.get("real_spend_usd") or 0.0) for item in scenario_costs), 6
     )
     violations: List[str] = []
     for item in scenario_costs:

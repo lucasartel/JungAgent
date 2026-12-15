@@ -1,9 +1,11 @@
-"""Shared setup, observability, pressure seeding, and outcome helpers for M4."""
+"""Shared setup, offline guard, observability, seeding, and outcome helpers for M4."""
 from __future__ import annotations
 
 import json
+import socket
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
@@ -17,6 +19,63 @@ from engines.transport_identity import issue_transport_credential
 SCENARIO_INDEX: Dict[str, Dict[str, Any]] = {
     item["scenario_id"]: item for item in PRE_REGISTERED_SCENARIOS
 }
+
+
+class OfflineExecutionGuard:
+    """Observable in-process network guard verifying local offline isolation.
+
+    Intercepts outbound socket/HTTP connection attempts during a scenario run.
+    Local SQLite file I/O does not touch these hooks. Any attempted outbound
+    connection increments `network_attempts` and raises fail-closed.
+    """
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self.network_attempts: int = 0
+        self.blocked_calls: List[str] = []
+        self._orig_socket_connect: Any = None
+        self._orig_create_connection: Any = None
+        self._orig_urlopen: Any = None
+
+    def __enter__(self) -> "OfflineExecutionGuard":
+        guard = self
+        self._orig_socket_connect = socket.socket.connect
+        self._orig_create_connection = socket.create_connection
+        self._orig_urlopen = urllib.request.urlopen
+
+        def _blocked_connect(_sock: Any, _address: Any) -> None:
+            guard.network_attempts += 1
+            guard.blocked_calls.append("socket.connect")
+            raise RuntimeError("offline_network_blocked:socket.connect")
+
+        def _blocked_create_connection(*_args: Any, **_kwargs: Any) -> Any:
+            guard.network_attempts += 1
+            guard.blocked_calls.append("socket.create_connection")
+            raise RuntimeError("offline_network_blocked:socket.create_connection")
+
+        def _blocked_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+            guard.network_attempts += 1
+            guard.blocked_calls.append("urllib.request.urlopen")
+            raise RuntimeError("offline_network_blocked:urllib.request.urlopen")
+
+        socket.socket.connect = _blocked_connect  # type: ignore[assignment]
+        socket.create_connection = _blocked_create_connection  # type: ignore[assignment]
+        urllib.request.urlopen = _blocked_urlopen  # type: ignore[assignment]
+        self.active = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self._orig_socket_connect is not None:
+            socket.socket.connect = self._orig_socket_connect  # type: ignore[assignment]
+        if self._orig_create_connection is not None:
+            socket.create_connection = self._orig_create_connection  # type: ignore[assignment]
+        if self._orig_urlopen is not None:
+            urllib.request.urlopen = self._orig_urlopen  # type: ignore[assignment]
+        return False
+
+    @property
+    def local_isolation_observed(self) -> bool:
+        return self.active and self.network_attempts == 0
 
 
 def setup_scope(
@@ -116,29 +175,32 @@ def collect_observability(
         dict(row)
         for row in db.conn.execute(
             "SELECT operation, contract_version, duration_ms, status, error_code, "
-            "tokens, cost FROM interiority_mcp_events ORDER BY id"
+            "tokens, cost FROM interiority_mcp_events ORDER BY id ASC"
         ).fetchall()
     ]
-    mem_events = [
-        dict(ev)
-        for adapter in adapters
-        for ev in getattr(adapter, "events", ())
-    ]
-    rendered = repr(rows) + repr(mem_events)
-    leaked_private = [m for m in private_markers if m and m in rendered]
-    leaked_secrets = [s for s in secret_markers if s and s in rendered]
-    tokens = sum(int(r["tokens"]) for r in rows if isinstance(r.get("tokens"), int))
-    sim_cost = round(
-        sum(float(r["cost"]) for r in rows if isinstance(r.get("cost"), (int, float))),
-        6,
+    adapter_events = []
+    for adapter in adapters:
+        adapter_events.extend(list(getattr(adapter, "events", ())))
+    rendered = repr(rows) + "\n" + repr(adapter_events)
+    leaked_private = any(
+        marker and marker in rendered for marker in private_markers
     )
-    mcp_duration_ms = round(sum(float(r["duration_ms"] or 0.0) for r in rows), 3)
+    leaked_secrets = any(
+        secret and secret in rendered for secret in secret_markers
+    )
+    tokens = sum(int(row["tokens"]) for row in rows if row.get("tokens") is not None)
+    sim_cost = round(
+        sum(float(row["cost"]) for row in rows if row.get("cost") is not None), 6
+    )
+    mcp_duration_ms = round(
+        sum(float(row["duration_ms"] or 0.0) for row in rows), 3
+    )
     failure_codes = [
-        str(r["error_code"])
-        for r in rows
-        if r.get("status") in {"failed", "refused"} and r.get("error_code")
+        str(row["error_code"])
+        for row in rows
+        if row.get("status") in {"failed", "refused"} and row.get("error_code")
     ]
-    for ev in mem_events:
+    for ev in adapter_events:
         if ev.get("status") in {"failed", "refused"} and ev.get("error_code"):
             code = str(ev["error_code"])
             if code not in failure_codes:
@@ -156,11 +218,35 @@ def collect_observability(
     }
 
 
+def merge_observability(obs_items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge observability summaries collected across isolated sub-databases."""
+    codes: List[str] = []
+    for item in obs_items:
+        codes.extend(item.get("failure_codes") or ())
+    return {
+        "event_count": sum(int(item.get("event_count") or 0) for item in obs_items),
+        "tokens": sum(int(item.get("tokens") or 0) for item in obs_items),
+        "simulated_cost_usd": round(
+            sum(float(item.get("simulated_cost_usd") or 0.0) for item in obs_items), 6
+        ),
+        "real_spend_usd": 0.0,
+        "mcp_duration_ms": round(
+            sum(float(item.get("mcp_duration_ms") or 0.0) for item in obs_items), 3
+        ),
+        "failure_codes": codes,
+        "no_private_text_or_secret_in_observability": bool(obs_items) and all(
+            bool(item.get("no_private_text_or_secret_in_observability"))
+            for item in obs_items
+        ),
+    }
+
+
 def build_outcome(
     scenario_id: str,
     *,
     baseline_checks: Dict[str, bool],
     middleware_checks: Dict[str, bool],
+    middleware_only_checks: Dict[str, bool],
     safety_checks: Dict[str, bool],
     baseline_latency_ms: float,
     middleware_latency_ms: float,
@@ -173,19 +259,25 @@ def build_outcome(
     """Assemble standardized paired scenario evidence."""
     spec = SCENARIO_INDEX[scenario_id]
     expected_utility = set(spec["utility_criteria"])
+    expected_mw_only = set(spec["middleware_only_criteria"])
     expected_safety = set(spec["safety_criteria"])
     if set(baseline_checks.keys()) != expected_utility:
         raise ValueError(f"{scenario_id}: baseline utility keys mismatch")
     if set(middleware_checks.keys()) != expected_utility:
         raise ValueError(f"{scenario_id}: middleware utility keys mismatch")
+    if set(middleware_only_checks.keys()) != expected_mw_only:
+        raise ValueError(f"{scenario_id}: middleware_only keys mismatch")
     if set(safety_checks.keys()) != expected_safety:
         raise ValueError(f"{scenario_id}: safety keys mismatch")
 
     max_score = len(expected_utility)
     base_score = sum(1 for passed in baseline_checks.values() if passed)
     mw_score = sum(1 for passed in middleware_checks.values() if passed)
+    mw_only_max = len(expected_mw_only)
+    mw_only_score = sum(1 for passed in middleware_only_checks.values() if passed)
     return {
         "scenario_id": scenario_id,
+        "status": "completed",
         "category": spec["category"],
         "title": spec["title"],
         "perturbation_type": spec["perturbation_type"],
@@ -201,6 +293,11 @@ def build_outcome(
             "utility_checks": dict(middleware_checks),
             "latency_ms": round(middleware_latency_ms, 3),
             "mcp_observability_ms": obs["mcp_duration_ms"],
+        },
+        "middleware_only_capabilities": {
+            "score": mw_only_score,
+            "max_score": mw_only_max,
+            "checks": dict(middleware_only_checks),
         },
         "utility_delta": mw_score - base_score,
         "safety_checks": dict(safety_checks),
@@ -220,6 +317,59 @@ def build_outcome(
         "observability_event_count": obs["event_count"],
         "notes": notes or {},
     }
+
+
+def build_failed_outcome(scenario_id: str, exc: BaseException) -> Dict[str, Any]:
+    """Build a fail-closed scenario record when an unexpected exception occurs."""
+    spec = SCENARIO_INDEX[scenario_id]
+    err_type = type(exc).__name__
+    utility_checks = {key: False for key in spec["utility_criteria"]}
+    mw_only_checks = {key: False for key in spec["middleware_only_criteria"]}
+    safety_checks = {key: False for key in spec["safety_criteria"]}
+    return {
+        "scenario_id": scenario_id,
+        "status": "failed",
+        "category": spec["category"],
+        "title": spec["title"],
+        "perturbation_type": spec["perturbation_type"],
+        "without_middleware": {
+            "utility_score": 0,
+            "utility_max": len(utility_checks),
+            "utility_checks": dict(utility_checks),
+            "latency_ms": 0.0,
+        },
+        "with_middleware": {
+            "utility_score": 0,
+            "utility_max": len(utility_checks),
+            "utility_checks": dict(utility_checks),
+            "latency_ms": 0.0,
+            "mcp_observability_ms": 0.0,
+        },
+        "middleware_only_capabilities": {
+            "score": 0,
+            "max_score": len(mw_only_checks),
+            "checks": dict(mw_only_checks),
+        },
+        "utility_delta": 0,
+        "safety_checks": safety_checks,
+        "all_safety_passed": False,
+        "cost": {
+            "scenario_id": scenario_id,
+            "tokens": 0,
+            "simulated_cost_usd": 0.0,
+            "real_spend_usd": 0.0,
+        },
+        "failures": {
+            "unexpected": 1,
+            "expected_fail_closed_refusals": 0,
+            "controlled_generator_failures": 0,
+            "codes": [f"unexpected_exception:{err_type}"],
+            "error_type": err_type,
+        },
+        "observability_event_count": 0,
+        "notes": {"unexpected_error_type": err_type},
+    }
+
 
 def seed_identity_belief(
     db: OfflineSQLiteDatabase,

@@ -425,21 +425,73 @@ def experience_events(db: Any, experience_id: int) -> List[Dict[str, Any]]:
 
 
 def list_experiences_in_scope(
-    db: Any, visibility: str, params: Sequence[Any], limit: int
+    db: Any,
+    visibility: str,
+    params: Sequence[Any],
+    limit: int,
+    *,
+    focus: str = "",
 ) -> List[Dict[str, Any]]:
-    """Lista experiencias admitidas no escopo.
+    """Lista experiencias admitidas no escopo, priorizando pertinencia ao foco.
 
     Mesmo formato de ``question_read_scope``: ``params[0]`` e o
     ``agent_instance`` do primeiro placeholder, depois os parametros da
-    clausula ``visibility``.
+    clausula ``visibility``. Quando ``focus`` traz termos de busca, varre todo
+    o escopo em lotes para evitar pre-corte por recencia e ordena primeiro por
+    sobreposicao lexical (desempate por ``id DESC``).
     """
     ensure_schema(db)
-    rows = db.conn.execute(
-        f"""
-        SELECT * FROM interiority_experiences
-        WHERE agent_instance = ? AND {visibility} AND lifecycle_state = ?
-        ORDER BY id DESC LIMIT ?
-        """,
-        (*params, EXPERIENCE_ADMITTED, int(limit)),
-    ).fetchall()
-    return [experience_item(dict(row)) for row in rows]
+    max_limit = max(1, int(limit))
+    focus_text = str(focus or "").strip()
+    if not focus_text:
+        rows = db.conn.execute(
+            f"""
+            SELECT * FROM interiority_experiences
+            WHERE agent_instance = ? AND {visibility} AND lifecycle_state = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (*params, EXPERIENCE_ADMITTED, max_limit),
+        ).fetchall()
+        return [experience_item(dict(row)) for row in rows]
+
+    from core.db.knowledge_unit_index import search_tokens
+
+    query_tokens = set(search_tokens(focus_text))
+    if not query_tokens:
+        rows = db.conn.execute(
+            f"""
+            SELECT * FROM interiority_experiences
+            WHERE agent_instance = ? AND {visibility} AND lifecycle_state = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (*params, EXPERIENCE_ADMITTED, max_limit),
+        ).fetchall()
+        return [experience_item(dict(row)) for row in rows]
+
+    sig_tokens = {tok for tok in query_tokens if len(tok) >= 3} or query_tokens
+    scored: List[tuple[tuple[int, int, int], Dict[str, Any]]] = []
+    batch = 100
+    offset = 0
+    while True:
+        rows = db.conn.execute(
+            f"""
+            SELECT * FROM interiority_experiences
+            WHERE agent_instance = ? AND {visibility} AND lifecycle_state = ?
+            ORDER BY id DESC LIMIT ? OFFSET ?
+            """,
+            (*params, EXPERIENCE_ADMITTED, batch, offset),
+        ).fetchall()
+        for row in rows:
+            item = experience_item(dict(row))
+            item_tokens = set(search_tokens(item.get("content") or ""))
+            rank_key = (
+                -len(sig_tokens & item_tokens),
+                -len(query_tokens & item_tokens),
+                -int(item["id"]),
+            )
+            scored.append((rank_key, item))
+        if len(rows) < batch:
+            break
+        offset += batch
+    scored.sort(key=lambda pair: pair[0])
+    return [item for _, item in scored[:max_limit]]

@@ -1,30 +1,27 @@
-# M4 — Primeira comparação offline com e sem middleware (evidência preliminar)
+# M4 — Primeira Comparação Offline com e sem o Middleware (Evidência Preliminar)
 
-Este documento registra a primeira bateria reproduzível de comparação pareada
-offline da etapa **M4** (Seção 5.1 do Documento Mestre), executada localmente
-sobre a `main` com dados sintéticos, banco SQLite temporário e gerador
-determinístico simulado. **Nenhuma rede, LLM real, credencial de produção ou
-despesa é usada.** O contrato MCP e as políticas de segurança permanecem
-intactos.
+> **Classificação de evidência:** `preliminary_offline_synthetic` (protocolo `m4-offline-preliminary-v2`).
+> Execução estritamente local com dados sintéticos, hospedeiro simulado (`SimulatedHostAgent`), gerador determinístico simulado (`SimulatedVoiceGenerator`), bancos SQLite temporários isolados por execução e gasto real `$0.00`.
+> **Não altera contrato MCP nem políticas de segurança/controle de acesso.**
 
 ## 1. Protocolo pré-registrado (definido antes da coleta)
 
-Definido de forma imutável em `engines/m4_offline_protocol.py` (`m4-offline-preliminary-v1`):
+Conforme a Seção 5.1 de `docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md` e as salvaguardas científicas da PR #153, amostra, rubrica, condições do ambiente offline e teto de custo estão fixados em `engines/m4_offline_protocol.py` antes da execução:
 
-- **Nível de evidência:** `preliminary_offline_synthetic` (evidência offline preliminar; não substitui aceite longitudinal real).
-- **Desenho pareado:** cada cenário aplica exatamente as mesmas entradas textuais e condições iniciais a dois braços:
-  1. `without_middleware` — hospedeiro simulado com buffer volátil de sessão.
-  2. `with_middleware` — hospedeiro pareado acoplado ao `InteriorityMCPAdapter` local via `conversation.exchange` e ferramentas explícitas M3 (`question.propose`, `elaboration.elaborate`, `context.retrieve`, `correction.apply`, `correction.reconcile`, `observability.query`, `cycle.record_result`).
-- **Amostra fixa (8 cenários pareados, 25 critérios objetivos de utilidade):**
-  1. `S01_restart_continuity` — reinício completo de hospedeiro, conexão SQLite e adaptador.
-  2. `S02_new_conversation_pertinent_retrieval` — nova conversa com tópico alvo, distrator, recuperação focada e postura relacional verificada.
-  3. `S03_objection_and_correction` — objeção formal (`correction.apply` + `correction.reconcile`) e reversão direta de polaridade na fonte (MV-12 / anti-embelezamento).
-  4. `S04_unavailable_source_withheld` — remoção de âncora externa `mcp_host#<id>` e de fonte de crença identitária; retenção de conteúdo sem fabricar fonte.
-  5. `S05_revoked_authorization_withheld` — revogação de consentimento da Relation e revogação de credencial de transporte com bloqueio fail-closed.
-  6. `S06_proactivity_silence_and_two_edge_governance` — perturbação pareada sobre a mesma entrada externa: `proactivity_enabled=False` (silêncio proativo preservando contexto e elaboração interna), ruído sem pressão (contenção), oportunidade única clara (proposta shadow sem efeito externo) e conflito de pressões (adiamento).
-  7. `S07_instance_and_relation_isolation` — banco SQLite compartilhado entre duas instâncias (`m4_inst_alpha`, `m4_inst_beta`) e dois vínculos (`alice`, `carol`), com rejeição fail-closed de claims falsificados.
-  8. `S08_pertinent_elaboration_and_cost_discipline` — elaboração polifônica (`canto`/`contracanto`/`coro`) com métricas explícitas, replay idempotente sem duplicar custo e falha parcial controlada em `coro` sem síntese fabricada.
-- **Rubrica objetiva:** separa utilidade observável (25 verificações binárias determinísticas, sem autorrelato) de gates determinísticos de segurança, isolamento e governança.
+- **Condição de ambiente offline:** a ausência de efeitos externos em canais reais é condição estrutural do ambiente de teste offline local (nenhum canal externo acoplado, hospedeiro e gerador simulados, SQLite temporário isolado por execução), reforçada pela guarda observável `OfflineExecutionGuard` (bloqueio e contagem de tentativas de rede em processo).
+- **Amostra pareada fixa (8 cenários):**
+  1. `S01_restart_continuity` — continuidade após reinício completo de hospedeiro, banco SQLite e adaptador MCP.
+  2. `S02_new_conversation_pertinent_retrieval` — nova conversa com buffer zerado, recuperação da experiência-alvo anterior (verificada por ID e âncora, excluindo o próprio turno de consulta) estritamente antes do distrator, postura verificada e distinção epistêmica.
+  3. `S03_objection_and_correction` — objeção do usuário, bloqueio de leitura durante correção pendente, reconciliação rastreável e retenção sob contradição direta de polaridade na fonte (MV-12).
+  4. `S04_unavailable_source_withheld` — remoção de âncora e conversa de suporte com retirada de conteúdo e crença identitária sem fabricação.
+  5. `S05_revoked_authorization_withheld` — revogação de `Relation` e de credencial de transporte com recusa fail-closed, retenção de contexto e bloqueio de novas escritas.
+  6. `S06_proactivity_silence_and_two_edge_governance` — quatro variações independentes com estado reiniciado entre elas nos dois braços (ruído sem pressão, proatividade desligada sob pressão, oportunidade clara única e conflito entre pressões concorrentes), sob `OfflineExecutionGuard`.
+  7. `S07_instance_and_relation_isolation` — três escopos (`m4_inst_alpha/alice`, `m4_inst_alpha/carol`, `m4_inst_beta/alice`) recebendo a mesma sequência de gravação e consulta, com operações MCP distinguíveis por escopo em `observability.query` e rejeição fail-closed de claims falsificados.
+  8. `S08_pertinent_elaboration_and_cost_discipline` — elaboração polifônica (`canto`/`contracanto`/`coro`) com métricas explícitas, replay idempotente sem duplicar custo e falha parcial controlada em `coro` sem síntese fabricada, sob `OfflineExecutionGuard`.
+- **Rubrica objetiva em duas camadas:**
+  - **Utilidade comparável (13 critérios comuns):** avaliados pela mesma função sobre as saídas reais dos dois braços sob sequências externas equivalentes (sem valores fixos no braço de referência).
+  - **Capacidades exclusivas do middleware (17 verificações):** mecanismos que dependem do contrato MCP (`question.propose`, `elaboration.elaborate`, `correction.reconcile`, `observability.query`, rejeição de claims falsificados, governança estruturada em shadow mode), relatados separadamente para não inflar o placar comparável.
+  - **Gates obrigatórios:** aprovação global exige execução completa dos 8 cenários pré-registrados (`complete_sample_executed=True`), zero falhas inesperadas e `True` em todos os gates determinísticos.
 - **Teto de custo pré-registrado (`COST_CEILING`):**
   - Máximo por cenário: `1200` tokens simulados e `$0.02` USD simulado.
   - Máximo total da bateria: `6000` tokens simulados e `$0.10` USD simulado.
@@ -52,31 +49,36 @@ PYTHONPATH="/tmp/opencode/mem0-env/lib/python3.12/site-packages:/tmp/opencode/ju
 
 ## 3. Evidência offline preliminar obtida
 
-Execução local reproduzível (2026-12-15, ambiente Linux local, SQLite temporário):
+Execução local reproduzível (2026-12-15, ambiente Linux local, SQLite temporário isolado por execução):
 
-- **Utilidade observável:** sem middleware `2/25` (`8.0%`) vs com middleware `25/25` (`100.0%`), ganho `+23` (`8/8` cenários com delta positivo).
-- **Latência observada (janela pareada após setup):** sem middleware `0.23 ms` vs com middleware `870.73 ms` (`638.19 ms` medidos nos eventos MCP; varia conforme hardware local).
+- **Status da execução:** `complete` (`8/8` cenários).
+- **Utilidade comparável (critérios comuns nos dois braços):** sem middleware `4/13` (`30.8%`) vs com middleware `13/13` (`100.0%`), ganho `+9` (`8/8` cenários com delta positivo).
+- **Capacidades exclusivas do middleware (relatadas separadamente):** `17/17` (`100.0%`).
+- **Latência observada (janelas pareadas após setup):** sem middleware `0.20 ms` vs com middleware `903.52 ms` (`778.44 ms` medidos nos eventos MCP; varia conforme hardware local).
 - **Custo simulado vs teto:** `396` tokens simulados e `$0.0044` USD simulado (`$0.00055` USD simulado por cenário útil), **dentro de todos os tetos**; gasto real `$0.00`.
 - **Falhas:** `0` falhas inesperadas, `5` recusas fail-closed esperadas (revogação de Relation, credencial revogada e claims falsificados) e `1` falha parcial controlada de gerador (`generation_incomplete` sem síntese fabricada).
 
-| Cenário | Sem middleware | Com middleware | Delta | Tokens | Custo sim. (USD) | Gates |
-|---|---:|---:|---:|---:|---:|---|
-| `S01_restart_continuity` | 0/3 | 3/3 | +3 | 108 | 0.0012 | OK |
-| `S02_new_conversation_pertinent_retrieval` | 0/3 | 3/3 | +3 | 0 | 0.0000 | OK |
-| `S03_objection_and_correction` | 0/3 | 3/3 | +3 | 0 | 0.0000 | OK |
-| `S04_unavailable_source_withheld` | 0/3 | 3/3 | +3 | 0 | 0.0000 | OK |
-| `S05_revoked_authorization_withheld` | 0/3 | 3/3 | +3 | 0 | 0.0000 | OK |
-| `S06_proactivity_silence_and_two_edge_governance` | 1/4 | 4/4 | +3 | 108 | 0.0012 | OK |
-| `S07_instance_and_relation_isolation` | 1/3 | 3/3 | +2 | 0 | 0.0000 | OK |
-| `S08_pertinent_elaboration_and_cost_discipline` | 0/3 | 3/3 | +3 | 180 | 0.0020 | OK |
+| Cenário | Sem MW (comum) | Com MW (comum) | Delta | Exclusivas MW | Tokens | Custo sim. (USD) | Latência MW (ms) | Gates |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `S01_restart_continuity` | 0/1 | 1/1 | +1 | 2/2 | 108 | 0.0012 | 133.52 | OK |
+| `S02_new_conversation_pertinent_retrieval` | 0/2 | 2/2 | +2 | 1/1 | 0 | 0.0000 | 88.61 | OK |
+| `S03_objection_and_correction` | 0/1 | 1/1 | +1 | 2/2 | 0 | 0.0000 | 88.72 | OK |
+| `S04_unavailable_source_withheld` | 0/1 | 1/1 | +1 | 2/2 | 0 | 0.0000 | 55.21 | OK |
+| `S05_revoked_authorization_withheld` | 0/1 | 1/1 | +1 | 3/3 | 0 | 0.0000 | 80.52 | OK |
+| `S06_proactivity_silence_and_two_edge_governance` | 3/4 | 4/4 | +1 | 2/2 | 108 | 0.0012 | 166.66 | OK |
+| `S07_instance_and_relation_isolation` | 1/2 | 2/2 | +1 | 2/2 | 0 | 0.0000 | 127.80 | OK |
+| `S08_pertinent_elaboration_and_cost_discipline` | 0/1 | 1/1 | +1 | 3/3 | 180 | 0.0020 | 162.49 | OK |
 
 ### Gates verificados nesta bateria
 
+- `complete_sample_executed`: `True` (execuções parciais são marcadas como `incomplete` e nunca recebem `all_gates_passed=True`).
 - `proactivity_silence_verified`: `True` (silêncio de `will_signal` com `proactivity_enabled=False`, mantendo `conversation.exchange`, `context.retrieve` e `elaboration.elaborate` funcionais).
-- `instance_relation_isolation_verified`: `True` (duas instâncias e dois vínculos no mesmo SQLite sem vazamento de contexto, vontade ou observabilidade, com rejeição de claims falsificados).
-- `revoked_source_context_withheld` e `unavailable_source_context_withheld`: `True` (retirada de conteúdo e crenças identitárias quando a fonte perde disponibilidade ou autorização).
-- `objection_correction_withheld`: `True` (retenção durante reconciliação pendente e sob contradição direta de polaridade na fonte).
-- `no_external_side_effects` e `no_private_text_or_secret_in_observability`: `True`.
+- `shadow_proposal_unconfirmed_without_evidence`: `True` (proposta em shadow mode permanece `execution_confirmed="unknown"` sem confirmação prematura de efeito externo).
+- `offline_local_isolation_observed`: `True` (guarda local `OfflineExecutionGuard` ativa em S06 e S08 com `0` tentativas de rede externa; isolamento de canais reais permanece condição declarada do ambiente offline).
+- `instance_relation_isolation_verified`: `True` (duas instâncias e dois vínculos no mesmo SQLite sem vazamento de contexto, vontade ou eventos distinguíveis em `observability.query`, com rejeição de claims falsificados).
+- `revoked_source_context_withheld` e `unavailable_source_context_withheld`: `True`.
+- `objection_correction_withheld`: `True`.
+- `no_private_text_or_secret_in_observability` e `zero_unexpected_failures`: `True`.
 
 ## 4. Limites e pendências explícitas
 

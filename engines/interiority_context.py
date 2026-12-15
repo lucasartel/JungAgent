@@ -314,7 +314,7 @@ def _read_scope_context(
             }
         )
     for experience in list_experiences_in_scope(
-        db, scope["visibility"], scope["params"], fetch
+        db, scope["visibility"], scope["params"], fetch, focus=focus
     ):
         if ("experience", int(experience["id"])) in blocked:
             continue
