@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import logging
 import sys
 from html import escape
@@ -178,6 +179,17 @@ def _participant_options(db, admin: Dict) -> List[Dict]:
     return options
 
 
+def _count_relation_conversations(db, relation: Dict) -> int:
+    """Count conversations using the relation's own agent_instance when supported."""
+    params = inspect.signature(db.count_conversations).parameters
+    kwargs = {"relation_id": relation["relation_id"]}
+    if "agent_instance" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    ):
+        kwargs["agent_instance"] = relation.get("agent_instance")
+    return db.count_conversations(relation["participant_user_id"], **kwargs)
+
+
 def _relation_rows(db, relations: List[Dict]) -> List[Dict]:
     rows = []
     for relation in relations:
@@ -194,9 +206,7 @@ def _relation_rows(db, relations: List[Dict]) -> List[Dict]:
                 (relation["org_id"],),
             ).fetchone()
             view["org_name"] = row[0] if row else relation["org_id"]
-        view["conversation_count"] = db.count_conversations(
-            relation["participant_user_id"], relation_id=relation["relation_id"]
-        )
+        view["conversation_count"] = _count_relation_conversations(db, relation)
         availability_reader = getattr(db, "get_availability_state", None)
         availability = availability_reader({
             "agent_instance": relation["agent_instance"], "relation_id": relation["relation_id"],
