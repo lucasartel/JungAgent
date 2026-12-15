@@ -4,14 +4,19 @@ Permite avaliar conflitos diretos de polaridade diretamente em
 ``trg_int_anc_upd_conversations`` sem UDFs Python persistidas, distinguindo
 imediatamente edicoes benignas de contradicoes no momento da escrita.
 
-Para caracteres Unicode fora do conjunto latino/pontuacao espelhado com
-paridade exata, o trigger marca ``stale = 1`` (fail-closed) para reconciliacao
-em Python sob teto de trabalho.
+Simbolos/emojis Unicode puramente opacos (nao-palavra, nao-espaco, nao-delimitador
+e nao-combinantes sob ``casefold`` + NFKD) sao tratados diretamente em SQL com
+paridade exata com o avaliador Python. Apenas caracteres fora desse subconjunto
+(por exemplo letras nao-latinas ou espacos/combinantes exoticos) marcam
+``stale = 1`` (fail-closed) para reconciliacao em Python sob teto de trabalho.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import json
+import re
 from typing import Iterable, List, Sequence, Tuple
+import unicodedata
 
 from core.db.interiority_anchor_eval import (
     POLARITY_OPPOSITES,
@@ -36,17 +41,73 @@ _SQL_FOLD_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("Ý", "y"), ("Ÿ", "y"), ("ý", "y"), ("ÿ", "y"),
     ("̀", ""), ("́", ""), ("̂", ""),
     ("̃", ""), ("̈", ""), ("̧", ""),
-    ("…", "..."),
+    ("…", "..."), ("‼", "!!"), ("⁉", "!?"), ("ℹ", "i"),
     ("“", ":"), ("”", ":"), ("‘", ":"), ("’", ":"),
     ("–", ":"), ("—", ":"), ("«", ":"), ("»", ":"),
     ("•", ":"),
     ("\t", " "), ("\r", " "), ("\f", " "), ("\v", " "),
 )
 
-_NON_WORD_ASCII = ' !"#$%&''()*+,-./:;<=>?@[\\]^`{|}~'
-_NON_ALNUM_ASCII = ' !"#$%&''()*+,-./:;<=>?@[\\]^_`{|}~'
 _WORD_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
 _ALNUM_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+_NON_WORD_ASCII = "".join(
+    chr(cp)
+    for cp in range(0x20, 0x7F)
+    if chr(cp) not in _WORD_CHARS and not ("A" <= chr(cp) <= "Z")
+)
+_NON_ALNUM_ASCII = _NON_WORD_ASCII + "_"
+
+# Curated Unicode blocks containing emojis, variation selectors, ZWJ/keycap
+# joiners, symbols, arrows, Latin-1 punctuation, and subdivision flag tags.
+_OPAQUE_SCAN_BLOCKS: Tuple[Tuple[int, int], ...] = (
+    (0x00A1, 0x00FF),
+    (0x2000, 0x2BFF),
+    (0x3030, 0x303F),
+    (0xFE00, 0xFE0F),
+    (0x1F000, 0x1FFFF),
+    (0xE0000, 0xE007F),
+)
+_RE_WORD_CHAR = re.compile(r"\w")
+_RE_SPACE_CHAR = re.compile(r"\s")
+_CLAUSE_DELIMS = frozenset("\n.;,!?")
+
+
+@lru_cache(maxsize=1)
+def _safe_opaque_glob() -> str:
+    """Computa faixas GLOB de caracteres nao-ASCII puramente opacos.
+
+    Cada codigo incluido e verificado dinamicamente contra o mesmo pipeline
+    ``casefold() -> replace('é') -> NFKD -> strip combining`` do avaliador
+    Python, garantindo que atua exatamente como separador nao-palavra e
+    nao-espaco (equivalente a ``:``) em todas as expressoes regulares.
+    """
+    ranges: List[List[int]] = []
+    for lo, hi in _OPAQUE_SCAN_BLOCKS:
+        for cp in range(lo, hi + 1):
+            ch = chr(cp)
+            folded = unicodedata.normalize(
+                "NFKD", ch.casefold().replace("é", "__copula__")
+            )
+            stripped = "".join(c for c in folded if not unicodedata.combining(c))
+            if not stripped:
+                continue
+            if any(
+                _RE_WORD_CHAR.match(c)
+                or _RE_SPACE_CHAR.match(c)
+                or c in _CLAUSE_DELIMS
+                for c in stripped
+            ):
+                continue
+            if not ranges or cp > ranges[-1][1] + 1:
+                ranges.append([cp, cp])
+            else:
+                ranges[-1][1] = cp
+    return "".join(
+        f"{chr(a)}-{chr(b)}"
+        if b > a + 1
+        else (chr(a) + chr(b) if b == a + 1 else chr(a))
+        for a, b in ranges
+    )
 
 
 def extract_polarity_conflict_claims(content: str) -> List[List[str]]:
@@ -101,8 +162,10 @@ def _build_fold_ctes(source_exprs: Sequence[str]) -> Tuple[str, str]:
 
 
 def _unsupported_predicate(col: str = "txt") -> str:
+    safe_lit = _sql_lit(_safe_opaque_glob())
     return (
-        f"({col} GLOB '*[^' || char(10) || ' -~]*'"
+        f"(({col} GLOB '*[^' || char(10) || ' -~]*'"
+        f" AND {col} GLOB '*[^' || char(10) || ' -~' || {safe_lit} || ']*')"
         f" OR instr({col}, char(0)) > 0)"
     )
 
@@ -122,6 +185,10 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
     """Retorna bloco ``WITH RECURSIVE ...`` cujo ultimo CTE e ``_props(polarity, subject_key)``."""
     fold_ctes, last_cte = _build_fold_ctes(source_exprs)
     unsupported = _unsupported_predicate("txt")
+    non_word_lit = _sql_lit(_NON_WORD_ASCII)
+    word_lit = _sql_lit(_WORD_CHARS)
+    non_alnum_lit = _sql_lit(_NON_ALNUM_ASCII)
+    alnum_lit = _sql_lit(_ALNUM_CHARS)
 
     aux_words = _sql_in(("foi", "foram", "esta", "estao"))
     incomp_1 = _sql_in(("incompleto", "incompleta", "incompletos", "incompletas"))
@@ -209,21 +276,24 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
         f" CASE WHEN phase = 0 THEN {next_delim} ELSE 0 END"
         " FROM _clauses WHERE rest != ''"
         "), "
-        "_scan(sid, phase, cid, clause, pos, widx, word, prev_gap, start_pos, gap_len, tok_len) AS ("
-        " SELECT sid, 0, cid, clause, 1, 0, '', '', 1, 0, 0"
+        "_scan(sid, phase, cid, clause, pos, prev_end, widx, word, prev_gap, start_pos, gap_len, tok_len) AS ("
+        " SELECT sid, 0, cid, clause, 1, 1, 0, '', '', 1, 0, 0"
         " FROM _clauses WHERE phase = 0 AND cid > 0 AND clause != ''"
         " UNION ALL"
         " SELECT sid,"
         " CASE WHEN phase = 0 THEN 1 ELSE 0 END,"
         " cid, clause,"
-        " CASE WHEN phase = 0 THEN pos ELSE pos + gap_len + tok_len END,"
+        " CASE WHEN phase = 0 THEN pos"
+        "  WHEN gap_len + tok_len > 0 THEN pos + gap_len + tok_len"
+        "  ELSE pos + 1 END,"
+        " CASE WHEN phase = 1 AND tok_len > 0 THEN pos + gap_len + tok_len ELSE prev_end END,"
         " CASE WHEN phase = 1 AND tok_len > 0 THEN widx + 1 ELSE widx END,"
         " CASE WHEN phase = 1 AND tok_len > 0 THEN substr(clause, pos + gap_len, tok_len) ELSE '' END,"
-        " CASE WHEN phase = 1 AND tok_len > 0 THEN substr(clause, pos, gap_len) ELSE '' END,"
+        " CASE WHEN phase = 1 AND tok_len > 0 THEN substr(clause, prev_end, pos + gap_len - prev_end) ELSE '' END,"
         " CASE WHEN phase = 1 AND tok_len > 0 THEN pos + gap_len ELSE start_pos END,"
-        f" CASE WHEN phase = 0 THEN length(substr(clause, pos)) - length(ltrim(substr(clause, pos), '{_NON_WORD_ASCII}')) ELSE 0 END,"
-        f" CASE WHEN phase = 0 THEN length(ltrim(substr(clause, pos), '{_NON_WORD_ASCII}'))"
-        f"  - length(ltrim(ltrim(substr(clause, pos), '{_NON_WORD_ASCII}'), '{_WORD_CHARS}')) ELSE 0 END"
+        f" CASE WHEN phase = 0 THEN length(substr(clause, pos)) - length(ltrim(substr(clause, pos), {non_word_lit})) ELSE 0 END,"
+        f" CASE WHEN phase = 0 THEN length(ltrim(substr(clause, pos), {non_word_lit}))"
+        f"  - length(ltrim(ltrim(substr(clause, pos), {non_word_lit}), {word_lit})) ELSE 0 END"
         " FROM _scan WHERE (phase = 0 AND pos <= length(clause)) OR phase = 1"
         "), "
         "_toks AS ("
@@ -288,10 +358,13 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
         " SELECT sid,"
         " CASE WHEN phase = 0 THEN 1 ELSE 0 END,"
         " cid, polarity,"
-        " CASE WHEN phase = 0 THEN rest ELSE substr(after_gap, w_len + 1) END,"
-        f" CASE WHEN phase = 0 THEN ltrim(rest, '{_NON_ALNUM_ASCII}') ELSE '' END,"
-        f" CASE WHEN phase = 0 THEN length(ltrim(rest, '{_NON_ALNUM_ASCII}'))"
-        f"  - length(ltrim(ltrim(rest, '{_NON_ALNUM_ASCII}'), '{_ALNUM_CHARS}')) ELSE 0 END,"
+        " CASE WHEN phase = 0 THEN rest"
+        "  WHEN after_gap = '' THEN ''"
+        "  WHEN w_len > 0 THEN substr(after_gap, w_len + 1)"
+        "  ELSE substr(after_gap, 2) END,"
+        f" CASE WHEN phase = 0 THEN ltrim(rest, {non_alnum_lit}) ELSE '' END,"
+        f" CASE WHEN phase = 0 THEN length(ltrim(rest, {non_alnum_lit}))"
+        f"  - length(ltrim(ltrim(rest, {non_alnum_lit}), {alnum_lit})) ELSE 0 END,"
         f" CASE WHEN phase = 1 AND w_len > 0 AND substr(after_gap, 1, w_len) NOT IN {stop_w} THEN"
         "  CASE WHEN acc = '' THEN substr(after_gap, 1, w_len) ELSE acc || ' ' || substr(after_gap, 1, w_len) END"
         " ELSE acc END"

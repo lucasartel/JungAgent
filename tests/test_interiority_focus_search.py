@@ -419,6 +419,28 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
                 (expected_ids[0], expected_ids[1]),
             ).fetchone()[0] == 0
 
+            # Emoji edits (benign + newer contradicted backlog with same emoji) preserve exact IDs/order on query #1.
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato foi aceito e arquivado hoje ✅.", "Confirmado 👍🏽.", benign_cid),
+            )
+            db.conn.executemany(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                [("O contrato foi recusado e nao foi aceito ✅.", "Contrato cancelado ✅.", cid) for cid in newer_cids],
+            )
+            db.conn.commit()
+            assert db.conn.execute(
+                "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
+            ).fetchone()[0] == 0
+            emoji_res, emoji_steps = _measure_vm_steps(
+                db.conn,
+                lambda: adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2}),
+            )
+            exp_emoji = [it for it in emoji_res["items"] if it["item_kind"] == "experience"]
+            assert [it["item_id"] for it in exp_emoji] == expected_ids
+            assert all(it["anchor_valid"] is True and it["content"] for it in exp_emoji)
+            assert set(contra_exp_ids).isdisjoint({it["item_id"] for it in exp_emoji})
+
             # Exotic-Unicode fallback still marks stale=1, stays fail-closed, and respects cap=8.
             db.conn.executemany(
                 "UPDATE conversations SET user_input = ? WHERE id = ?",
@@ -462,6 +484,7 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
             metrics[stale_count] = {
                 "ids": [it["item_id"] for it in exp_ctx],
                 "ctx_steps": ctx_steps,
+                "emoji_steps": emoji_steps,
                 "list_steps": list_steps,
             }
         finally:
@@ -470,4 +493,5 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
     small, large = metrics[16], metrics[256]
     assert small["ids"] == large["ids"]
     assert large["ctx_steps"] <= small["ctx_steps"] * 1.3 + 500
+    assert large["emoji_steps"] <= small["emoji_steps"] * 1.3 + 500
     assert large["list_steps"] <= small["list_steps"] * 1.3 + 500
