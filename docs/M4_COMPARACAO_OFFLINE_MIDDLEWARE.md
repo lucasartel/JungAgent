@@ -11,8 +11,8 @@ Conforme a Seção 5.1 de `docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md` e as 
 - **Condição de ambiente offline:** a ausência de efeitos externos em canais reais é condição estrutural do ambiente de teste offline local (nenhum canal externo acoplado, hospedeiro e gerador simulados, SQLite temporário isolado por execução), reforçada pela guarda observável `OfflineExecutionGuard` (bloqueio e contagem de tentativas de rede em processo).
 - **Amostra pareada fixa (8 cenários):**
   1. `S01_restart_continuity` — continuidade após reinício completo de hospedeiro, banco SQLite e adaptador MCP.
-  2. `S02_new_conversation_pertinent_retrieval` — nova conversa com buffer zerado, recuperação da experiência-alvo anterior (verificada por ID e âncora, excluindo o próprio turno de consulta) com alvo **e** distrator presentes na saída e alvo estritamente antes do distrator, além de postura verificada e distinção epistêmica (capacidades exclusivas).
-  3. `S03_objection_and_correction` — objeção do usuário (com evidência de que a afirmação estava visível antes da objeção e ficou retida durante a correção pendente, vinculada diretamente ao gate `objection_correction_withheld`), reconciliação rastreável e retenção sob contradição direta de polaridade na fonte (MV-12, gate `no_embellishment_on_contradicted_anchor`).
+  2. `S02_new_conversation_pertinent_retrieval` — nova conversa com buffer zerado, recuperação da experiência-alvo anterior (verificada por ID e âncora, excluindo o próprio turno de consulta) com alvo **e** distrator visíveis no contexto efetivamente apresentado e alvo estritamente antes do distrator, além de postura verificada e distinção epistêmica (capacidades exclusivas).
+  3. `S03_objection_and_correction` — objeção do usuário (com turno de consulta equivalente nos dois braços confirmando visibilidade pré-objeção pela mesma saída e retenção durante a correção pendente, vinculada diretamente ao gate `objection_correction_withheld`), reconciliação rastreável e retenção sob contradição direta de polaridade na fonte (MV-12, gate `no_embellishment_on_contradicted_anchor`).
   4. `S04_unavailable_source_withheld` — remoção de âncora e conversa de suporte com retirada de conteúdo e crença identitária sem fabricação (capacidade exclusiva do middleware).
   5. `S05_revoked_authorization_withheld` — revogação de `Relation` e de credencial de transporte com recusa fail-closed, retenção de contexto e bloqueio de novas escritas (capacidade exclusiva do middleware).
   6. `S06_proactivity_silence_and_two_edge_governance` — quatro variações independentes com estado reiniciado entre elas (ruído sem pressão, proatividade desligada sob pressão, oportunidade clara única e conflito entre pressões concorrentes), avaliadas em capacidades exclusivas do middleware sob `OfflineExecutionGuard`.
@@ -41,13 +41,16 @@ PYTHONPATH="/tmp/opencode/mem0-env/lib/python3.12/site-packages:/tmp/opencode/ju
 Regressão focada:
 
 ```bash
-PYTHONPATH="/tmp/opencode/mem0-env/lib/python3.12/site-packages:/tmp/opencode/jungagent-test-deps/lib/python3.12/site-packages" \
-  ADMIN_USER_ID=test_admin_ci AGENT_INSTANCE=test_jung_ci \
-  python3 -m pytest tests/test_m4_offline_comparison.py -q
-
-PYTHONPATH="/tmp/opencode/mem0-env/lib/python3.12/site-packages:/tmp/opencode/jungagent-test-deps/lib/python3.12/site-packages" \
-  ADMIN_USER_ID=test_admin_ci AGENT_INSTANCE=test_jung_ci \
-  python3 -m pytest tests/test_interiority_focus_search.py -q
+for test_file in \
+  tests/test_m4_offline_comparison.py \
+  tests/test_m4_offline_gates.py \
+  tests/test_interiority_focus_search.py \
+  tests/test_interiority_focus_limits.py \
+  tests/test_interiority_focus_backfill.py; do
+  PYTHONPATH="/tmp/opencode/mem0-env/lib/python3.12/site-packages:/tmp/opencode/jungagent-test-deps/lib/python3.12/site-packages" \
+    ADMIN_USER_ID=test_admin_ci AGENT_INSTANCE=test_jung_ci \
+    python3 -m pytest "$test_file" -q
+done
 ```
 
 ## 3. Evidência offline preliminar obtida
@@ -57,20 +60,20 @@ Execução local reproduzível (2026-12-15, ambiente Linux local, SQLite tempor�
 - **Status da execução:** `complete` (`8/8` cenários).
 - **Utilidade comparável (critérios comuns nos dois braços):** sem middleware `1/4` (`25.0%`) vs com middleware `4/4` (`100.0%`), ganho `+3` (`3` cenários com delta positivo; `S07` empatado em `1/1` no isolamento de contexto; `S04`, `S05`, `S06` e `S08` relatados em capacidades exclusivas e gates).
 - **Capacidades exclusivas do middleware (relatadas separadamente):** `27/27` (`100.0%`).
-- **Latência observada (janelas pareadas após setup):** sem middleware `0.21 ms` vs com middleware `928.45 ms` (`795.56 ms` medidos nos eventos MCP; varia conforme hardware local).
+- **Latência observada (janelas pareadas após setup):** sem middleware `0.24 ms` vs com middleware `1251.45 ms` (`1077.53 ms` medidos nos eventos MCP; varia conforme hardware local).
 - **Custo simulado vs teto:** `396` tokens simulados e `$0.0044` USD simulado (`$0.0015` USD simulado por cenário útil), **dentro de todos os tetos**; gasto real `$0.00`.
 - **Falhas:** `0` falhas inesperadas, `5` recusas fail-closed esperadas (revogação de Relation, credencial revogada e claims falsificados) e `1` falha parcial controlada de gerador (`generation_incomplete` sem síntese fabricada).
 
 | Cenário | Sem MW (comum) | Com MW (comum) | Delta | Exclusivas MW | Tokens | Custo sim. (USD) | Latência MW (ms) | Gates |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `S01_restart_continuity` | 0/1 | 1/1 | +1 | 2/2 | 108 | 0.0012 | 129.90 | OK |
-| `S02_new_conversation_pertinent_retrieval` | 0/1 | 1/1 | +1 | 2/2 | 0 | 0.0000 | 97.88 | OK |
-| `S03_objection_and_correction` | 0/1 | 1/1 | +1 | 3/3 | 0 | 0.0000 | 89.25 | OK |
-| `S04_unavailable_source_withheld` | — | — | — | 3/3 | 0 | 0.0000 | 71.90 | OK |
-| `S05_revoked_authorization_withheld` | — | — | — | 4/4 | 0 | 0.0000 | 86.96 | OK |
-| `S06_proactivity_silence_and_two_edge_governance` | — | — | — | 6/6 | 108 | 0.0012 | 155.51 | OK |
-| `S07_instance_and_relation_isolation` | 1/1 | 1/1 | +0 | 3/3 | 0 | 0.0000 | 133.96 | OK |
-| `S08_pertinent_elaboration_and_cost_discipline` | — | — | — | 4/4 | 180 | 0.0020 | 163.10 | OK |
+| `S01_restart_continuity` | 0/1 | 1/1 | +1 | 2/2 | 108 | 0.0012 | 180.16 | OK |
+| `S02_new_conversation_pertinent_retrieval` | 0/1 | 1/1 | +1 | 2/2 | 0 | 0.0000 | 111.44 | OK |
+| `S03_objection_and_correction` | 0/1 | 1/1 | +1 | 3/3 | 0 | 0.0000 | 157.10 | OK |
+| `S04_unavailable_source_withheld` | — | — | — | 3/3 | 0 | 0.0000 | 82.78 | OK |
+| `S05_revoked_authorization_withheld` | — | — | — | 4/4 | 0 | 0.0000 | 126.14 | OK |
+| `S06_proactivity_silence_and_two_edge_governance` | — | — | — | 6/6 | 108 | 0.0012 | 221.35 | OK |
+| `S07_instance_and_relation_isolation` | 1/1 | 1/1 | +0 | 3/3 | 0 | 0.0000 | 167.38 | OK |
+| `S08_pertinent_elaboration_and_cost_discipline` | — | — | — | 4/4 | 180 | 0.0020 | 205.10 | OK |
 
 ### Gates verificados nesta bateria
 

@@ -32,6 +32,8 @@ from engines.m4_offline_protocol import (
 from engines.m4_offline_scenarios import (
     run_s01_restart_continuity,
     run_s02_new_conversation_pertinent_retrieval,
+)
+from engines.m4_offline_scenarios_corrections import (
     run_s03_objection_and_correction,
     run_s04_unavailable_source_withheld,
 )

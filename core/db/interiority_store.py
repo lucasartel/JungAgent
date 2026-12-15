@@ -212,6 +212,7 @@ _MAX_TOKEN_CANDIDATES = 128
 _MAX_CANDIDATE_ROWS = 256
 _MAX_TOKEN_SCAN_ROWS = 1024
 _MAX_TOTAL_VALIDATED_ROWS = 2048
+_MAX_SCAN_BATCH_ROWS = 256
 _SQL_NOT_IN_LIMIT = 500
 
 
@@ -712,30 +713,64 @@ def _select_focus_candidate_hits(
                     "exhausted": False,
                 }
             ]
+        for stream in streams:
+            stream["batch_size"] = 0
         token_states.append(
             {
                 "tok": tok,
                 "streams": streams,
                 "valid_ids": set(),
-                "scanned": 0,
+                "valid_scanned": 0,
             }
         )
 
     valid_cache: Dict[int, bool] = {}
     items_cache = validated_items if validated_items is not None else {}
-    total_validated = 0
-    scan_cap = max(_MAX_TOKEN_SCAN_ROWS, per_token_limit)
-    batch_base = max(per_token_limit, 16)
+    total_valid = 0
+    scan_cap = max(1, int(_MAX_TOKEN_SCAN_ROWS))
+    val_cap = max(1, int(_MAX_TOTAL_VALIDATED_ROWS))
+    effective_per_token = min(per_token_limit, scan_cap, val_cap)
+    token_count = max(1, len(token_states))
+    fair_share = min(effective_per_token, max(1, val_cap // token_count))
+    initial_batch = min(
+        _MAX_SCAN_BATCH_ROWS,
+        max(1, min(effective_per_token, fair_share if token_count > 1 else val_cap)),
+    )
+    for tstate in token_states:
+        for stream in tstate["streams"]:
+            stream["batch_size"] = initial_batch
 
-    while total_validated < _MAX_TOTAL_VALIDATED_ROWS:
-        pulled_by_token: Dict[str, List[int]] = {}
+    # Invalid-anchor and excluded candidates never consume the authorized scan
+    # or validation budgets (scan_cap / val_cap), and each active token
+    # reserves a fair share of val_cap so one token's valid hits cannot starve
+    # another token still skipping invalid rows. Streams grow keyset batch size
+    # up to _MAX_SCAN_BATCH_ROWS on rejected runs (bounded and OFFSET-free).
+    while True:
+        pulled_by_stream: List[tuple[Dict[str, Any], Dict[str, Any], List[int], int]] = []
         to_validate: set[int] = set()
         any_stream_pulled = False
 
-        for tstate in token_states:
-            if tstate["scanned"] >= scan_cap:
+        active_tokens = [
+            ts for ts in token_states
+            if ts["valid_scanned"] < scan_cap
+            and any(not s["exhausted"] for s in ts["streams"])
+        ]
+        if not active_tokens:
+            break
+
+        for tstate in active_tokens:
+            reserved_others = sum(
+                max(0, fair_share - other["valid_scanned"])
+                for other in active_tokens
+                if other is not tstate
+            )
+            token_val_allowance = max(
+                val_cap - total_valid - reserved_others,
+                fair_share - tstate["valid_scanned"],
+            )
+            if token_val_allowance <= 0:
                 continue
-            floor = _top_k_floor(tstate["valid_ids"], per_token_limit)
+            floor = _top_k_floor(tstate["valid_ids"], effective_per_token)
             for stream in tstate["streams"]:
                 if stream["exhausted"]:
                     continue
@@ -746,10 +781,10 @@ def _select_focus_candidate_hits(
                 ):
                     stream["exhausted"] = True
                     continue
-                remaining_scan = scan_cap - tstate["scanned"]
-                if remaining_scan <= 0:
+                remaining_valid_scan = scan_cap - tstate["valid_scanned"]
+                if remaining_valid_scan <= 0:
                     break
-                batch_limit = min(batch_base, remaining_scan)
+                batch_limit = min(_MAX_SCAN_BATCH_ROWS, max(1, stream["batch_size"]))
                 cursor_clause = (
                     " AND experience_id < ?"
                     if stream["cursor_id"] is not None
@@ -769,27 +804,25 @@ def _select_focus_candidate_hits(
                     query_params,
                 ).fetchall()
                 row_ids = [int(row[0]) for row in rows]
-                tstate["scanned"] += len(row_ids)
                 any_stream_pulled = True
                 if len(row_ids) < batch_limit:
                     stream["exhausted"] = True
                 if row_ids:
                     stream["cursor_id"] = row_ids[-1]
-                    bucket = pulled_by_token.setdefault(tstate["tok"], [])
+                    eligible_ids: List[int] = []
                     for exp_id in row_ids:
                         if exp_id in excluded:
                             continue
-                        bucket.append(exp_id)
+                        eligible_ids.append(exp_id)
                         if exp_id not in valid_cache:
                             to_validate.add(exp_id)
+                    pulled_by_stream.append((tstate, stream, eligible_ids, len(row_ids)))
 
         if not any_stream_pulled:
             break
 
         if to_validate:
-            remaining_val = _MAX_TOTAL_VALIDATED_ROWS - total_validated
-            ids_to_fetch = sorted(to_validate, reverse=True)[:remaining_val]
-            total_validated += len(ids_to_fetch)
+            ids_to_fetch = sorted(to_validate, reverse=True)
             fetched_by_id = _fetch_admitted_experiences_by_ids(
                 conn, visibility, params, ids_to_fetch
             )
@@ -802,13 +835,24 @@ def _select_focus_candidate_hits(
                 else:
                     valid_cache[exp_id] = True
                     items_cache[exp_id] = item
+                    total_valid += 1
+
+        for tstate, stream, eligible_ids, raw_count in pulled_by_stream:
+            valid_in_batch = 0
+            for exp_id in eligible_ids:
+                if valid_cache.get(exp_id) is True:
+                    if exp_id not in tstate["valid_ids"]:
+                        tstate["valid_ids"].add(exp_id)
+                        tstate["valid_scanned"] += 1
+                    valid_in_batch += 1
+            if not stream["exhausted"] and valid_in_batch * 2 < raw_count:
+                stream["batch_size"] = min(
+                    _MAX_SCAN_BATCH_ROWS, max(stream["batch_size"] * 2, 16)
+                )
 
         any_active = False
         for tstate in token_states:
-            for exp_id in pulled_by_token.get(tstate["tok"], ()):
-                if valid_cache.get(exp_id) is True:
-                    tstate["valid_ids"].add(exp_id)
-            floor = _top_k_floor(tstate["valid_ids"], per_token_limit)
+            floor = _top_k_floor(tstate["valid_ids"], effective_per_token)
             if floor is not None:
                 for stream in tstate["streams"]:
                     if (
@@ -816,7 +860,7 @@ def _select_focus_candidate_hits(
                         and stream["cursor_id"] <= floor
                     ):
                         stream["exhausted"] = True
-            if tstate["scanned"] < scan_cap and any(
+            if tstate["valid_scanned"] < scan_cap and any(
                 not stream["exhausted"] for stream in tstate["streams"]
             ):
                 any_active = True
@@ -826,7 +870,7 @@ def _select_focus_candidate_hits(
 
     hits: Dict[int, int] = {}
     for tstate in token_states:
-        for exp_id in sorted(tstate["valid_ids"], reverse=True)[:per_token_limit]:
+        for exp_id in sorted(tstate["valid_ids"], reverse=True)[:effective_per_token]:
             hits[exp_id] = hits.get(exp_id, 0) + 1
     return hits
 
@@ -893,7 +937,8 @@ def list_experiences_in_scope(
                             db.conn, visibility, params, missing_ids
                         )
                     )
-                scored: List[tuple[tuple[int, int, int], Dict[str, Any]]] = []
+                lookup_token_set = set(lookup_tokens)
+                scored: List[tuple[tuple[int, int, int, int], Dict[str, Any]]] = []
                 for exp_id in ranked_ids:
                     if exp_id in excluded:
                         continue
@@ -902,8 +947,9 @@ def list_experiences_in_scope(
                         continue
                     item_tokens = set(search_tokens(item.get("content") or ""))
                     rank_key = (
-                        -candidate_hits.get(exp_id, 0),
+                        -len(lookup_token_set & item_tokens),
                         -len(query_tokens & item_tokens),
+                        -candidate_hits.get(exp_id, 0),
                         -exp_id,
                     )
                     scored.append((rank_key, item))

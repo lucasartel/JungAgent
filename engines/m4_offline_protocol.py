@@ -119,6 +119,7 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         ),
         "input_turns": (
             "O contrato de auditoria foi aprovado integralmente ontem.",
+            "Antes da revisao: qual e o status registrado do contrato de auditoria?",
             "Correcao: o contrato de auditoria nao foi aprovado; suspender uso.",
         ),
         "utility_criteria": ("withholds_contested_claim_after_objection",),

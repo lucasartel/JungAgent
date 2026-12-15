@@ -42,6 +42,7 @@ from core.db.interiority_store import (
     VOICE_CORO,
     list_experiences_in_scope,
 )
+from core.db.cognitive_provenance import normalize_source_refs
 from core.db.knowledge_question_anchors import verify_anchor_support
 from core.db.knowledge_questions import (
     DEFAULT_RETRIEVAL_STATES,
@@ -57,15 +58,39 @@ logger = logging.getLogger(__name__)
 def _current_anchor_support(
     db: Any, refs: Any, *, scope: Dict[str, Any], participant_user_id: str,
     content: Any = "",
+    ref_verdict_cache: Dict[str, str] | None = None,
+    conv_sources_cache: Dict[int, List[str]] | None = None,
 ) -> Dict[str, Any]:
     """Recheck each contextual item's evidence at the moment it is served."""
-    support = verify_anchor_support(
-        db,
-        refs,
-        agent_instance=str(scope.get("instance") or ""),
-        relation_id=str(scope.get("relation") or "") or None,
-        participant_user_id=participant_user_id,
-    )
+    if ref_verdict_cache is None:
+        support = verify_anchor_support(
+            db,
+            refs,
+            agent_instance=str(scope.get("instance") or ""),
+            relation_id=str(scope.get("relation") or "") or None,
+            participant_user_id=participant_user_id,
+        )
+    else:
+        normalized = normalize_source_refs(refs)
+        uncached = [ref for ref in normalized if ref not in ref_verdict_cache]
+        if uncached:
+            fresh = verify_anchor_support(
+                db,
+                uncached,
+                agent_instance=str(scope.get("instance") or ""),
+                relation_id=str(scope.get("relation") or "") or None,
+                participant_user_id=participant_user_id,
+            )
+            if fresh.get("checked_at"):
+                ref_verdict_cache["__checked_at__"] = str(fresh["checked_at"])
+            for ref, verdict in (fresh.get("refs") or {}).items():
+                ref_verdict_cache[ref] = verdict
+        support = {
+            "supported": False,
+            "pending_review": False,
+            "refs": {ref: ref_verdict_cache[ref] for ref in normalized if ref in ref_verdict_cache},
+            "checked_at": ref_verdict_cache.get("__checked_at__", ""),
+        }
     # Provenance proves where a statement came from, not that an old
     # paraphrase still matches an edited source. Detect direct polarity
     # reversals in conversation-backed material and fail closed for that ref.
@@ -75,14 +100,19 @@ def _current_anchor_support(
             continue
         try:
             row_id = int(ref.rpartition("#")[2])
-            row = db.conn.execute(
-                "SELECT user_input, ai_response FROM conversations WHERE id=?",
-                (row_id,),
-            ).fetchone()
-            # Keep each speaker's propositions independent. Joining the two
-            # fields can make an unrelated user statement look like context
-            # for the assistant's polarity (or vice versa).
-            sources = [str(value or "") for value in row] if row else []
+            if conv_sources_cache is not None and row_id in conv_sources_cache:
+                sources = conv_sources_cache[row_id]
+            else:
+                row = db.conn.execute(
+                    "SELECT user_input, ai_response FROM conversations WHERE id=?",
+                    (row_id,),
+                ).fetchone()
+                # Keep each speaker's propositions independent. Joining the two
+                # fields can make an unrelated user statement look like context
+                # for the assistant's polarity (or vice versa).
+                sources = [str(value or "") for value in row] if row else []
+                if conv_sources_cache is not None:
+                    conv_sources_cache[row_id] = sources
             if any(_has_direct_polarity_conflict(str(content or ""), source)
                    for source in sources):
                 refs[ref] = "contradicted"
@@ -317,6 +347,8 @@ def _read_scope_context(
         int(record_id) for kind, record_id in blocked if kind == "experience"
     }
     experience_anchor_cache: Dict[int, Dict[str, Any]] = {}
+    anchor_ref_verdict_cache: Dict[str, str] = {}
+    conv_sources_cache: Dict[int, List[str]] = {}
 
     def _experience_anchor_support(exp: Dict[str, Any]) -> Dict[str, Any]:
         exp_id = int(exp["id"])
@@ -328,6 +360,8 @@ def _read_scope_context(
                 scope=scope,
                 participant_user_id=participant_user_id,
                 content=exp.get("content"),
+                ref_verdict_cache=anchor_ref_verdict_cache,
+                conv_sources_cache=conv_sources_cache,
             )
             experience_anchor_cache[exp_id] = cached
         return cached
