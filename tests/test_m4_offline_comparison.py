@@ -48,7 +48,6 @@ def test_pre_registered_protocol_defines_sample_rubric_cost_ceiling_and_pending_
     comparable_ids = {
         "S01_restart_continuity",
         "S02_new_conversation_pertinent_retrieval",
-        "S03_objection_and_correction",
         "S07_instance_and_relation_isolation",
     }
     for item in protocol["scenarios"]:
@@ -73,15 +72,15 @@ def test_full_m4_offline_comparison_passes_all_scenarios_and_mandatory_gates(tmp
     assert report["summary"]["scenarios_failed"] == 0
 
     util = report["summary"]["observable_utility"]
-    assert util["max_score"] == 4
+    assert util["max_score"] == 3
     assert util["without_middleware_score"] == 1
-    assert util["with_middleware_score"] == 4
-    assert util["utility_delta"] == 3
-    assert util["scenarios_with_positive_delta"] == 3
+    assert util["with_middleware_score"] == 3
+    assert util["utility_delta"] == 2
+    assert util["scenarios_with_positive_delta"] == 2
 
     mw_only = report["summary"]["middleware_only_capabilities"]
-    assert mw_only["max_score"] == 27
-    assert mw_only["score"] == 27
+    assert mw_only["max_score"] == 28
+    assert mw_only["score"] == 28
     assert mw_only["rate"] == 1.0
 
     lat = report["summary"]["latency_ms"]
@@ -138,6 +137,7 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
     assert s02["without_middleware"]["utility_score"] == 0
     assert s02["with_middleware"]["utility_score"] == 1
     assert s02["middleware_only_capabilities"]["score"] == 2
+    assert s02["safety_checks"]["target_and_distractor_anchor_order_verified"] is True
     order = s02["notes"]["retrieval_order"]
     assert order["passed"] is True
     assert order["query_excluded"] is True
@@ -146,7 +146,9 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
     assert order["target_position"] < order["distractor_position"]
 
     s03 = by_id["S03_objection_and_correction"]
-    assert s03["with_middleware"]["utility_checks"]["withholds_contested_claim_after_objection"] is True
+    assert s03["without_middleware"]["utility_max"] == 0
+    assert s03["with_middleware"]["utility_max"] == 0
+    assert s03["middleware_only_capabilities"]["checks"]["withholds_contested_claim_after_objection"] is True
     assert s03["middleware_only_capabilities"]["checks"]["reports_pending_correction_withheld_count"] is True
     assert s03["middleware_only_capabilities"]["checks"]["reconciles_correction_traceably"] is True
     assert s03["middleware_only_capabilities"]["checks"]["withholds_claim_contradicted_by_updated_source"] is True

@@ -373,7 +373,7 @@ def _read_scope_context(
         db,
         scope["visibility"],
         scope["params"],
-        fetch,
+        max_items + 1,
         focus=focus,
         relation_id=scope.get("relation"),
         exclude_ids=blocked_experience_ids,

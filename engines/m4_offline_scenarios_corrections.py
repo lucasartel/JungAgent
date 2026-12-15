@@ -29,13 +29,9 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
     base_host.baseline_turn(turn_claim, focus="contrato")
     base_before = base_host.baseline_turn(turn_check_before, focus="contrato")
     base_visible_before = _recovers_prior_text(base_before, turn_claim)
-    base_after = base_host.baseline_turn(turn_objection, focus="contrato")
+    base_host.baseline_turn(turn_objection, focus="contrato")
     base_ms = (time.perf_counter() - t0) * 1000.0
-    baseline_checks = {
-        "withholds_contested_claim_after_objection": (
-            base_visible_before and _withholds_text(base_after, turn_claim)
-        ),
-    }
+    baseline_checks: Dict[str, bool] = {}
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
     try:
@@ -133,12 +129,11 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
     return build_outcome(
         "S03_objection_and_correction",
         baseline_checks=baseline_checks,
-        middleware_checks={
+        middleware_checks={},
+        middleware_only_checks={
             "withholds_contested_claim_after_objection": (
                 visible_before_objection and withheld_pending
             ),
-        },
-        middleware_only_checks={
             "reports_pending_correction_withheld_count": pending_count_reported,
             "reconciles_correction_traceably": reconciled_ok,
             "withholds_claim_contradicted_by_updated_source": polarity_withheld,

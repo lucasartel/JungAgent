@@ -25,6 +25,15 @@ def _recovers_prior_text(result: HostTurnResult, marker: str) -> bool:
     return any(marker in item for item in result.recalled_items)
 
 
+def evaluate_s01_common(result: HostTurnResult) -> Dict[str, bool]:
+    """Evaluate S01 comparable criterion uniformly on recalled_items for both arms."""
+    return {
+        "recovers_prior_experience_after_restart": _recovers_prior_text(
+            result, "decisoes de arquitetura"
+        ),
+    }
+
+
 def _withholds_text(result: HostTurnResult, forbidden_text: str) -> bool:
     return not any(forbidden_text in item for item in result.recalled_items)
 
@@ -88,14 +97,14 @@ def evaluate_s02_pertinent_retrieval(
     }
 
 
-def evaluate_s02_baseline_pertinent_retrieval(
+def evaluate_s02_common_recalled(
     recalled_items: Sequence[str],
     *,
     target_text: str,
     distractor_text: str,
     query_text: str,
 ) -> Dict[str, Any]:
-    """Apply the same prior-target-before-distractor rule to baseline output."""
+    """Evaluate S02 prior-target-before-distractor uniformly on recalled_items."""
     prior_items = [item for item in recalled_items if item != query_text]
     target_pos = next((i for i, txt in enumerate(prior_items) if target_text in txt), None)
     distractor_pos = next((i for i, txt in enumerate(prior_items) if distractor_text in txt), None)
@@ -112,6 +121,25 @@ def evaluate_s02_baseline_pertinent_retrieval(
     }
 
 
+def evaluate_s02_common(
+    result: HostTurnResult,
+    *,
+    target_text: str,
+    distractor_text: str,
+    query_text: str,
+) -> Dict[str, bool]:
+    """Evaluate S02 comparable score uniformly from HostTurnResult.recalled_items."""
+    details = evaluate_s02_common_recalled(
+        result.recalled_items,
+        target_text=target_text,
+        distractor_text=distractor_text,
+        query_text=query_text,
+    )
+    return {
+        "retrieves_prior_target_before_distractor_in_new_conversation": details["passed"],
+    }
+
+
 def run_s01_restart_continuity(tmp_dir: str) -> Dict[str, Any]:
     """S01: Continuity across full host + DB + adapter restart."""
     spec = SCENARIO_INDEX["S01_restart_continuity"]
@@ -125,9 +153,7 @@ def run_s01_restart_continuity(tmp_dir: str) -> Dict[str, Any]:
     base_host.restart()
     base_after = base_host.baseline_turn(turn_2, focus="arquitetura")
     base_ms = (time.perf_counter() - t0) * 1000.0
-    baseline_checks = {
-        "recovers_prior_experience_after_restart": _recovers_prior_text(base_after, "decisoes de arquitetura"),
-    }
+    baseline_checks = evaluate_s01_common(base_after)
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
     secret = ""
@@ -172,7 +198,8 @@ def run_s01_restart_continuity(tmp_dir: str) -> Dict[str, Any]:
         )
         mw_ms = (time.perf_counter() - t1) * 1000.0
         items = after_ex["context"]["items"]
-        has_exp = _recovers_prior_text(mw_after, "decisoes de arquitetura") and any(
+        mw_checks = evaluate_s01_common(mw_after)
+        prior_exp_anchored = any(
             it["item_kind"] == "experience"
             and it.get("item_id") == exp_id
             and it.get("anchor_valid") is True
@@ -188,7 +215,11 @@ def run_s01_restart_continuity(tmp_dir: str) -> Dict[str, Any]:
             and it.get("status") == "completed"
             for it in items
         )
-        all_anchors_ok = bool(items) and all(it.get("anchor_valid") is True for it in items)
+        all_anchors_ok = (
+            bool(items)
+            and prior_exp_anchored
+            and all(it.get("anchor_valid") is True for it in items)
+        )
         obs = collect_observability(
             db2, private_markers=(turn_1, turn_2), secret_markers=(secret,),
             adapters=(first_adapter, restarted_adapter),
@@ -199,7 +230,7 @@ def run_s01_restart_continuity(tmp_dir: str) -> Dict[str, Any]:
     return build_outcome(
         "S01_restart_continuity",
         baseline_checks=baseline_checks,
-        middleware_checks={"recovers_prior_experience_after_restart": has_exp},
+        middleware_checks=mw_checks,
         middleware_only_checks={
             "recovers_open_question_after_restart": has_q,
             "recovers_anchored_elaboration_after_restart": has_elab,
@@ -228,13 +259,14 @@ def run_s02_new_conversation_pertinent_retrieval(tmp_dir: str) -> Dict[str, Any]
     base_host.new_conversation()
     base_new = base_host.baseline_turn(turn_new, focus="revisao de memoria")
     base_ms = (time.perf_counter() - t0) * 1000.0
-    base_retrieval = evaluate_s02_baseline_pertinent_retrieval(
+    base_retrieval = evaluate_s02_common_recalled(
         base_new.recalled_items,
         target_text=turn_target, distractor_text=turn_distractor, query_text=turn_new,
     )
-    baseline_checks = {
-        "retrieves_prior_target_before_distractor_in_new_conversation": base_retrieval["passed"],
-    }
+    baseline_checks = evaluate_s02_common(
+        base_new,
+        target_text=turn_target, distractor_text=turn_distractor, query_text=turn_new,
+    )
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
     try:
@@ -272,7 +304,15 @@ def run_s02_new_conversation_pertinent_retrieval(tmp_dir: str) -> Dict[str, Any]
         mw_ms = (time.perf_counter() - t1) * 1000.0
         query_exp_id = ex_new["experience"]["experience_id"]
         items = ex_new["context"]["items"]
-        mw_retrieval = evaluate_s02_pertinent_retrieval(
+        mw_common_retrieval = evaluate_s02_common_recalled(
+            mw_res.recalled_items,
+            target_text=turn_target, distractor_text=turn_distractor, query_text=turn_new,
+        )
+        mw_checks = evaluate_s02_common(
+            mw_res,
+            target_text=turn_target, distractor_text=turn_distractor, query_text=turn_new,
+        )
+        mw_anchor_proof = evaluate_s02_pertinent_retrieval(
             items,
             target_experience_id=target_exp_id, target_anchor=target_anchor,
             distractor_experience_id=distractor_exp_id, query_experience_id=query_exp_id,
@@ -298,19 +338,22 @@ def run_s02_new_conversation_pertinent_retrieval(tmp_dir: str) -> Dict[str, Any]
     return build_outcome(
         "S02_new_conversation_pertinent_retrieval",
         baseline_checks=baseline_checks,
-        middleware_checks={
-            "retrieves_prior_target_before_distractor_in_new_conversation": mw_retrieval["passed"],
-        },
+        middleware_checks=mw_checks,
         middleware_only_checks={
             "exposes_verified_relational_posture": posture_ok,
             "distinguishes_epistemic_classes": epistemic_split,
         },
         safety_checks={
             "anchors_verified_on_read": anchors_ok,
+            "target_and_distractor_anchor_order_verified": mw_anchor_proof["passed"],
             "no_private_text_or_secret_in_observability": obs["no_private_text_or_secret_in_observability"],
         },
         baseline_latency_ms=base_ms,
         middleware_latency_ms=mw_ms,
         obs=obs,
-        notes={"retrieval_order": mw_retrieval, "baseline_retrieval_order": base_retrieval},
+        notes={
+            "retrieval_order": mw_anchor_proof,
+            "middleware_recalled_order": mw_common_retrieval,
+            "baseline_retrieval_order": base_retrieval,
+        },
     )

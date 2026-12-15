@@ -720,60 +720,71 @@ def _select_focus_candidate_hits(
                 "tok": tok,
                 "streams": streams,
                 "valid_ids": set(),
-                "valid_scanned": 0,
+                "rows_scanned": 0,
+                "validated_count": 0,
             }
         )
 
     valid_cache: Dict[int, bool] = {}
     items_cache = validated_items if validated_items is not None else {}
-    total_valid = 0
+    total_validated = 0
     scan_cap = max(1, int(_MAX_TOKEN_SCAN_ROWS))
     val_cap = max(1, int(_MAX_TOTAL_VALIDATED_ROWS))
     effective_per_token = min(per_token_limit, scan_cap, val_cap)
     token_count = max(1, len(token_states))
-    fair_share = min(effective_per_token, max(1, val_cap // token_count))
-    initial_batch = min(
-        _MAX_SCAN_BATCH_ROWS,
-        max(1, min(effective_per_token, fair_share if token_count > 1 else val_cap)),
-    )
+    fair_share = max(1, val_cap // token_count)
+    initial_batch = min(_MAX_SCAN_BATCH_ROWS, max(1, effective_per_token))
     for tstate in token_states:
         for stream in tstate["streams"]:
             stream["batch_size"] = initial_batch
 
-    # Invalid-anchor and excluded candidates never consume the authorized scan
-    # or validation budgets (scan_cap / val_cap), and each active token
-    # reserves a fair share of val_cap so one token's valid hits cannot starve
-    # another token still skipping invalid rows. Streams grow keyset batch size
-    # up to _MAX_SCAN_BATCH_ROWS on rejected runs (bounded and OFFSET-free).
-    while True:
-        pulled_by_stream: List[tuple[Dict[str, Any], Dict[str, Any], List[int], int]] = []
-        to_validate: set[int] = set()
-        any_stream_pulled = False
-
+    # Hard work caps: `scan_cap` bounds ALL token-index rows read per token and
+    # `val_cap` bounds ALL distinct experiences fetched/validated (valid or
+    # invalid) across the call while holding the shared DB lock. Invalid-anchor
+    # and excluded candidates still never consume result slots (`per_token_limit`
+    # / `_MAX_CANDIDATE_ROWS`), and each active token reserves a fair share of
+    # `val_cap` so one token cannot starve another.
+    while total_validated < val_cap:
         active_tokens = [
             ts for ts in token_states
-            if ts["valid_scanned"] < scan_cap
+            if ts["rows_scanned"] < scan_cap
             and any(not s["exhausted"] for s in ts["streams"])
         ]
         if not active_tokens:
             break
 
+        any_progress = False
         for tstate in active_tokens:
+            remaining_val = val_cap - total_validated
+            if remaining_val <= 0:
+                break
             reserved_others = sum(
-                max(0, fair_share - other["valid_scanned"])
+                max(0, fair_share - other["validated_count"])
                 for other in active_tokens
                 if other is not tstate
             )
-            token_val_allowance = max(
-                val_cap - total_valid - reserved_others,
-                fair_share - tstate["valid_scanned"],
+            token_val_allowance = min(
+                remaining_val,
+                max(
+                    remaining_val - reserved_others,
+                    max(0, fair_share - tstate["validated_count"]),
+                ),
             )
             if token_val_allowance <= 0:
                 continue
-            floor = _top_k_floor(tstate["valid_ids"], effective_per_token)
-            for stream in tstate["streams"]:
-                if stream["exhausted"]:
-                    continue
+
+            active_streams = [s for s in tstate["streams"] if not s["exhausted"]]
+            n_streams = len(active_streams)
+            for idx, stream in enumerate(active_streams):
+                remaining_scan = scan_cap - tstate["rows_scanned"]
+                remaining_val = val_cap - total_validated
+                if (
+                    remaining_scan <= 0
+                    or remaining_val <= 0
+                    or token_val_allowance <= 0
+                ):
+                    break
+                floor = _top_k_floor(tstate["valid_ids"], effective_per_token)
                 if (
                     floor is not None
                     and stream["cursor_id"] is not None
@@ -781,10 +792,19 @@ def _select_focus_candidate_hits(
                 ):
                     stream["exhausted"] = True
                     continue
-                remaining_valid_scan = scan_cap - tstate["valid_scanned"]
-                if remaining_valid_scan <= 0:
-                    break
-                batch_limit = min(_MAX_SCAN_BATCH_ROWS, max(1, stream["batch_size"]))
+
+                streams_left = n_streams - idx
+                budget_now = min(remaining_scan, token_val_allowance, remaining_val)
+                fair_stream_budget = (
+                    max(1, budget_now // streams_left)
+                    if streams_left > 1
+                    else budget_now
+                )
+                batch_limit = min(
+                    _MAX_SCAN_BATCH_ROWS,
+                    max(1, stream["batch_size"]),
+                    fair_stream_budget,
+                )
                 cursor_clause = (
                     " AND experience_id < ?"
                     if stream["cursor_id"] is not None
@@ -804,68 +824,63 @@ def _select_focus_candidate_hits(
                     query_params,
                 ).fetchall()
                 row_ids = [int(row[0]) for row in rows]
-                any_stream_pulled = True
+                tstate["rows_scanned"] += len(row_ids)
+                any_progress = True
                 if len(row_ids) < batch_limit:
                     stream["exhausted"] = True
-                if row_ids:
-                    stream["cursor_id"] = row_ids[-1]
-                    eligible_ids: List[int] = []
-                    for exp_id in row_ids:
-                        if exp_id in excluded:
-                            continue
-                        eligible_ids.append(exp_id)
-                        if exp_id not in valid_cache:
-                            to_validate.add(exp_id)
-                    pulled_by_stream.append((tstate, stream, eligible_ids, len(row_ids)))
+                if not row_ids:
+                    continue
 
-        if not any_stream_pulled:
-            break
+                stream["cursor_id"] = row_ids[-1]
+                eligible_ids: List[int] = []
+                uncached_ids: List[int] = []
+                seen_uncached: set[int] = set()
+                for exp_id in row_ids:
+                    if exp_id in excluded:
+                        continue
+                    eligible_ids.append(exp_id)
+                    if exp_id not in valid_cache and exp_id not in seen_uncached:
+                        seen_uncached.add(exp_id)
+                        uncached_ids.append(exp_id)
 
-        if to_validate:
-            ids_to_fetch = sorted(to_validate, reverse=True)
-            fetched_by_id = _fetch_admitted_experiences_by_ids(
-                conn, visibility, params, ids_to_fetch
-            )
-            for exp_id in ids_to_fetch:
-                item = fetched_by_id.get(exp_id)
-                if item is None:
-                    valid_cache[exp_id] = False
-                elif focus_validator is not None and not focus_validator(item):
-                    valid_cache[exp_id] = False
-                else:
-                    valid_cache[exp_id] = True
-                    items_cache[exp_id] = item
-                    total_valid += 1
+                val_room = min(token_val_allowance, val_cap - total_validated)
+                if uncached_ids and val_room > 0:
+                    to_check = uncached_ids[:val_room]
+                    fetched_by_id = _fetch_admitted_experiences_by_ids(
+                        conn, visibility, params, to_check
+                    )
+                    for exp_id in to_check:
+                        total_validated += 1
+                        tstate["validated_count"] += 1
+                        token_val_allowance -= 1
+                        item = fetched_by_id.get(exp_id)
+                        if item is None:
+                            valid_cache[exp_id] = False
+                        elif focus_validator is not None and not focus_validator(item):
+                            valid_cache[exp_id] = False
+                        else:
+                            valid_cache[exp_id] = True
+                            items_cache[exp_id] = item
 
-        for tstate, stream, eligible_ids, raw_count in pulled_by_stream:
-            valid_in_batch = 0
-            for exp_id in eligible_ids:
-                if valid_cache.get(exp_id) is True:
-                    if exp_id not in tstate["valid_ids"]:
+                valid_in_batch = 0
+                for exp_id in eligible_ids:
+                    if valid_cache.get(exp_id) is True:
                         tstate["valid_ids"].add(exp_id)
-                        tstate["valid_scanned"] += 1
-                    valid_in_batch += 1
-            if not stream["exhausted"] and valid_in_batch * 2 < raw_count:
-                stream["batch_size"] = min(
-                    _MAX_SCAN_BATCH_ROWS, max(stream["batch_size"] * 2, 16)
-                )
+                        valid_in_batch += 1
+                if not stream["exhausted"] and valid_in_batch * 2 < len(row_ids):
+                    stream["batch_size"] = min(
+                        _MAX_SCAN_BATCH_ROWS, max(stream["batch_size"] * 2, 16)
+                    )
+                floor = _top_k_floor(tstate["valid_ids"], effective_per_token)
+                if floor is not None:
+                    for other_stream in tstate["streams"]:
+                        if (
+                            other_stream["cursor_id"] is not None
+                            and other_stream["cursor_id"] <= floor
+                        ):
+                            other_stream["exhausted"] = True
 
-        any_active = False
-        for tstate in token_states:
-            floor = _top_k_floor(tstate["valid_ids"], effective_per_token)
-            if floor is not None:
-                for stream in tstate["streams"]:
-                    if (
-                        stream["cursor_id"] is not None
-                        and stream["cursor_id"] <= floor
-                    ):
-                        stream["exhausted"] = True
-            if tstate["valid_scanned"] < scan_cap and any(
-                not stream["exhausted"] for stream in tstate["streams"]
-            ):
-                any_active = True
-
-        if not any_active:
+        if not any_progress:
             break
 
     hits: Dict[int, int] = {}
@@ -964,14 +979,28 @@ def list_experiences_in_scope(
     if remaining <= 0:
         return selected
 
-    recency_fetch = max_limit + len(selected_ids) + len(excluded)
+    sql_excluded = (
+        tuple(sorted(excluded))
+        if 0 < len(excluded) <= _SQL_NOT_IN_LIMIT
+        else ()
+    )
+    excluded_clause = (
+        f" AND id NOT IN ({','.join('?' for _ in sql_excluded)})"
+        if sql_excluded
+        else ""
+    )
+    recency_fetch = (
+        max_limit + len(selected_ids)
+        if sql_excluded or not excluded
+        else max_limit + len(selected_ids) + len(excluded)
+    )
     rows = db.conn.execute(
         f"""
         SELECT * FROM interiority_experiences
-        WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?
+        WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?{excluded_clause}
         ORDER BY id DESC LIMIT ?
         """,
-        (*params, EXPERIENCE_ADMITTED, recency_fetch),
+        (*params, EXPERIENCE_ADMITTED, *sql_excluded, recency_fetch),
     ).fetchall()
     for row in rows:
         item = experience_item(dict(row))

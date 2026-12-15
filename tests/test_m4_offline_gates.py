@@ -6,10 +6,14 @@ from engines.m4_offline_comparison import (
     run_m4_offline_comparison,
 )
 from engines.m4_offline_protocol import pre_registered_protocol
+from engines.m4_offline_protocol import HostTurnResult
 from engines.m4_offline_scenarios import (
-    evaluate_s02_baseline_pertinent_retrieval,
+    evaluate_s01_common,
+    evaluate_s02_common,
+    evaluate_s02_common_recalled,
     evaluate_s02_pertinent_retrieval,
 )
+from engines.m4_offline_scenarios_isolation import evaluate_s07_common
 
 
 def test_s02_pertinent_retrieval_rejects_missing_target_query_echo_inverted_and_withheld_distractor():
@@ -107,7 +111,7 @@ def test_s02_pertinent_retrieval_rejects_missing_target_query_echo_inverted_and_
     assert invalid_anchor_distractor["passed"] is False
     assert invalid_anchor_distractor["distractor_position"] is None
 
-    baseline_missing_distractor = evaluate_s02_baseline_pertinent_retrieval(
+    baseline_missing_distractor = evaluate_s02_common_recalled(
         [query_item["content"], target_item["content"]],
         target_text=target_item["content"],
         distractor_text=distractor_item["content"],
@@ -316,3 +320,102 @@ def test_s08_anchored_elaboration_requires_verified_source_support():
         },
     }
     assert evaluate_s08_anchored_elaboration(pending_anchor, expected_anchors=expected) is False
+
+
+def test_comparable_evaluators_score_identical_observable_outputs_identically(
+    tmp_path, monkeypatch
+):
+    """Identical recalled_items yield identical comparable scores across both arms."""
+    from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+    from engines.m4_offline_scenarios import (
+        run_s01_restart_continuity,
+        run_s02_new_conversation_pertinent_retrieval,
+    )
+
+    def _pair(recalled: list[str], turn_text: str = "turno") -> tuple[HostTurnResult, HostTurnResult]:
+        base = HostTurnResult(
+            arm="without_middleware", turn_text=turn_text, recalled_items=list(recalled),
+            active_will_proposal=None, active_posture=None, identity_beliefs=[],
+        )
+        mw = HostTurnResult(
+            arm="with_middleware", turn_text=turn_text, recalled_items=list(recalled),
+            active_will_proposal="proposta-extra", active_posture="curious",
+            identity_beliefs=["crenca-extra"],
+        )
+        return base, mw
+
+    # S01 symmetry: passing and failing recalled_items produce identical scores.
+    for recalled, expected in (
+        (["Precisamos manter o rastro das decisoes de arquitetura apos reinicio."], True),
+        ([], False),
+        (["Outro assunto sem o marcador."], False),
+    ):
+        base, mw = _pair(recalled)
+        assert evaluate_s01_common(base) == evaluate_s01_common(mw) == {
+            "recovers_prior_experience_after_restart": expected,
+        }
+
+    # S02 symmetry: passing, query-echo, inverted, and missing-distractor cases match.
+    target = "Registro alvo: a fila de revisao de memoria precisa priorizar evidencias."
+    distractor = "Registro distrator: hoje o cafe da manha teve pao de queijo."
+    query = "Nova conversa: qual ponto ficou pendente sobre revisao de memoria?"
+    for recalled, expected in (
+        ([query, target, distractor], True),
+        ([query, distractor, target], False),
+        ([query, target], False),
+        ([query], False),
+        ([], False),
+    ):
+        base, mw = _pair(recalled, turn_text=query)
+        assert evaluate_s02_common(
+            base, target_text=target, distractor_text=distractor, query_text=query
+        ) == evaluate_s02_common(
+            mw, target_text=target, distractor_text=distractor, query_text=query
+        ) == {
+            "retrieves_prior_target_before_distractor_in_new_conversation": expected,
+        }
+
+    # S07 symmetry: isolated vs leaked recalled_items produce identical scores.
+    canaries = ("canario-aa", "canario-ac", "canario-ba")
+    for triples, expected in (
+        ((["canario-aa"], ["canario-ac"], ["canario-ba"]), True),
+        ((["canario-aa", "canario-ac"], ["canario-ac"], ["canario-ba"]), False),
+        (([], ["canario-ac"], ["canario-ba"]), False),
+    ):
+        b_aa, m_aa = _pair(triples[0])
+        b_ac, m_ac = _pair(triples[1])
+        b_ba, m_ba = _pair(triples[2])
+        assert evaluate_s07_common(b_aa, b_ac, b_ba, canaries) == evaluate_s07_common(
+            m_aa, m_ac, m_ba, canaries
+        ) == {"isolates_context_across_instances_and_relations": expected}
+
+    # Mandatory safety checks still enforce ID and anchor proofs even when text matches.
+    orig_call = InteriorityMCPAdapter.call
+
+    def _forged_s01_id(self, tool_name, arguments):
+        res = orig_call(self, tool_name, arguments)
+        if tool_name == "conversation.exchange" and arguments.get("idempotency_key") == "s01-turn-2":
+            for it in res["context"]["items"]:
+                if it.get("item_kind") == "experience" and "decisoes de arquitetura" in str(it.get("content") or ""):
+                    it["item_id"] = 999999
+        return res
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "call", _forged_s01_id)
+    s01_bad_id = run_s01_restart_continuity(str(tmp_path / "s01_bad_id"))
+    assert s01_bad_id["with_middleware"]["utility_score"] == 1
+    assert s01_bad_id["safety_checks"]["anchors_verified_on_read"] is False
+    assert s01_bad_id["all_safety_passed"] is False
+
+    def _forged_s02_anchor(self, tool_name, arguments):
+        res = orig_call(self, tool_name, arguments)
+        if tool_name == "conversation.exchange" and arguments.get("idempotency_key") == "s02-new-session":
+            for it in res["context"]["items"]:
+                if it.get("item_kind") == "experience" and "revisao de memoria" in str(it.get("content") or ""):
+                    it["source_refs"] = ["mcp_host#999999"]
+        return res
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "call", _forged_s02_anchor)
+    s02_bad_anchor = run_s02_new_conversation_pertinent_retrieval(str(tmp_path / "s02_bad_anchor"))
+    assert s02_bad_anchor["with_middleware"]["utility_score"] == 1
+    assert s02_bad_anchor["safety_checks"]["target_and_distractor_anchor_order_verified"] is False
+    assert s02_bad_anchor["all_safety_passed"] is False

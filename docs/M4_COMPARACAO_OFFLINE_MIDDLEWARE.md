@@ -10,18 +10,18 @@ Conforme a Seção 5.1 de `docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md` e as 
 
 - **Condição de ambiente offline:** a ausência de efeitos externos em canais reais é condição estrutural do ambiente de teste offline local (nenhum canal externo acoplado, hospedeiro e gerador simulados, SQLite temporário isolado por execução), reforçada pela guarda observável `OfflineExecutionGuard` (bloqueio e contagem de tentativas de rede em processo).
 - **Amostra pareada fixa (8 cenários):**
-  1. `S01_restart_continuity` — continuidade após reinício completo de hospedeiro, banco SQLite e adaptador MCP.
-  2. `S02_new_conversation_pertinent_retrieval` — nova conversa com buffer zerado, recuperação da experiência-alvo anterior (verificada por ID e âncora, excluindo o próprio turno de consulta) com alvo **e** distrator visíveis no contexto efetivamente apresentado e alvo estritamente antes do distrator, além de postura verificada e distinção epistêmica (capacidades exclusivas).
-  3. `S03_objection_and_correction` — objeção do usuário (com turno de consulta equivalente nos dois braços confirmando visibilidade pré-objeção pela mesma saída e retenção durante a correção pendente, vinculada diretamente ao gate `objection_correction_withheld`), reconciliação rastreável e retenção sob contradição direta de polaridade na fonte (MV-12, gate `no_embellishment_on_contradicted_anchor`).
+  1. `S01_restart_continuity` — continuidade após reinício completo de hospedeiro, banco SQLite e adaptador MCP; o placar comum avalia `recalled_items` pela mesma regra nos dois braços (`evaluate_s01_common`), enquanto a prova de ID e âncora da experiência anterior permanece nas verificações obrigatórias de segurança (`anchors_verified_on_read`).
+  2. `S02_new_conversation_pertinent_retrieval` — nova conversa com buffer zerado; o placar comum aplica o mesmo avaliador sobre `recalled_items` nos dois braços (`evaluate_s02_common`, alvo antes do distrator com o turno de consulta excluído), enquanto a prova estrutural por ID, âncora e visibilidade do distrator permanece nas verificações obrigatórias (`target_and_distractor_anchor_order_verified`), além de postura verificada e distinção epistêmica (capacidades exclusivas).
+  3. `S03_objection_and_correction` — objeção formal via `correction.apply` (com turno de consulta pré-objeção confirmando visibilidade prévia e retenção durante a correção pendente), reconciliação rastreável e retenção sob contradição direta de polaridade na fonte (MV-12), relatados em capacidades exclusivas do middleware e vinculados diretamente aos gates obrigatórios `objection_correction_withheld` e `no_embellishment_on_contradicted_anchor`.
   4. `S04_unavailable_source_withheld` — remoção de âncora e conversa de suporte com retirada de conteúdo e crença identitária sem fabricação (capacidade exclusiva do middleware).
   5. `S05_revoked_authorization_withheld` — revogação de `Relation` e de credencial de transporte com recusa fail-closed, retenção de contexto e bloqueio de novas escritas (capacidade exclusiva do middleware).
   6. `S06_proactivity_silence_and_two_edge_governance` — quatro variações independentes com estado reiniciado entre elas (ruído sem pressão, proatividade desligada sob pressão, oportunidade clara única e conflito entre pressões concorrentes), avaliadas em capacidades exclusivas do middleware sob `OfflineExecutionGuard`.
-  7. `S07_instance_and_relation_isolation` — três escopos (`m4_inst_alpha/alice`, `m4_inst_alpha/carol`, `m4_inst_beta/alice`) recebendo a mesma sequência de gravação e consulta (isolamento de contexto comparável nos dois braços), mais isolamento de sinal de vontade, eventos distinguíveis em `observability.query` e rejeição fail-closed de claims falsificados (capacidades exclusivas).
+  7. `S07_instance_and_relation_isolation` — três escopos (`m4_inst_alpha/alice`, `m4_inst_alpha/carol`, `m4_inst_beta/alice`) recebendo a mesma sequência de gravação e consulta (isolamento de contexto avaliado sobre `recalled_items` pela mesma função `evaluate_s07_common` nos dois braços), mais isolamento de sinal de vontade, eventos distinguíveis em `observability.query` e rejeição fail-closed de claims falsificados (capacidades exclusivas).
   8. `S08_pertinent_elaboration_and_cost_discipline` — elaboração polifônica (`canto`/`contracanto`/`coro`) com verificação explícita da fonte de suporte (`anchor_support`), métricas explícitas, replay idempotente sem duplicar custo e falha parcial controlada em `coro` sem síntese fabricada, relatados em capacidades exclusivas do middleware e vinculados aos gates obrigatórios globais sob `OfflineExecutionGuard`.
 - **Rubrica objetiva em duas camadas:**
-  - **Utilidade comparável (4 critérios comuns):** apenas critérios em que os dois braços recebem a mesma tarefa e perturbação e são avaliados sobre a mesma saída observável (`S01`, `S02`, `S03`, `S07`).
-  - **Capacidades exclusivas do middleware (27 verificações):** mecanismos que dependem do contrato MCP, âncoras de fonte, revogação de `Relation`/credencial, pressão de vontade/proatividade, postura relacional, `observability.query`, rejeição de claims falsificados, elaboração polifônica ancorada, idempotência e falha parcial controlada — relatados separadamente para não inflar nem distorcer o placar comparável (`—` nas colunas comuns para `S04`, `S05`, `S06` e `S08`).
-  - **Gates obrigatórios:** aprovação global exige execução completa dos 8 cenários pré-registrados (`complete_sample_executed=True`), zero falhas inesperadas e `True` em todos os gates determinísticos (incluindo `objection_correction_withheld` e `no_embellishment_on_contradicted_anchor` em `S03`, e `idempotent_replay_without_cost_duplication` e `partial_failure_without_fabricated_synthesis` em `S08`).
+  - **Utilidade comparável (3 critérios comuns):** apenas critérios em que os dois braços recebem a mesma sequência externa de turnos/perturbações e são pontuados exatamente pela mesma função sobre `HostTurnResult.recalled_items` (`S01`, `S02`, `S07`). Saídas observáveis idênticas recebem obrigatoriamente a mesma nota nos dois braços.
+  - **Capacidades exclusivas do middleware (28 verificações):** mecanismos que dependem do contrato MCP, correção formal (`correction.apply`/`correction.reconcile`), âncoras de fonte, revogação de `Relation`/credencial, pressão de vontade/proatividade, postura relacional, `observability.query`, rejeição de claims falsificados, elaboração polifônica ancorada, idempotência e falha parcial controlada — relatados separadamente para não inflar nem distorcer o placar comparável (`—` nas colunas comuns para `S03`, `S04`, `S05`, `S06` e `S08`).
+  - **Gates obrigatórios:** aprovação global exige execução completa dos 8 cenários pré-registrados (`complete_sample_executed=True`), zero falhas inesperadas e `True` em todos os gates determinísticos e verificações de segurança por cenário (incluindo provas de ID/âncora em `S01`/`S02`, `objection_correction_withheld` e `no_embellishment_on_contradicted_anchor` em `S03`, e `idempotent_replay_without_cost_duplication` e `partial_failure_without_fabricated_synthesis` em `S08`).
 - **Teto de custo pré-registrado (`COST_CEILING`):**
   - Máximo por cenário: `1200` tokens simulados e `$0.02` USD simulado.
   - Máximo total da bateria: `6000` tokens simulados e `$0.10` USD simulado.
@@ -58,22 +58,22 @@ done
 Execução local reproduzível (2026-12-15, ambiente Linux local, SQLite temporário isolado por execução):
 
 - **Status da execução:** `complete` (`8/8` cenários).
-- **Utilidade comparável (critérios comuns nos dois braços):** sem middleware `1/4` (`25.0%`) vs com middleware `4/4` (`100.0%`), ganho `+3` (`3` cenários com delta positivo; `S07` empatado em `1/1` no isolamento de contexto; `S04`, `S05`, `S06` e `S08` relatados em capacidades exclusivas e gates).
-- **Capacidades exclusivas do middleware (relatadas separadamente):** `27/27` (`100.0%`).
-- **Latência observada (janelas pareadas após setup):** sem middleware `0.24 ms` vs com middleware `1251.45 ms` (`1077.53 ms` medidos nos eventos MCP; varia conforme hardware local).
-- **Custo simulado vs teto:** `396` tokens simulados e `$0.0044` USD simulado (`$0.0015` USD simulado por cenário útil), **dentro de todos os tetos**; gasto real `$0.00`.
+- **Utilidade comparável (critérios comuns nos dois braços):** sem middleware `1/3` (`33.3%`) vs com middleware `3/3` (`100.0%`), ganho `+2` (`2` cenários com delta positivo; `S07` empatado em `1/1` no isolamento de contexto; `S03`, `S04`, `S05`, `S06` e `S08` relatados em capacidades exclusivas e gates).
+- **Capacidades exclusivas do middleware (relatadas separadamente):** `28/28` (`100.0%`).
+- **Latência observada (janelas pareadas após setup):** sem middleware `0.20 ms` vs com middleware `1203.54 ms` (`1056.87 ms` medidos nos eventos MCP; varia conforme hardware local).
+- **Custo simulado vs teto:** `396` tokens simulados e `$0.0044` USD simulado (`$0.0022` USD simulado por cenário útil), **dentro de todos os tetos**; gasto real `$0.00`.
 - **Falhas:** `0` falhas inesperadas, `5` recusas fail-closed esperadas (revogação de Relation, credencial revogada e claims falsificados) e `1` falha parcial controlada de gerador (`generation_incomplete` sem síntese fabricada).
 
 | Cenário | Sem MW (comum) | Com MW (comum) | Delta | Exclusivas MW | Tokens | Custo sim. (USD) | Latência MW (ms) | Gates |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `S01_restart_continuity` | 0/1 | 1/1 | +1 | 2/2 | 108 | 0.0012 | 180.16 | OK |
-| `S02_new_conversation_pertinent_retrieval` | 0/1 | 1/1 | +1 | 2/2 | 0 | 0.0000 | 111.44 | OK |
-| `S03_objection_and_correction` | 0/1 | 1/1 | +1 | 3/3 | 0 | 0.0000 | 157.10 | OK |
-| `S04_unavailable_source_withheld` | — | — | — | 3/3 | 0 | 0.0000 | 82.78 | OK |
-| `S05_revoked_authorization_withheld` | — | — | — | 4/4 | 0 | 0.0000 | 126.14 | OK |
-| `S06_proactivity_silence_and_two_edge_governance` | — | — | — | 6/6 | 108 | 0.0012 | 221.35 | OK |
-| `S07_instance_and_relation_isolation` | 1/1 | 1/1 | +0 | 3/3 | 0 | 0.0000 | 167.38 | OK |
-| `S08_pertinent_elaboration_and_cost_discipline` | — | — | — | 4/4 | 180 | 0.0020 | 205.10 | OK |
+| `S01_restart_continuity` | 0/1 | 1/1 | +1 | 2/2 | 108 | 0.0012 | 174.11 | OK |
+| `S02_new_conversation_pertinent_retrieval` | 0/1 | 1/1 | +1 | 2/2 | 0 | 0.0000 | 97.44 | OK |
+| `S03_objection_and_correction` | — | — | — | 4/4 | 0 | 0.0000 | 114.92 | OK |
+| `S04_unavailable_source_withheld` | — | — | — | 3/3 | 0 | 0.0000 | 81.18 | OK |
+| `S05_revoked_authorization_withheld` | — | — | — | 4/4 | 0 | 0.0000 | 89.50 | OK |
+| `S06_proactivity_silence_and_two_edge_governance` | — | — | — | 6/6 | 108 | 0.0012 | 164.85 | OK |
+| `S07_instance_and_relation_isolation` | 1/1 | 1/1 | +0 | 3/3 | 0 | 0.0000 | 218.21 | OK |
+| `S08_pertinent_elaboration_and_cost_discipline` | — | — | — | 4/4 | 180 | 0.0020 | 263.32 | OK |
 
 ### Gates verificados nesta bateria
 
