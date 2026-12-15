@@ -307,33 +307,91 @@ def build_stale_ref_queries(
     *,
     tokens: Optional[Sequence[str]] = None,
 ) -> List[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]]:
-    """Constroi consultas de ``stale = 1`` restritas ao escopo e tokens da busca."""
-    token_clause = ""
-    token_params: Tuple[Any, ...] = ()
+    """Constroi consultas de ``stale = 1`` restritas ao escopo e tokens da busca.
+
+    Quando ``tokens`` e informado, parte do indice parcial ``anchor_stale = 1``
+    em ``interiority_experience_tokens`` (por escopo + token) para nao varrer
+    pendencias de outros assuntos no mesmo vinculo nem linhas validas.
+    """
+    select_cols = (
+        "SELECT r.experience_id, r.anchor_table, r.anchor_row_id,"
+        " e.agent_instance, e.user_id, e.origin_relation_id, e.content"
+    )
     if tokens is not None:
         unique_tokens = list(dict.fromkeys(str(tok) for tok in tokens if tok))
         if not unique_tokens:
             return []
-        placeholders = ",".join("?" for _ in unique_tokens)
-        token_clause = (
-            " AND EXISTS (SELECT 1 FROM interiority_experience_tokens t"
-            f" WHERE t.experience_id = r.experience_id AND t.token IN ({placeholders}))"
+        ph = ",".join("?" for _ in unique_tokens)
+        tok_params = tuple(unique_tokens)
+        tok_join = (
+            f"{select_cols}"
+            " FROM interiority_experience_tokens t"
+            " CROSS JOIN interiority_experience_anchor_refs r"
+            "  ON r.experience_id = t.experience_id AND r.stale = 1"
+            " JOIN interiority_experiences e ON e.id = r.experience_id"
         )
-        token_params = tuple(unique_tokens)
+        if visibility is None:
+            return [
+                (
+                    f"SELECT 1 FROM interiority_experience_tokens t WHERE t.anchor_stale = 1 AND t.token IN ({ph}) LIMIT 1",
+                    tok_params,
+                    f"{tok_join} WHERE t.anchor_stale = 1 AND t.token IN ({ph})",
+                    tok_params,
+                )
+            ]
+        if not params:
+            return []
+        instance = params[0]
+        vis_params = tuple(params[1:])
+        branches = parse_visibility_branches(visibility, vis_params)
+        if branches is None:
+            p_sql = (
+                "SELECT 1 FROM interiority_experience_tokens t"
+                " CROSS JOIN interiority_experiences e ON e.id = t.experience_id"
+                f" WHERE t.anchor_stale = 1 AND t.agent_instance = ? AND t.token IN ({ph})"
+                f" AND e.agent_instance = ? AND ({visibility}) LIMIT 1"
+            )
+            s_sql = (
+                f"{tok_join}"
+                f" WHERE t.anchor_stale = 1 AND t.agent_instance = ? AND t.token IN ({ph})"
+                f" AND e.agent_instance = ? AND ({visibility})"
+            )
+            q_params = (instance, *tok_params, instance, *vis_params)
+            return [(p_sql, q_params, s_sql, q_params)]
+
+        specs: List[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]] = []
+        for kind, val in branches:
+            if kind == "origin_relation_id":
+                t_where = f"t.anchor_stale = 1 AND t.agent_instance = ? AND t.origin_relation_id = ? AND t.token IN ({ph})"
+                p_params: Tuple[Any, ...] = (instance, val, *tok_params)
+                s_sql = f"{tok_join} WHERE {t_where} AND e.agent_instance = ? AND e.origin_relation_id = ?"
+                s_params: Tuple[Any, ...] = (*p_params, instance, val)
+            elif kind == "origin_class":
+                t_where = f"t.anchor_stale = 1 AND t.agent_instance = ? AND t.origin_class = ? AND t.token IN ({ph})"
+                p_params = (instance, val, *tok_params)
+                s_sql = f"{tok_join} WHERE {t_where} AND e.agent_instance = ? AND e.origin_class = ?"
+                s_params = (*p_params, instance, val)
+            else:
+                t_where = f"t.anchor_stale = 1 AND t.agent_instance = ? AND t.origin_relation_id IS NULL AND t.user_id = ? AND t.token IN ({ph})"
+                p_params = (instance, val, *tok_params)
+                s_sql = f"{tok_join} WHERE {t_where} AND e.agent_instance = ? AND e.origin_relation_id IS NULL AND e.user_id = ?"
+                s_params = (*p_params, instance, val)
+            p_sql = f"SELECT 1 FROM interiority_experience_tokens t WHERE {t_where} LIMIT 1"
+            specs.append((p_sql, p_params, s_sql, s_params))
+        return specs
 
     select_head = (
-        "SELECT r.experience_id, r.anchor_table, r.anchor_row_id,"
-        " e.agent_instance, e.user_id, e.origin_relation_id, e.content"
+        f"{select_cols}"
         " FROM interiority_experience_anchor_refs r"
         " JOIN interiority_experiences e ON e.id = r.experience_id"
     )
     if visibility is None:
         return [
             (
-                f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE r.stale = 1{token_clause} LIMIT 1",
-                token_params,
-                f"{select_head} WHERE r.stale = 1{token_clause}",
-                token_params,
+                "SELECT 1 FROM interiority_experience_anchor_refs r WHERE r.stale = 1 LIMIT 1",
+                (),
+                f"{select_head} WHERE r.stale = 1",
+                (),
             )
         ]
 
@@ -347,9 +405,9 @@ def build_stale_ref_queries(
             "r.stale = 1 AND r.agent_instance = ?"
             " AND e.agent_instance = ?"
             " AND e.id IN (SELECT id FROM interiority_experiences"
-            f" WHERE agent_instance = ? AND ({visibility})){token_clause}"
+            f" WHERE agent_instance = ? AND ({visibility}))"
         )
-        query_params = (instance, instance, instance, *vis_params, *token_params)
+        query_params = (instance, instance, instance, *vis_params)
         return [
             (
                 "SELECT 1 FROM interiority_experience_anchor_refs r"
@@ -361,35 +419,33 @@ def build_stale_ref_queries(
             )
         ]
 
-    specs: List[Tuple[str, Tuple[Any, ...], str, Tuple[Any, ...]]] = []
+    specs = []
     for kind, val in branches:
         if kind == "origin_relation_id":
             r_where = "r.stale = 1 AND r.agent_instance = ? AND r.origin_relation_id = ?"
             r_params: Tuple[Any, ...] = (instance, val)
-            p_sql = f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE {r_where}{token_clause} LIMIT 1"
-            p_params = (*r_params, *token_params)
-            s_sql = f"{select_head} WHERE {r_where} AND e.agent_instance = ? AND e.origin_relation_id = ?{token_clause}"
-            s_params = (*r_params, instance, val, *token_params)
+            p_sql = f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE {r_where} LIMIT 1"
+            s_sql = f"{select_head} WHERE {r_where} AND e.agent_instance = ? AND e.origin_relation_id = ?"
+            s_params = (*r_params, instance, val)
         elif kind == "origin_class":
             r_where = "r.stale = 1 AND r.agent_instance = ? AND r.origin_class = ?"
             r_params = (instance, val)
-            p_sql = f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE {r_where}{token_clause} LIMIT 1"
-            p_params = (*r_params, *token_params)
-            s_sql = f"{select_head} WHERE {r_where} AND e.agent_instance = ? AND e.origin_class = ?{token_clause}"
-            s_params = (*r_params, instance, val, *token_params)
+            p_sql = f"SELECT 1 FROM interiority_experience_anchor_refs r WHERE {r_where} LIMIT 1"
+            s_sql = f"{select_head} WHERE {r_where} AND e.agent_instance = ? AND e.origin_class = ?"
+            s_params = (*r_params, instance, val)
         else:
             r_where = "r.stale = 1 AND r.agent_instance = ? AND r.origin_relation_id IS NULL"
             r_params = (instance,)
             p_sql = (
                 "SELECT 1 FROM interiority_experience_anchor_refs r"
                 " JOIN interiority_experiences e ON e.id = r.experience_id"
-                f" WHERE {r_where} AND e.user_id = ?{token_clause} LIMIT 1"
+                f" WHERE {r_where} AND e.user_id = ? LIMIT 1"
             )
-            p_params = (*r_params, val, *token_params)
+            r_params = (instance, val)
             s_sql = (
                 f"{select_head} WHERE {r_where} AND e.agent_instance = ?"
-                f" AND e.origin_relation_id IS NULL AND e.user_id = ?{token_clause}"
+                " AND e.origin_relation_id IS NULL AND e.user_id = ?"
             )
-            s_params = (*r_params, instance, val, *token_params)
-        specs.append((p_sql, p_params, s_sql, s_params))
+            s_params = (instance, instance, val)
+        specs.append((p_sql, r_params, s_sql, s_params))
     return specs

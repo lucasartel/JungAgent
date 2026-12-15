@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import sys
 import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -85,29 +86,10 @@ def has_direct_polarity_conflict(item: str, source: str) -> bool:
                     subject_words = [
                         word
                         for word in re.findall(r"[a-z0-9]+", prefix)
-                        if word
-                        not in {
-                            "o",
-                            "a",
-                            "os",
-                            "as",
-                            "um",
-                            "uma",
-                            "de",
-                            "do",
-                            "da",
-                            "esta",
-                            "estao",
-                            "foi",
-                            "foram",
-                            "e",
-                            "copula",
-                            "nao",
-                            "ja",
-                            "em",
-                            "ainda",
-                            "ficou",
-                            "segue",
+                        if word not in {
+                            "o", "a", "os", "as", "um", "uma", "de", "do", "da",
+                            "esta", "estao", "foi", "foram", "e", "copula",
+                            "nao", "ja", "em", "ainda", "ficou", "segue",
                         }
                     ]
                     # Negation belongs to the polarity predicate, including
@@ -131,6 +113,27 @@ def has_direct_polarity_conflict(item: str, source: str) -> bool:
     return False
 
 
+def _build_unicode_sql_mirrors() -> Tuple[str, str]:
+    r"""Espelha ``str.strip()`` e ``\d`` do Python para expressoes SQLite."""
+    ws_cps = [str(cp) for cp in range(sys.maxunicode + 1) if chr(cp).isspace()]
+    ws_sql = "char(" + ",".join(ws_cps) + ")"
+    digit_re = re.compile(r"^\d$")
+    ranges: List[List[int]] = []
+    for cp in range(sys.maxunicode + 1):
+        if digit_re.match(chr(cp)):
+            if not ranges or cp != ranges[-1][1] + 1:
+                ranges.append([cp, cp])
+            else:
+                ranges[-1][1] = cp
+    digit_glob = "".join(
+        f"{chr(a)}-{chr(b)}" if a != b else chr(a) for a, b in ranges
+    )
+    return ws_sql, digit_glob
+
+
+_UNICODE_WS_SQL, _UNICODE_DIGIT_GLOB = _build_unicode_sql_mirrors()
+
+
 def authorized_aggregate_sql(cols: set[str], *, alias: str) -> str:
     """Expressao SQL equivalente a ``is_globally_readable`` para ``authorized_aggregate``."""
     if "source_kind" not in cols or "source_refs_json" not in cols:
@@ -138,7 +141,7 @@ def authorized_aggregate_sql(cols: set[str], *, alias: str) -> str:
     allowed_kinds = ", ".join(
         f"'{kind}'" for kind in sorted(PUBLIC_SOURCE_KINDS)
     )
-    trimmed_ref = "TRIM(anchor_ref.value)"
+    trimmed_ref = f"TRIM(anchor_ref.value, {_UNICODE_WS_SQL})"
     prefix_ok = " OR ".join(
         f"{trimmed_ref} GLOB '{name}#*'" for name in ANCHOR_PREFIXES
     )
@@ -149,14 +152,15 @@ def authorized_aggregate_sql(cols: set[str], *, alias: str) -> str:
         f" EXISTS (SELECT 1 FROM json_each({refs_col}) AS anchor_ref"
         " WHERE typeof(anchor_ref.value) = 'text'"
         f" AND {trimmed_ref} != ''"
+        f" AND instr({trimmed_ref}, char(0)) = 0"
         f" AND ({prefix_ok})"
-        f" AND {trimmed_ref} GLOB '*#[0-9]*'"
-        f" AND NOT {trimmed_ref} GLOB '*#*[^0-9]*')"
+        f" AND {trimmed_ref} GLOB '*#[{_UNICODE_DIGIT_GLOB}]*'"
+        f" AND NOT {trimmed_ref} GLOB '*#*[^{_UNICODE_DIGIT_GLOB}]*')"
         " ELSE 0 END ELSE 0 END)"
     )
     parts = [
-        "TRIM(COALESCE(e.agent_instance, '')) != ''",
-        f"TRIM(COALESCE({alias}.source_kind, '')) IN ({allowed_kinds})",
+        f"TRIM(COALESCE(e.agent_instance, ''), {_UNICODE_WS_SQL}) != ''",
+        f"TRIM(COALESCE({alias}.source_kind, ''), {_UNICODE_WS_SQL}) IN ({allowed_kinds})",
         refs_ok,
     ]
     if "provenance_json" in cols:
@@ -442,7 +446,12 @@ def _reconcile_stale_rows(
         " SELECT 1 FROM interiority_experience_anchor_refs r"
         " WHERE r.experience_id = interiority_experience_tokens.experience_id"
         " AND (r.valid = 0 OR r.stale = 1)"
-        " ) THEN 0 ELSE 1 END"
+        " ) THEN 0 ELSE 1 END,"
+        " anchor_stale = CASE WHEN EXISTS ("
+        " SELECT 1 FROM interiority_experience_anchor_refs r"
+        " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+        " AND r.stale = 1"
+        " ) THEN 1 ELSE 0 END"
         " WHERE experience_id = ?",
         [(exp_id,) for exp_id in sorted(affected_exp_ids)],
     )

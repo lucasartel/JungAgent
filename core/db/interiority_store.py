@@ -203,6 +203,7 @@ _EXPERIENCE_TOKENS_STATEMENT = (
     " origin_relation_id TEXT,"
     " token TEXT NOT NULL,"
     " anchor_eligible INTEGER NOT NULL DEFAULT 1,"
+    " anchor_stale INTEGER NOT NULL DEFAULT 0,"
     " UNIQUE(experience_id, token))"
 )
 

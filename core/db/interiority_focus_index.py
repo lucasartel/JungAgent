@@ -85,12 +85,19 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
         cols = _table_columns(cursor, table)
         if "id" not in cols:
             continue
+        stale_tok_expr = (
+            "CASE WHEN EXISTS ("
+            " SELECT 1 FROM interiority_experience_anchor_refs r"
+            " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+            " AND r.stale = 1"
+            " ) THEN 1 ELSE 0 END"
+        )
         del_name = f"trg_int_anc_del_{table}"
         del_sql = (
             f"CREATE TRIGGER {del_name} AFTER DELETE ON {table} BEGIN"
             " UPDATE interiority_experience_anchor_refs SET valid = 0, stale = 0"
             f" WHERE anchor_table = '{table}' AND anchor_row_id = OLD.id;"
-            " UPDATE interiority_experience_tokens SET anchor_eligible = 0"
+            f" UPDATE interiority_experience_tokens SET anchor_eligible = 0, anchor_stale = {stale_tok_expr}"
             " WHERE experience_id IN ("
             " SELECT experience_id FROM interiority_experience_anchor_refs"
             f" WHERE anchor_table = '{table}' AND anchor_row_id = OLD.id"
@@ -137,11 +144,16 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
                 f" SET valid = CASE WHEN {struct_exists} THEN valid ELSE 0 END,"
                 f" stale = CASE WHEN {struct_exists} THEN 1 ELSE 0 END"
                 f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id;"
-                " UPDATE interiority_experience_tokens SET anchor_eligible = 0"
+                " UPDATE interiority_experience_tokens"
+                " SET anchor_eligible = CASE WHEN EXISTS ("
+                " SELECT 1 FROM interiority_experience_anchor_refs r"
+                " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+                " AND r.valid = 0 AND r.stale = 0"
+                " ) THEN 0 ELSE anchor_eligible END,"
+                f" anchor_stale = {stale_tok_expr}"
                 " WHERE experience_id IN ("
                 " SELECT experience_id FROM interiority_experience_anchor_refs"
                 f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id"
-                " AND valid = 0 AND stale = 0"
                 " ); END"
             )
         else:
@@ -158,7 +170,8 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
                 " SELECT 1 FROM interiority_experience_anchor_refs r"
                 " WHERE r.experience_id = interiority_experience_tokens.experience_id"
                 " AND (r.valid = 0 OR r.stale = 1)"
-                " ) THEN 0 ELSE 1 END"
+                " ) THEN 0 ELSE 1 END,"
+                f" anchor_stale = {stale_tok_expr}"
                 " WHERE experience_id IN ("
                 " SELECT experience_id FROM interiority_experience_anchor_refs"
                 f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id"
@@ -193,7 +206,12 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
                 " SELECT 1 FROM interiority_experience_anchor_refs r"
                 " WHERE r.experience_id = interiority_experience_tokens.experience_id"
                 " AND (r.valid = 0 OR r.stale = 1)"
-                " ) THEN 0 ELSE 1 END"
+                " ) THEN 0 ELSE 1 END,"
+                " anchor_stale = CASE WHEN EXISTS ("
+                " SELECT 1 FROM interiority_experience_anchor_refs r"
+                " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+                " AND r.stale = 1"
+                " ) THEN 1 ELSE 0 END"
                 " WHERE experience_id IN ("
                 " SELECT experience_id FROM interiority_experience_anchor_refs"
                 " WHERE anchor_table = 'interiority_experiences'"
@@ -239,77 +257,39 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
             "ALTER TABLE interiority_experience_tokens"
             " ADD COLUMN anchor_eligible INTEGER NOT NULL DEFAULT 1"
         )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_exp ON "
-        "interiority_experience_anchor_refs(experience_id, valid)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_stale ON "
-        "interiority_experience_anchor_refs(experience_id)"
-        " WHERE stale = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_inst_rel_stale ON "
-        "interiority_experience_anchor_refs(agent_instance, origin_relation_id, experience_id)"
-        " WHERE stale = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_inst_class_stale ON "
-        "interiority_experience_anchor_refs(agent_instance, origin_class, experience_id)"
-        " WHERE stale = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_erase ON "
-        "interiority_experience_anchor_refs(origin_relation_id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_unlinked ON "
-        "interiority_experience_tokens"
-        "(agent_instance, user_id, token, experience_id DESC,"
-        " origin_class, origin_relation_id)"
-        " WHERE origin_relation_id IS NULL"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_rel_elig ON "
-        "interiority_experience_tokens"
-        "(agent_instance, origin_relation_id, token, experience_id DESC,"
-        " origin_class, user_id)"
-        " WHERE anchor_eligible = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_class_elig ON "
-        "interiority_experience_tokens"
-        "(agent_instance, origin_class, token, experience_id DESC,"
-        " origin_relation_id, user_id)"
-        " WHERE anchor_eligible = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_unlinked_elig ON "
-        "interiority_experience_tokens"
-        "(agent_instance, user_id, token, experience_id DESC,"
-        " origin_class, origin_relation_id)"
-        " WHERE origin_relation_id IS NULL AND anchor_eligible = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_scope_elig ON "
-        "interiority_experience_tokens"
-        "(agent_instance, token, experience_id DESC,"
-        " origin_relation_id, origin_class, user_id)"
-        " WHERE anchor_eligible = 1"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_rel_id ON "
-        "interiority_experiences(agent_instance, origin_relation_id, lifecycle_state, id DESC)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_class_id ON "
-        "interiority_experiences(agent_instance, origin_class, lifecycle_state, id DESC)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_unlinked_id ON "
-        "interiority_experiences(agent_instance, user_id, lifecycle_state, id DESC)"
-        " WHERE origin_relation_id IS NULL"
-    )
+    if "anchor_stale" not in tok_cols:
+        cursor.execute(
+            "ALTER TABLE interiority_experience_tokens"
+            " ADD COLUMN anchor_stale INTEGER NOT NULL DEFAULT 0"
+        )
+        cursor.execute(
+            "UPDATE interiority_experience_tokens SET anchor_stale = 1"
+            " WHERE experience_id IN ("
+            "  SELECT DISTINCT experience_id FROM interiority_experience_anchor_refs"
+            "  WHERE stale = 1"
+            " )"
+        )
+    for ddl in (
+        "idx_interiority_exp_anchor_refs_exp ON interiority_experience_anchor_refs(experience_id, valid)",
+        "idx_interiority_exp_anchor_refs_stale ON interiority_experience_anchor_refs(experience_id) WHERE stale = 1",
+        "idx_interiority_exp_anchor_refs_inst_rel_stale ON interiority_experience_anchor_refs(agent_instance, origin_relation_id, experience_id) WHERE stale = 1",
+        "idx_interiority_exp_anchor_refs_inst_class_stale ON interiority_experience_anchor_refs(agent_instance, origin_class, experience_id) WHERE stale = 1",
+        "idx_interiority_exp_anchor_refs_erase ON interiority_experience_anchor_refs(origin_relation_id)",
+        "idx_interiority_exp_tokens_unlinked ON interiority_experience_tokens(agent_instance, user_id, token, experience_id DESC, origin_class, origin_relation_id) WHERE origin_relation_id IS NULL",
+        "idx_interiority_exp_tokens_rel_elig ON interiority_experience_tokens(agent_instance, origin_relation_id, token, experience_id DESC, origin_class, user_id) WHERE anchor_eligible = 1",
+        "idx_interiority_exp_tokens_class_elig ON interiority_experience_tokens(agent_instance, origin_class, token, experience_id DESC, origin_relation_id, user_id) WHERE anchor_eligible = 1",
+        "idx_interiority_exp_tokens_unlinked_elig ON interiority_experience_tokens(agent_instance, user_id, token, experience_id DESC, origin_class, origin_relation_id) WHERE origin_relation_id IS NULL AND anchor_eligible = 1",
+        "idx_interiority_exp_tokens_scope_elig ON interiority_experience_tokens(agent_instance, token, experience_id DESC, origin_relation_id, origin_class, user_id) WHERE anchor_eligible = 1",
+        "idx_interiority_exp_tokens_rel_stale ON interiority_experience_tokens(agent_instance, origin_relation_id, token, experience_id) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_class_stale ON interiority_experience_tokens(agent_instance, origin_class, token, experience_id) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_unlinked_stale ON interiority_experience_tokens(agent_instance, user_id, token, experience_id) WHERE origin_relation_id IS NULL AND anchor_stale = 1",
+        "idx_interiority_exp_tokens_scope_stale ON interiority_experience_tokens(agent_instance, token, experience_id, origin_relation_id, origin_class, user_id) WHERE anchor_stale = 1",
+        "idx_interiority_exp_tokens_tok_stale ON interiority_experience_tokens(token, experience_id) WHERE anchor_stale = 1",
+        "idx_interiority_experiences_rel_id ON interiority_experiences(agent_instance, origin_relation_id, lifecycle_state, id DESC)",
+        "idx_interiority_experiences_class_id ON interiority_experiences(agent_instance, origin_class, lifecycle_state, id DESC)",
+        "idx_interiority_experiences_unlinked_id ON interiority_experiences(agent_instance, user_id, lifecycle_state, id DESC) WHERE origin_relation_id IS NULL",
+    ):
+        cursor.execute(f"CREATE INDEX IF NOT EXISTS {ddl}")
     _ensure_anchor_triggers(cursor)
 
 
@@ -443,7 +423,7 @@ def backfill_experience_anchor_refs(
                 )
                 cursor.execute(
                     "UPDATE interiority_experience_tokens"
-                    " SET anchor_eligible = ? WHERE experience_id = ?",
+                    " SET anchor_eligible = ?, anchor_stale = 0 WHERE experience_id = ?",
                     (eligible, exp_id),
                 )
                 batch_last_id = exp_id

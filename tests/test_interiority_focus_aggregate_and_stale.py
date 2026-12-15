@@ -1,6 +1,7 @@
 """Regression tests for authorized_aggregate SQL alignment and scoped stale revalidation."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -288,7 +289,7 @@ def _insert_stale_conv_exp(
 def test_stale_anchor_revalidation_scoped_to_query_and_bounds_sqlite_work(
     tmp_path, monkeypatch
 ):
-    """Out-of-scope stale anchors across instances/relations stay untouched and O(1)."""
+    """Out-of-scope and unrelated-topic stale anchors stay untouched and O(1)."""
     import core.db.interiority_store as store
 
     monkeypatch.setattr(store, "_MAX_TOKEN_SCAN_ROWS", 8)
@@ -344,8 +345,8 @@ def test_stale_anchor_revalidation_scoped_to_query_and_bounds_sqlite_work(
                         content=f"Outra relacao {idx} sobre prisma selenita.",
                     )
                 )
-            # Same instance and same relation, unrelated topic tokens (fixed count).
-            for idx in range(16):
+            # Same instance and same relation, unrelated topic tokens (scaled with stale_count).
+            for idx in range(stale_count):
                 out_of_scope_exp_ids.append(
                     _insert_stale_conv_exp(
                         db,
@@ -409,3 +410,77 @@ def test_stale_anchor_revalidation_scoped_to_query_and_bounds_sqlite_work(
     assert small["ids"] == large["ids"]
     assert large["list_steps"] <= small["list_steps"] * 1.2 + 200
     assert large["ctx_steps"] <= small["ctx_steps"] * 1.3 + 500
+
+
+def test_aggregate_edge_whitespace_and_unicode_digits_stay_eligible_on_update(
+    tmp_path, monkeypatch
+):
+    """Source updates accepted by is_globally_readable keep anchor_eligible=1 and focus results."""
+    import core.db.interiority_store as store
+
+    monkeypatch.setattr(store, "_MAX_TOKEN_SCAN_ROWS", 8)
+    monkeypatch.setattr(store, "_MAX_TOTAL_VALIDATED_ROWS", 8)
+
+    db = OfflineSQLiteDatabase(
+        str(tmp_path / "agg_unicode_ws.db"), agent_instance="inst_ag_norm"
+    )
+    try:
+        seed = _seed_aggregate_comparison_db(
+            db,
+            instance_id="inst_ag_norm",
+            text_template="Registro agregado valido {idx} sobre prisma selenita.",
+            count=2,
+        )
+        alice = seed["alice"]
+        target_gid, target_eid = seed["gap_ids"][-1], seed["exp_ids"][-1]
+        other_eid = seed["exp_ids"][0]
+
+        cases = [
+            (json.dumps(["\t research#1 \n"]), "\tworld\n"),
+            (json.dumps(["\r\nwork_run#7\t"]), "world"),
+            (json.dumps(["research#\u0661\u0662"], ensure_ascii=False), "world"),
+            (json.dumps(["\tresearch#\uff11\uff12\n"], ensure_ascii=False), "\nwork_reading\r"),
+        ]
+        for refs_json, source_kind in cases:
+            # First drop eligibility via invalid JSON, then update to accepted form.
+            db.conn.execute(
+                "UPDATE knowledge_gaps SET source_refs_json = ? WHERE id = ?",
+                ("[bad", target_gid),
+            )
+            assert db.conn.execute(
+                "SELECT MAX(anchor_eligible) FROM interiority_experience_tokens WHERE experience_id = ?",
+                (target_eid,),
+            ).fetchone()[0] == 0
+
+            db.conn.execute(
+                "UPDATE knowledge_gaps SET source_refs_json = ?, source_kind = ?, provenance_json = ? WHERE id = ?",
+                (refs_json, source_kind, '{"private_derived": false}', target_gid),
+            )
+            db.conn.commit()
+
+            row = dict(
+                db.conn.execute("SELECT * FROM knowledge_gaps WHERE id = ?", (target_gid,)).fetchone()
+            )
+            assert is_globally_readable(row, agent_instance="inst_ag_norm") is True
+            verdict = verify_anchor_support(
+                db,
+                [f"knowledge_gap#{target_gid}"],
+                agent_instance="inst_ag_norm",
+                relation_id=alice["relation_id"],
+                participant_user_id="alice",
+            )["refs"][f"knowledge_gap#{target_gid}"]
+            assert verdict == "verified"
+            assert db.conn.execute(
+                "SELECT MIN(anchor_eligible) FROM interiority_experience_tokens WHERE experience_id = ?",
+                (target_eid,),
+            ).fetchone()[0] == 1
+
+            ctx = alice["adapter"].call(
+                "context.retrieve",
+                {**alice["claims"], "focus": "prisma selenita", "limit": 2},
+            )
+            exp_items = [it for it in ctx["items"] if it["item_kind"] == "experience"]
+            assert [it["item_id"] for it in exp_items] == [target_eid, other_eid]
+            assert all(it["anchor_valid"] is True for it in exp_items)
+    finally:
+        db.close()
