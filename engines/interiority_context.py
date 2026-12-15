@@ -27,12 +27,13 @@ admitidas e elaboracoes registradas. Garantias do contrato M0 (Secoes 3.4 e 4):
 from __future__ import annotations
 
 import logging
-import re
-import unicodedata
 from typing import Any, Dict, List
 
 from core.db.db_lock import db_lock
 from core.db.derived_corrections import blocked_records
+from core.db.interiority_anchor_eval import (
+    has_direct_polarity_conflict as _has_direct_polarity_conflict,
+)
 from core.db.interiority_elaborations import list_elaborations_in_scope, voices_for
 from core.db.interiority_store import (
     DEFAULT_CONTEXT_LIMIT,
@@ -42,6 +43,7 @@ from core.db.interiority_store import (
     VOICE_CORO,
     list_experiences_in_scope,
 )
+from core.db.cognitive_provenance import normalize_source_refs
 from core.db.knowledge_question_anchors import verify_anchor_support
 from core.db.knowledge_questions import (
     DEFAULT_RETRIEVAL_STATES,
@@ -57,15 +59,39 @@ logger = logging.getLogger(__name__)
 def _current_anchor_support(
     db: Any, refs: Any, *, scope: Dict[str, Any], participant_user_id: str,
     content: Any = "",
+    ref_verdict_cache: Dict[str, str] | None = None,
+    conv_sources_cache: Dict[int, List[str]] | None = None,
 ) -> Dict[str, Any]:
     """Recheck each contextual item's evidence at the moment it is served."""
-    support = verify_anchor_support(
-        db,
-        refs,
-        agent_instance=str(scope.get("instance") or ""),
-        relation_id=str(scope.get("relation") or "") or None,
-        participant_user_id=participant_user_id,
-    )
+    if ref_verdict_cache is None:
+        support = verify_anchor_support(
+            db,
+            refs,
+            agent_instance=str(scope.get("instance") or ""),
+            relation_id=str(scope.get("relation") or "") or None,
+            participant_user_id=participant_user_id,
+        )
+    else:
+        normalized = normalize_source_refs(refs)
+        uncached = [ref for ref in normalized if ref not in ref_verdict_cache]
+        if uncached:
+            fresh = verify_anchor_support(
+                db,
+                uncached,
+                agent_instance=str(scope.get("instance") or ""),
+                relation_id=str(scope.get("relation") or "") or None,
+                participant_user_id=participant_user_id,
+            )
+            if fresh.get("checked_at"):
+                ref_verdict_cache["__checked_at__"] = str(fresh["checked_at"])
+            for ref, verdict in (fresh.get("refs") or {}).items():
+                ref_verdict_cache[ref] = verdict
+        support = {
+            "supported": False,
+            "pending_review": False,
+            "refs": {ref: ref_verdict_cache[ref] for ref in normalized if ref in ref_verdict_cache},
+            "checked_at": ref_verdict_cache.get("__checked_at__", ""),
+        }
     # Provenance proves where a statement came from, not that an old
     # paraphrase still matches an edited source. Detect direct polarity
     # reversals in conversation-backed material and fail closed for that ref.
@@ -75,14 +101,19 @@ def _current_anchor_support(
             continue
         try:
             row_id = int(ref.rpartition("#")[2])
-            row = db.conn.execute(
-                "SELECT user_input, ai_response FROM conversations WHERE id=?",
-                (row_id,),
-            ).fetchone()
-            # Keep each speaker's propositions independent. Joining the two
-            # fields can make an unrelated user statement look like context
-            # for the assistant's polarity (or vice versa).
-            sources = [str(value or "") for value in row] if row else []
+            if conv_sources_cache is not None and row_id in conv_sources_cache:
+                sources = conv_sources_cache[row_id]
+            else:
+                row = db.conn.execute(
+                    "SELECT user_input, ai_response FROM conversations WHERE id=?",
+                    (row_id,),
+                ).fetchone()
+                # Keep each speaker's propositions independent. Joining the two
+                # fields can make an unrelated user statement look like context
+                # for the assistant's polarity (or vice versa).
+                sources = [str(value or "") for value in row] if row else []
+                if conv_sources_cache is not None:
+                    conv_sources_cache[row_id] = sources
             if any(_has_direct_polarity_conflict(str(content or ""), source)
                    for source in sources):
                 refs[ref] = "contradicted"
@@ -94,66 +125,6 @@ def _current_anchor_support(
     support["supported"] = bool(refs) and not blocking and not unverified
     support["pending_review"] = not blocking and unverified
     return support
-
-
-def _has_direct_polarity_conflict(item: str, source: str) -> bool:
-    """Detect explicit, same-subject reversals without cross-clause matches."""
-    opposites = {"paid": "unpaid", "unpaid": "paid", "complete": "incomplete",
-                 "incomplete": "complete", "accepted": "rejected",
-                 "rejected": "accepted", "active": "revoked",
-                 "revoked": "active", "true": "false", "false": "true"}
-
-    def proposition(text: str):
-        # Preserve the accented copula before accent folding. Otherwise ``é``
-        # becomes ``e`` and is mistaken for the clause conjunction.
-        normalized = text.casefold().replace("é", "__copula__")
-        normalized = unicodedata.normalize("NFKD", normalized)
-        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
-        # A line break separates independent propositions. Preserve it until
-        # after clause splitting so facts on adjacent lines cannot share a
-        # subject or polarity.
-        normalized = re.sub(r"[ \t\r\f\v]+", " ", normalized)
-        patterns = (
-            ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:concluid[oa]s?|complet[oa]s?))\b"),
-            ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:quitad[oa]s?|pag[oa]s?))\b"),
-            ("paid", r"\b(?:quitad[oa]s?|pag[oa]s?)\b"),
-            ("complete", r"\b(?:concluid[oa]s?|complet[oa]s?)\b"),
-            ("accepted", r"\b(?:aceit[oa]s?|aprovad[oa]s?)\b"),
-            ("rejected", r"\b(?:recusad[oa]s?|rejeitad[oa]s?)\b"),
-            ("active", r"\bativ[oa]s?\b"),
-            ("revoked", r"\b(?:revogad[oa]s?|cancelad[oa]s?)\b"),
-            ("true", r"\bverdadeir[oa]s?\b"),
-            ("false", r"\bfals[oa]s?\b"),
-        )
-        found = []
-        for clause in re.split(r"\n+|\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
-            for polarity, pattern in patterns:
-                match = re.search(pattern, clause)
-                if match:
-                    prefix = clause[:match.start()]
-                    subject_words = [word for word in re.findall(r"[a-z0-9]+", prefix)
-                                     if word not in {
-                        "o", "a", "os", "as", "um", "uma", "de", "do", "da", "esta", "estao",
-                        "foi", "foram", "esta", "estao", "e", "copula", "nao", "ja", "em", "ainda", "ficou", "segue",
-                    }]
-                    # Negation belongs to the polarity predicate, including
-                    # auxiliary constructions such as "nao foi aprovado".
-                    negated = re.search(r"\bnao\b(?:\s+\w+){0,2}\s*$", prefix)
-                    if negated:
-                        polarity = opposites.get(polarity, polarity)
-                    found.append((polarity, subject_words))
-                    break
-        return found
-    item_facts = proposition(item)
-    source_facts = proposition(source)
-    for item_polarity, item_subject in item_facts:
-        for source_polarity, source_subject in source_facts:
-            # Exact normalized subject sets treat an unqualified generic noun
-            # as the same entity while keeping distinct qualifiers separate.
-            same_subject = bool(item_subject) and item_subject == source_subject
-            if same_subject and opposites.get(item_polarity) == source_polarity:
-                return True
-    return False
 
 
 def _anchors_currently_valid(support: Dict[str, Any]) -> bool:
@@ -313,16 +284,45 @@ def _read_scope_context(
                 ),
             }
         )
+    blocked_experience_ids = {
+        int(record_id) for kind, record_id in blocked if kind == "experience"
+    }
+    experience_anchor_cache: Dict[int, Dict[str, Any]] = {}
+    anchor_ref_verdict_cache: Dict[str, str] = {}
+    conv_sources_cache: Dict[int, List[str]] = {}
+
+    def _experience_anchor_support(exp: Dict[str, Any]) -> Dict[str, Any]:
+        exp_id = int(exp["id"])
+        cached = experience_anchor_cache.get(exp_id)
+        if cached is None:
+            cached = _current_anchor_support(
+                db,
+                exp.get("source_refs"),
+                scope=scope,
+                participant_user_id=participant_user_id,
+                content=exp.get("content"),
+                ref_verdict_cache=anchor_ref_verdict_cache,
+                conv_sources_cache=conv_sources_cache,
+            )
+            experience_anchor_cache[exp_id] = cached
+        return cached
+
+    def _experience_anchor_valid(exp: Dict[str, Any]) -> bool:
+        return _anchors_currently_valid(_experience_anchor_support(exp))
+
     for experience in list_experiences_in_scope(
-        db, scope["visibility"], scope["params"], fetch
+        db,
+        scope["visibility"],
+        scope["params"],
+        max_items + 1,
+        focus=focus,
+        relation_id=scope.get("relation"),
+        exclude_ids=blocked_experience_ids,
+        focus_validator=_experience_anchor_valid,
     ):
         if ("experience", int(experience["id"])) in blocked:
             continue
-        anchor_support = _current_anchor_support(
-            db, experience.get("source_refs"), scope=scope,
-            participant_user_id=participant_user_id,
-            content=experience.get("content"),
-        )
+        anchor_support = _experience_anchor_support(experience)
         anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
             {
