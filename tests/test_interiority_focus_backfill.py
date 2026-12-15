@@ -55,8 +55,13 @@ def test_initial_token_index_backfill_recovers_after_interruption_and_reopen(
         pending_review=False,
     )
 
-    # Simulate a pre-upgrade DB: drop token index and progress tables while keeping experiences.
+    # Simulate a pre-upgrade DB: drop token/anchor index tables, triggers, and progress state.
+    for (trig_name,) in db.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_int_anc_%'"
+    ).fetchall():
+        db.conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
     db.conn.execute("DROP TABLE interiority_experience_tokens")
+    db.conn.execute("DROP TABLE interiority_experience_anchor_refs")
     db.conn.execute("DROP TABLE interiority_index_state")
     db.conn.commit()
     db.close()

@@ -406,7 +406,7 @@ def test_e2e_context_retrieve_bounds_distinct_anchors_and_preserves_authorized_r
             auth_best["experience_id"], auth_second["experience_id"],
         ]
         assert all(it["anchor_valid"] is True for it in exp_a)
-        assert calls_a == 27  # 25 distinct revoked + 2 authorized (blocked filtered in SQL)
+        assert calls_a <= 3  # revoked anchors excluded in partial index before scan/validation
         assert tracker_a.rows_by_table["interiority_experience_tokens"] <= 128
         assert tracker_a.exp_and_token_queries()
         assert all("OFFSET" not in sql.upper() for sql in tracker_a.exp_and_token_queries())
@@ -418,7 +418,12 @@ def test_e2e_context_retrieve_bounds_distinct_anchors_and_preserves_authorized_r
         monkeypatch.setattr(store, "_MAX_TOKEN_SCAN_ROWS", 8)
         monkeypatch.setattr(store, "_MAX_TOTAL_VALIDATED_ROWS", 8)
 
-        _, tracker_b, calls_b = _call_tracked("prisma selenita")
+        ctx_b, tracker_b, calls_b = _call_tracked("prisma selenita")
+        exp_b = [it for it in ctx_b["items"] if it["item_kind"] == "experience"]
+        assert [it["item_id"] for it in exp_b] == [
+            auth_best["experience_id"], auth_second["experience_id"],
+        ]
+        assert all(it["anchor_valid"] is True for it in exp_b)
         assert calls_b <= 8
         assert tracker_b.rows_by_table["interiority_experience_tokens"] <= 16
         assert len([s for s in tracker_b.sql_log if "FROM conversations" in s]) <= 8

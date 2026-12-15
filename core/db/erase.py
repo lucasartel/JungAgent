@@ -113,6 +113,7 @@ _ERASE_DELETE_TABLES = (
     "interiority_mcp_events",
     "interiority_mcp_host_anchors",
     "interiority_experience_tokens",
+    "interiority_experience_anchor_refs",
 )
 
 # Revisao da PR #59 (Rodada 5, conferencia de produtores): conteudo
@@ -532,7 +533,8 @@ _ERASE_FIELDS: Dict[str, list] = {
     ],
     "interiority_mcp_events": ["duration_ms", "tokens", "cost"],
     "interiority_mcp_host_anchors": ["host_operation", "operation_version"],
-    "interiority_experience_tokens": ["token"],
+    "interiority_experience_tokens": ["token", "anchor_eligible"],
+    "interiority_experience_anchor_refs": ["anchor_table", "anchor_row_id", "valid"],
     # M2 (item 3): pedido de correcao/retratacao de material derivado e a
     # trilha de revisao dos impactos. O alegado (action/reason/referencias) e
     # a decisao final (state/motivo) sao conteudo da Relation (mesmo criterio

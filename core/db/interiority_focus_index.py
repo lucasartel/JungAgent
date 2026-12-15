@@ -1,0 +1,448 @@
+"""Elegibilidade estrutural de ancoras para o indice de busca por foco.
+
+Mantem a tabela reversa ``interiority_experience_anchor_refs`` e triggers
+SQLite sobre as tabelas canonicas de ancora para atualizar
+``interiority_experience_tokens.anchor_eligible`` no momento da revogacao ou
+reautorizacao, evitando que texto retido ocupe orcamento sob tetos ativos.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from core.db.cognitive_provenance import normalize_source_refs
+from core.db.knowledge_question_anchors import _ANCHOR_TABLES
+
+ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs"
+
+ANCHOR_REFS_STATEMENT = (
+    "CREATE TABLE IF NOT EXISTS interiority_experience_anchor_refs ("
+    " experience_id INTEGER NOT NULL REFERENCES interiority_experiences(id),"
+    " origin_relation_id TEXT,"
+    " anchor_table TEXT NOT NULL,"
+    " anchor_row_id INTEGER NOT NULL,"
+    " valid INTEGER NOT NULL DEFAULT 1,"
+    " PRIMARY KEY (anchor_table, anchor_row_id, experience_id))"
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _existing_tables(cursor: sqlite3.Cursor) -> set[str]:
+    return {
+        str(row[0])
+        for row in cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+
+
+def _table_columns(cursor: sqlite3.Cursor, table: str) -> set[str]:
+    return {
+        str(row[1])
+        for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
+def _anchor_valid_sql(
+    table: str,
+    cols: set[str],
+    *,
+    alias: str,
+    has_corrections: bool,
+) -> str:
+    """Expressao SQL equivalente a ``_anchor_verdict`` para a tabela de ancora."""
+    if table == "interiority_mcp_host_anchors":
+        return (
+            f"CAST({alias}.agent_instance AS TEXT) = e.agent_instance"
+            " AND e.origin_relation_id IS NOT NULL AND e.origin_relation_id != ''"
+            f" AND CAST({alias}.origin_relation_id AS TEXT) = e.origin_relation_id"
+            f" AND CAST({alias}.participant_user_id AS TEXT) = e.user_id"
+            f" AND {alias}.origin_class = 'relation_private'"
+        )
+    if table == "interiority_experiences":
+        parts = [
+            f"CAST({alias}.agent_instance AS TEXT) = e.agent_instance",
+            "e.origin_relation_id IS NOT NULL AND e.origin_relation_id != ''",
+            f"CAST({alias}.origin_relation_id AS TEXT) = e.origin_relation_id",
+            f"{alias}.lifecycle_state = 'admitted'",
+        ]
+        if "origin_quarantined" in cols:
+            parts.append(f"COALESCE({alias}.origin_quarantined, 0) = 0")
+        if has_corrections:
+            parts.append(
+                "NOT EXISTS ("
+                " SELECT 1 FROM derived_correction_impacts dci"
+                " WHERE dci.agent_instance = e.agent_instance"
+                " AND COALESCE(dci.origin_relation_id, '') = COALESCE(e.origin_relation_id, '')"
+                " AND dci.record_kind = 'experience'"
+                f" AND dci.record_id = {alias}.id"
+                " AND dci.state IN ('pending', 'retracted')"
+                ")"
+            )
+        return " AND ".join(parts)
+
+    has_inst = "agent_instance" in cols
+    has_quar = "origin_quarantined" in cols
+    rel_col = (
+        "origin_relation_id"
+        if "origin_relation_id" in cols
+        else ("relation_id" if "relation_id" in cols else None)
+    )
+    has_class = "origin_class" in cols
+
+    parts: List[str] = []
+    if has_inst:
+        parts.append(
+            f"({alias}.agent_instance IS NULL"
+            f" OR CAST({alias}.agent_instance AS TEXT) = e.agent_instance)"
+        )
+        inst_ok = (
+            f"({alias}.agent_instance IS NOT NULL"
+            f" AND CAST({alias}.agent_instance AS TEXT) = e.agent_instance)"
+        )
+    else:
+        inst_ok = "0"
+    if has_quar:
+        parts.append(f"COALESCE({alias}.origin_quarantined, 0) = 0")
+    if has_class:
+        no_rel_valid = (
+            f"(({alias}.origin_class = 'instance_global' AND {inst_ok})"
+            f" OR {alias}.origin_class = 'authorized_aggregate')"
+        )
+    else:
+        no_rel_valid = inst_ok
+    if rel_col:
+        rel_present = (
+            f"({alias}.{rel_col} IS NOT NULL"
+            f" AND CAST({alias}.{rel_col} AS TEXT) != '')"
+        )
+        rel_match = (
+            "((e.origin_relation_id IS NULL OR e.origin_relation_id = '')"
+            f" OR CAST({alias}.{rel_col} AS TEXT) = e.origin_relation_id)"
+        )
+        parts.append(
+            f"(CASE WHEN {rel_present} THEN ({rel_match}) ELSE ({no_rel_valid}) END)"
+        )
+    else:
+        parts.append(f"({no_rel_valid})")
+    return " AND ".join(parts)
+
+
+def _sync_trigger(
+    cursor: sqlite3.Cursor,
+    existing_triggers: Dict[str, str],
+    name: str,
+    sql: str,
+) -> None:
+    desired = sql.strip()
+    if existing_triggers.get(name) == desired:
+        return
+    cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+    cursor.execute(desired)
+
+
+def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
+    tables = _existing_tables(cursor)
+    has_corrections = "derived_correction_impacts" in tables
+    existing_triggers = {
+        str(row[0]): str(row[1] or "").strip()
+        for row in cursor.execute(
+            "SELECT name, sql FROM sqlite_master"
+            " WHERE type='trigger' AND name LIKE 'trg_int_anc_%'"
+        ).fetchall()
+    }
+    for table in sorted(set(_ANCHOR_TABLES.values())):
+        if table not in tables:
+            continue
+        cols = _table_columns(cursor, table)
+        if "id" not in cols:
+            continue
+        del_name = f"trg_int_anc_del_{table}"
+        del_sql = (
+            f"CREATE TRIGGER {del_name} AFTER DELETE ON {table} BEGIN"
+            " UPDATE interiority_experience_anchor_refs SET valid = 0"
+            f" WHERE anchor_table = '{table}' AND anchor_row_id = OLD.id;"
+            " UPDATE interiority_experience_tokens SET anchor_eligible = 0"
+            " WHERE experience_id IN ("
+            " SELECT experience_id FROM interiority_experience_anchor_refs"
+            f" WHERE anchor_table = '{table}' AND anchor_row_id = OLD.id"
+            " ); END"
+        )
+        _sync_trigger(cursor, existing_triggers, del_name, del_sql)
+
+        if table == "interiority_mcp_host_anchors":
+            watch_candidates = (
+                "agent_instance", "origin_relation_id",
+                "participant_user_id", "origin_class",
+            )
+        elif table == "interiority_experiences":
+            watch_candidates = (
+                "agent_instance", "origin_relation_id",
+                "lifecycle_state", "origin_quarantined",
+            )
+        else:
+            watch_candidates = (
+                "agent_instance", "origin_relation_id", "relation_id",
+                "origin_quarantined", "origin_class",
+            )
+        watch_cols = [col for col in watch_candidates if col in cols]
+        if not watch_cols:
+            continue
+        valid_expr = _anchor_valid_sql(
+            table, cols, alias="NEW", has_corrections=has_corrections
+        )
+        upd_name = f"trg_int_anc_upd_{table}"
+        upd_sql = (
+            f"CREATE TRIGGER {upd_name}"
+            f" AFTER UPDATE OF {', '.join(watch_cols)} ON {table} BEGIN"
+            " UPDATE interiority_experience_anchor_refs SET valid = CASE WHEN EXISTS ("
+            " SELECT 1 FROM interiority_experiences e"
+            " WHERE e.id = interiority_experience_anchor_refs.experience_id"
+            f" AND ({valid_expr})"
+            " ) THEN 1 ELSE 0 END"
+            f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id;"
+            " UPDATE interiority_experience_tokens SET anchor_eligible = CASE WHEN EXISTS ("
+            " SELECT 1 FROM interiority_experience_anchor_refs r"
+            " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+            " AND r.valid = 0"
+            " ) THEN 0 ELSE 1 END"
+            " WHERE experience_id IN ("
+            " SELECT experience_id FROM interiority_experience_anchor_refs"
+            f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id"
+            " ); END"
+        )
+        _sync_trigger(cursor, existing_triggers, upd_name, upd_sql)
+
+    if has_corrections and "interiority_experiences" in tables:
+        exp_cols = _table_columns(cursor, "interiority_experiences")
+        exp_valid_expr = _anchor_valid_sql(
+            "interiority_experiences", exp_cols, alias="a", has_corrections=True
+        )
+        for suffix, event, ref_row in (
+            ("ins", "AFTER INSERT", "NEW"),
+            ("upd", "AFTER UPDATE OF state", "NEW"),
+            ("del", "AFTER DELETE", "OLD"),
+        ):
+            name = f"trg_int_anc_corr_{suffix}"
+            sql = (
+                f"CREATE TRIGGER {name} {event} ON derived_correction_impacts"
+                f" WHEN {ref_row}.record_kind = 'experience' BEGIN"
+                " UPDATE interiority_experience_anchor_refs SET valid = CASE WHEN EXISTS ("
+                " SELECT 1 FROM interiority_experiences e"
+                " JOIN interiority_experiences a"
+                " ON a.id = interiority_experience_anchor_refs.anchor_row_id"
+                " WHERE e.id = interiority_experience_anchor_refs.experience_id"
+                f" AND ({exp_valid_expr})"
+                " ) THEN 1 ELSE 0 END"
+                " WHERE anchor_table = 'interiority_experiences'"
+                f" AND anchor_row_id = {ref_row}.record_id;"
+                " UPDATE interiority_experience_tokens SET anchor_eligible = CASE WHEN EXISTS ("
+                " SELECT 1 FROM interiority_experience_anchor_refs r"
+                " WHERE r.experience_id = interiority_experience_tokens.experience_id"
+                " AND r.valid = 0"
+                " ) THEN 0 ELSE 1 END"
+                " WHERE experience_id IN ("
+                " SELECT experience_id FROM interiority_experience_anchor_refs"
+                " WHERE anchor_table = 'interiority_experiences'"
+                f" AND anchor_row_id = {ref_row}.record_id"
+                " ); END"
+            )
+            _sync_trigger(cursor, existing_triggers, name, sql)
+
+
+def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
+    """Cria tabela reversa de ancoras, coluna ``anchor_eligible``, indices e triggers."""
+    cursor.execute(ANCHOR_REFS_STATEMENT)
+    tok_cols = _table_columns(cursor, "interiority_experience_tokens")
+    if "anchor_eligible" not in tok_cols:
+        cursor.execute(
+            "ALTER TABLE interiority_experience_tokens"
+            " ADD COLUMN anchor_eligible INTEGER NOT NULL DEFAULT 1"
+        )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_exp ON "
+        "interiority_experience_anchor_refs(experience_id, valid)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_anchor_refs_erase ON "
+        "interiority_experience_anchor_refs(origin_relation_id)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_unlinked ON "
+        "interiority_experience_tokens"
+        "(agent_instance, user_id, token, experience_id DESC,"
+        " origin_class, origin_relation_id)"
+        " WHERE origin_relation_id IS NULL"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_rel_elig ON "
+        "interiority_experience_tokens"
+        "(agent_instance, origin_relation_id, token, experience_id DESC,"
+        " origin_class, user_id)"
+        " WHERE anchor_eligible = 1"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_class_elig ON "
+        "interiority_experience_tokens"
+        "(agent_instance, origin_class, token, experience_id DESC,"
+        " origin_relation_id, user_id)"
+        " WHERE anchor_eligible = 1"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_unlinked_elig ON "
+        "interiority_experience_tokens"
+        "(agent_instance, user_id, token, experience_id DESC,"
+        " origin_class, origin_relation_id)"
+        " WHERE origin_relation_id IS NULL AND anchor_eligible = 1"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_scope_elig ON "
+        "interiority_experience_tokens"
+        "(agent_instance, token, experience_id DESC,"
+        " origin_relation_id, origin_class, user_id)"
+        " WHERE anchor_eligible = 1"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_rel_id ON "
+        "interiority_experiences(agent_instance, origin_relation_id, lifecycle_state, id DESC)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_class_id ON "
+        "interiority_experiences(agent_instance, origin_class, lifecycle_state, id DESC)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_interiority_experiences_unlinked_id ON "
+        "interiority_experiences(agent_instance, user_id, lifecycle_state, id DESC)"
+        " WHERE origin_relation_id IS NULL"
+    )
+    _ensure_anchor_triggers(cursor)
+
+
+def index_experience_anchor_refs(
+    cursor: sqlite3.Cursor,
+    *,
+    experience_id: int,
+    origin_relation_id: Optional[str],
+    source_refs: Sequence[str],
+    tables_cache: Optional[set[str]] = None,
+    cols_cache: Optional[Dict[str, set[str]]] = None,
+) -> int:
+    """Registra ancoras da experiencia e devolve ``anchor_eligible`` (1 ou 0)."""
+    refs = normalize_source_refs(source_refs)
+    if not refs:
+        return 0
+    tables = tables_cache if tables_cache is not None else _existing_tables(cursor)
+    has_corrections = "derived_correction_impacts" in tables
+    all_valid = True
+    rows_to_insert: List[Tuple[int, Optional[str], str, int, int]] = []
+    for ref in refs:
+        prefix, _, raw_id = ref.rpartition("#")
+        table = _ANCHOR_TABLES.get(prefix)
+        try:
+            row_id = int(raw_id)
+        except ValueError:
+            all_valid = False
+            continue
+        if table is None:
+            all_valid = False
+            continue
+        valid = 0
+        if table in tables:
+            if cols_cache is not None and table in cols_cache:
+                cols = cols_cache[table]
+            else:
+                cols = _table_columns(cursor, table)
+                if cols_cache is not None:
+                    cols_cache[table] = cols
+            if "id" in cols:
+                valid_expr = _anchor_valid_sql(
+                    table, cols, alias="a", has_corrections=has_corrections
+                )
+                matched = cursor.execute(
+                    f"SELECT 1 FROM interiority_experiences e"
+                    f" JOIN {table} a ON a.id = ?"
+                    f" WHERE e.id = ? AND ({valid_expr}) LIMIT 1",
+                    (row_id, int(experience_id)),
+                ).fetchone()
+                valid = 1 if matched is not None else 0
+        if valid == 0:
+            all_valid = False
+        rows_to_insert.append(
+            (int(experience_id), origin_relation_id, table, row_id, valid)
+        )
+    if rows_to_insert:
+        cursor.executemany(
+            "INSERT OR REPLACE INTO interiority_experience_anchor_refs"
+            " (experience_id, origin_relation_id, anchor_table, anchor_row_id, valid)"
+            " VALUES (?, ?, ?, ?, ?)",
+            rows_to_insert,
+        )
+    return 1 if all_valid else 0
+
+
+def backfill_experience_anchor_refs(
+    conn: sqlite3.Connection,
+    *,
+    admitted_state: str,
+    batch_size: int = 200,
+) -> None:
+    """Migra ancoras e ``anchor_eligible`` em lotes retomaveis para bancos existentes."""
+    step = max(1, int(batch_size))
+    cursor = conn.cursor()
+    state_row = cursor.execute(
+        "SELECT last_experience_id, completed FROM interiority_index_state"
+        " WHERE index_name = ?",
+        (ANCHOR_ELIGIBILITY_INDEX_NAME,),
+    ).fetchone()
+    if state_row is not None and int(state_row[1]) == 1:
+        return
+    last_id = int(state_row[0]) if state_row is not None else 0
+    tables_cache = _existing_tables(cursor)
+    cols_cache: Dict[str, set[str]] = {}
+    while True:
+        rows = cursor.execute(
+            "SELECT id, origin_relation_id, source_refs_json"
+            " FROM interiority_experiences"
+            " WHERE lifecycle_state = ? AND id > ?"
+            " ORDER BY id ASC LIMIT ?",
+            (admitted_state, last_id, step),
+        ).fetchall()
+        try:
+            batch_last_id = last_id
+            for existing in rows:
+                exp_id = int(existing[0])
+                refs = json.loads(existing[2] or "[]")
+                eligible = index_experience_anchor_refs(
+                    cursor,
+                    experience_id=exp_id,
+                    origin_relation_id=existing[1],
+                    source_refs=refs,
+                    tables_cache=tables_cache,
+                    cols_cache=cols_cache,
+                )
+                cursor.execute(
+                    "UPDATE interiority_experience_tokens"
+                    " SET anchor_eligible = ? WHERE experience_id = ?",
+                    (eligible, exp_id),
+                )
+                batch_last_id = exp_id
+            done = 1 if len(rows) < step else 0
+            cursor.execute(
+                "INSERT OR REPLACE INTO interiority_index_state"
+                " (index_name, last_experience_id, completed, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (ANCHOR_ELIGIBILITY_INDEX_NAME, batch_last_id, done, _now_iso()),
+            )
+            conn.commit()
+            last_id = batch_last_id
+        except Exception:
+            if getattr(conn, "in_transaction", False):
+                conn.rollback()
+            raise
+        if done:
+            break

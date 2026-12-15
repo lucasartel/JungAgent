@@ -39,6 +39,16 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
 from core.db.db_lock import db_lock, db_write
+from core.db.interiority_focus_index import (
+    ANCHOR_ELIGIBILITY_INDEX_NAME,
+    backfill_experience_anchor_refs,
+    ensure_focus_index_schema,
+    index_experience_anchor_refs,
+)
+from core.db.interiority_focus_scopes import (
+    build_token_streams,
+    fetch_recency_experiences_in_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +200,7 @@ _EXPERIENCE_TOKENS_STATEMENT = (
     " origin_class TEXT NOT NULL,"
     " origin_relation_id TEXT,"
     " token TEXT NOT NULL,"
+    " anchor_eligible INTEGER NOT NULL DEFAULT 1,"
     " UNIQUE(experience_id, token))"
 )
 
@@ -225,10 +236,24 @@ def _index_experience_tokens(
     origin_class: str,
     origin_relation_id: Optional[str],
     content: str,
+    source_refs: Optional[Sequence[str]] = None,
+    tables_cache: Optional[set[str]] = None,
+    cols_cache: Optional[Dict[str, set[str]]] = None,
 ) -> None:
-    """Grava os termos normalizados da experiencia na tabela indexada."""
+    """Grava termos normalizados e elegibilidade de ancoras da experiencia."""
     from core.db.knowledge_unit_index import search_tokens
 
+    if source_refs is None:
+        anchor_eligible = 1
+    else:
+        anchor_eligible = index_experience_anchor_refs(
+            cursor,
+            experience_id=int(experience_id),
+            origin_relation_id=origin_relation_id,
+            source_refs=source_refs,
+            tables_cache=tables_cache,
+            cols_cache=cols_cache,
+        )
     tokens = search_tokens(content)
     if not tokens:
         return
@@ -236,8 +261,8 @@ def _index_experience_tokens(
         """
         INSERT OR IGNORE INTO interiority_experience_tokens
             (experience_id, agent_instance, user_id, origin_class,
-             origin_relation_id, token)
-        VALUES (?, ?, ?, ?, ?, ?)
+             origin_relation_id, token, anchor_eligible)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         [
             (
@@ -247,6 +272,7 @@ def _index_experience_tokens(
                 str(origin_class),
                 origin_relation_id,
                 tok,
+                int(anchor_eligible),
             )
             for tok in tokens
         ],
@@ -283,7 +309,7 @@ def _backfill_experience_tokens(
     while True:
         rows = cursor.execute(
             "SELECT id, agent_instance, user_id, origin_class,"
-            " origin_relation_id, content"
+            " origin_relation_id, content, source_refs_json"
             " FROM interiority_experiences"
             " WHERE lifecycle_state = ? AND id > ?"
             " ORDER BY id ASC LIMIT ?",
@@ -300,14 +326,22 @@ def _backfill_experience_tokens(
                     origin_class=str(existing[3]),
                     origin_relation_id=existing[4],
                     content=str(existing[5] or ""),
+                    source_refs=json.loads(existing[6] or "[]"),
                 )
                 batch_last_id = int(existing[0])
             done = 1 if len(rows) < step else 0
+            now = _now_iso()
             cursor.execute(
                 "INSERT OR REPLACE INTO interiority_index_state"
                 " (index_name, last_experience_id, completed, updated_at)"
                 " VALUES (?, ?, ?, ?)",
-                (_EXPERIENCE_TOKENS_INDEX_NAME, batch_last_id, done, _now_iso()),
+                (_EXPERIENCE_TOKENS_INDEX_NAME, batch_last_id, done, now),
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO interiority_index_state"
+                " (index_name, last_experience_id, completed, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (ANCHOR_ELIGIBILITY_INDEX_NAME, batch_last_id, done, now),
             )
             conn.commit()
             last_id = batch_last_id
@@ -342,6 +376,9 @@ def ensure_schema(db: Any) -> None:
     """
     if not hasattr(db, "conn"):
         return
+    from core.db.derived_corrections import ensure_schema as ensure_correction_schema
+
+    ensure_correction_schema(db)
     with db_lock(db):
         if getattr(db.conn, "in_transaction", False):
             return
@@ -417,8 +454,14 @@ def ensure_schema(db: Any) -> None:
                 "ALTER TABLE interiority_elaborations"
                 " ADD COLUMN subject TEXT NOT NULL DEFAULT ''"
             )
+        ensure_focus_index_schema(cursor)
         db.conn.commit()
         _backfill_experience_tokens(db.conn)
+        backfill_experience_anchor_refs(
+            db.conn,
+            admitted_state=EXPERIENCE_ADMITTED,
+            batch_size=_TOKEN_BACKFILL_BATCH_SIZE,
+        )
 
 
 def experience_item(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -562,6 +605,7 @@ def create_experience(
                     origin_class=origin_class,
                     origin_relation_id=origin_relation_id,
                     content=content,
+                    source_refs=list(source_refs),
                 )
         except sqlite3.Error:
             logger.exception(
@@ -672,49 +716,14 @@ def _select_focus_candidate_hits(
 
     token_states: List[Dict[str, Any]] = []
     for tok in unique_tokens:
-        if relation_id:
-            streams = [
-                {
-                    "base_where": (
-                        "agent_instance = ? AND origin_relation_id = ?"
-                        f" AND token = ? AND ({visibility})"
-                    ),
-                    "base_params": (instance, relation_id, tok, *vis_params),
-                    "cursor_id": None,
-                    "exhausted": False,
-                },
-                {
-                    "base_where": (
-                        "agent_instance = ? AND origin_class = ?"
-                        f" AND token = ? AND ({visibility})"
-                    ),
-                    "base_params": (instance, "instance_global", tok, *vis_params),
-                    "cursor_id": None,
-                    "exhausted": False,
-                },
-                {
-                    "base_where": (
-                        "agent_instance = ? AND origin_class = ?"
-                        f" AND token = ? AND ({visibility})"
-                    ),
-                    "base_params": (instance, "authorized_aggregate", tok, *vis_params),
-                    "cursor_id": None,
-                    "exhausted": False,
-                },
-            ]
-        else:
-            streams = [
-                {
-                    "base_where": (
-                        f"agent_instance = ? AND token = ? AND ({visibility})"
-                    ),
-                    "base_params": (instance, tok, *vis_params),
-                    "cursor_id": None,
-                    "exhausted": False,
-                }
-            ]
-        for stream in streams:
-            stream["batch_size"] = 0
+        streams = build_token_streams(
+            visibility,
+            instance,
+            vis_params,
+            relation_id=relation_id,
+            token=tok,
+            require_anchor_eligible=focus_validator is not None,
+        )
         token_states.append(
             {
                 "tok": tok,
@@ -994,14 +1003,15 @@ def list_experiences_in_scope(
         if sql_excluded or not excluded
         else max_limit + len(selected_ids) + len(excluded)
     )
-    rows = db.conn.execute(
-        f"""
-        SELECT * FROM interiority_experiences
-        WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?{excluded_clause}
-        ORDER BY id DESC LIMIT ?
-        """,
-        (*params, EXPERIENCE_ADMITTED, *sql_excluded, recency_fetch),
-    ).fetchall()
+    rows = fetch_recency_experiences_in_scope(
+        db.conn,
+        visibility,
+        params,
+        admitted_state=EXPERIENCE_ADMITTED,
+        sql_excluded=sql_excluded,
+        excluded_clause=excluded_clause,
+        fetch_limit=recency_fetch,
+    )
     for row in rows:
         item = experience_item(dict(row))
         exp_id = int(item["id"])

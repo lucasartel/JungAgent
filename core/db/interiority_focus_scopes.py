@@ -1,0 +1,265 @@
+"""Decomposicao de escopo de visibilidade em faixas indexadas no SQLite.
+
+Restringe a varredura dos indices ``interiority_experience_tokens`` e
+``interiority_experiences`` ao escopo efetivo da consulta (com ou sem
+``relation_id``), evitando que o SQLite percorra registros fora do escopo antes
+de aplicar o filtro de visibilidade.
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_RE_ORIGIN_CLASS_EQ = re.compile(r"^origin_class\s*=\s*\?$", re.IGNORECASE)
+_RE_ORIGIN_CLASS_IN = re.compile(
+    r"^origin_class\s+IN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)$", re.IGNORECASE
+)
+_RE_ORIGIN_REL_EQ = re.compile(r"^origin_relation_id\s*=\s*\?$", re.IGNORECASE)
+_RE_UNLINKED_USER_A = re.compile(
+    r"^origin_relation_id\s+IS\s+NULL\s+AND\s+user_id\s*=\s*\?$", re.IGNORECASE
+)
+_RE_UNLINKED_USER_B = re.compile(
+    r"^user_id\s*=\s*\?\s+AND\s+origin_relation_id\s+IS\s+NULL$", re.IGNORECASE
+)
+
+
+def _strip_outer_parens(expr: str) -> str:
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(text) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _split_top_level_or(expr: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    upper = expr.upper()
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+        elif (
+            depth == 0
+            and upper[i : i + 2] == "OR"
+            and (i == 0 or not (upper[i - 1].isalnum() or upper[i - 1] == "_"))
+            and (i + 2 == n or not (upper[i + 2].isalnum() or upper[i + 2] == "_"))
+        ):
+            parts.append(expr[start:i].strip())
+            i += 2
+            start = i
+        else:
+            i += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def parse_visibility_branches(
+    visibility: str, vis_params: Sequence[Any]
+) -> Optional[List[Tuple[str, Any]]]:
+    """Decompoe clausulas de visibilidade canonicas em ramos indexaveis."""
+    cleaned = _strip_outer_parens(str(visibility or ""))
+    if not cleaned:
+        return None
+    branches: List[Tuple[str, Any]] = []
+    seen: set[Tuple[str, Any]] = set()
+    cursor = 0
+    for raw_branch in _split_top_level_or(cleaned):
+        clause = _strip_outer_parens(raw_branch)
+        if _RE_ORIGIN_CLASS_EQ.match(clause):
+            if cursor >= len(vis_params):
+                return None
+            item = ("origin_class", vis_params[cursor])
+            cursor += 1
+            if item not in seen:
+                seen.add(item)
+                branches.append(item)
+        elif _RE_ORIGIN_CLASS_IN.match(clause):
+            count = clause.count("?")
+            if cursor + count > len(vis_params):
+                return None
+            for val in vis_params[cursor : cursor + count]:
+                item = ("origin_class", val)
+                if item not in seen:
+                    seen.add(item)
+                    branches.append(item)
+            cursor += count
+        elif _RE_ORIGIN_REL_EQ.match(clause):
+            if cursor >= len(vis_params):
+                return None
+            item = ("origin_relation_id", vis_params[cursor])
+            cursor += 1
+            if item not in seen:
+                seen.add(item)
+                branches.append(item)
+        elif _RE_UNLINKED_USER_A.match(clause) or _RE_UNLINKED_USER_B.match(clause):
+            if cursor >= len(vis_params):
+                return None
+            item = ("unlinked_user", vis_params[cursor])
+            cursor += 1
+            if item not in seen:
+                seen.add(item)
+                branches.append(item)
+        else:
+            return None
+    if cursor != len(vis_params) or not branches:
+        return None
+    return branches
+
+
+def build_token_streams(
+    visibility: str,
+    instance: Any,
+    vis_params: Sequence[Any],
+    *,
+    relation_id: Optional[str],
+    token: str,
+    require_anchor_eligible: bool,
+) -> List[Dict[str, Any]]:
+    """Constroi streams indexados por faixa de escopo sem varredura fora do escopo."""
+    elig_clause = " AND anchor_eligible = 1" if require_anchor_eligible else ""
+    branches = parse_visibility_branches(visibility, vis_params)
+    streams: List[Dict[str, Any]] = []
+    if branches is not None:
+        ordered = sorted(
+            branches,
+            key=lambda b: 0 if b[0] == "origin_relation_id" else 1,
+        )
+        for kind, val in ordered:
+            if kind == "origin_relation_id":
+                base_where = (
+                    "agent_instance = ? AND origin_relation_id = ? AND token = ?"
+                    f"{elig_clause} AND ({visibility})"
+                )
+                base_params = (instance, val, token, *vis_params)
+            elif kind == "origin_class":
+                base_where = (
+                    "agent_instance = ? AND origin_class = ? AND token = ?"
+                    f"{elig_clause} AND ({visibility})"
+                )
+                base_params = (instance, val, token, *vis_params)
+            else:
+                base_where = (
+                    "agent_instance = ? AND origin_relation_id IS NULL"
+                    f" AND user_id = ? AND token = ?{elig_clause}"
+                    f" AND ({visibility})"
+                )
+                base_params = (instance, val, token, *vis_params)
+            streams.append(
+                {
+                    "base_where": base_where,
+                    "base_params": base_params,
+                    "cursor_id": None,
+                    "exhausted": False,
+                    "batch_size": 0,
+                }
+            )
+        return streams
+
+    if relation_id:
+        for pred, val in (
+            ("origin_relation_id = ?", relation_id),
+            ("origin_class = ?", "instance_global"),
+            ("origin_class = ?", "authorized_aggregate"),
+        ):
+            streams.append(
+                {
+                    "base_where": (
+                        f"agent_instance = ? AND {pred} AND token = ?"
+                        f"{elig_clause} AND ({visibility})"
+                    ),
+                    "base_params": (instance, val, token, *vis_params),
+                    "cursor_id": None,
+                    "exhausted": False,
+                    "batch_size": 0,
+                }
+            )
+        return streams
+
+    return [
+        {
+            "base_where": (
+                f"agent_instance = ? AND token = ?{elig_clause} AND ({visibility})"
+            ),
+            "base_params": (instance, token, *vis_params),
+            "cursor_id": None,
+            "exhausted": False,
+            "batch_size": 0,
+        }
+    ]
+
+
+def fetch_recency_experiences_in_scope(
+    conn: sqlite3.Connection,
+    visibility: str,
+    params: Sequence[Any],
+    *,
+    admitted_state: str,
+    sql_excluded: Sequence[int],
+    excluded_clause: str,
+    fetch_limit: int,
+) -> List[Any]:
+    """Busca experiencias recentes usando faixas indexadas do escopo em uma unica query."""
+    instance = params[0]
+    vis_params = tuple(params[1:])
+    branches = parse_visibility_branches(visibility, vis_params)
+    if branches is None:
+        return conn.execute(
+            f"""
+            SELECT * FROM interiority_experiences
+            WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?{excluded_clause}
+            ORDER BY id DESC LIMIT ?
+            """,
+            (*params, admitted_state, *sql_excluded, fetch_limit),
+        ).fetchall()
+
+    subqueries: List[str] = []
+    query_params: List[Any] = []
+    for kind, val in branches:
+        if kind == "origin_relation_id":
+            pred = "origin_relation_id = ?"
+        elif kind == "origin_class":
+            pred = "origin_class = ?"
+        else:
+            pred = "origin_relation_id IS NULL AND user_id = ?"
+        subqueries.append(
+            "SELECT * FROM ("
+            " SELECT * FROM interiority_experiences"
+            f" WHERE agent_instance = ? AND {pred} AND lifecycle_state = ?"
+            f" AND ({visibility}){excluded_clause}"
+            " ORDER BY id DESC LIMIT ?"
+            ")"
+        )
+        query_params.extend(
+            [instance, val, admitted_state, *vis_params, *sql_excluded, fetch_limit]
+        )
+
+    if len(subqueries) == 1:
+        sql = subqueries[0]
+    else:
+        sql = (
+            "SELECT * FROM ("
+            + " UNION ".join(subqueries)
+            + ") ORDER BY id DESC LIMIT ?"
+        )
+        query_params.append(fetch_limit)
+    return conn.execute(sql, query_params).fetchall()
