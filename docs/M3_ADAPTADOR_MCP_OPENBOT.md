@@ -226,9 +226,12 @@ Em todas as chamadas de ferramenta abaixo, o cliente envia `tools/call` em JSON-
        `anchor_valid == true`, `anchor_support.refs` com veredito `"verified"` e
        `scope_label` (`origin_class`, `origin_relation_id`) compatível com a
        `Relation` da credencial;
-     - `posture` (presente somente quando houver snapshot do dia com fontes
-       verificadas), `proactivity_enabled`, `will_signal` (passivo/não executor)
-       e `identity_reflection` (apenas crenças nucleares com fontes vigentes).
+     - `posture` (chave sempre presente; seu valor é `null` quando falta um
+       snapshot do dia com fontes verificadas — retorno esperado em um vínculo
+       novo de ensaio — e traz o objeto da postura apenas quando esse snapshot
+       existe e tem fontes verificadas), `proactivity_enabled`, `will_signal`
+       (passivo/não executor) e `identity_reflection` (apenas crenças nucleares
+       com fontes vigentes).
    - Validar idempotência:
      - Repetir `conversation.exchange` com a **mesma** `idempotency_key` e o
        **mesmo** `content`: esperar `experience.reused == true` e o mesmo
@@ -267,22 +270,35 @@ Em todas as chamadas de ferramenta abaixo, o cliente envia `tools/call` em JSON-
    - Conferir em `context.retrieve` (parseando `result.content[0].text`):
      - `scope` (`agent_instance`, `relation_id`) igual ao vínculo da credencial e
        `scope_label` (`origin_class`, `origin_relation_id`) compatível em cada item;
-     - `items[]` retornando os registros da sessão anterior com `source_refs`
-       preservadas (`mcp_host#<id>`, `experience#<id>` e, quando a elaboração
-       tiver recebido `gap_id` ou houver questão aberta, `knowledge_gap#<id>`);
+     - `items[]` retornando os registros da sessão anterior identificados por
+       `item_kind` e `item_id`, conferindo `source_refs` por tipo: a experiência
+       (`item_kind == "experience"`, `item_id == <experience_id>`) conserva
+       `mcp_host#<id>`; a questão opcional (`item_kind == "question"`,
+       `item_id == <gap_id>`) referencia `experience#<experience_id>` conforme
+       enviado em `question.propose`; e a elaboração (`item_kind == "elaboration"`,
+       `item_id == <elaboration_id>`) preserva as âncoras usadas na chamada
+       (`mcp_host#<id>` / `experience#<experience_id>`) e inclui
+       `knowledge_gap#<gap_id>` apenas quando `elaboration.elaborate` tiver
+       recebido aquele `gap_id` (a existência de uma questão aberta, por si só,
+       não exige `knowledge_gap#<id>` no recorte);
      - em cada item, `anchor_valid == true` e `anchor_support.refs` com veredito
        `"verified"` reavaliado na leitura;
      - `epistemic_class` (`source_report`, `open_question`, `interpretation`),
        `out_of_personal_scope` e `correction_withheld`.
    - Conferir em `question.query`: procurar o ID da questão (`items[].id == <gap_id>`)
      somente se `question.propose` tiver criado a questão na Etapa 3.
-   - Chamar `observability.query` e verificar que todas as chamadas de ferramentas
-     (`tools/call`) que alcançaram o adaptador no ensaio constam com `operation`,
-     `contract_version`, `duration_ms`, `status`, `error_code`, `tokens` e `cost`,
-     sem vazar texto privado, prompts, claims ou segredos. Chamadas de handshake/controle
-     (`initialize`, `notifications/initialized`, `ping`, `tools/list`) e recusas
-     anteriores ao adaptador (HTTP `401`, parse/método inválido ou claims
-     divergentes recusados com `-32602` na rota) ficam fora dessa consulta.
+   - Chamar `observability.query` e limitar a conferência aos eventos persistidos
+     para o vínculo autenticado (`agent_instance`, `relation_id`) anteriores à
+     própria chamada de `observability.query`, dentro do `limit` informado
+     (1 a 500, padrão 100, em ordem do mais recente para o mais antigo), com
+     `operation`, `contract_version`, `duration_ms`, `status`, `error_code`,
+     `tokens` e `cost`, sem vazar texto privado, prompts, claims ou segredos.
+     Chamadas de handshake/controle (`initialize`, `notifications/initialized`,
+     `ping`, `tools/list`), recusas anteriores ao adaptador (HTTP `401`,
+     parse/método inválido ou claims divergentes recusados com `-32602` na rota)
+     e chamadas `tools/call` que falham no adaptador antes de definir o escopo
+     (como `unknown_operation`, `invalid_arguments` ou falha prévia de identidade,
+     cujo registro fica apenas em memória) não aparecem nessa consulta.
 
 ### Resultados esperados para cenários negativos, custo e falhas
 
