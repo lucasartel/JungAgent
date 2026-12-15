@@ -255,9 +255,13 @@ Em todas as chamadas de ferramenta abaixo, o cliente envia `tools/call` em JSON-
        elaboração deve usar o conteúdo da experiência;
      - `gap_id: <gap_id>` quando houver questão criada na etapa anterior (e
        `subject` sintético opcional).
-   - Esperar no JSON de `result.content[0].text`: `status == "completed"`, vozes
-     `canto`, `contracanto` e `coro` persistidas com teto de 2.000 tokens por voz
-     e `anchor_support` gravado.
+   - Esperar no JSON de `result.content[0].text`: `status == "completed"`, `voices`
+     com `canto`, `contracanto` e `coro` (`status == "recorded"` em cada voz) e
+     `anchor_support` gravado. A resposta da ferramenta não expõe contagem de
+     tokens por voz; o teto de 2.000 tokens de saída (`max_tokens=2000` por voz)
+     é imposto pelo gerador nas chamadas enviadas ao provedor LLM (enquanto o
+     agregado total da operação pode ser conferido depois em `tokens` de
+     `observability.query`).
    - Fechar o ciclo com `cycle.record_result` (`cycle_ref` igual ao da Etapa 2,
      `status: "ok"`), esperando `result == "ok"` e
      `execution_confirmed == "confirmed"`.
@@ -276,11 +280,13 @@ Em todas as chamadas de ferramenta abaixo, o cliente envia `tools/call` em JSON-
        `mcp_host#<id>`; a questão opcional (`item_kind == "question"`,
        `item_id == <gap_id>`) referencia `experience#<experience_id>` conforme
        enviado em `question.propose`; e a elaboração (`item_kind == "elaboration"`,
-       `item_id == <elaboration_id>`) preserva as âncoras usadas na chamada
-       (`mcp_host#<id>` / `experience#<experience_id>`) e inclui
-       `knowledge_gap#<gap_id>` apenas quando `elaboration.elaborate` tiver
-       recebido aquele `gap_id` (a existência de uma questão aberta, por si só,
-       não exige `knowledge_gap#<id>` no recorte);
+       `item_id == <elaboration_id>`) preserva as âncoras válidas já enviadas em
+       `source_refs` (bem como as âncoras da experiência quando `experience_id`
+       é informado) e acrescenta automaticamente `knowledge_gap#<gap_id>` quando
+       `gap_id` é passado em `elaboration.elaborate`. No exemplo que envia
+       apenas `experience#<experience_id>` em `source_refs` (sem `gap_id`), a
+       existência de uma questão aberta, por si só, não acrescenta essa
+       referência;
      - em cada item, `anchor_valid == true` e `anchor_support.refs` com veredito
        `"verified"` reavaliado na leitura;
      - `epistemic_class` (`source_report`, `open_question`, `interpretation`),
