@@ -4,12 +4,13 @@ Permite avaliar conflitos diretos de polaridade diretamente em
 ``trg_int_anc_upd_conversations`` sem UDFs Python persistidas, distinguindo
 imediatamente edicoes benignas de contradicoes no momento da escrita.
 
-Cobre 100% do espectro Unicode (incluindo letras acentuadas, ``ß``/``ẞ``,
-emojis, cirilico, grego, CJK, ligaduras, espacos/delimitadores Unicode e marcas
-combinantes) com paridade exata ao pipeline ``casefold -> replace('é') -> NFKD
--> strip combining`` do avaliador Python. Apenas linhas sem
-``polarity_claims_json`` migrado ou contendo byte NUL (``char(0)``) caem no
-fallback ``stale = 1`` (fail-closed) para reconciliacao em Python sob teto.
+Cobre 100% do espectro Unicode — incluindo letras acentuadas, ``ß``/``ẞ``,
+emojis, cirilico, grego, CJK, ligaduras, espacos/delimitadores Unicode, marcas
+combinantes e byte NUL (``char(0)`` via fatiamento BLOB) — com paridade exata
+ao pipeline ``casefold -> replace('é') -> NFKD -> strip combining`` do avaliador
+Python. Linhas sem ``polarity_claims_json`` migrado (ou com JSON invalido)
+tambem sao avaliadas sincronamente contra ``interiority_experiences.content``,
+sem gerar pendencias ``stale = 1`` nas atualizacoes de conversa.
 """
 from __future__ import annotations
 
@@ -29,25 +30,18 @@ from core.db.interiority_anchor_eval import (
 # common combining diacritics, and typographic punctuation (0 recursion).
 _SQL_FOLD_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("É", "__copula__"), ("é", "__copula__"),
-    ("Á", "a"), ("À", "a"), ("Â", "a"), ("Ã", "a"), ("Ä", "a"), ("Å", "a"),
-    ("á", "a"), ("à", "a"), ("â", "a"), ("ã", "a"), ("ä", "a"), ("å", "a"),
-    ("È", "e"), ("Ê", "e"), ("Ë", "e"), ("è", "e"), ("ê", "e"), ("ë", "e"),
-    ("Í", "i"), ("Ì", "i"), ("Î", "i"), ("Ï", "i"),
-    ("í", "i"), ("ì", "i"), ("î", "i"), ("ï", "i"),
-    ("Ó", "o"), ("Ò", "o"), ("Ô", "o"), ("Õ", "o"), ("Ö", "o"),
-    ("ó", "o"), ("ò", "o"), ("ô", "o"), ("õ", "o"), ("ö", "o"),
-    ("Ú", "u"), ("Ù", "u"), ("Û", "u"), ("Ü", "u"),
-    ("ú", "u"), ("ù", "u"), ("û", "u"), ("ü", "u"),
+    *((c, "a") for c in "ÁÀÂÃÄÅáàâãäå"),
+    *((c, "e") for c in "ÈÊËèêë"),
+    *((c, "i") for c in "ÍÌÎÏíìîï"),
+    *((c, "o") for c in "ÓÒÔÕÖóòôõö"),
+    *((c, "u") for c in "ÚÙÛÜúùûü"),
     ("Ç", "c"), ("ç", "c"), ("Ñ", "n"), ("ñ", "n"),
-    ("Ý", "y"), ("Ÿ", "y"), ("ý", "y"), ("ÿ", "y"),
+    *((c, "y") for c in "ÝŸýÿ"),
     ("ß", "ss"), ("ẞ", "ss"),
-    ("̀", ""), ("́", ""), ("̂", ""),
-    ("̃", ""), ("̈", ""), ("̧", ""),
+    *((c, "") for c in "\u0300\u0301\u0302\u0303\u0308\u0327"),
     ("…", "..."), ("‼", "!!"), ("⁉", "!?"), ("ℹ", "i"),
-    ("“", ":"), ("”", ":"), ("‘", ":"), ("’", ":"),
-    ("–", ":"), ("—", ":"), ("«", ":"), ("»", ":"),
-    ("•", ":"),
-    ("\t", " "), ("\r", " "), ("\f", " "), ("\v", " "),
+    *((c, ":") for c in "“”‘’–—«»•"),
+    *((c, " ") for c in "\t\r\f\v"),
 )
 
 _ASCII_SAFE_CHARS = "\n" + "".join(chr(cp) for cp in range(0x20, 0x7F))
@@ -169,13 +163,37 @@ def _sql_in(words: Iterable[str]) -> str:
     return "(" + ", ".join(_sql_lit(w) for w in words) + ")"
 
 
-def _build_fold_ctes(source_exprs: Sequence[str]) -> Tuple[str, str]:
+def _build_fold_ctes(
+    source_exprs: Sequence[str], *, content_expr: str | None = None, content_cond: str | None = None,
+) -> Tuple[str, str]:
     """Gera CTEs planos (profundidade <= 10) que dobram texto comum para ASCII."""
-    src_rows = " UNION ALL ".join(
-        f"SELECT {idx}, lower(COALESCE({expr}, ''))"
+    raw_rows = [
+        f"SELECT {idx}, CAST(COALESCE({expr}, '') AS BLOB)"
         for idx, expr in enumerate(source_exprs, start=1)
-    )
-    ctes = [f"_f0(sid, txt) AS ({src_rows})"]
+    ]
+    if content_expr is not None:
+        cond = f" WHERE {content_cond}" if content_cond else ""
+        raw_rows.append(f"SELECT 0, CAST(COALESCE({content_expr}, '') AS BLOB){cond}")
+    ctes = [
+        f"_raw(sid, b) AS ({' UNION ALL '.join(raw_rows)})",
+        (
+            "_nul(sid, rest, pos, acc) AS ("
+            " SELECT sid, b, instr(b, x'00'), '' FROM _raw WHERE instr(b, x'00') > 0"
+            " UNION ALL"
+            " SELECT sid,"
+            " CASE WHEN pos > 0 THEN substr(rest, pos + 1) ELSE x'' END,"
+            " CASE WHEN pos > 0 THEN instr(substr(rest, pos + 1), x'00') ELSE 0 END,"
+            " CASE WHEN pos > 0 THEN acc || CAST(substr(rest, 1, pos - 1) AS TEXT) || ':'"
+            "  ELSE acc || CAST(rest AS TEXT) END"
+            " FROM _nul WHERE length(rest) > 0)"
+        ),
+        (
+            "_f0(sid, txt) AS ("
+            " SELECT sid, lower(CAST(b AS TEXT)) FROM _raw WHERE instr(b, x'00') = 0"
+            " UNION ALL"
+            " SELECT sid, lower(acc) FROM _nul WHERE length(rest) = 0)"
+        ),
+    ]
     chunks = [
         _SQL_FOLD_REPLACEMENTS[i : i + 8]
         for i in range(0, len(_SQL_FOLD_REPLACEMENTS), 8)
@@ -191,22 +209,13 @@ def _build_fold_ctes(source_exprs: Sequence[str]) -> Tuple[str, str]:
     return ", ".join(ctes), f"_f{len(chunks)}"
 
 
-def _unsupported_predicate(col: str = "txt") -> str:
-    return f"(instr({col}, char(0)) > 0)"
-
-
-def build_unsupported_text_sql(source_exprs: Sequence[str]) -> str:
-    """Retorna expressao SQL booleana indicando texto com byte NUL (fora do SQLite)."""
-    if not source_exprs:
-        return "0"
-    checks = " OR ".join(f"instr(COALESCE({expr}, ''), char(0)) > 0" for expr in source_exprs)
-    return f"({checks})"
-
-
-def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
-    """Retorna bloco ``WITH RECURSIVE ...`` cujo ultimo CTE e ``_props(polarity, subject_key)``."""
-    fold_ctes, last_cte = _build_fold_ctes(source_exprs)
-    unsupported = _unsupported_predicate("txt")
+def build_polarity_propositions_cte(
+    source_exprs: Sequence[str], *, content_expr: str | None = None, content_cond: str | None = None,
+) -> str:
+    """Retorna bloco ``WITH RECURSIVE ...`` cujo ultimo CTE e ``_props(sid, polarity, subject_key)``."""
+    fold_ctes, last_cte = _build_fold_ctes(
+        source_exprs, content_expr=content_expr, content_cond=content_cond
+    )
     empty_glob, word_glob, special_glob, special_json = _unicode_fold_tables()
     safe_ascii_lit = _sql_lit(_ASCII_SAFE_CHARS)
     empty_glob_lit = _sql_lit(f"[{empty_glob}]")
@@ -249,7 +258,7 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
         f"WITH RECURSIVE {fold_ctes}, "
         "_uf(sid, phase, acc, rest, rem, ch) AS ("
         f" SELECT sid, 0, '', txt, '', '' FROM {last_cte}"
-        f" WHERE NOT {unsupported} AND {needs_ufold}"
+        f" WHERE {needs_ufold}"
         " UNION ALL"
         " SELECT sid,"
         " CASE WHEN phase = 0 THEN 1 ELSE 0 END,"
@@ -271,7 +280,7 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
         " FROM _uf WHERE (phase = 0 AND rest != '') OR phase = 1"
         "), "
         "_folded(sid, txt) AS ("
-        f" SELECT sid, txt FROM {last_cte} WHERE NOT {unsupported} AND NOT {needs_ufold}"
+        f" SELECT sid, txt FROM {last_cte} WHERE NOT {needs_ufold}"
         " UNION ALL"
         " SELECT sid, acc FROM _uf WHERE phase = 0 AND rest = ''"
         "), "
@@ -402,8 +411,8 @@ def build_polarity_propositions_cte(source_exprs: Sequence[str]) -> str:
         " ELSE acc END"
         " FROM _subj WHERE (phase = 0 AND rest != '') OR phase = 1"
         "), "
-        "_props(polarity, subject_key) AS ("
-        " SELECT polarity, acc FROM _subj WHERE phase = 0 AND rest = '' AND acc != ''"
+        "_props(sid, polarity, subject_key) AS ("
+        " SELECT sid, polarity, acc FROM _subj WHERE phase = 0 AND rest = '' AND acc != ''"
         ")"
     )
 
@@ -416,36 +425,43 @@ def build_conversation_polarity_trigger_sql(
     """Retorna expressoes ``(valid_sql, stale_sql)`` para ``trg_int_anc_upd_conversations``."""
     text_exprs = [f"NEW.{col}" for col in ("user_input", "ai_response") if col in cols]
     if not text_exprs:
-        return (
-            f"CASE WHEN {struct_exists} THEN 1 ELSE 0 END",
-            "0",
-        )
-    unsupported_sql = build_unsupported_text_sql(text_exprs)
-    props_cte = build_polarity_propositions_cte(text_exprs)
+        return f"CASE WHEN {struct_exists} THEN 1 ELSE 0 END", "0"
     claims_col = "interiority_experience_anchor_refs.polarity_claims_json"
+    claims_missing = (
+        f"(CASE WHEN typeof({claims_col}) = 'text' AND json_valid({claims_col})"
+        f" THEN json_type({claims_col}) != 'array' ELSE 1 END)"
+    )
+    content_expr = (
+        "(SELECT content FROM interiority_experiences"
+        " WHERE id = interiority_experience_anchor_refs.experience_id)"
+    )
+    props_cte = build_polarity_propositions_cte(
+        text_exprs, content_expr=content_expr, content_cond=claims_missing
+    )
+    opposite_match = " OR ".join(
+        f"(pe.polarity = {_sql_lit(k)} AND ps.polarity = {_sql_lit(v)})"
+        for k, v in sorted(POLARITY_OPPOSITES.items())
+    )
     conflict_exists = (
         f"EXISTS ({props_cte}"
-        f" SELECT 1 FROM _props p JOIN json_each({claims_col}) c"
-        " WHERE json_extract(c.value, '$[0]') = p.polarity"
-        " AND json_extract(c.value, '$[1]') = p.subject_key LIMIT 1)"
+        " SELECT 1 FROM _props ps WHERE ps.sid > 0 AND ("
+        f" CASE WHEN {claims_missing} THEN"
+        "  EXISTS (SELECT 1 FROM _props pe"
+        f"   WHERE pe.sid = 0 AND pe.subject_key = ps.subject_key AND ({opposite_match}))"
+        " ELSE"
+        f"  EXISTS (SELECT 1 FROM json_each({claims_col}) c"
+        "   WHERE json_extract(c.value, '$[0]') = ps.polarity"
+        "   AND json_extract(c.value, '$[1]') = ps.subject_key)"
+        " END"
+        " ) LIMIT 1)"
     )
-    claims_missing = f"({claims_col} IS NULL OR NOT json_valid({claims_col}))"
     valid_sql = (
         f"CASE WHEN NOT ({struct_exists}) THEN 0"
         f" WHEN {claims_col} = '[]' THEN 1"
-        f" WHEN {claims_missing} THEN valid"
-        f" WHEN ({unsupported_sql}) THEN valid"
         f" WHEN ({conflict_exists}) THEN 0"
         " ELSE 1 END"
     )
-    stale_sql = (
-        f"CASE WHEN NOT ({struct_exists}) THEN 0"
-        f" WHEN {claims_col} = '[]' THEN 0"
-        f" WHEN {claims_missing} THEN 1"
-        f" WHEN ({unsupported_sql}) THEN 1"
-        " ELSE 0 END"
-    )
-    return valid_sql, stale_sql
+    return valid_sql, "0"
 
 
 ANCHOR_POLARITY_MIGRATION_NAME = "experience_anchor_polarity_v1"

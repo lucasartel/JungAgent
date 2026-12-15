@@ -279,14 +279,14 @@ def _insert_stale_conv_exp(
         refusal_reason=None,
         pending_review=False,
     )
-    # Unmigrated polarity_claims_json=NULL produces a genuine stale=1 ref on conversation update.
+    # Simulate pre-existing legacy stale=1 refs in out-of-scope / unrelated-topic slices.
     db.conn.execute(
-        "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE experience_id = ?",
+        "UPDATE interiority_experience_anchor_refs SET stale = 1 WHERE experience_id = ?",
         (int(exp["id"]),),
     )
     db.conn.execute(
-        "UPDATE conversations SET user_input = 'O contrato foi aceito novamente Weiß.' WHERE id = ?",
-        (cid,),
+        "UPDATE interiority_experience_tokens SET anchor_eligible = 0, anchor_stale = 1 WHERE experience_id = ?",
+        (int(exp["id"]),),
     )
     return int(exp["id"])
 

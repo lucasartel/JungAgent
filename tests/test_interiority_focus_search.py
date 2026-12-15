@@ -377,73 +377,101 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
                 newer_eids.append(eid)
             contra_set = set(older_eids) | set(newer_eids)
 
-            # Batch 1 (fresh valid -> Weiß/Cyrillic/CJK in same batch): benign + newer contradicted.
-            db.conn.execute(
-                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                ("O contrato foi aceito Weiß Привет 日本語.", "Confirmado Weiß.", benign_cid),
-            )
-            db.conn.executemany(
-                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                [("O contrato foi recusado Weiß Привет 日本語.", "Cancelado Weiß.", cid) for cid in newer_cids],
-            )
-            db.conn.commit()
-            assert db.conn.execute("SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1").fetchone()[0] == 0
-            exp_ctx, ctx_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
-            assert db.conn.execute(
-                "SELECT COUNT(*) FROM interiority_experience_tokens"
-                " WHERE anchor_eligible = 1 AND experience_id NOT IN (?, ?)",
-                (expected_ids[0], expected_ids[1]),
-            ).fetchone()[0] == 0
-
-            # Batch 2 (emojis in same batch): benign + newer contradicted.
-            db.conn.execute(
-                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                ("O contrato foi aceito e arquivado hoje ✅.", "Confirmado 👍🏽.", benign_cid),
-            )
-            db.conn.executemany(
-                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                [("O contrato foi recusado e nao foi aceito ✅.", "Contrato cancelado ✅.", cid) for cid in newer_cids],
-            )
-            db.conn.commit()
-            assert db.conn.execute("SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1").fetchone()[0] == 0
-            _, emoji_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
-
-            # Batch 3 (genuine stale=1 fallback via unmigrated polarity_claims_json=NULL in same batch):
-            # both benign_cid and all newer_cids become stale=1; query #1 preserves IDs/order & cap=8.
             batch_eids = [auth_best_id, *newer_eids]
+            batch_cids = [benign_cid, *newer_cids]
+            ph_batch = ",".join("?" for _ in batch_eids)
+
+            def _reset_all_valid():
+                db.conn.executemany(
+                    "UPDATE conversations SET user_input = 'O contrato foi aceito.', ai_response = 'Confirmado.' WHERE id = ?",
+                    [(cid,) for cid in batch_cids],
+                )
+                db.conn.commit()
+                assert db.conn.execute(
+                    f"SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE experience_id IN ({ph_batch}) AND valid = 1 AND stale = 0",
+                    batch_eids,
+                ).fetchone()[0] == len(batch_eids)
+
+            def _assert_only_expected_eligible():
+                assert db.conn.execute("SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1").fetchone()[0] == 0
+                assert db.conn.execute(
+                    "SELECT COUNT(*) FROM interiority_experience_tokens WHERE anchor_eligible = 1 AND experience_id NOT IN (?, ?)",
+                    (expected_ids[0], expected_ids[1]),
+                ).fetchone()[0] == 0
+
+            # Batch 1 (ALL-VALID -> embedded NUL bytes): benign + 16/256 newer contradicted.
+            _reset_all_valid()
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato\x00 foi aceito hoje.", "Confirmado\x00.", benign_cid),
+            )
             db.conn.executemany(
-                "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE experience_id = ?",
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                [("O contrato\x00 foi recusado e nao foi aceito.", "Cancelado\x00.", cid) for cid in newer_cids],
+            )
+            db.conn.commit()
+            _assert_only_expected_eligible()
+            exp_ctx, nul_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
+
+            # Batch 2 (ALL-VALID -> missing/invalid polarity_claims_json): benign + 16/256 newer contradicted.
+            _reset_all_valid()
+            db.conn.executemany(
+                "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE experience_id = ?",
+                [(("{bad" if i == 1 else None), eid) for i, eid in enumerate(batch_eids)],
+            )
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato foi aceito hoje Weiß\x00.", "Confirmado.", benign_cid),
+            )
+            db.conn.executemany(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                [("O contrato foi recusado hoje Weiß\x00.", "Cancelado.", cid) for cid in newer_cids],
+            )
+            db.conn.commit()
+            _assert_only_expected_eligible()
+            _, null_claims_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
+
+            # Restore claims & ALL-VALID, then Batch 3 (ALL-VALID -> full Unicode + emojis).
+            db.conn.executemany(
+                "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE experience_id = ?",
+                [(encode_polarity_claims_json("O contrato foi aceito."), eid) for eid in batch_eids],
+            )
+            _reset_all_valid()
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                ("O contrato foi aceito Weiß Привет 日本語 ✅.", "Confirmado 👍🏽.", benign_cid),
+            )
+            db.conn.executemany(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                [("O contrato foi recusado Weiß Привет 日本語 ✅.", "Cancelado ✅.", cid) for cid in newer_cids],
+            )
+            db.conn.commit()
+            _assert_only_expected_eligible()
+            _, unicode_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
+
+            # Batch 4 (pre-existing legacy stale=1 backlog): prioritizes valid over invalid & respects cap=8.
+            db.conn.executemany(
+                "UPDATE interiority_experience_anchor_refs SET stale = 1 WHERE experience_id = ?",
                 [(eid,) for eid in batch_eids],
             )
             db.conn.execute(
-                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                ("O contrato foi aceito hoje Weiß.", "Confirmado.", benign_cid),
+                "UPDATE interiority_experience_tokens SET anchor_eligible = 0, anchor_stale = 1 WHERE experience_id = ?",
+                (auth_best_id,),
             )
             db.conn.executemany(
-                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
-                [("O contrato foi recusado hoje Weiß.", "Cancelado.", cid) for cid in newer_cids],
+                "UPDATE interiority_experience_tokens SET anchor_eligible = 0, anchor_stale = 2 WHERE experience_id = ?",
+                [(eid,) for eid in newer_eids],
             )
             db.conn.commit()
-            total_stale = stale_count + 1
-            assert db.conn.execute(
-                "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
-            ).fetchone()[0] == total_stale
-
+            total_stale = len(batch_eids)
             _, stale_steps = _assert_ctx_query(db, adapter, claims, expected_ids, contra_set)
             reconciled = total_stale - db.conn.execute(
                 "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
             ).fetchone()[0]
             assert 1 <= reconciled <= 8
 
-            # Restoring a middle contradicted conversation (with claims populated) recovers it at #1.
+            # Restoring a middle contradicted conversation recovers it at #1.
             mid_idx = stale_count // 2
-            claims_json = encode_polarity_claims_json(
-                f"O contrato foi aceito sobre prisma selenita registro {mid_idx}."
-            )
-            db.conn.execute(
-                "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE experience_id = ?",
-                (claims_json, newer_eids[mid_idx]),
-            )
             db.conn.execute(
                 "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
                 ("O contrato foi aceito.", "Confirmado.", newer_cids[mid_idx]),
@@ -451,13 +479,13 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
             db.conn.commit()
             restored = adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2})
             restored_exp = [it for it in restored["items"] if it["item_kind"] == "experience"]
-            assert restored_exp[0]["item_id"] == newer_eids[mid_idx]
-            assert restored_exp[0]["anchor_valid"] is True
+            assert restored_exp[0]["item_id"] == newer_eids[mid_idx] and restored_exp[0]["anchor_valid"] is True
 
             metrics[stale_count] = {
                 "ids": [it["item_id"] for it in exp_ctx],
-                "ctx_steps": ctx_steps,
-                "emoji_steps": emoji_steps,
+                "nul_steps": nul_steps,
+                "null_claims_steps": null_claims_steps,
+                "unicode_steps": unicode_steps,
                 "stale_steps": stale_steps,
             }
         finally:
@@ -465,6 +493,5 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
 
     small, large = metrics[16], metrics[256]
     assert small["ids"] == large["ids"]
-    assert large["ctx_steps"] <= small["ctx_steps"] * 1.3 + 500
-    assert large["emoji_steps"] <= small["emoji_steps"] * 1.3 + 500
-    assert large["stale_steps"] <= small["stale_steps"] * 1.3 + 500
+    for key in ("nul_steps", "null_claims_steps", "unicode_steps", "stale_steps"):
+        assert large[key] <= small[key] * 1.3 + 500

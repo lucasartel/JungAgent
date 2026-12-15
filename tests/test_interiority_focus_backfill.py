@@ -422,6 +422,10 @@ def test_polarity_sql_trigger_parity_and_interrupted_claims_migration(tmp_path):
             ("O contrato foi aceito.", "O contrato nao\u2028foi aceito.", ""),
             ("O contrato foi aceito.", "O contrato foi 𝐫𝐞𝐜𝐮𝐬𝐚𝐝𝐨.", ""),
             ("O contrato foi aceito.", "O contrato foi ᴬceito.", ""),
+            ("O contrato foi aceito.", "O contrato\x00 foi recusado.", ""),
+            ("O contrato foi aceito.", "O contrato\x00 foi aceito.", ""),
+            ("O contrato foi aceito.", "O contrato nao\x00foi aceito.", ""),
+            ("O contrato\x00 foi aceito.", "O contrato\x00 Weiß\x00 foi recusado.", ""),
         ]
         for idx, (exp_text, u_in, ai_out) in enumerate(cases):
             cid = int(db.conn.execute(
@@ -460,10 +464,15 @@ def test_polarity_sql_trigger_parity_and_interrupted_claims_migration(tmp_path):
         db.conn.execute("DELETE FROM interiority_index_state WHERE index_name = ?", (ANCHOR_POLARITY_MIGRATION_NAME,))
         db.conn.commit()
 
-        # Before migration resumes, editing that row falls back safely to stale=1.
-        db.conn.execute("UPDATE conversations SET user_input = 'O contrato foi aceito.' WHERE id = ?", (cid0,))
+        # Even with NULL or malformed polarity_claims_json + NUL bytes, trigger evaluates synchronously (stale=0).
+        for claims_val in (None, "{bad"):
+            db.conn.execute("UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE anchor_row_id = ?", (claims_val, cid0))
+            db.conn.execute("UPDATE conversations SET user_input = ? WHERE id = ?", ("O contrato\x00 foi recusado.", cid0))
+            assert tuple(db.conn.execute("SELECT valid, stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()) == (0, 0)
+            db.conn.execute("UPDATE conversations SET user_input = ? WHERE id = ?", ("O contrato\x00 foi aceito.", cid0))
+            assert tuple(db.conn.execute("SELECT valid, stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()) == (1, 0)
+        db.conn.execute("UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE anchor_row_id = ?", (cid0,))
         db.conn.commit()
-        assert db.conn.execute("SELECT stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()[0] == 1
 
         # Resuming ensure_focus_index_schema repopulates polarity_claims_json and marks completed.
         ensure_focus_index_schema(db.conn.cursor())
