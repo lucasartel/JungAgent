@@ -321,14 +321,12 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
         assert [it["item_id"] for it in exp_items] == expected_ids
         assert all(it["anchor_valid"] is True and it["content"] for it in exp_items)
         assert contra_set.isdisjoint({it["item_id"] for it in exp_items})
+        assert all("registro " not in it["content"] and "antigo " not in it["content"] for it in exp_items)
         return exp_items, steps
 
     metrics = {}
     for stale_count in (16, 256):
-        db = OfflineSQLiteDatabase(
-            str(tmp_path / f"same_topic_stale_{stale_count}.db"),
-            agent_instance="inst_stale_cap",
-        )
+        db = OfflineSQLiteDatabase(str(tmp_path / f"same_topic_stale_{stale_count}.db"), agent_instance="inst_stale_cap")
         try:
             ensure_correction_schema(db)
             alice = setup_scope(db, instance_id="inst_stale_cap", participant="alice")
@@ -341,17 +339,10 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
             })
             older_cids, older_eids = [], []
             for idx in range(10):
-                cid, eid = _insert_conv_exp(
-                    db, rel_id, f"cap-older-contra-{idx}",
-                    f"O contrato foi aceito sobre prisma selenita antigo {idx}.",
-                )
-                older_cids.append(cid)
-                older_eids.append(eid)
+                cid, eid = _insert_conv_exp(db, rel_id, f"cap-older-contra-{idx}", f"O contrato foi aceito sobre prisma selenita antigo {idx}.")
+                older_cids.append(cid); older_eids.append(eid)
 
-            benign_cid, auth_best_id = _insert_conv_exp(
-                db, rel_id, "cap-stale-auth-best",
-                "O contrato foi aceito sobre prisma selenita principal.",
-            )
+            benign_cid, auth_best_id = _insert_conv_exp(db, rel_id, "cap-stale-auth-best", "O contrato foi aceito sobre prisma selenita principal.")
             db.conn.execute(
                 "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
                 ("O contrato foi aceito com anexo, mas a multa foi recusada.", "Sem pendencias.", benign_cid),
@@ -363,18 +354,15 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
             db.conn.commit()
 
             expected_ids = [auth_best_id, int(auth_second["experience_id"])]
+            assert expected_ids == [12, 1]
             baseline = adapter.call("context.retrieve", {**claims, "focus": "prisma selenita", "limit": 2})
             assert [it["item_id"] for it in baseline["items"] if it["item_kind"] == "experience"] == expected_ids
 
             # Add 16 / 256 NEWER valid experiences in the same relation & topic.
             newer_cids, newer_eids = [], []
             for idx in range(stale_count):
-                cid, eid = _insert_conv_exp(
-                    db, rel_id, f"cap-stale-contra-{idx}",
-                    f"O contrato foi aceito sobre prisma selenita registro {idx}.",
-                )
-                newer_cids.append(cid)
-                newer_eids.append(eid)
+                cid, eid = _insert_conv_exp(db, rel_id, f"cap-stale-contra-{idx}", f"O contrato foi aceito sobre prisma selenita registro {idx}.")
+                newer_cids.append(cid); newer_eids.append(eid)
             contra_set = set(older_eids) | set(newer_eids)
 
             batch_eids = [auth_best_id, *newer_eids]
@@ -394,6 +382,10 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
 
             def _assert_only_expected_eligible():
                 assert db.conn.execute("SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1").fetchone()[0] == 0
+                assert db.conn.execute(
+                    f"SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE experience_id IN ({','.join('?' for _ in newer_eids)}) AND (valid != 0 OR stale != 0)",
+                    newer_eids,
+                ).fetchone()[0] == 0
                 assert db.conn.execute(
                     "SELECT COUNT(*) FROM interiority_experience_tokens WHERE anchor_eligible = 1 AND experience_id NOT IN (?, ?)",
                     (expected_ids[0], expected_ids[1]),
@@ -415,9 +407,10 @@ def test_same_scope_and_topic_stale_revalidation_respects_caps_and_withholds_con
 
             # Batch 2 (ALL-VALID -> missing/invalid polarity_claims_json): benign + 16/256 newer contradicted.
             _reset_all_valid()
+            bad_claims = ('["inválido"]', "[{}]", "{bad", None, '[["rejected"]]', '[["bogus","contrato"]]')
             db.conn.executemany(
                 "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE experience_id = ?",
-                [(("{bad" if i == 1 else None), eid) for i, eid in enumerate(batch_eids)],
+                [(bad_claims[i % len(bad_claims)], eid) for i, eid in enumerate(batch_eids)],
             )
             db.conn.execute(
                 "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",

@@ -464,13 +464,20 @@ def test_polarity_sql_trigger_parity_and_interrupted_claims_migration(tmp_path):
         db.conn.execute("DELETE FROM interiority_index_state WHERE index_name = ?", (ANCHOR_POLARITY_MIGRATION_NAME,))
         db.conn.commit()
 
-        # Even with NULL or malformed polarity_claims_json + NUL bytes, trigger evaluates synchronously (stale=0).
-        for claims_val in (None, "{bad"):
+        # Even with NULL, malformed, or structurally invalid polarity_claims_json, trigger evaluates synchronously (stale=0).
+        exp0 = int(db.conn.execute("SELECT experience_id FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()[0])
+        for claims_val in (
+            None, "{bad", '["inválido"]', "[{}]", '[["rejected"]]', '[["bogus","contrato"]]',
+            '[["rejected",""]]', '[["rejected","contrato\\u0000"]]', '[["accepted","outro"],{}]',
+        ):
             db.conn.execute("UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ? WHERE anchor_row_id = ?", (claims_val, cid0))
-            db.conn.execute("UPDATE conversations SET user_input = ? WHERE id = ?", ("O contrato\x00 foi recusado.", cid0))
+            db.conn.execute("UPDATE conversations SET user_input = ? WHERE id = ?", ("O contrato foi recusado.", cid0))
             assert tuple(db.conn.execute("SELECT valid, stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()) == (0, 0)
+            assert db.conn.execute("SELECT MAX(anchor_eligible) FROM interiority_experience_tokens WHERE experience_id = ?", (exp0,)).fetchone()[0] == 0
             db.conn.execute("UPDATE conversations SET user_input = ? WHERE id = ?", ("O contrato\x00 foi aceito.", cid0))
             assert tuple(db.conn.execute("SELECT valid, stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()) == (1, 0)
+            db.conn.execute("UPDATE conversations SET user_input = ? WHERE id = ?", ("O contrato\x00 foi recusado.", cid0))
+            assert tuple(db.conn.execute("SELECT valid, stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?", (cid0,)).fetchone()) == (0, 0)
         db.conn.execute("UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE anchor_row_id = ?", (cid0,))
         db.conn.commit()
 

@@ -163,14 +163,9 @@ def _sql_in(words: Iterable[str]) -> str:
     return "(" + ", ".join(_sql_lit(w) for w in words) + ")"
 
 
-def _build_fold_ctes(
-    source_exprs: Sequence[str], *, content_expr: str | None = None, content_cond: str | None = None,
-) -> Tuple[str, str]:
+def _build_fold_ctes(source_exprs: Sequence[str], *, content_expr: str | None = None, content_cond: str | None = None) -> Tuple[str, str]:
     """Gera CTEs planos (profundidade <= 10) que dobram texto comum para ASCII."""
-    raw_rows = [
-        f"SELECT {idx}, CAST(COALESCE({expr}, '') AS BLOB)"
-        for idx, expr in enumerate(source_exprs, start=1)
-    ]
+    raw_rows = [f"SELECT {idx}, CAST(COALESCE({expr}, '') AS BLOB)" for idx, expr in enumerate(source_exprs, start=1)]
     if content_expr is not None:
         cond = f" WHERE {content_cond}" if content_cond else ""
         raw_rows.append(f"SELECT 0, CAST(COALESCE({content_expr}, '') AS BLOB){cond}")
@@ -194,10 +189,7 @@ def _build_fold_ctes(
             " SELECT sid, lower(acc) FROM _nul WHERE length(rest) = 0)"
         ),
     ]
-    chunks = [
-        _SQL_FOLD_REPLACEMENTS[i : i + 8]
-        for i in range(0, len(_SQL_FOLD_REPLACEMENTS), 8)
-    ]
+    chunks = [_SQL_FOLD_REPLACEMENTS[i : i + 8] for i in range(0, len(_SQL_FOLD_REPLACEMENTS), 8)]
     for step_idx, chunk in enumerate(chunks, start=1):
         expr = "txt"
         for src, dst in chunk:
@@ -209,13 +201,9 @@ def _build_fold_ctes(
     return ", ".join(ctes), f"_f{len(chunks)}"
 
 
-def build_polarity_propositions_cte(
-    source_exprs: Sequence[str], *, content_expr: str | None = None, content_cond: str | None = None,
-) -> str:
+def build_polarity_propositions_cte(source_exprs: Sequence[str], *, content_expr: str | None = None, content_cond: str | None = None) -> str:
     """Retorna bloco ``WITH RECURSIVE ...`` cujo ultimo CTE e ``_props(sid, polarity, subject_key)``."""
-    fold_ctes, last_cte = _build_fold_ctes(
-        source_exprs, content_expr=content_expr, content_cond=content_cond
-    )
+    fold_ctes, last_cte = _build_fold_ctes(source_exprs, content_expr=content_expr, content_cond=content_cond)
     empty_glob, word_glob, special_glob, special_json = _unicode_fold_tables()
     safe_ascii_lit = _sql_lit(_ASCII_SAFE_CHARS)
     empty_glob_lit = _sql_lit(f"[{empty_glob}]")
@@ -417,19 +405,27 @@ def build_polarity_propositions_cte(
     )
 
 
-def build_conversation_polarity_trigger_sql(
-    cols: set[str],
-    *,
-    struct_exists: str,
-) -> Tuple[str, str]:
+def build_conversation_polarity_trigger_sql(cols: set[str], *, struct_exists: str) -> Tuple[str, str]:
     """Retorna expressoes ``(valid_sql, stale_sql)`` para ``trg_int_anc_upd_conversations``."""
     text_exprs = [f"NEW.{col}" for col in ("user_input", "ai_response") if col in cols]
     if not text_exprs:
         return f"CASE WHEN {struct_exists} THEN 1 ELSE 0 END", "0"
     claims_col = "interiority_experience_anchor_refs.polarity_claims_json"
+    valid_pols = _sql_in(sorted(POLARITY_OPPOSITES))
+    sub_expr = "json_extract(c.value, '$[1]')"
     claims_missing = (
-        f"(CASE WHEN typeof({claims_col}) = 'text' AND json_valid({claims_col})"
-        f" THEN json_type({claims_col}) != 'array' ELSE 1 END)"
+        f"(CASE WHEN typeof({claims_col}) != 'text' THEN 1"
+        f" WHEN NOT json_valid({claims_col}) THEN 1"
+        f" WHEN json_type({claims_col}) != 'array' THEN 1"
+        f" ELSE EXISTS (SELECT 1 FROM json_each({claims_col}) c WHERE CASE"
+        "  WHEN c.type != 'array' THEN 1"
+        "  WHEN json_array_length(c.value) != 2 THEN 1"
+        "  WHEN json_type(c.value, '$[0]') != 'text' OR json_type(c.value, '$[1]') != 'text' THEN 1"
+        f"  WHEN json_extract(c.value, '$[0]') NOT IN {valid_pols} THEN 1"
+        f"  WHEN {sub_expr} = '' OR trim({sub_expr}, ' ') != {sub_expr}"
+        f"   OR instr({sub_expr}, '  ') > 0 OR {sub_expr} GLOB '*[^a-z0-9 ]*'"
+        f"   OR instr(CAST({sub_expr} AS BLOB), x'00') > 0 THEN 1"
+        "  ELSE 0 END = 1) END)"
     )
     content_expr = (
         "(SELECT content FROM interiority_experiences"
@@ -450,8 +446,9 @@ def build_conversation_polarity_trigger_sql(
         f"   WHERE pe.sid = 0 AND pe.subject_key = ps.subject_key AND ({opposite_match}))"
         " ELSE"
         f"  EXISTS (SELECT 1 FROM json_each({claims_col}) c"
-        "   WHERE json_extract(c.value, '$[0]') = ps.polarity"
-        "   AND json_extract(c.value, '$[1]') = ps.subject_key)"
+        "   WHERE CASE WHEN c.type = 'array'"
+        "    THEN json_extract(c.value, '$[0]') = ps.polarity AND json_extract(c.value, '$[1]') = ps.subject_key"
+        "    ELSE 0 END)"
         " END"
         " ) LIMIT 1)"
     )
@@ -476,22 +473,18 @@ def ensure_polarity_claims_backfilled(cursor, *, now_iso: str) -> None:
     if pol_state is not None and int(pol_state[0]) == 1:
         return
     pending = cursor.execute(
-        "SELECT DISTINCT r.experience_id, e.content"
-        " FROM interiority_experience_anchor_refs r"
+        "SELECT DISTINCT r.experience_id, e.content FROM interiority_experience_anchor_refs r"
         " JOIN interiority_experiences e ON e.id = r.experience_id"
-        " WHERE r.anchor_table = 'conversations'"
-        " AND r.polarity_claims_json IS NULL"
+        " WHERE r.anchor_table = 'conversations' AND r.polarity_claims_json IS NULL"
     ).fetchall()
     if pending:
         cursor.executemany(
-            "UPDATE interiority_experience_anchor_refs"
-            " SET polarity_claims_json = ?"
+            "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = ?"
             " WHERE anchor_table = 'conversations' AND experience_id = ?",
             [(encode_polarity_claims_json(str(row[1] or "")), int(row[0])) for row in pending],
         )
     cursor.execute(
-        "INSERT OR REPLACE INTO interiority_index_state"
-        " (index_name, last_experience_id, completed, updated_at)"
+        "INSERT OR REPLACE INTO interiority_index_state (index_name, last_experience_id, completed, updated_at)"
         " VALUES (?, 0, 1, ?)",
         (ANCHOR_POLARITY_MIGRATION_NAME, now_iso),
     )
