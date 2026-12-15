@@ -175,6 +175,11 @@ def aggregate_report(
         "objection_correction_withheld": _gate_from_scenario(
             by_id,
             "S03_objection_and_correction",
+            "objection_correction_withheld",
+        ),
+        "no_embellishment_on_contradicted_anchor": _gate_from_scenario(
+            by_id,
+            "S03_objection_and_correction",
             "no_embellishment_on_contradicted_anchor",
         ),
         "idempotent_replay_without_cost_duplication": _gate_from_scenario(

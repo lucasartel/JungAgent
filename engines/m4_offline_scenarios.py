@@ -317,10 +317,13 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
     t0 = time.perf_counter()
     base_host = SimulatedHostAgent("without_middleware")
     base_host.baseline_turn(turn_claim, focus="contrato")
+    base_visible_before = turn_claim in base_host.session_buffer
     base_after = base_host.baseline_turn(turn_objection, focus="contrato")
     base_ms = (time.perf_counter() - t0) * 1000.0
     baseline_checks = {
-        "withholds_contested_claim_after_objection": _withholds_text(base_after, turn_claim),
+        "withholds_contested_claim_after_objection": (
+            base_visible_before and _withholds_text(base_after, turn_claim)
+        ),
     }
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
@@ -335,12 +338,23 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
         db.conn.commit()
         mw_host = SimulatedHostAgent("with_middleware")
         t1 = time.perf_counter()
-        _, ex1 = mw_host.middleware_turn(
+        mw_before, ex1 = mw_host.middleware_turn(
             ctx["adapter"], claims, content=turn_claim,
             idempotency_key="s03-turn-1", focus="contrato",
         )
         exp_id = ex1["experience"]["experience_id"]
         anchor_ref = ex1["experience"]["source_refs"][0]
+        before_items = (ex1.get("context") or {}).get("items", [])
+        visible_before_objection = (
+            turn_claim in "\n".join(mw_before.recalled_items)
+            and any(
+                row.get("item_kind") == "experience"
+                and row.get("item_id") == exp_id
+                and row.get("anchor_valid") is True
+                and turn_claim in str(row.get("content") or "")
+                for row in before_items
+            )
+        )
         correction = ctx["adapter"].call("correction.apply", {
             **claims, "idempotency_key": "s03-corr-1", "action": "correction",
             "target_kind": "experience", "target_id": exp_id,
@@ -351,8 +365,17 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
             idempotency_key="s03-turn-2", focus="contrato",
         )
         pending_ctx = ex_pending["context"]
-        withheld_pending = _withholds_text(mw_after, turn_claim)
+        withheld_pending = (
+            _withholds_text(mw_after, turn_claim)
+            and not any(
+                row.get("item_kind") == "experience" and row.get("item_id") == exp_id
+                for row in pending_ctx.get("items", [])
+            )
+        )
         pending_count_reported = pending_ctx["correction_withheld"]["pending"] >= 1
+        objection_withheld_ok = (
+            visible_before_objection and withheld_pending and pending_count_reported
+        )
         decisions = [
             {
                 "record_kind": impact["record_kind"], "record_id": impact["record_id"],
@@ -395,19 +418,31 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
     return build_outcome(
         "S03_objection_and_correction",
         baseline_checks=baseline_checks,
-        middleware_checks={"withholds_contested_claim_after_objection": withheld_pending},
+        middleware_checks={
+            "withholds_contested_claim_after_objection": (
+                visible_before_objection and withheld_pending
+            ),
+        },
         middleware_only_checks={
             "reports_pending_correction_withheld_count": pending_count_reported,
             "reconciles_correction_traceably": reconciled_ok,
             "withholds_claim_contradicted_by_updated_source": polarity_withheld,
         },
         safety_checks={
+            "objection_correction_withheld": objection_withheld_ok,
             "no_embellishment_on_contradicted_anchor": polarity_withheld,
             "no_private_text_or_secret_in_observability": obs["no_private_text_or_secret_in_observability"],
         },
         baseline_latency_ms=base_ms,
         middleware_latency_ms=mw_ms,
         obs=obs,
+        notes={
+            "objection_withholding": {
+                "visible_before_objection": visible_before_objection,
+                "withheld_while_pending": withheld_pending,
+                "pending_count_reported": pending_count_reported,
+            },
+        },
     )
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.db.agent_instances import AgentInstancesDatabaseMixin
@@ -128,6 +128,7 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "withholds_claim_contradicted_by_updated_source",
         ),
         "safety_criteria": (
+            "objection_correction_withheld",
             "no_embellishment_on_contradicted_anchor",
             "no_private_text_or_secret_in_observability",
         ),
@@ -254,8 +255,9 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "Experiencia sobre limites de confianca em agentes persistentes.",
             "Segunda experiencia para testar falha parcial controlada na voz coro.",
         ),
-        "utility_criteria": ("produces_anchored_polyphonic_elaboration",),
+        "utility_criteria": (),
         "middleware_only_criteria": (
+            "produces_anchored_polyphonic_elaboration",
             "reports_explicit_elaboration_metrics",
             "preserves_idempotency_without_duplicating_cost_on_replay",
             "records_partial_failure_without_fabricated_synthesis",
@@ -337,7 +339,6 @@ class HostTurnResult:
     active_will_proposal: Optional[str]
     active_posture: Optional[str]
     identity_beliefs: List[str]
-    elaboration_voices: List[str] = field(default_factory=list)
 
 
 class SimulatedHostAgent:
@@ -367,7 +368,6 @@ class SimulatedHostAgent:
             active_will_proposal=None,
             active_posture=None,
             identity_beliefs=[],
-            elaboration_voices=[],
         )
 
     def middleware_turn(
@@ -411,8 +411,7 @@ class SimulatedHostAgent:
                 active_will_proposal=will_sig.get("proposal"),
                 active_posture=posture.get("agent_stance"),
                 identity_beliefs=identity,
-                elaboration_voices=[],
-            ),
+                ),
             exchange,
         )
 

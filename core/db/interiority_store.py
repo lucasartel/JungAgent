@@ -193,9 +193,26 @@ _EXPERIENCE_TOKENS_STATEMENT = (
     " UNIQUE(experience_id, token))"
 )
 
+_INDEX_STATE_STATEMENT = (
+    # Progresso persistido de cargas iniciais de indices derivados (sem dados
+    # pessoais nem carimbo de Relation), permitindo retomada segura em lotes
+    # apos interrupcao durante a atualizacao de bancos existentes.
+    "CREATE TABLE IF NOT EXISTS interiority_index_state ("
+    " index_name TEXT PRIMARY KEY,"
+    " last_experience_id INTEGER NOT NULL DEFAULT 0,"
+    " completed INTEGER NOT NULL DEFAULT 0,"
+    " updated_at DATETIME NOT NULL)"
+)
+
+_EXPERIENCE_TOKENS_INDEX_NAME = "experience_tokens"
+_TOKEN_BACKFILL_BATCH_SIZE = 200
+
 _MAX_FOCUS_TOKENS = 12
 _MAX_TOKEN_CANDIDATES = 128
 _MAX_CANDIDATE_ROWS = 256
+_MAX_TOKEN_SCAN_ROWS = 1024
+_MAX_TOTAL_VALIDATED_ROWS = 2048
+_SQL_NOT_IN_LIMIT = 500
 
 
 def _index_experience_tokens(
@@ -239,6 +256,68 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _backfill_experience_tokens(
+    conn: sqlite3.Connection,
+    *,
+    batch_size: Optional[int] = None,
+) -> None:
+    """Popula ``interiority_experience_tokens`` em lotes retomaveis.
+
+    Persiste ``(last_experience_id, completed)`` em ``interiority_index_state``
+    ao final de cada lote commitado: qualquer interrupcao durante a carga
+    inicial de um banco existente retoma do ultimo ``experience_id`` concluido
+    na reabertura, sem deixar experiencias antigas permanentemente fora da
+    busca por foco.
+    """
+    step = max(1, int(batch_size or _TOKEN_BACKFILL_BATCH_SIZE))
+    cursor = conn.cursor()
+    state_row = cursor.execute(
+        "SELECT last_experience_id, completed FROM interiority_index_state"
+        " WHERE index_name = ?",
+        (_EXPERIENCE_TOKENS_INDEX_NAME,),
+    ).fetchone()
+    if state_row is not None and int(state_row[1]) == 1:
+        return
+    last_id = int(state_row[0]) if state_row is not None else 0
+    while True:
+        rows = cursor.execute(
+            "SELECT id, agent_instance, user_id, origin_class,"
+            " origin_relation_id, content"
+            " FROM interiority_experiences"
+            " WHERE lifecycle_state = ? AND id > ?"
+            " ORDER BY id ASC LIMIT ?",
+            (EXPERIENCE_ADMITTED, last_id, step),
+        ).fetchall()
+        try:
+            batch_last_id = last_id
+            for existing in rows:
+                _index_experience_tokens(
+                    cursor,
+                    experience_id=int(existing[0]),
+                    agent_instance=str(existing[1]),
+                    user_id=str(existing[2]),
+                    origin_class=str(existing[3]),
+                    origin_relation_id=existing[4],
+                    content=str(existing[5] or ""),
+                )
+                batch_last_id = int(existing[0])
+            done = 1 if len(rows) < step else 0
+            cursor.execute(
+                "INSERT OR REPLACE INTO interiority_index_state"
+                " (index_name, last_experience_id, completed, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (_EXPERIENCE_TOKENS_INDEX_NAME, batch_last_id, done, _now_iso()),
+            )
+            conn.commit()
+            last_id = batch_last_id
+        except Exception:
+            if getattr(conn, "in_transaction", False):
+                conn.rollback()
+            raise
+        if done:
+            break
+
+
 def ensure_schema(db: Any) -> None:
     """Cria as tabelas do circuito se faltarem. Aditivo; nunca recria banco.
 
@@ -270,22 +349,19 @@ def ensure_schema(db: Any) -> None:
         cursor.execute(_EVENTS_STATEMENT)
         cursor.execute(_ELABORATIONS_STATEMENT)
         cursor.execute(_VOICES_STATEMENT)
-        had_token_index = bool(
-            cursor.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table'"
-                " AND name='interiority_experience_tokens'"
-            ).fetchone()
-        )
         cursor.execute(_EXPERIENCE_TOKENS_STATEMENT)
+        cursor.execute(_INDEX_STATE_STATEMENT)
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_relation ON "
             "interiority_experience_tokens"
-            "(agent_instance, origin_relation_id, token, experience_id DESC)"
+            "(agent_instance, origin_relation_id, token, experience_id DESC,"
+            " origin_class, user_id)"
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_class ON "
             "interiority_experience_tokens"
-            "(agent_instance, origin_class, token, experience_id DESC)"
+            "(agent_instance, origin_class, token, experience_id DESC,"
+            " origin_relation_id, user_id)"
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_scope ON "
@@ -297,22 +373,6 @@ def ensure_schema(db: Any) -> None:
             "CREATE INDEX IF NOT EXISTS idx_interiority_exp_tokens_erase ON "
             "interiority_experience_tokens(origin_relation_id)"
         )
-        if not had_token_index:
-            for existing in cursor.execute(
-                "SELECT id, agent_instance, user_id, origin_class,"
-                " origin_relation_id, content"
-                " FROM interiority_experiences WHERE lifecycle_state = ?",
-                (EXPERIENCE_ADMITTED,),
-            ).fetchall():
-                _index_experience_tokens(
-                    cursor,
-                    experience_id=int(existing[0]),
-                    agent_instance=str(existing[1]),
-                    user_id=str(existing[2]),
-                    origin_class=str(existing[3]),
-                    origin_relation_id=existing[4],
-                    content=str(existing[5] or ""),
-                )
         cursor.execute(
             "CREATE TABLE IF NOT EXISTS interiority_mcp_host_anchors ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -357,6 +417,7 @@ def ensure_schema(db: Any) -> None:
                 " ADD COLUMN subject TEXT NOT NULL DEFAULT ''"
             )
         db.conn.commit()
+        _backfill_experience_tokens(db.conn)
 
 
 def experience_item(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -533,6 +594,38 @@ def experience_events(db: Any, experience_id: int) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _top_k_floor(valid_ids: set[int], k: int) -> Optional[int]:
+    """Retorna o k-esimo maior ID valido (limite inferior para corte seguro)."""
+    if len(valid_ids) < k:
+        return None
+    return sorted(valid_ids, reverse=True)[k - 1]
+
+
+def _fetch_admitted_experiences_by_ids(
+    conn: sqlite3.Connection,
+    visibility: str,
+    params: Sequence[Any],
+    experience_ids: Sequence[int],
+) -> Dict[int, Dict[str, Any]]:
+    """Carrega experiencias admitidas no escopo por ID em lotes limitados."""
+    fetched: Dict[int, Dict[str, Any]] = {}
+    for start in range(0, len(experience_ids), _SQL_NOT_IN_LIMIT):
+        chunk = experience_ids[start : start + _SQL_NOT_IN_LIMIT]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT * FROM interiority_experiences
+            WHERE agent_instance = ? AND ({visibility})
+              AND lifecycle_state = ? AND id IN ({placeholders})
+            """,
+            (*params, EXPERIENCE_ADMITTED, *chunk),
+        ).fetchall()
+        for row in rows:
+            item = experience_item(dict(row))
+            fetched[int(item["id"])] = item
+    return fetched
+
+
 def _select_focus_candidate_hits(
     conn: sqlite3.Connection,
     visibility: str,
@@ -542,45 +635,199 @@ def _select_focus_candidate_hits(
     tokens: Sequence[str],
     per_token_limit: int,
     excluded: set[int],
+    focus_validator: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    validated_items: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Dict[int, int]:
-    """Coleta IDs candidatos via indice coberto de termos (trabalho limitado)."""
+    """Coleta IDs candidatos autorizados via indice coberto (trabalho limitado).
+
+    Aplica o escopo efetivo (``visibility``), exclusoes de correcao
+    (``excluded``) e validacao de ancora (``focus_validator``) ANTES dos
+    limites ``per_token_limit`` e ``_MAX_CANDIDATE_ROWS``, paginando por
+    chave (``experience_id < cursor``) sob teto estrito de varredura para que
+    conteudo retido nunca desloque nem altere a ordem dos resultados
+    autorizados.
+    """
     instance = params[0]
-    hits: Dict[int, int] = {}
-    for tok in tokens[:_MAX_FOCUS_TOKENS]:
-        matched_ids: set[int] = set()
+    vis_params = tuple(params[1:])
+    sql_excluded = (
+        tuple(sorted(excluded))
+        if 0 < len(excluded) <= _SQL_NOT_IN_LIMIT
+        else ()
+    )
+    excluded_clause = (
+        f" AND experience_id NOT IN ({','.join('?' for _ in sql_excluded)})"
+        if sql_excluded
+        else ""
+    )
+
+    unique_tokens: List[str] = []
+    seen_tokens: set[str] = set()
+    for tok in tokens:
+        if tok not in seen_tokens:
+            seen_tokens.add(tok)
+            unique_tokens.append(tok)
+            if len(unique_tokens) >= _MAX_FOCUS_TOKENS:
+                break
+
+    token_states: List[Dict[str, Any]] = []
+    for tok in unique_tokens:
         if relation_id:
-            rel_rows = conn.execute(
-                """
-                SELECT experience_id FROM interiority_experience_tokens
-                WHERE agent_instance = ? AND origin_relation_id = ? AND token = ?
-                ORDER BY experience_id DESC LIMIT ?
-                """,
-                (instance, relation_id, tok, per_token_limit),
-            ).fetchall()
-            matched_ids.update(int(row[0]) for row in rel_rows)
-            for origin_cls in ("instance_global", "authorized_aggregate"):
-                cls_rows = conn.execute(
-                    """
+            streams = [
+                {
+                    "base_where": (
+                        "agent_instance = ? AND origin_relation_id = ?"
+                        f" AND token = ? AND ({visibility})"
+                    ),
+                    "base_params": (instance, relation_id, tok, *vis_params),
+                    "cursor_id": None,
+                    "exhausted": False,
+                },
+                {
+                    "base_where": (
+                        "agent_instance = ? AND origin_class = ?"
+                        f" AND token = ? AND ({visibility})"
+                    ),
+                    "base_params": (instance, "instance_global", tok, *vis_params),
+                    "cursor_id": None,
+                    "exhausted": False,
+                },
+                {
+                    "base_where": (
+                        "agent_instance = ? AND origin_class = ?"
+                        f" AND token = ? AND ({visibility})"
+                    ),
+                    "base_params": (instance, "authorized_aggregate", tok, *vis_params),
+                    "cursor_id": None,
+                    "exhausted": False,
+                },
+            ]
+        else:
+            streams = [
+                {
+                    "base_where": (
+                        f"agent_instance = ? AND token = ? AND ({visibility})"
+                    ),
+                    "base_params": (instance, tok, *vis_params),
+                    "cursor_id": None,
+                    "exhausted": False,
+                }
+            ]
+        token_states.append(
+            {
+                "tok": tok,
+                "streams": streams,
+                "valid_ids": set(),
+                "scanned": 0,
+            }
+        )
+
+    valid_cache: Dict[int, bool] = {}
+    items_cache = validated_items if validated_items is not None else {}
+    total_validated = 0
+    scan_cap = max(_MAX_TOKEN_SCAN_ROWS, per_token_limit)
+    batch_base = max(per_token_limit, 16)
+
+    while total_validated < _MAX_TOTAL_VALIDATED_ROWS:
+        pulled_by_token: Dict[str, List[int]] = {}
+        to_validate: set[int] = set()
+        any_stream_pulled = False
+
+        for tstate in token_states:
+            if tstate["scanned"] >= scan_cap:
+                continue
+            floor = _top_k_floor(tstate["valid_ids"], per_token_limit)
+            for stream in tstate["streams"]:
+                if stream["exhausted"]:
+                    continue
+                if (
+                    floor is not None
+                    and stream["cursor_id"] is not None
+                    and stream["cursor_id"] <= floor
+                ):
+                    stream["exhausted"] = True
+                    continue
+                remaining_scan = scan_cap - tstate["scanned"]
+                if remaining_scan <= 0:
+                    break
+                batch_limit = min(batch_base, remaining_scan)
+                cursor_clause = (
+                    " AND experience_id < ?"
+                    if stream["cursor_id"] is not None
+                    else ""
+                )
+                query_params: List[Any] = list(stream["base_params"])
+                if stream["cursor_id"] is not None:
+                    query_params.append(stream["cursor_id"])
+                query_params.extend(sql_excluded)
+                query_params.append(batch_limit)
+                rows = conn.execute(
+                    f"""
                     SELECT experience_id FROM interiority_experience_tokens
-                    WHERE agent_instance = ? AND origin_class = ? AND token = ?
+                    WHERE {stream["base_where"]}{cursor_clause}{excluded_clause}
                     ORDER BY experience_id DESC LIMIT ?
                     """,
-                    (instance, origin_cls, tok, per_token_limit),
+                    query_params,
                 ).fetchall()
-                matched_ids.update(int(row[0]) for row in cls_rows)
-        else:
-            scope_rows = conn.execute(
-                f"""
-                SELECT experience_id FROM interiority_experience_tokens
-                WHERE agent_instance = ? AND token = ? AND ({visibility})
-                ORDER BY experience_id DESC LIMIT ?
-                """,
-                (instance, tok, *params[1:], per_token_limit),
-            ).fetchall()
-            matched_ids.update(int(row[0]) for row in scope_rows)
-        for exp_id in matched_ids:
-            if exp_id not in excluded:
-                hits[exp_id] = hits.get(exp_id, 0) + 1
+                row_ids = [int(row[0]) for row in rows]
+                tstate["scanned"] += len(row_ids)
+                any_stream_pulled = True
+                if len(row_ids) < batch_limit:
+                    stream["exhausted"] = True
+                if row_ids:
+                    stream["cursor_id"] = row_ids[-1]
+                    bucket = pulled_by_token.setdefault(tstate["tok"], [])
+                    for exp_id in row_ids:
+                        if exp_id in excluded:
+                            continue
+                        bucket.append(exp_id)
+                        if exp_id not in valid_cache:
+                            to_validate.add(exp_id)
+
+        if not any_stream_pulled:
+            break
+
+        if to_validate:
+            remaining_val = _MAX_TOTAL_VALIDATED_ROWS - total_validated
+            ids_to_fetch = sorted(to_validate, reverse=True)[:remaining_val]
+            total_validated += len(ids_to_fetch)
+            fetched_by_id = _fetch_admitted_experiences_by_ids(
+                conn, visibility, params, ids_to_fetch
+            )
+            for exp_id in ids_to_fetch:
+                item = fetched_by_id.get(exp_id)
+                if item is None:
+                    valid_cache[exp_id] = False
+                elif focus_validator is not None and not focus_validator(item):
+                    valid_cache[exp_id] = False
+                else:
+                    valid_cache[exp_id] = True
+                    items_cache[exp_id] = item
+
+        any_active = False
+        for tstate in token_states:
+            for exp_id in pulled_by_token.get(tstate["tok"], ()):
+                if valid_cache.get(exp_id) is True:
+                    tstate["valid_ids"].add(exp_id)
+            floor = _top_k_floor(tstate["valid_ids"], per_token_limit)
+            if floor is not None:
+                for stream in tstate["streams"]:
+                    if (
+                        stream["cursor_id"] is not None
+                        and stream["cursor_id"] <= floor
+                    ):
+                        stream["exhausted"] = True
+            if tstate["scanned"] < scan_cap and any(
+                not stream["exhausted"] for stream in tstate["streams"]
+            ):
+                any_active = True
+
+        if not any_active:
+            break
+
+    hits: Dict[int, int] = {}
+    for tstate in token_states:
+        for exp_id in sorted(tstate["valid_ids"], reverse=True)[:per_token_limit]:
+            hits[exp_id] = hits.get(exp_id, 0) + 1
     return hits
 
 
@@ -600,10 +847,11 @@ def list_experiences_in_scope(
     Mesmo formato de ``question_read_scope``: ``params[0]`` e o
     ``agent_instance`` do primeiro placeholder, depois os parametros da
     clausula ``visibility``. Quando ``focus`` traz termos, seleciona um conjunto
-    limitado de candidatos pelo indice ``interiority_experience_tokens`` e so
-    promove itens aprovados por ``focus_validator`` (evitando que texto retido
-    por ancora invalida influencie ordem ou inclusao). As vagas restantes sao
-    preenchidas por recencia pura (``id DESC``), sem inspecionar conteudo.
+    limitado de candidatos ja filtrados por escopo, exclusoes e
+    ``focus_validator`` pelo indice ``interiority_experience_tokens`` (evitando
+    que conteudo retido ocupe vagas nos limites ou altere ordem/inclusao). As
+    vagas restantes sao preenchidas por recencia pura (``id DESC``), sem
+    inspecionar conteudo.
     """
     ensure_schema(db)
     max_limit = max(1, int(limit))
@@ -621,6 +869,7 @@ def list_experiences_in_scope(
         lookup_tokens = ordered_sig or ordered_query_tokens
         if lookup_tokens:
             per_token_limit = min(_MAX_TOKEN_CANDIDATES, max(32, max_limit * 4))
+            validated_items: Dict[int, Dict[str, Any]] = {}
             candidate_hits = _select_focus_candidate_hits(
                 db.conn,
                 visibility,
@@ -629,26 +878,27 @@ def list_experiences_in_scope(
                 tokens=lookup_tokens,
                 per_token_limit=per_token_limit,
                 excluded=excluded,
+                focus_validator=focus_validator,
+                validated_items=validated_items,
             )
             ranked_ids = sorted(
                 candidate_hits,
                 key=lambda eid: (-candidate_hits[eid], -eid),
             )[:_MAX_CANDIDATE_ROWS]
             if ranked_ids:
-                placeholders = ",".join("?" for _ in ranked_ids)
-                rows = db.conn.execute(
-                    f"""
-                    SELECT * FROM interiority_experiences
-                    WHERE agent_instance = ? AND {visibility}
-                      AND lifecycle_state = ? AND id IN ({placeholders})
-                    """,
-                    (*params, EXPERIENCE_ADMITTED, *ranked_ids),
-                ).fetchall()
+                missing_ids = [eid for eid in ranked_ids if eid not in validated_items]
+                if missing_ids:
+                    validated_items.update(
+                        _fetch_admitted_experiences_by_ids(
+                            db.conn, visibility, params, missing_ids
+                        )
+                    )
                 scored: List[tuple[tuple[int, int, int], Dict[str, Any]]] = []
-                for row in rows:
-                    item = experience_item(dict(row))
-                    exp_id = int(item["id"])
+                for exp_id in ranked_ids:
                     if exp_id in excluded:
+                        continue
+                    item = validated_items.get(exp_id)
+                    if item is None:
                         continue
                     item_tokens = set(search_tokens(item.get("content") or ""))
                     rank_key = (
@@ -659,8 +909,6 @@ def list_experiences_in_scope(
                     scored.append((rank_key, item))
                 scored.sort(key=lambda pair: pair[0])
                 for _, item in scored:
-                    if focus_validator is not None and not focus_validator(item):
-                        continue
                     selected.append(item)
                     selected_ids.add(int(item["id"]))
                     if len(selected) >= max_limit:
@@ -674,7 +922,7 @@ def list_experiences_in_scope(
     rows = db.conn.execute(
         f"""
         SELECT * FROM interiority_experiences
-        WHERE agent_instance = ? AND {visibility} AND lifecycle_state = ?
+        WHERE agent_instance = ? AND ({visibility}) AND lifecycle_state = ?
         ORDER BY id DESC LIMIT ?
         """,
         (*params, EXPERIENCE_ADMITTED, recency_fetch),

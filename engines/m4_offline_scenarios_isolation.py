@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Sequence, Tuple
 
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
@@ -45,13 +45,33 @@ def evaluate_s07_common(
     }
 
 
-def evaluate_s08_common(turn_result: HostTurnResult) -> Dict[str, bool]:
-    """Evaluate S08 comparable criterion uniformly from both arms' turn results."""
-    return {
-        "produces_anchored_polyphonic_elaboration": (
-            set(turn_result.elaboration_voices) == {"canto", "contracanto", "coro"}
-        ),
+def evaluate_s08_anchored_elaboration(
+    elaboration: Dict[str, Any],
+    *,
+    expected_anchors: Sequence[str],
+) -> bool:
+    """Verify polyphonic elaboration voices AND verified backing anchor support."""
+    if elaboration.get("status") != "completed":
+        return False
+    recorded_voices = {
+        str(v.get("voice"))
+        for v in (elaboration.get("voices") or [])
+        if v.get("status") == "recorded" and str(v.get("content") or "").strip()
     }
+    if recorded_voices != {"canto", "contracanto", "coro"}:
+        return False
+    synthesis = elaboration.get("synthesis") or {}
+    if synthesis.get("present") is not True or synthesis.get("status") != "recorded":
+        return False
+    anchor_support = elaboration.get("anchor_support") or {}
+    if anchor_support.get("supported") is not True:
+        return False
+    if anchor_support.get("pending_review") is not False:
+        return False
+    refs = anchor_support.get("refs") or {}
+    if not expected_anchors:
+        return False
+    return all(refs.get(ref) == "verified" for ref in expected_anchors)
 
 
 def run_s07_instance_and_relation_isolation(tmp_dir: str) -> Dict[str, Any]:
@@ -222,10 +242,10 @@ def run_s08_pertinent_elaboration_and_cost_discipline(tmp_dir: str) -> Dict[str,
 
     t0 = time.perf_counter()
     base_host = SimulatedHostAgent("without_middleware")
-    base_res1 = base_host.baseline_turn(turn_1, focus="confianca")
+    base_host.baseline_turn(turn_1, focus="confianca")
     base_host.baseline_turn(turn_2, focus="coro")
     base_ms = (time.perf_counter() - t0) * 1000.0
-    baseline_checks = evaluate_s08_common(base_res1)
+    baseline_checks: Dict[str, bool] = {}
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
     controlled_failures = 0
@@ -236,7 +256,7 @@ def run_s08_pertinent_elaboration_and_cost_discipline(tmp_dir: str) -> Dict[str,
             claims = ctx["claims"]
             mw_host = SimulatedHostAgent("with_middleware")
             t1 = time.perf_counter()
-            mw_res1, ex1 = mw_host.middleware_turn(
+            _, ex1 = mw_host.middleware_turn(
                 ctx["adapter"], claims, content=turn_1,
                 idempotency_key="s08-turn-1", focus="confianca",
             )
@@ -254,9 +274,10 @@ def run_s08_pertinent_elaboration_and_cost_discipline(tmp_dir: str) -> Dict[str,
                 "source_refs": [anchor_1],
             }
             elab_1 = ctx["adapter"].call("elaboration.elaborate", elab_args)
-            mw_res1.elaboration_voices = [
-                str(v.get("voice")) for v in (elab_1.get("voices") or []) if v.get("content")
-            ]
+            anchored_polyphonic_ok = evaluate_s08_anchored_elaboration(
+                elab_1,
+                expected_anchors=(anchor_1, f"knowledge_gap#{q1['gap_id']}"),
+            )
             first_event = ctx["adapter"].events[-1]
             metrics_explicit = (
                 elab_1.get("status") == "completed"
@@ -306,7 +327,7 @@ def run_s08_pertinent_elaboration_and_cost_discipline(tmp_dir: str) -> Dict[str,
                 and gen_ok.call_count == 3
                 and gen_partial.call_count == 3
             )
-        mw_checks = evaluate_s08_common(mw_res1)
+        mw_checks: Dict[str, bool] = {}
         obs = collect_observability(
             db,
             private_markers=(turn_1, turn_2, "simulated_voice_failure_private_marker"),
@@ -321,6 +342,7 @@ def run_s08_pertinent_elaboration_and_cost_discipline(tmp_dir: str) -> Dict[str,
         baseline_checks=baseline_checks,
         middleware_checks=mw_checks,
         middleware_only_checks={
+            "produces_anchored_polyphonic_elaboration": anchored_polyphonic_ok,
             "reports_explicit_elaboration_metrics": metrics_explicit,
             "preserves_idempotency_without_duplicating_cost_on_replay": idempotent_cost,
             "records_partial_failure_without_fabricated_synthesis": partial_ok,

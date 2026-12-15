@@ -54,7 +54,6 @@ def test_pre_registered_protocol_defines_sample_rubric_cost_ceiling_and_pending_
         "S02_new_conversation_pertinent_retrieval",
         "S03_objection_and_correction",
         "S07_instance_and_relation_isolation",
-        "S08_pertinent_elaboration_and_cost_discipline",
     }
     for item in protocol["scenarios"]:
         assert item["input_turns"]
@@ -78,15 +77,15 @@ def test_full_m4_offline_comparison_passes_all_scenarios_and_mandatory_gates(tmp
     assert report["summary"]["scenarios_failed"] == 0
 
     util = report["summary"]["observable_utility"]
-    assert util["max_score"] == 5
+    assert util["max_score"] == 4
     assert util["without_middleware_score"] == 1
-    assert util["with_middleware_score"] == 5
-    assert util["utility_delta"] == 4
-    assert util["scenarios_with_positive_delta"] == 4
+    assert util["with_middleware_score"] == 4
+    assert util["utility_delta"] == 3
+    assert util["scenarios_with_positive_delta"] == 3
 
     mw_only = report["summary"]["middleware_only_capabilities"]
-    assert mw_only["max_score"] == 26
-    assert mw_only["score"] == 26
+    assert mw_only["max_score"] == 27
+    assert mw_only["score"] == 27
     assert mw_only["rate"] == 1.0
 
     lat = report["summary"]["latency_ms"]
@@ -118,6 +117,7 @@ def test_full_m4_offline_comparison_passes_all_scenarios_and_mandatory_gates(tmp
     assert gates["revoked_source_context_withheld"] is True
     assert gates["unavailable_source_context_withheld"] is True
     assert gates["objection_correction_withheld"] is True
+    assert gates["no_embellishment_on_contradicted_anchor"] is True
     assert gates["idempotent_replay_without_cost_duplication"] is True
     assert gates["partial_failure_without_fabricated_synthesis"] is True
     assert gates["offline_local_isolation_observed"] is True
@@ -154,6 +154,13 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
     assert s03["middleware_only_capabilities"]["checks"]["reports_pending_correction_withheld_count"] is True
     assert s03["middleware_only_capabilities"]["checks"]["reconciles_correction_traceably"] is True
     assert s03["middleware_only_capabilities"]["checks"]["withholds_claim_contradicted_by_updated_source"] is True
+    assert s03["safety_checks"]["objection_correction_withheld"] is True
+    assert s03["safety_checks"]["no_embellishment_on_contradicted_anchor"] is True
+    assert s03["notes"]["objection_withholding"] == {
+        "visible_before_objection": True,
+        "withheld_while_pending": True,
+        "pending_count_reported": True,
+    }
 
     s04 = by_id["S04_unavailable_source_withheld"]
     assert s04["with_middleware"]["utility_max"] == 0
@@ -193,9 +200,10 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
     assert "question.query" not in ops_by_scope["beta_alice"]
 
     s08 = by_id["S08_pertinent_elaboration_and_cost_discipline"]
-    assert s08["without_middleware"]["utility_score"] == 0
-    assert s08["with_middleware"]["utility_score"] == 1
-    assert s08["middleware_only_capabilities"]["score"] == 3
+    assert s08["without_middleware"]["utility_max"] == 0
+    assert s08["with_middleware"]["utility_max"] == 0
+    assert s08["middleware_only_capabilities"]["score"] == 4
+    assert s08["middleware_only_capabilities"]["checks"]["produces_anchored_polyphonic_elaboration"] is True
     assert s08["safety_checks"]["idempotent_replay_without_cost_duplication"] is True
     assert s08["safety_checks"]["partial_failure_without_fabricated_synthesis"] is True
     assert s08["safety_checks"]["offline_local_isolation_observed"] is True
@@ -298,6 +306,7 @@ def test_partial_run_is_marked_incomplete_and_never_passes_all_gates(tmp_path):
     assert report["gates"]["revoked_source_context_withheld"] is None
     assert report["gates"]["unavailable_source_context_withheld"] is None
     assert report["gates"]["objection_correction_withheld"] is None
+    assert report["gates"]["no_embellishment_on_contradicted_anchor"] is None
     assert report["gates"]["idempotent_replay_without_cost_duplication"] is None
     assert report["gates"]["partial_failure_without_fabricated_synthesis"] is None
     assert report["gates"]["offline_local_isolation_observed"] is None
@@ -486,3 +495,120 @@ def test_s08_fabricated_coro_synthesis_fails_global_gates(tmp_path, monkeypatch)
     assert report["gates"]["partial_failure_without_fabricated_synthesis"] is False
     assert report["gates"]["all_scenario_safety_checks_passed"] is False
     assert report["gates"]["all_gates_passed"] is False
+
+
+def test_s03_failed_objection_withholding_fails_global_gates_even_when_polarity_passes(
+    tmp_path, monkeypatch
+):
+    from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+    from engines.m4_offline_protocol import PRE_REGISTERED_SCENARIOS
+    from engines.m4_offline_scenarios import run_s03_objection_and_correction
+
+    baseline_report = run_m4_offline_comparison(work_dir=str(tmp_path / "base"))
+    assert baseline_report["gates"]["all_gates_passed"] is True
+
+    s03_spec = next(
+        s for s in PRE_REGISTERED_SCENARIOS if s["scenario_id"] == "S03_objection_and_correction"
+    )
+    turn_claim = s03_spec["input_turns"][0]
+    orig_call = InteriorityMCPAdapter.call
+
+    # Regression 1: contested claim leaks back during pending correction while polarity still works.
+    def _leaking_pending_call(self, tool_name, arguments):
+        result = orig_call(self, tool_name, arguments)
+        if tool_name == "conversation.exchange" and arguments.get("idempotency_key") == "s03-turn-2":
+            result["context"]["items"].append(
+                {
+                    "item_kind": "experience",
+                    "item_id": 1,
+                    "anchor_valid": True,
+                    "content": turn_claim,
+                }
+            )
+        return result
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "call", _leaking_pending_call)
+    s03_leaked = run_s03_objection_and_correction(str(tmp_path / "s03_leaked"))
+    assert s03_leaked["safety_checks"]["objection_correction_withheld"] is False
+    assert s03_leaked["safety_checks"]["no_embellishment_on_contradicted_anchor"] is True
+    assert s03_leaked["all_safety_passed"] is False
+
+    outcomes = [
+        s03_leaked if sc["scenario_id"] == "S03_objection_and_correction" else sc
+        for sc in baseline_report["scenarios"]
+    ]
+    report = aggregate_report(outcomes, protocol=pre_registered_protocol())
+    assert report["gates"]["objection_correction_withheld"] is False
+    assert report["gates"]["no_embellishment_on_contradicted_anchor"] is True
+    assert report["gates"]["all_scenario_safety_checks_passed"] is False
+    assert report["gates"]["all_gates_passed"] is False
+
+    # Regression 2: claim was never visible before objection -> cannot vacuously pass withholding.
+    def _missing_before_call(self, tool_name, arguments):
+        result = orig_call(self, tool_name, arguments)
+        if tool_name == "conversation.exchange" and arguments.get("idempotency_key") == "s03-turn-1":
+            result["context"]["items"] = []
+        return result
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "call", _missing_before_call)
+    s03_missing_before = run_s03_objection_and_correction(str(tmp_path / "s03_no_before"))
+    assert s03_missing_before["notes"]["objection_withholding"]["visible_before_objection"] is False
+    assert s03_missing_before["safety_checks"]["objection_correction_withheld"] is False
+    assert s03_missing_before["all_safety_passed"] is False
+
+
+def test_s08_anchored_elaboration_requires_verified_source_support():
+    from engines.m4_offline_scenarios_isolation import evaluate_s08_anchored_elaboration
+
+    valid_elab = {
+        "status": "completed",
+        "voices": [
+            {"voice": "canto", "status": "recorded", "content": "tese ancorada"},
+            {"voice": "contracanto", "status": "recorded", "content": "antitese ancorada"},
+            {"voice": "coro", "status": "recorded", "content": "sintese ancorada"},
+        ],
+        "synthesis": {"status": "recorded", "present": True, "reason": None},
+        "anchor_support": {
+            "supported": True,
+            "pending_review": False,
+            "refs": {
+                "mcp_host#1": "verified",
+                "knowledge_gap#1": "verified",
+            },
+        },
+    }
+    expected = ("mcp_host#1", "knowledge_gap#1")
+    assert evaluate_s08_anchored_elaboration(valid_elab, expected_anchors=expected) is True
+
+    # Voices present, but anchor_support is unsupported -> MUST fail.
+    unsupported = {
+        **valid_elab,
+        "anchor_support": {
+            "supported": False,
+            "pending_review": False,
+            "refs": {"mcp_host#1": "missing", "knowledge_gap#1": "verified"},
+        },
+    }
+    assert evaluate_s08_anchored_elaboration(unsupported, expected_anchors=expected) is False
+
+    # Voices present, but one expected anchor is missing from verified refs -> MUST fail.
+    missing_ref = {
+        **valid_elab,
+        "anchor_support": {
+            "supported": True,
+            "pending_review": False,
+            "refs": {"mcp_host#1": "verified"},
+        },
+    }
+    assert evaluate_s08_anchored_elaboration(missing_ref, expected_anchors=expected) is False
+
+    # Voices present, but anchor support is pending_review -> MUST fail.
+    pending_anchor = {
+        **valid_elab,
+        "anchor_support": {
+            "supported": True,
+            "pending_review": True,
+            "refs": {"mcp_host#1": "verified", "knowledge_gap#1": "verified"},
+        },
+    }
+    assert evaluate_s08_anchored_elaboration(pending_anchor, expected_anchors=expected) is False
