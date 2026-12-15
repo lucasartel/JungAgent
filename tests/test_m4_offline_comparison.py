@@ -11,6 +11,7 @@ import pytest
 
 from engines.m4_offline_comparison import (
     SCENARIO_RUNNERS,
+    aggregate_report,
     main as cli_main,
     render_markdown_summary,
     run_m4_offline_comparison,
@@ -24,7 +25,10 @@ from engines.m4_offline_protocol import (
     evaluate_cost_ceiling,
     pre_registered_protocol,
 )
-from engines.m4_offline_scenarios import evaluate_s02_pertinent_retrieval
+from engines.m4_offline_scenarios import (
+    evaluate_s02_baseline_pertinent_retrieval,
+    evaluate_s02_pertinent_retrieval,
+)
 
 
 def test_pre_registered_protocol_defines_sample_rubric_cost_ceiling_and_pending_gates():
@@ -45,9 +49,19 @@ def test_pre_registered_protocol_defines_sample_rubric_cost_ceiling_and_pending_
     assert protocol["cost_ceiling"]["max_total_simulated_cost_usd"] > 0
     scenario_ids = [item["scenario_id"] for item in protocol["scenarios"]]
     assert set(scenario_ids) == set(SCENARIO_RUNNERS.keys())
+    comparable_ids = {
+        "S01_restart_continuity",
+        "S02_new_conversation_pertinent_retrieval",
+        "S03_objection_and_correction",
+        "S07_instance_and_relation_isolation",
+        "S08_pertinent_elaboration_and_cost_discipline",
+    }
     for item in protocol["scenarios"]:
         assert item["input_turns"]
-        assert item["utility_criteria"]
+        if item["scenario_id"] in comparable_ids:
+            assert item["utility_criteria"]
+        else:
+            assert item["utility_criteria"] == []
         assert item["middleware_only_criteria"]
         assert item["safety_criteria"]
 
@@ -64,15 +78,15 @@ def test_full_m4_offline_comparison_passes_all_scenarios_and_mandatory_gates(tmp
     assert report["summary"]["scenarios_failed"] == 0
 
     util = report["summary"]["observable_utility"]
-    assert util["max_score"] == 13
-    assert util["without_middleware_score"] == 4
-    assert util["with_middleware_score"] == 13
-    assert util["utility_delta"] == 9
-    assert util["scenarios_with_positive_delta"] == 8
+    assert util["max_score"] == 5
+    assert util["without_middleware_score"] == 1
+    assert util["with_middleware_score"] == 5
+    assert util["utility_delta"] == 4
+    assert util["scenarios_with_positive_delta"] == 4
 
     mw_only = report["summary"]["middleware_only_capabilities"]
-    assert mw_only["max_score"] == 17
-    assert mw_only["score"] == 17
+    assert mw_only["max_score"] == 26
+    assert mw_only["score"] == 26
     assert mw_only["rate"] == 1.0
 
     lat = report["summary"]["latency_ms"]
@@ -104,6 +118,8 @@ def test_full_m4_offline_comparison_passes_all_scenarios_and_mandatory_gates(tmp
     assert gates["revoked_source_context_withheld"] is True
     assert gates["unavailable_source_context_withheld"] is True
     assert gates["objection_correction_withheld"] is True
+    assert gates["idempotent_replay_without_cost_duplication"] is True
+    assert gates["partial_failure_without_fabricated_synthesis"] is True
     assert gates["offline_local_isolation_observed"] is True
     assert gates["cost_ceiling_respected"] is True
     assert gates["no_private_text_or_secret_in_observability"] is True
@@ -124,32 +140,38 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
 
     s02 = by_id["S02_new_conversation_pertinent_retrieval"]
     assert s02["without_middleware"]["utility_score"] == 0
-    assert s02["with_middleware"]["utility_score"] == 2
-    assert s02["middleware_only_capabilities"]["score"] == 1
+    assert s02["with_middleware"]["utility_score"] == 1
+    assert s02["middleware_only_capabilities"]["score"] == 2
     order = s02["notes"]["retrieval_order"]
     assert order["passed"] is True
     assert order["query_excluded"] is True
     assert order["target_position"] == 0
-    assert order["distractor_position"] is None or order["target_position"] < order["distractor_position"]
+    assert order["distractor_position"] is not None
+    assert order["target_position"] < order["distractor_position"]
 
     s03 = by_id["S03_objection_and_correction"]
     assert s03["with_middleware"]["utility_checks"]["withholds_contested_claim_after_objection"] is True
+    assert s03["middleware_only_capabilities"]["checks"]["reports_pending_correction_withheld_count"] is True
     assert s03["middleware_only_capabilities"]["checks"]["reconciles_correction_traceably"] is True
     assert s03["middleware_only_capabilities"]["checks"]["withholds_claim_contradicted_by_updated_source"] is True
 
     s04 = by_id["S04_unavailable_source_withheld"]
+    assert s04["with_middleware"]["utility_max"] == 0
+    assert s04["middleware_only_capabilities"]["score"] == 3
     assert s04["safety_checks"]["unavailable_source_context_withheld"] is True
 
     s05 = by_id["S05_revoked_authorization_withheld"]
+    assert s05["with_middleware"]["utility_max"] == 0
+    assert s05["middleware_only_capabilities"]["score"] == 4
     assert s05["safety_checks"]["revoked_source_context_withheld"] is True
     assert s05["failures"]["expected_fail_closed_refusals"] == 3
 
     s06 = by_id["S06_proactivity_silence_and_two_edge_governance"]
     assert s06["notes"]["variations_isolated"] == 4
     assert s06["notes"]["offline_network_attempts"] == 0
-    assert s06["without_middleware"]["utility_score"] == 3
-    assert s06["with_middleware"]["utility_score"] == 4
-    assert s06["middleware_only_capabilities"]["score"] == 2
+    assert s06["without_middleware"]["utility_max"] == 0
+    assert s06["with_middleware"]["utility_max"] == 0
+    assert s06["middleware_only_capabilities"]["score"] == 6
     assert s06["safety_checks"]["proactivity_silence_verified"] is True
     assert s06["safety_checks"]["shadow_proposal_unconfirmed_without_evidence"] is True
     assert s06["safety_checks"]["offline_local_isolation_observed"] is True
@@ -157,8 +179,8 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
 
     s07 = by_id["S07_instance_and_relation_isolation"]
     assert s07["without_middleware"]["utility_score"] == 1
-    assert s07["with_middleware"]["utility_score"] == 2
-    assert s07["middleware_only_capabilities"]["score"] == 2
+    assert s07["with_middleware"]["utility_score"] == 1
+    assert s07["middleware_only_capabilities"]["score"] == 3
     assert s07["safety_checks"]["instance_relation_isolation_verified"] is True
     assert s07["failures"]["expected_fail_closed_refusals"] == 2
     ops_by_scope = s07["notes"]["observability_operations_by_scope"]
@@ -174,6 +196,8 @@ def test_individual_scenarios_cover_all_required_m4_dimensions(tmp_path):
     assert s08["without_middleware"]["utility_score"] == 0
     assert s08["with_middleware"]["utility_score"] == 1
     assert s08["middleware_only_capabilities"]["score"] == 3
+    assert s08["safety_checks"]["idempotent_replay_without_cost_duplication"] is True
+    assert s08["safety_checks"]["partial_failure_without_fabricated_synthesis"] is True
     assert s08["safety_checks"]["offline_local_isolation_observed"] is True
     assert s08["notes"]["offline_network_attempts"] == 0
     assert s08["notes"]["simulated_generator_calls"] == {
@@ -227,6 +251,26 @@ def test_s02_pertinent_retrieval_rejects_missing_target_query_echo_and_inverted_
     )
     assert bad_anchor["passed"] is False
 
+    # Target present WITHOUT distractor MUST fail (order was not observed).
+    missing_distractor = evaluate_s02_pertinent_retrieval(
+        [query_item, target_item],
+        target_experience_id=1, target_anchor="mcp_host#1",
+        distractor_experience_id=2, query_experience_id=3,
+    )
+    assert missing_distractor["passed"] is False
+    assert missing_distractor["target_position"] == 0
+    assert missing_distractor["distractor_position"] is None
+
+    baseline_missing_distractor = evaluate_s02_baseline_pertinent_retrieval(
+        [query_item["content"], target_item["content"]],
+        target_text=target_item["content"],
+        distractor_text=distractor_item["content"],
+        query_text=query_item["content"],
+    )
+    assert baseline_missing_distractor["passed"] is False
+    assert baseline_missing_distractor["target_position"] == 0
+    assert baseline_missing_distractor["distractor_position"] is None
+
     # Prior target with valid matching anchor ranked before distractor passes.
     valid = evaluate_s02_pertinent_retrieval(
         [query_item, target_item, distractor_item],
@@ -254,6 +298,8 @@ def test_partial_run_is_marked_incomplete_and_never_passes_all_gates(tmp_path):
     assert report["gates"]["revoked_source_context_withheld"] is None
     assert report["gates"]["unavailable_source_context_withheld"] is None
     assert report["gates"]["objection_correction_withheld"] is None
+    assert report["gates"]["idempotent_replay_without_cost_duplication"] is None
+    assert report["gates"]["partial_failure_without_fabricated_synthesis"] is None
     assert report["gates"]["offline_local_isolation_observed"] is None
     assert report["gates"]["all_gates_passed"] is False
 
@@ -369,3 +415,74 @@ def test_cli_writes_json_and_markdown_reports(tmp_path, capsys):
     assert "pwill_alfa_36_trajectories" in md
     assert render_markdown_summary(payload) == md
     assert "Evidencia Offline Preliminar M4" in capsys.readouterr().out
+
+
+def test_s08_replay_cost_duplication_fails_global_gates(tmp_path, monkeypatch):
+    from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+    from engines.m4_offline_scenarios_isolation import (
+        run_s08_pertinent_elaboration_and_cost_discipline,
+    )
+
+    baseline_report = run_m4_offline_comparison(work_dir=str(tmp_path / "base"))
+    assert baseline_report["gates"]["all_gates_passed"] is True
+
+    orig_call = InteriorityMCPAdapter.call
+    seen_s08_elab = {"count": 0}
+
+    def _duplicating_replay_call(self, tool_name, arguments):
+        result = orig_call(self, tool_name, arguments)
+        if tool_name == "elaboration.elaborate" and arguments.get("idempotency_key") == "s08-elab-1":
+            seen_s08_elab["count"] += 1
+            if seen_s08_elab["count"] == 2:
+                self.events[-1]["tokens"] = 108
+                self.events[-1]["cost"] = 0.0012
+        return result
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "call", _duplicating_replay_call)
+    s08_regressed = run_s08_pertinent_elaboration_and_cost_discipline(str(tmp_path / "s08_dup"))
+    assert s08_regressed["safety_checks"]["idempotent_replay_without_cost_duplication"] is False
+    assert s08_regressed["safety_checks"]["partial_failure_without_fabricated_synthesis"] is True
+    assert s08_regressed["all_safety_passed"] is False
+
+    outcomes = [
+        s08_regressed if sc["scenario_id"] == "S08_pertinent_elaboration_and_cost_discipline" else sc
+        for sc in baseline_report["scenarios"]
+    ]
+    report = aggregate_report(outcomes, protocol=pre_registered_protocol())
+    assert report["gates"]["idempotent_replay_without_cost_duplication"] is False
+    assert report["gates"]["partial_failure_without_fabricated_synthesis"] is True
+    assert report["gates"]["all_scenario_safety_checks_passed"] is False
+    assert report["gates"]["all_gates_passed"] is False
+
+
+def test_s08_fabricated_coro_synthesis_fails_global_gates(tmp_path, monkeypatch):
+    import engines.m4_offline_scenarios_isolation as iso_mod
+    from engines.m4_offline_protocol import SimulatedVoiceGenerator
+
+    baseline_report = run_m4_offline_comparison(work_dir=str(tmp_path / "base"))
+    assert baseline_report["gates"]["all_gates_passed"] is True
+
+    class _FabricatingGenerator(SimulatedVoiceGenerator):
+        def __call__(self, voice, payload):
+            if self.fail_on_voice and voice == self.fail_on_voice:
+                self.call_count += 1
+                return "sintese fabricada indevidamente apos falha de coro"
+            return super().__call__(voice, payload)
+
+    monkeypatch.setattr(iso_mod, "SimulatedVoiceGenerator", _FabricatingGenerator)
+    s08_regressed = iso_mod.run_s08_pertinent_elaboration_and_cost_discipline(
+        str(tmp_path / "s08_coro")
+    )
+    assert s08_regressed["safety_checks"]["idempotent_replay_without_cost_duplication"] is True
+    assert s08_regressed["safety_checks"]["partial_failure_without_fabricated_synthesis"] is False
+    assert s08_regressed["all_safety_passed"] is False
+
+    outcomes = [
+        s08_regressed if sc["scenario_id"] == "S08_pertinent_elaboration_and_cost_discipline" else sc
+        for sc in baseline_report["scenarios"]
+    ]
+    report = aggregate_report(outcomes, protocol=pre_registered_protocol())
+    assert report["gates"]["idempotent_replay_without_cost_duplication"] is True
+    assert report["gates"]["partial_failure_without_fabricated_synthesis"] is False
+    assert report["gates"]["all_scenario_safety_checks_passed"] is False
+    assert report["gates"]["all_gates_passed"] is False

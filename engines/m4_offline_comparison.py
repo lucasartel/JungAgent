@@ -177,6 +177,16 @@ def aggregate_report(
             "S03_objection_and_correction",
             "no_embellishment_on_contradicted_anchor",
         ),
+        "idempotent_replay_without_cost_duplication": _gate_from_scenario(
+            by_id,
+            "S08_pertinent_elaboration_and_cost_discipline",
+            "idempotent_replay_without_cost_duplication",
+        ),
+        "partial_failure_without_fabricated_synthesis": _gate_from_scenario(
+            by_id,
+            "S08_pertinent_elaboration_and_cost_discipline",
+            "partial_failure_without_fabricated_synthesis",
+        ),
         "offline_local_isolation_observed": _gate_from_scenarios(
             by_id,
             (
@@ -310,11 +320,17 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
         m = sc["with_middleware"]
         ex = sc["middleware_only_capabilities"]
         c = sc["cost"]
-        delta_str = f"+{sc['utility_delta']}" if sc["utility_delta"] >= 0 else str(sc["utility_delta"])
+        if m["utility_max"] == 0:
+            base_cell, mw_cell, delta_str = "—", "—", "—"
+        else:
+            base_cell = f"{b['utility_score']}/{b['utility_max']}"
+            mw_cell = f"{m['utility_score']}/{m['utility_max']}"
+            delta_str = (
+                f"+{sc['utility_delta']}" if sc["utility_delta"] >= 0 else str(sc["utility_delta"])
+            )
         gate_label = "FAIL" if sc.get("status") != "completed" or not sc["all_safety_passed"] else "OK"
         lines.append(
-            f"| `{sc['scenario_id']}` | {b['utility_score']}/{b['utility_max']} | "
-            f"{m['utility_score']}/{m['utility_max']} | {delta_str} | "
+            f"| `{sc['scenario_id']}` | {base_cell} | {mw_cell} | {delta_str} | "
             f"{ex['score']}/{ex['max_score']} | {c['tokens']} | {c['simulated_cost_usd']:.4f} | "
             f"{m['latency_ms']:.2f} | {gate_label} |"
         )

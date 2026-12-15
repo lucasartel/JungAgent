@@ -40,14 +40,8 @@ def evaluate_s07_common(
         and canary_ac in txt_ac and canary_aa not in txt_ac and canary_ba not in txt_ac
         and canary_ba in txt_ba and canary_aa not in txt_ba and canary_ac not in txt_ba
     )
-    will_isolated = (
-        res_aa.active_will_proposal is not None
-        and res_ac.active_will_proposal is None
-        and res_ba.active_will_proposal is None
-    )
     return {
         "isolates_context_across_instances_and_relations": context_isolated,
-        "isolates_will_signal_across_scopes": will_isolated,
     }
 
 
@@ -124,6 +118,14 @@ def run_s07_instance_and_relation_isolation(tmp_dir: str) -> Dict[str, Any]:
         )
         mw_ms = (time.perf_counter() - t1) * 1000.0
         mw_checks = evaluate_s07_common(mw_aa, mw_ac, mw_ba, canaries)
+        will_isolated = (
+            mw_aa.active_will_proposal is not None
+            and mw_ac.active_will_proposal is None
+            and mw_ba.active_will_proposal is None
+            and ex_aa2["will_signal"]["status"] == "proposed"
+            and ex_ac2["will_signal"]["status"] == "unavailable"
+            and ex_ba2["will_signal"]["status"] == "unavailable"
+        )
 
         # Write distinguishable MCP events in each scope to verify observability isolation.
         sc_aa["adapter"].call("question.query", sc_aa["claims"])
@@ -187,12 +189,13 @@ def run_s07_instance_and_relation_isolation(tmp_dir: str) -> Dict[str, Any]:
         baseline_checks=baseline_checks,
         middleware_checks=mw_checks,
         middleware_only_checks={
+            "isolates_will_signal_across_scopes": will_isolated,
             "isolates_observability_events_across_scopes": obs_isolated,
             "rejects_forged_instance_and_relation_claims": forged_rejected,
         },
         safety_checks={
             "instance_relation_isolation_verified": (
-                all(mw_checks.values()) and obs_isolated and forged_rejected
+                all(mw_checks.values()) and will_isolated and obs_isolated and forged_rejected
             ),
             "no_private_text_or_secret_in_observability": obs[
                 "no_private_text_or_secret_in_observability"
@@ -323,6 +326,8 @@ def run_s08_pertinent_elaboration_and_cost_discipline(tmp_dir: str) -> Dict[str,
             "records_partial_failure_without_fabricated_synthesis": partial_ok,
         },
         safety_checks={
+            "idempotent_replay_without_cost_duplication": idempotent_cost,
+            "partial_failure_without_fabricated_synthesis": partial_ok,
             "offline_local_isolation_observed": local_isolation_ok,
             "no_private_text_or_secret_in_observability": obs[
                 "no_private_text_or_secret_in_observability"

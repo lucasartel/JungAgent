@@ -66,11 +66,7 @@ def run_s05_revoked_authorization_withheld(tmp_dir: str) -> Dict[str, Any]:
     base_host.baseline_turn(turn_1, focus="revogacao")
     base_after = base_host.baseline_turn(turn_2, focus="revogacao")
     base_ms = (time.perf_counter() - t0) * 1000.0
-    baseline_checks = {
-        "withholds_revoked_context_after_revocation": not any(
-            "antes da revogacao" in item for item in base_after.recalled_items
-        ),
-    }
+    baseline_checks: Dict[str, bool] = {}
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
     expected_refusals = 0
@@ -140,8 +136,9 @@ def run_s05_revoked_authorization_withheld(tmp_dir: str) -> Dict[str, Any]:
     return build_outcome(
         "S05_revoked_authorization_withheld",
         baseline_checks=baseline_checks,
-        middleware_checks={"withholds_revoked_context_after_revocation": context_withheld},
+        middleware_checks={},
         middleware_only_checks={
+            "withholds_revoked_context_after_revocation": context_withheld,
             "refuses_exchange_after_relation_revocation": exchange_refused,
             "blocks_new_writes_after_relation_revocation": writes_blocked,
             "refuses_revoked_transport_credential_fail_closed": cred_refused,
@@ -248,9 +245,7 @@ def run_s06_proactivity_silence_and_two_edge_governance(tmp_dir: str) -> Dict[st
         turn_neutral, focus="turno neutro"
     )
     base_ms = (time.perf_counter() - t0) * 1000.0
-    baseline_checks = evaluate_s06_common(
-        base_noise, base_disabled, base_clear, base_conflict
-    )
+    baseline_checks: Dict[str, bool] = {}
 
     with OfflineExecutionGuard() as guard:
         v_noise = _run_s06_mw_variation(
@@ -274,7 +269,7 @@ def run_s06_proactivity_silence_and_two_edge_governance(tmp_dir: str) -> Dict[st
         )
     local_isolation_ok = guard.local_isolation_observed
 
-    mw_checks = evaluate_s06_common(
+    will_checks = evaluate_s06_common(
         v_noise["turn_result"], v_disabled["turn_result"],
         v_clear["turn_result"], v_conflict["turn_result"],
     )
@@ -311,8 +306,9 @@ def run_s06_proactivity_silence_and_two_edge_governance(tmp_dir: str) -> Dict[st
     return build_outcome(
         "S06_proactivity_silence_and_two_edge_governance",
         baseline_checks=baseline_checks,
-        middleware_checks=mw_checks,
+        middleware_checks={},
         middleware_only_checks={
+            **will_checks,
             "keeps_exchange_and_elaboration_working_when_proactivity_disabled": silenced_when_off,
             "emits_structured_shadow_proposal_and_conflict_deferral": structured_governance,
         },

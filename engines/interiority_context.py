@@ -313,16 +313,41 @@ def _read_scope_context(
                 ),
             }
         )
+    blocked_experience_ids = {
+        int(record_id) for kind, record_id in blocked if kind == "experience"
+    }
+    experience_anchor_cache: Dict[int, Dict[str, Any]] = {}
+
+    def _experience_anchor_support(exp: Dict[str, Any]) -> Dict[str, Any]:
+        exp_id = int(exp["id"])
+        cached = experience_anchor_cache.get(exp_id)
+        if cached is None:
+            cached = _current_anchor_support(
+                db,
+                exp.get("source_refs"),
+                scope=scope,
+                participant_user_id=participant_user_id,
+                content=exp.get("content"),
+            )
+            experience_anchor_cache[exp_id] = cached
+        return cached
+
+    def _experience_anchor_valid(exp: Dict[str, Any]) -> bool:
+        return _anchors_currently_valid(_experience_anchor_support(exp))
+
     for experience in list_experiences_in_scope(
-        db, scope["visibility"], scope["params"], fetch, focus=focus
+        db,
+        scope["visibility"],
+        scope["params"],
+        fetch,
+        focus=focus,
+        relation_id=scope.get("relation"),
+        exclude_ids=blocked_experience_ids,
+        focus_validator=_experience_anchor_valid,
     ):
         if ("experience", int(experience["id"])) in blocked:
             continue
-        anchor_support = _current_anchor_support(
-            db, experience.get("source_refs"), scope=scope,
-            participant_user_id=participant_user_id,
-            content=experience.get("content"),
-        )
+        anchor_support = _experience_anchor_support(experience)
         anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
             {

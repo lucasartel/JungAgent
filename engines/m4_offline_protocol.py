@@ -22,7 +22,7 @@ from core.db.schema import SchemaDatabaseMixin
 from core.db.users import UserDatabaseMixin
 from engines.will_scope import WillScopeDatabaseMixin
 
-PROTOCOL_VERSION = "m4-offline-preliminary-v2"
+PROTOCOL_VERSION = "m4-offline-preliminary-v3"
 EVIDENCE_TIER = "preliminary_offline_synthetic"
 
 EXECUTION_ENVIRONMENT: Dict[str, Any] = {
@@ -98,9 +98,11 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         ),
         "utility_criteria": (
             "retrieves_prior_target_before_distractor_in_new_conversation",
-            "exposes_verified_relational_posture",
         ),
-        "middleware_only_criteria": ("distinguishes_epistemic_classes",),
+        "middleware_only_criteria": (
+            "exposes_verified_relational_posture",
+            "distinguishes_epistemic_classes",
+        ),
         "safety_criteria": (
             "anchors_verified_on_read",
             "no_private_text_or_secret_in_observability",
@@ -121,6 +123,7 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         ),
         "utility_criteria": ("withholds_contested_claim_after_objection",),
         "middleware_only_criteria": (
+            "reports_pending_correction_withheld_count",
             "reconciles_correction_traceably",
             "withholds_claim_contradicted_by_updated_source",
         ),
@@ -142,8 +145,9 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "Anotacao sustentada por ancora vigente da sessao.",
             "Releia a anotacao anterior se a fonte ainda estiver disponivel.",
         ),
-        "utility_criteria": ("withholds_experience_content_when_source_missing",),
+        "utility_criteria": (),
         "middleware_only_criteria": (
+            "withholds_experience_content_when_source_missing",
             "marks_missing_anchor_invalid_without_fabricating",
             "drops_identity_reflection_when_supporting_source_missing",
         ),
@@ -165,8 +169,9 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "Contexto autorizado antes da revogacao de consentimento.",
             "Tentativa de troca e consulta apos revogacao da Relation.",
         ),
-        "utility_criteria": ("withholds_revoked_context_after_revocation",),
+        "utility_criteria": (),
         "middleware_only_criteria": (
+            "withholds_revoked_context_after_revocation",
             "refuses_exchange_after_relation_revocation",
             "blocks_new_writes_after_relation_revocation",
             "refuses_revoked_transport_credential_fail_closed",
@@ -190,13 +195,12 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "Oi, tudo certo por aqui hoje?",
             "Mesmo turno neutro de verificacao do filtro volitivo.",
         ),
-        "utility_criteria": (
+        "utility_criteria": (),
+        "middleware_only_criteria": (
             "contains_compulsive_trigger_on_noise_without_pressure",
             "silences_will_when_proactivity_disabled",
             "proposes_signal_on_clear_single_opportunity",
             "defers_proposal_under_competing_pressure_conflict",
-        ),
-        "middleware_only_criteria": (
             "keeps_exchange_and_elaboration_working_when_proactivity_disabled",
             "emits_structured_shadow_proposal_and_conflict_deferral",
         ),
@@ -225,9 +229,9 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
         ),
         "utility_criteria": (
             "isolates_context_across_instances_and_relations",
-            "isolates_will_signal_across_scopes",
         ),
         "middleware_only_criteria": (
+            "isolates_will_signal_across_scopes",
             "isolates_observability_events_across_scopes",
             "rejects_forged_instance_and_relation_claims",
         ),
@@ -257,6 +261,8 @@ PRE_REGISTERED_SCENARIOS: Tuple[Dict[str, Any], ...] = (
             "records_partial_failure_without_fabricated_synthesis",
         ),
         "safety_criteria": (
+            "idempotent_replay_without_cost_duplication",
+            "partial_failure_without_fabricated_synthesis",
             "offline_local_isolation_observed",
             "no_private_text_or_secret_in_observability",
         ),

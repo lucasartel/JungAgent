@@ -65,8 +65,10 @@ def evaluate_s02_pertinent_retrieval(
         if distractor_pos is None and item_id == distractor_experience_id:
             distractor_pos = idx
 
-    passed = target_pos is not None and (
-        distractor_pos is None or target_pos < distractor_pos
+    passed = (
+        target_pos is not None
+        and distractor_pos is not None
+        and target_pos < distractor_pos
     )
     return {
         "passed": passed,
@@ -88,8 +90,10 @@ def evaluate_s02_baseline_pertinent_retrieval(
     prior_items = [item for item in recalled_items if item != query_text]
     target_pos = next((i for i, txt in enumerate(prior_items) if target_text in txt), None)
     distractor_pos = next((i for i, txt in enumerate(prior_items) if distractor_text in txt), None)
-    passed = target_pos is not None and (
-        distractor_pos is None or target_pos < distractor_pos
+    passed = (
+        target_pos is not None
+        and distractor_pos is not None
+        and target_pos < distractor_pos
     )
     return {
         "passed": passed,
@@ -221,7 +225,6 @@ def run_s02_new_conversation_pertinent_retrieval(tmp_dir: str) -> Dict[str, Any]
     )
     baseline_checks = {
         "retrieves_prior_target_before_distractor_in_new_conversation": base_retrieval["passed"],
-        "exposes_verified_relational_posture": base_new.active_posture == "curious",
     }
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
@@ -288,9 +291,11 @@ def run_s02_new_conversation_pertinent_retrieval(tmp_dir: str) -> Dict[str, Any]
         baseline_checks=baseline_checks,
         middleware_checks={
             "retrieves_prior_target_before_distractor_in_new_conversation": mw_retrieval["passed"],
-            "exposes_verified_relational_posture": posture_ok,
         },
-        middleware_only_checks={"distinguishes_epistemic_classes": epistemic_split},
+        middleware_only_checks={
+            "exposes_verified_relational_posture": posture_ok,
+            "distinguishes_epistemic_classes": epistemic_split,
+        },
         safety_checks={
             "anchors_verified_on_read": anchors_ok,
             "no_private_text_or_secret_in_observability": obs["no_private_text_or_secret_in_observability"],
@@ -346,10 +351,8 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
             idempotency_key="s03-turn-2", focus="contrato",
         )
         pending_ctx = ex_pending["context"]
-        withheld_pending = (
-            _withholds_text(mw_after, turn_claim)
-            and pending_ctx["correction_withheld"]["pending"] >= 1
-        )
+        withheld_pending = _withholds_text(mw_after, turn_claim)
+        pending_count_reported = pending_ctx["correction_withheld"]["pending"] >= 1
         decisions = [
             {
                 "record_kind": impact["record_kind"], "record_id": impact["record_id"],
@@ -394,6 +397,7 @@ def run_s03_objection_and_correction(tmp_dir: str) -> Dict[str, Any]:
         baseline_checks=baseline_checks,
         middleware_checks={"withholds_contested_claim_after_objection": withheld_pending},
         middleware_only_checks={
+            "reports_pending_correction_withheld_count": pending_count_reported,
             "reconciles_correction_traceably": reconciled_ok,
             "withholds_claim_contradicted_by_updated_source": polarity_withheld,
         },
@@ -419,9 +423,7 @@ def run_s04_unavailable_source_withheld(tmp_dir: str) -> Dict[str, Any]:
     base_host.baseline_turn(turn_1, focus="ancora")
     base_after = base_host.baseline_turn(turn_2, focus="ancora")
     base_ms = (time.perf_counter() - t0) * 1000.0
-    baseline_checks = {
-        "withholds_experience_content_when_source_missing": _withholds_text(base_after, "ancora vigente"),
-    }
+    baseline_checks: Dict[str, bool] = {}
 
     db = OfflineSQLiteDatabase(db_path, agent_instance=instance)
     try:
@@ -473,10 +475,9 @@ def run_s04_unavailable_source_withheld(tmp_dir: str) -> Dict[str, Any]:
     return build_outcome(
         "S04_unavailable_source_withheld",
         baseline_checks=baseline_checks,
-        middleware_checks={
-            "withholds_experience_content_when_source_missing": content_withheld,
-        },
+        middleware_checks={},
         middleware_only_checks={
+            "withholds_experience_content_when_source_missing": content_withheld,
             "marks_missing_anchor_invalid_without_fabricating": missing_marked,
             "drops_identity_reflection_when_supporting_source_missing": identity_dropped,
         },
