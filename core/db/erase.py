@@ -534,7 +534,7 @@ _ERASE_FIELDS: Dict[str, list] = {
     "interiority_mcp_events": ["duration_ms", "tokens", "cost"],
     "interiority_mcp_host_anchors": ["host_operation", "operation_version"],
     "interiority_experience_tokens": ["token", "anchor_eligible", "anchor_stale"],
-    "interiority_experience_anchor_refs": ["anchor_table", "anchor_row_id", "valid", "stale"],
+    "interiority_experience_anchor_refs": ["anchor_table", "anchor_row_id", "valid", "stale", "polarity_claims_json"],
     # M2 (item 3): pedido de correcao/retratacao de material derivado e a
     # trilha de revisao dos impactos. O alegado (action/reason/referencias) e
     # a decisao final (state/motivo) sao conteudo da Relation (mesmo criterio

@@ -178,7 +178,7 @@ def test_contradicted_conversation_edit_preserves_authorized_ids_and_order_under
         assert all(it["anchor_valid"] is True for it in exp_u)
         assert all(it["anchor_valid"] is True for it in exp_m)
 
-        # Contradicted rows are all ineligible (fail-closed) and revalidation respects caps=8.
+        # Contradicted rows are invalidated synchronously (fail-closed, zero stale backlog).
         ph = ",".join("?" for _ in seed_m["exp_ids"])
         assert db_m.conn.execute(
             f"SELECT MAX(anchor_eligible) FROM interiority_experience_tokens WHERE experience_id IN ({ph})",
@@ -187,7 +187,7 @@ def test_contradicted_conversation_edit_preserves_authorized_ids_and_order_under
         remaining_stale = db_m.conn.execute(
             "SELECT COUNT(*) FROM interiority_experience_anchor_refs WHERE stale = 1"
         ).fetchone()[0]
-        assert 8 <= remaining_stale < len(seed_m["exp_ids"])
+        assert remaining_stale == 0
 
         # Editing the newest source conversation back removes contradiction and restores retrieval.
         target_cid, target_eid = seed_m["conv_ids"][-1], seed_m["exp_ids"][-1]

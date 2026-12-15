@@ -283,6 +283,11 @@ def test_anchor_stale_migration_recovers_after_interruption_and_revalidation_fin
         db.conn.execute(
             "ALTER TABLE interiority_experience_tokens_old RENAME TO interiority_experience_tokens"
         )
+        # Legacy pre-polarity-SQL DB already had stale = 1 on those two edited refs.
+        db.conn.execute(
+            "UPDATE interiority_experience_anchor_refs SET stale = 1 WHERE experience_id IN (?, ?)",
+            (int(exp_contra["id"]), int(exp_valid["id"])),
+        )
         db.conn.execute(
             "DELETE FROM interiority_index_state WHERE index_name = ?",
             (ANCHOR_STALE_MIGRATION_NAME,),
@@ -371,5 +376,122 @@ def test_anchor_stale_migration_recovers_after_interruption_and_revalidation_fin
                 (int(exp_valid["id"]),),
             ).fetchone()
         ) == (1, 0)
+    finally:
+        db.close()
+
+
+def test_polarity_sql_trigger_parity_and_interrupted_claims_migration(tmp_path):
+    """SQLite polarity trigger matches Python evaluator and polarity_claims_json migration resumes cleanly."""
+    from core.db.derived_corrections import ensure_schema as ensure_correction_schema
+    from core.db.interiority_anchor_eval import has_direct_polarity_conflict
+    from core.db.interiority_focus_index import (
+        ANCHOR_POLARITY_MIGRATION_NAME,
+        ensure_focus_index_schema,
+    )
+
+    db = OfflineSQLiteDatabase(str(tmp_path / "polarity_parity.db"), agent_instance="inst_pol")
+    try:
+        ensure_correction_schema(db)
+        alice = setup_scope(db, instance_id="inst_pol", participant="alice")
+        rel_id = alice["relation_id"]
+
+        cases = [
+            ("O contrato foi aceito sobre prisma.", "O contrato foi recusado.", "Ok."),
+            ("O contrato foi aceito sobre prisma.", "O contrato foi aceito com anexo.", "Multa recusada."),
+            ("O pagamento foi quitado.", "O pagamento esta em aberto.", ""),
+            ("A tarefa foi concluida.", "A tarefa nao foi concluida.", ""),
+            ("A conta esta ativa.", "Ok.", "A conta foi cancelada."),
+            ("A afirmacao e verdadeira.", "A afirmacao é falsa.", ""),
+            ("O contrato foi aprovado.", "O contrato nao foi realmente aprovado.", ""),
+            ("O contrato foi aceito.", "O contrato foi aceito\r\nO contrato foi recusado", ""),
+            ("O prazo foi mantido.", "O contrato foi recusado \u00df.", ""),
+        ]
+        for idx, (exp_text, u_in, ai_out) in enumerate(cases):
+            cid = int(
+                db.conn.execute(
+                    "INSERT INTO conversations "
+                    "(user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+                    "VALUES ('alice', 'alice', 'Texto neutro inicial.', 'Ok.', ?, 'inst_pol')",
+                    (rel_id,),
+                ).lastrowid
+            )
+            exp = create_experience(
+                db,
+                agent_instance="inst_pol",
+                user_id="alice",
+                origin_relation_id=rel_id,
+                origin_class="relation_private",
+                idempotency_key=f"pol-case-{idx}",
+                content=exp_text,
+                source_refs=[f"conversation#{cid}"],
+                anchor_support={"supported": True, "refs": {f"conversation#{cid}": "verified"}},
+                lifecycle_state=EXPERIENCE_ADMITTED,
+                refusal_reason=None,
+                pending_review=False,
+            )
+            db.conn.execute(
+                "UPDATE conversations SET user_input = ?, ai_response = ? WHERE id = ?",
+                (u_in, ai_out, cid),
+            )
+            db.conn.commit()
+            expected_valid = 0 if (
+                has_direct_polarity_conflict(exp_text, u_in)
+                or has_direct_polarity_conflict(exp_text, ai_out)
+            ) else 1
+            row = db.conn.execute(
+                "SELECT valid, stale FROM interiority_experience_anchor_refs WHERE experience_id = ?",
+                (int(exp["id"]),),
+            ).fetchone()
+            assert (int(row[0]), int(row[1])) == (expected_valid, 0), f"mismatch on case {idx}: {row}"
+
+        # Simulate interrupted polarity_claims_json migration (NULL claims + incomplete state).
+        cid0 = int(
+            db.conn.execute(
+                "SELECT anchor_row_id FROM interiority_experience_anchor_refs WHERE anchor_table = 'conversations' LIMIT 1"
+            ).fetchone()[0]
+        )
+        db.conn.execute(
+            "UPDATE interiority_experience_anchor_refs SET polarity_claims_json = NULL WHERE anchor_row_id = ?",
+            (cid0,),
+        )
+        db.conn.execute(
+            "DELETE FROM interiority_index_state WHERE index_name = ?",
+            (ANCHOR_POLARITY_MIGRATION_NAME,),
+        )
+        db.conn.commit()
+
+        # Before migration resumes, editing that row falls back safely to stale=1.
+        db.conn.execute(
+            "UPDATE conversations SET user_input = 'O contrato foi aceito.' WHERE id = ?",
+            (cid0,),
+        )
+        db.conn.commit()
+        assert db.conn.execute(
+            "SELECT stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?",
+            (cid0,),
+        ).fetchone()[0] == 1
+
+        # Resuming ensure_focus_index_schema repopulates polarity_claims_json and marks completed.
+        ensure_focus_index_schema(db.conn.cursor())
+        db.conn.commit()
+        assert db.conn.execute(
+            "SELECT completed FROM interiority_index_state WHERE index_name = ?",
+            (ANCHOR_POLARITY_MIGRATION_NAME,),
+        ).fetchone()[0] == 1
+        assert db.conn.execute(
+            "SELECT polarity_claims_json FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?",
+            (cid0,),
+        ).fetchone()[0] is not None
+
+        db.conn.execute(
+            "UPDATE conversations SET user_input = 'O contrato foi aceito com anexo.' WHERE id = ?",
+            (cid0,),
+        )
+        db.conn.commit()
+        row_after = db.conn.execute(
+            "SELECT valid, stale FROM interiority_experience_anchor_refs WHERE anchor_row_id = ?",
+            (cid0,),
+        ).fetchone()
+        assert (int(row_after[0]), int(row_after[1])) == (1, 0)
     finally:
         db.close()

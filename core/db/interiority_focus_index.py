@@ -18,6 +18,12 @@ from core.db.interiority_anchor_eval import (
     evaluate_anchor_row_valid,
     sync_stale_anchor_refs,
 )
+from core.db.interiority_polarity_sql import (
+    ANCHOR_POLARITY_MIGRATION_NAME,
+    build_conversation_polarity_trigger_sql,
+    encode_polarity_claims_json,
+    ensure_polarity_claims_backfilled,
+)
 from core.db.knowledge_question_anchors import _ANCHOR_TABLES
 
 ANCHOR_ELIGIBILITY_INDEX_NAME = "experience_anchor_refs_v3"
@@ -33,6 +39,7 @@ ANCHOR_REFS_STATEMENT = (
     " anchor_row_id INTEGER NOT NULL,"
     " valid INTEGER NOT NULL DEFAULT 1,"
     " stale INTEGER NOT NULL DEFAULT 0,"
+    " polarity_claims_json TEXT,"
     " PRIMARY KEY (anchor_table, anchor_row_id, experience_id))"
 )
 
@@ -138,12 +145,15 @@ def _ensure_anchor_triggers(cursor: sqlite3.Cursor) -> None:
                 " WHERE e.id = interiority_experience_anchor_refs.experience_id"
                 f" AND ({valid_expr}))"
             )
+            conv_valid_sql, conv_stale_sql = build_conversation_polarity_trigger_sql(
+                cols, struct_exists=struct_exists
+            )
             upd_sql = (
                 f"CREATE TRIGGER {upd_name}"
                 f" AFTER UPDATE OF {', '.join(watch_cols)} ON {table} BEGIN"
                 " UPDATE interiority_experience_anchor_refs"
-                f" SET valid = CASE WHEN {struct_exists} THEN valid ELSE 0 END,"
-                f" stale = CASE WHEN {struct_exists} THEN 1 ELSE 0 END"
+                f" SET valid = {conv_valid_sql},"
+                f" stale = {conv_stale_sql}"
                 f" WHERE anchor_table = '{table}' AND anchor_row_id = NEW.id;"
                 " UPDATE interiority_experience_tokens"
                 " SET anchor_eligible = CASE WHEN EXISTS ("
@@ -238,6 +248,11 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
             "ALTER TABLE interiority_experience_anchor_refs"
             " ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"
         )
+    if "polarity_claims_json" not in ref_cols:
+        cursor.execute(
+            "ALTER TABLE interiority_experience_anchor_refs"
+            " ADD COLUMN polarity_claims_json TEXT"
+        )
     added_scope = False
     for scope_col in ("agent_instance", "origin_class"):
         if scope_col not in ref_cols:
@@ -311,6 +326,7 @@ def ensure_focus_index_schema(cursor: sqlite3.Cursor) -> None:
             " VALUES (?, 0, 1, ?)",
             (ANCHOR_STALE_MIGRATION_NAME, _now_iso()),
         )
+    ensure_polarity_claims_backfilled(cursor, now_iso=_now_iso())
 
 
 def index_experience_anchor_refs(
@@ -346,9 +362,10 @@ def index_experience_anchor_refs(
     tables = tables_cache if tables_cache is not None else _existing_tables(cursor)
     has_corrections = "derived_correction_impacts" in tables
     all_valid = True
-    rows_to_insert: List[Tuple[int, Optional[str], Optional[str], Optional[str], str, int, int, int]] = []
+    rows_to_insert: List[Tuple[int, Optional[str], Optional[str], Optional[str], str, int, int, int, Optional[str]]] = []
     exp_inst = str(exp_row.get("agent_instance") or "") or None
     exp_class = str(exp_row.get("origin_class") or "") or None
+    conv_claims_json: Optional[str] = None
     for ref in refs:
         prefix, _, raw_id = ref.rpartition("#")
         table = _ANCHOR_TABLES.get(prefix)
@@ -378,15 +395,20 @@ def index_experience_anchor_refs(
                 )
         if valid == 0:
             all_valid = False
+        claims_val: Optional[str] = None
+        if table == "conversations":
+            if conv_claims_json is None:
+                conv_claims_json = encode_polarity_claims_json(str(exp_row.get("content") or ""))
+            claims_val = conv_claims_json
         rows_to_insert.append(
-            (int(experience_id), exp_inst, origin_relation_id, exp_class, table, row_id, valid, 0)
+            (int(experience_id), exp_inst, origin_relation_id, exp_class, table, row_id, valid, 0, claims_val)
         )
     if rows_to_insert:
         cursor.executemany(
             "INSERT OR REPLACE INTO interiority_experience_anchor_refs"
             " (experience_id, agent_instance, origin_relation_id, origin_class,"
-            "  anchor_table, anchor_row_id, valid, stale)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "  anchor_table, anchor_row_id, valid, stale, polarity_claims_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rows_to_insert,
         )
     return 1 if all_valid else 0

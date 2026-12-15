@@ -272,15 +272,16 @@ def _insert_stale_conv_exp(
         origin_relation_id=relation_id,
         origin_class="relation_private",
         idempotency_key=key,
-        content=content,
+        content=f"O contrato foi aceito. {content}",
         source_refs=[f"conversation#{cid}"],
         anchor_support={"supported": True, "refs": {f"conversation#{cid}": "verified"}},
         lifecycle_state=EXPERIENCE_ADMITTED,
         refusal_reason=None,
         pending_review=False,
     )
+    # Exotic Unicode outside the SQLite fast-path produces a genuine stale=1 ref.
     db.conn.execute(
-        "UPDATE conversations SET user_input = 'O contrato foi aceito novamente.' WHERE id = ?",
+        "UPDATE conversations SET user_input = 'O contrato foi aceito novamente \u00df.' WHERE id = ?",
         (cid,),
     )
     return int(exp["id"])

@@ -35,83 +35,69 @@ from core.db.interiority_focus_scopes import (
 logger = logging.getLogger(__name__)
 
 
+POLARITY_OPPOSITES = {
+    "paid": "unpaid",
+    "unpaid": "paid",
+    "complete": "incomplete",
+    "incomplete": "complete",
+    "accepted": "rejected",
+    "rejected": "accepted",
+    "active": "revoked",
+    "revoked": "active",
+    "true": "false",
+    "false": "true",
+}
+_POLARITY_PATTERNS = (
+    ("incomplete", r"\b(?:incomplet[oa]s?|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:concluid[oa]s?|complet[oa]s?))\b"),
+    ("unpaid", r"\b(?:em\s+aberto|pendente|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:quitad[oa]s?|pag[oa]s?))\b"),
+    ("paid", r"\b(?:quitad[oa]s?|pag[oa]s?)\b"),
+    ("complete", r"\b(?:concluid[oa]s?|complet[oa]s?)\b"),
+    ("accepted", r"\b(?:aceit[oa]s?|aprovad[oa]s?)\b"),
+    ("rejected", r"\b(?:recusad[oa]s?|rejeitad[oa]s?)\b"),
+    ("active", r"\bativ[oa]s?\b"),
+    ("revoked", r"\b(?:revogad[oa]s?|cancelad[oa]s?)\b"),
+    ("true", r"\bverdadeir[oa]s?\b"),
+    ("false", r"\bfals[oa]s?\b"),
+)
+_POLARITY_STOPWORDS = {
+    "o", "a", "os", "as", "um", "uma", "de", "do", "da",
+    "esta", "estao", "foi", "foram", "e", "copula",
+    "nao", "ja", "em", "ainda", "ficou", "segue",
+}
+
+
+def extract_polarity_propositions(text: str) -> List[Tuple[str, List[str]]]:
+    """Extract normalized ``(polarity, subject_words)`` propositions per clause."""
+    # Preserve the accented copula before accent folding so ``é`` is not mistaken for ``e``.
+    normalized = str(text or "").casefold().replace("é", "__copula__")
+    normalized = unicodedata.normalize("NFKD", normalized)
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    normalized = re.sub(r"[ \t\r\f\v]+", " ", normalized)
+    found: List[Tuple[str, List[str]]] = []
+    for clause in re.split(r"\n+|\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
+        for polarity, pattern in _POLARITY_PATTERNS:
+            match = re.search(pattern, clause)
+            if match:
+                prefix = clause[: match.start()]
+                subject_words = [
+                    w for w in re.findall(r"[a-z0-9]+", prefix)
+                    if w not in _POLARITY_STOPWORDS
+                ]
+                if re.search(r"\bnao\b(?:\s+\w+){0,2}\s*$", prefix):
+                    polarity = POLARITY_OPPOSITES.get(polarity, polarity)
+                found.append((polarity, subject_words))
+                break
+    return found
+
+
 def has_direct_polarity_conflict(item: str, source: str) -> bool:
     """Detect explicit, same-subject reversals without cross-clause matches."""
-    opposites = {
-        "paid": "unpaid",
-        "unpaid": "paid",
-        "complete": "incomplete",
-        "incomplete": "complete",
-        "accepted": "rejected",
-        "rejected": "accepted",
-        "active": "revoked",
-        "revoked": "active",
-        "true": "false",
-        "false": "true",
-    }
-
-    def proposition(text: str) -> List[Tuple[str, List[str]]]:
-        # Preserve the accented copula before accent folding. Otherwise ``é``
-        # becomes ``e`` and is mistaken for the clause conjunction.
-        normalized = text.casefold().replace("é", "__copula__")
-        normalized = unicodedata.normalize("NFKD", normalized)
-        normalized = "".join(
-            char for char in normalized if not unicodedata.combining(char)
-        )
-        # A line break separates independent propositions. Preserve it until
-        # after clause splitting so facts on adjacent lines cannot share a
-        # subject or polarity.
-        normalized = re.sub(r"[ \t\r\f\v]+", " ", normalized)
-        patterns = (
-            (
-                "incomplete",
-                r"\b(?:incomplet[oa]s?|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:concluid[oa]s?|complet[oa]s?))\b",
-            ),
-            (
-                "unpaid",
-                r"\b(?:em\s+aberto|pendente|nao\s+(?:(?:foi|foram|esta|estao)\s+)?(?:quitad[oa]s?|pag[oa]s?))\b",
-            ),
-            ("paid", r"\b(?:quitad[oa]s?|pag[oa]s?)\b"),
-            ("complete", r"\b(?:concluid[oa]s?|complet[oa]s?)\b"),
-            ("accepted", r"\b(?:aceit[oa]s?|aprovad[oa]s?)\b"),
-            ("rejected", r"\b(?:recusad[oa]s?|rejeitad[oa]s?)\b"),
-            ("active", r"\bativ[oa]s?\b"),
-            ("revoked", r"\b(?:revogad[oa]s?|cancelad[oa]s?)\b"),
-            ("true", r"\bverdadeir[oa]s?\b"),
-            ("false", r"\bfals[oa]s?\b"),
-        )
-        found: List[Tuple[str, List[str]]] = []
-        for clause in re.split(r"\n+|\s+(?:e|mas|porem)\s+|[.;,!?]", normalized):
-            for polarity, pattern in patterns:
-                match = re.search(pattern, clause)
-                if match:
-                    prefix = clause[: match.start()]
-                    subject_words = [
-                        word
-                        for word in re.findall(r"[a-z0-9]+", prefix)
-                        if word not in {
-                            "o", "a", "os", "as", "um", "uma", "de", "do", "da",
-                            "esta", "estao", "foi", "foram", "e", "copula",
-                            "nao", "ja", "em", "ainda", "ficou", "segue",
-                        }
-                    ]
-                    # Negation belongs to the polarity predicate, including
-                    # auxiliary constructions such as "nao foi aprovado".
-                    negated = re.search(r"\bnao\b(?:\s+\w+){0,2}\s*$", prefix)
-                    if negated:
-                        polarity = opposites.get(polarity, polarity)
-                    found.append((polarity, subject_words))
-                    break
-        return found
-
-    item_facts = proposition(item)
-    source_facts = proposition(source)
+    item_facts = extract_polarity_propositions(item)
+    source_facts = extract_polarity_propositions(source)
     for item_polarity, item_subject in item_facts:
         for source_polarity, source_subject in source_facts:
-            # Exact normalized subject sets treat an unqualified generic noun
-            # as the same entity while keeping distinct qualifiers separate.
             same_subject = bool(item_subject) and item_subject == source_subject
-            if same_subject and opposites.get(item_polarity) == source_polarity:
+            if same_subject and POLARITY_OPPOSITES.get(item_polarity) == source_polarity:
                 return True
     return False
 
