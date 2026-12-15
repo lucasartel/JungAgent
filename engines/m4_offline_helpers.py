@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
 from engines.interiority_circuit import InteriorityCircuit
@@ -219,3 +220,37 @@ def build_outcome(
         "observability_event_count": obs["event_count"],
         "notes": notes or {},
     }
+
+def seed_identity_belief(
+    db: OfflineSQLiteDatabase,
+    *,
+    instance_id: str,
+    participant: str,
+    relation_id: str,
+    conversation_id: int,
+    content: str,
+) -> int:
+    """Seed one nuclear identity belief using the real migration + provenance stamp."""
+    migration = Path(__file__).resolve().parents[1] / "migrations" / "006_agent_identity_nuclear.sql"
+    db.conn.executescript(migration.read_text(encoding="utf-8"))
+    db._init_sqlite_schema()
+    cursor = db.conn.cursor()
+    cursor.execute(
+        """INSERT INTO agent_identity_core (
+            agent_instance, attribute_type, content, certainty, stability_score,
+            supporting_conversation_ids, is_current
+        ) VALUES (?, 'trait', ?, 0.8, 0.7, ?, 1)""",
+        (instance_id, content, json.dumps([conversation_id])),
+    )
+    row_id = int(cursor.lastrowid)
+    cursor.execute(
+        """UPDATE agent_identity_core
+           SET ownership_class = 'instance_global',
+               origin_class = 'relation_private',
+               origin_relation_id = ?,
+               origin_participant_user_id = ?
+           WHERE id = ?""",
+        (relation_id, participant, row_id),
+    )
+    db.conn.commit()
+    return row_id

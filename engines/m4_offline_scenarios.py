@@ -1,7 +1,6 @@
 """Paired offline scenarios S01-S04 (continuity, retrieval, correction, availability)."""
 from __future__ import annotations
 
-import json
 import os
 import time
 from typing import Any, Dict
@@ -13,6 +12,7 @@ from engines.m4_offline_helpers import (
     SCENARIO_INDEX,
     build_outcome,
     collect_observability,
+    seed_identity_belief,
     setup_scope,
 )
 from engines.m4_offline_protocol import (
@@ -404,26 +404,14 @@ def run_s04_unavailable_source_withheld(tmp_dir: str) -> Dict[str, Any]:
         ctx = setup_scope(db, instance_id=instance, participant="alice")
         claims = ctx["claims"]
         conv_id = ctx["conversation_id"]
-        db.conn.execute(
-            """CREATE TABLE IF NOT EXISTS agent_identity_core (
-                id INTEGER PRIMARY KEY, agent_instance TEXT, attribute_type TEXT,
-                content TEXT, certainty REAL, stability_score REAL,
-                first_crystallized_at TEXT, last_reaffirmed_at TEXT,
-                emerged_in_relation_to TEXT, supporting_conversation_ids TEXT,
-                contradiction_count INTEGER, updated_at TEXT, is_current INTEGER,
-                ownership_class TEXT, origin_class TEXT, origin_relation_id TEXT,
-                origin_participant_user_id TEXT)"""
+        seed_identity_belief(
+            db,
+            instance_id=instance,
+            participant="alice",
+            relation_id=ctx["relation_id"],
+            conversation_id=conv_id,
+            content="verifica fontes antes de afirmar",
         )
-        db.conn.execute(
-            """INSERT INTO agent_identity_core (
-                agent_instance, attribute_type, content, certainty, stability_score,
-                supporting_conversation_ids, is_current, ownership_class, origin_class,
-                origin_relation_id, origin_participant_user_id)
-                VALUES (?, 'trait', 'verifica fontes antes de afirmar', .8, .7, ?, 1,
-                        'instance_global', 'relation_private', ?, 'alice')""",
-            (instance, json.dumps([conv_id]), ctx["relation_id"]),
-        )
-        db.conn.commit()
         mw_host = SimulatedHostAgent("with_middleware")
         t1 = time.perf_counter()
         _, ex1 = mw_host.middleware_turn(
