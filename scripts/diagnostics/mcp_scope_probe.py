@@ -1,0 +1,180 @@
+"""Read-only CLI probe for text-free scope and MCP window counts.
+
+``scripts/remote_db_probe.py mcp_scope ...`` runs ``core.db.mcp_scope_probe.probe_mcp_scope``
+for one explicitly stated Relation scope, using a ``mode=ro`` snapshot hardened with
+``PRAGMA query_only = ON`` and a single ``BEGIN``/``ROLLBACK`` transaction.
+
+Deliberate guarantees:
+- No environment defaults for ``--agent-instance``, ``--relation-id``,
+  ``--participant-user-id``, or ``--db-path``; all four are required.
+- Arguments are validated BEFORE opening the database file.
+- Output is strictly text-free (counts, flags, and scope metadata only).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from core.db.interiority_store import DEFAULT_CONTEXT_LIMIT, MAX_CONTEXT_ITEMS
+from core.db.knowledge_questions import MAX_QUESTION_SEARCH_LIMIT
+from core.db.mcp_scope_probe import DEFAULT_QUESTION_QUERY_LIMIT, probe_mcp_scope
+
+logger = logging.getLogger(__name__)
+
+PROBE_NAME = "mcp_scope"
+
+
+class _ExplicitArgumentParser(argparse.ArgumentParser):
+    """Argument parser whose errors never echo raw CLI arguments."""
+
+    def error(self, message: str) -> None:
+        self.exit(
+            2,
+            f"{self.format_usage()}{self.prog}: error: invalid arguments (see --help)\n",
+        )
+
+
+def _error(code: str, field: Optional[str] = None) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {"probe": PROBE_NAME, "error": code}
+    if field is not None:
+        payload["field"] = field
+    return payload
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _ExplicitArgumentParser(
+        prog="remote_db_probe.py mcp_scope",
+        description=(
+            "Read-only, text-free scope and MCP window count probe for "
+            "beliefs (agent_identity_core) and historical questions (knowledge_gaps)."
+        ),
+    )
+    parser.add_argument("--agent-instance", required=True)
+    parser.add_argument("--relation-id", required=True)
+    parser.add_argument("--participant-user-id", required=True)
+    parser.add_argument("--db-path", required=True)
+    parser.add_argument("--context-limit", default=str(DEFAULT_CONTEXT_LIMIT))
+    parser.add_argument("--question-query-limit", default=str(DEFAULT_QUESTION_QUERY_LIMIT))
+    parser.add_argument("--focus", default="")
+    parser.add_argument("--pretty", action="store_true")
+    return parser
+
+
+def _parse_bounded_int(value: Any, *, minimum: int, maximum: int) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    raw = str(value).strip() if value is not None else ""
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    digits = raw.lstrip("0")
+    if not digits or len(digits) > len(str(maximum)):
+        return None
+    parsed = int(digits)
+    return parsed if minimum <= parsed <= maximum else None
+
+
+def validate_args(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
+    for flag in ("agent_instance", "relation_id", "participant_user_id"):
+        val = getattr(args, flag, None)
+        if not isinstance(val, str) or not val.strip():
+            return _error("missing_scope_field", flag)
+    if _parse_bounded_int(args.context_limit, minimum=1, maximum=MAX_CONTEXT_ITEMS) is None:
+        return _error("invalid_context_limit", "context_limit")
+    if (
+        _parse_bounded_int(
+            args.question_query_limit, minimum=1, maximum=MAX_QUESTION_SEARCH_LIMIT
+        )
+        is None
+    ):
+        return _error("invalid_question_query_limit", "question_query_limit")
+    db_path = args.db_path if isinstance(args.db_path, str) else ""
+    if not db_path:
+        return _error("database_not_found", "db_path")
+    try:
+        resolved_db = Path(db_path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return _error("database_not_found", "db_path")
+    if not resolved_db.is_file():
+        return _error("database_not_found", "db_path")
+    return None
+
+
+def _close_quietly(connection: Optional[sqlite3.Connection]) -> None:
+    if connection is None:
+        return
+    try:
+        if connection.in_transaction:
+            connection.rollback()
+    except sqlite3.Error as exc:
+        logger.warning("[MCP SCOPE PROBE] rollback_failed type=%s", type(exc).__name__)
+    try:
+        connection.close()
+    except sqlite3.Error as exc:
+        logger.warning("[MCP SCOPE PROBE] close_failed type=%s", type(exc).__name__)
+
+
+def run(
+    args: argparse.Namespace,
+    *,
+    connect: Callable[[str], sqlite3.Connection],
+) -> Tuple[Dict[str, Any], int]:
+    error = validate_args(args)
+    if error is not None:
+        return error, 1
+
+    context_limit = _parse_bounded_int(
+        args.context_limit, minimum=1, maximum=MAX_CONTEXT_ITEMS
+    )
+    query_limit = _parse_bounded_int(
+        args.question_query_limit, minimum=1, maximum=MAX_QUESTION_SEARCH_LIMIT
+    )
+    assert context_limit is not None and query_limit is not None
+
+    try:
+        connection = connect(str(args.db_path))
+    except sqlite3.Error as exc:
+        logger.warning("[MCP SCOPE PROBE] database_open_failed type=%s", type(exc).__name__)
+        return _error("database_open_failed"), 1
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("BEGIN")
+    except sqlite3.Error as exc:
+        logger.warning("[MCP SCOPE PROBE] database_snapshot_failed type=%s", type(exc).__name__)
+        _close_quietly(connection)
+        return _error("database_snapshot_failed"), 1
+
+    try:
+        payload = probe_mcp_scope(
+            connection,
+            agent_instance=args.agent_instance.strip(),
+            relation_id=args.relation_id.strip(),
+            participant_user_id=args.participant_user_id.strip(),
+            context_limit=context_limit,
+            question_query_limit=query_limit,
+            focus=str(args.focus or ""),
+        )
+        return payload, 0
+    except sqlite3.Error as exc:
+        logger.warning("[MCP SCOPE PROBE] database_read_failed type=%s", type(exc).__name__)
+        return _error("database_read_failed"), 1
+    finally:
+        _close_quietly(connection)
+
+
+def main(argv: List[str], *, connect: Callable[[str], sqlite3.Connection]) -> int:
+    args = build_parser().parse_args(argv)
+    payload, exit_code = run(args, connect=connect)
+    if args.pretty:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(payload, ensure_ascii=False))
+    return exit_code

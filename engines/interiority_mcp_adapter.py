@@ -39,6 +39,69 @@ def ensure_mcp_schema(db: Any) -> None:
             status TEXT NOT NULL, error_code TEXT, tokens INTEGER, cost REAL)""")
 
 
+def _reflect_identity_beliefs(
+    db: Any,
+    beliefs: Any,
+    *,
+    agent_instance: str,
+    participant_user_id: str,
+    relation_id: str,
+) -> list[Dict[str, Any]]:
+    """Filter nuclear beliefs using the adapter's exact live-evidence gates."""
+    from core.db.knowledge_question_anchors import verify_anchor_support
+    from engines.interiority_context import _current_anchor_support
+
+    reflected = []
+    for belief in beliefs:
+        try:
+            ids = json.loads(belief.get("supporting_ids") or "[]")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(ids, list) or not ids:
+            continue
+        refs = [
+            f"conversation#{int(value)}"
+            for value in ids
+            if str(value).isdigit() and int(value) > 0
+        ]
+        if len(refs) != len(ids):
+            continue
+        support = verify_anchor_support(
+            db,
+            refs,
+            agent_instance=agent_instance,
+            relation_id=relation_id,
+            participant_user_id=participant_user_id,
+        )
+        if (
+            len(support.get("refs") or {}) != len(refs)
+            or any(
+                verdict != "verified"
+                for verdict in support.get("refs", {}).values()
+            )
+        ):
+            continue
+        # Reuse the contextual reader's current-source checks, including
+        # polarity reversals after an edit or a revoked/corrected source.
+        checked = _current_anchor_support(
+            db,
+            refs,
+            scope={"instance": agent_instance, "relation": relation_id},
+            participant_user_id=participant_user_id,
+            content=belief.get("content"),
+        )
+        if not checked.get("supported") or any(
+            verdict != "verified" for verdict in (checked.get("refs") or {}).values()
+        ):
+            continue
+        reflected.append({
+            "content": belief.get("content"),
+            "certainty": belief.get("certainty"),
+            "source_refs": refs,
+        })
+    return reflected
+
+
 class InteriorityMCPAdapter:
     """MCP JSON-RPC dispatcher. Credential is transport configuration, never input."""
 
@@ -386,7 +449,6 @@ class InteriorityMCPAdapter:
                                      relation_id):
         """Return only relation-visible identity beliefs with live evidence."""
         from agent_identity_context_builder import AgentIdentityContextBuilder
-        from core.db.knowledge_question_anchors import verify_anchor_support
 
         builder = AgentIdentityContextBuilder(self.db, agent_instance=agent_instance)
         cursor = self.db.conn.cursor()
@@ -395,45 +457,13 @@ class InteriorityMCPAdapter:
         if builder._resolve_identity_relation(participant_user_id) != relation_id:
             return []
         beliefs = builder._get_nuclear_beliefs(cursor, 3, relation_id)
-        reflected = []
-        for belief in beliefs:
-            try:
-                ids = json.loads(belief.get("supporting_ids") or "[]")
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(ids, list) or not ids:
-                continue
-            refs = [f"conversation#{int(value)}" for value in ids
-                    if str(value).isdigit() and int(value) > 0]
-            if len(refs) != len(ids):
-                continue
-            support = verify_anchor_support(
-                self.db, refs, agent_instance=agent_instance,
-                relation_id=relation_id, participant_user_id=participant_user_id,
-            )
-            if (len(support.get("refs") or {}) != len(refs)
-                    or any(verdict != "verified"
-                           for verdict in support.get("refs", {}).values())):
-                continue
-            # Reuse the contextual reader's current-source checks, including
-            # polarity reversals after an edit or a revoked/corrected source.
-            from engines.interiority_context import _current_anchor_support
-            checked = _current_anchor_support(
-                self.db, refs,
-                scope={"instance": agent_instance, "relation": relation_id},
-                participant_user_id=participant_user_id,
-                content=belief.get("content"),
-            )
-            if not checked.get("supported") or any(
-                verdict != "verified" for verdict in (checked.get("refs") or {}).values()
-            ):
-                continue
-            reflected.append({
-                "content": belief.get("content"),
-                "certainty": belief.get("certainty"),
-                "source_refs": refs,
-            })
-        return reflected
+        return _reflect_identity_beliefs(
+            self.db,
+            beliefs,
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+        )
 
     def _current_will_signal(self, *, agent_instance, participant_user_id,
                              relation_id, enabled, preferred_will=None):
