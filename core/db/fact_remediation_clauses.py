@@ -270,11 +270,42 @@ def _split_sentences(text: str) -> list[str]:
     return sentences
 
 
+_ALTERNATIVE_QUESTION_CONJUNCTIONS = frozenset({"ou", "or"})
+_NON_ALTERNATIVE_OU_BIGRAMS = frozenset({("ou", "melhor"), ("ou", "seja")})
+_ANAPHORA_LINK_TOKENS = _ANAPHORA_OR_META_TOKENS | frozenset(
+    {"nisso", "disso", "nisto", "disto", "naquilo", "daquilo"}
+)
+_ANAPHORA_MODALITY_EXTRA_TOKENS = frozenset(
+    {
+        "sim", "seja", "sejam", "fosse", "fossem", "esteja", "estejam",
+        "pode", "podem", "possa", "possam", "tal",
+        "yes", "maybe", "perhaps", "not", "be", "is", "are", "was", "were",
+    }
+)
+
+
 def _clause_is_question(clause: str) -> bool:
     stripped = clause.lstrip()
     if stripped.startswith(">"):
         return "?" in stripped
     return "?" in _unquoted_sentence(clause)
+
+
+def _clause_is_question_or_alternative(clauses: list[str], idx: int) -> bool:
+    """Return True if a clause is a question or opens a disjunctive alternative question."""
+    if _clause_is_question(clauses[idx]):
+        return True
+    for next_clause in clauses[idx + 1 :]:
+        next_tokens = _TOKEN_RE.findall(next_clause)
+        if not next_tokens:
+            continue
+        if next_tokens[0] not in _ALTERNATIVE_QUESTION_CONJUNCTIONS:
+            return False
+        if len(next_tokens) >= 2 and (next_tokens[0], next_tokens[1]) in _NON_ALTERNATIVE_OU_BIGRAMS:
+            return False
+        if _clause_is_question(next_clause):
+            return True
+    return False
 
 
 def _strip_correction_markers(tokens: list[str], claim_tokens: set[str]) -> list[str]:
@@ -373,19 +404,20 @@ def _is_anaphoric_refutation_sentence(
     allowed_tokens = claim_tokens | _ANAPHORA_ALLOWED_TOKENS
     non_modality_tokens: list[str] = []
     has_unhedged_refutation = False
-    for clause in _CLAUSE_SPLIT_RE.split(unquoted):
-        if _clause_is_question(clause):
+    clauses = _CLAUSE_SPLIT_RE.split(unquoted)
+    for clause_idx, clause in enumerate(clauses):
+        if _clause_is_question_or_alternative(clauses, clause_idx):
             continue
         raw_tokens = _TOKEN_RE.findall(clause)
         if not raw_tokens:
             continue
-        if any(
-            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
-            for tok in raw_tokens
-        ):
-            continue
         clause_tokens = _strip_correction_markers(raw_tokens, claim_tokens)
         if not clause_tokens:
+            continue
+        if any(
+            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+            for tok in clause_tokens
+        ):
             continue
         non_modality_tokens.extend(clause_tokens)
         if _clause_has_explicit_refutation(clause_tokens, claim_tokens, claim_negated):
@@ -399,17 +431,26 @@ def _is_anaphoric_modality_sentence(sentence: str, claim_tokens: set[str]) -> bo
     unquoted = _unquoted_sentence(sentence)
     if not unquoted:
         return False
-    for clause in _CLAUSE_SPLIT_RE.split(unquoted):
-        if _clause_is_question(clause):
+    allowed_tokens = (
+        claim_tokens
+        | _ANAPHORA_ALLOWED_TOKENS
+        | _MODALITY_AMBIGUITY_TOKENS
+        | _ANAPHORA_MODALITY_EXTRA_TOKENS
+    )
+    clauses = _CLAUSE_SPLIT_RE.split(unquoted)
+    for clause_idx, clause in enumerate(clauses):
+        if _clause_is_question_or_alternative(clauses, clause_idx):
             continue
-        tokens = _TOKEN_RE.findall(clause)
-        if not tokens:
+        clause_tokens = _strip_correction_markers(_TOKEN_RE.findall(clause), claim_tokens)
+        if not clause_tokens:
             continue
-        if not any(tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens for tok in tokens):
+        if not any(tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens for tok in clause_tokens):
+            if _clause_shifts_topic(clause, claim_tokens):
+                return False
             continue
-        if len(tokens) <= 5 or any(
-            tok in _ANAPHORA_OR_META_TOKENS and tok not in claim_tokens for tok in tokens
-        ):
+        if any(tok in _ANAPHORA_LINK_TOKENS and tok not in claim_tokens for tok in clause_tokens):
+            return True
+        if all(_is_anaphoric_allowed_token(tok, allowed_tokens) for tok in clause_tokens):
             return True
     return False
 
@@ -427,8 +468,9 @@ def _is_elliptical_claim_negation(
     if not unquoted:
         return False
     ignored = claim_tokens or set()
-    for clause in _CLAUSE_SPLIT_RE.split(unquoted):
-        if _clause_is_question(clause):
+    clauses = _CLAUSE_SPLIT_RE.split(unquoted)
+    for clause_idx, clause in enumerate(clauses):
+        if _clause_is_question_or_alternative(clauses, clause_idx):
             continue
         tokens = _strip_correction_markers(_TOKEN_RE.findall(clause), ignored)
         if not tokens or len(tokens) > 8:

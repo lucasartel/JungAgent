@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional
 
-from core.db.fact_paraphrase_approvals import (
+from core.db.fact_paraphrase_approval_store import (
     compute_change_digest,
     compute_source_digest,
     insert_paraphrase_approval,

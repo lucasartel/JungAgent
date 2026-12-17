@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -341,3 +343,24 @@ def test_paraphrase_approval_binds_effective_confidence_and_preserves_fact_on_mi
     )
     assert applied["status"] == "applied"
     assert applied["confidence"] == 0.4
+
+
+def test_record_paraphrase_approval_imports_independently_in_clean_python_processes():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    for import_stmt in (
+        "from core.db.fact_paraphrase_approval_record import record_paraphrase_approval; assert callable(record_paraphrase_approval)",
+        "from core.db.fact_paraphrase_approvals import record_paraphrase_approval; assert callable(record_paraphrase_approval)",
+        "from core.db.fact_paraphrase_approval_record import record_paraphrase_approval as r1; "
+        "from core.db.fact_paraphrase_approvals import record_paraphrase_approval as r2; "
+        "assert r1 is r2",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", import_stmt],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{import_stmt} failed: {proc.stderr}"

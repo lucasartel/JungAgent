@@ -13,7 +13,7 @@ from core.db.fact_remediation_clauses import (
     _POSSESSIVE_PREPOSITIONS,
     _TOKEN_RE,
     _clause_has_explicit_refutation,
-    _clause_is_question,
+    _clause_is_question_or_alternative,
     _clause_shifts_topic,
     _find_subsequence_starts,
     _is_anaphoric_modality_sentence,
@@ -159,7 +159,7 @@ def _sentence_targets_claim(
             continue
         if ignore_modality_clauses and any(
             tok in _MODALITY_AMBIGUITY_TOKENS and tok not in ignored_tokens
-            for tok in clause_tokens
+            for tok in _strip_correction_markers(clause_tokens, ignored_tokens)
         ):
             continue
         clause_negated = any(tok in _NEGATION_TOKENS for tok in clause_tokens)
@@ -296,10 +296,11 @@ def _classify_participant_grounding(
     # Pass 1: detect explicit participant refutations across the entire message.
     for sent_idx, sentence in enumerate(sentences):
         sentence_targeted_claim = False
-        for clause in _CLAUSE_SPLIT_RE.split(sentence):
-            if _clause_is_question(clause):
+        clauses = _CLAUSE_SPLIT_RE.split(sentence)
+        for clause_idx, clause in enumerate(clauses):
+            if _clause_is_question_or_alternative(clauses, clause_idx):
                 continue
-            clause_tokens = _TOKEN_RE.findall(clause)
+            clause_tokens = _strip_correction_markers(_TOKEN_RE.findall(clause), claim_tokens)
             if not clause_tokens:
                 continue
             if any(

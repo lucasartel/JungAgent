@@ -272,11 +272,14 @@ def test_multiline_quotes_scoped_refutations_and_clause_questions(tmp_path: Path
         (64, "A sede da empresa fica em Curitiba, pensando melhor, isso é falso."),
         (65, "A sede da empresa fica em Curitiba. Isso é falso, entendeu?"),
         (66, "A sede da empresa fica em Curitiba. Pensando melhor, isso é falso, entendeu?"),
+        (77, "A sede da empresa fica em Curitiba. Ou melhor isso é falso."),
+        (78, "A sede da empresa fica em Curitiba, ou melhor isso é falso."),
     ]
     unconfirmed_cases = [
         (67, 'A fonte disse: “\nA sede da empresa fica em Curitiba.\n”'),
         (68, 'A fonte disse: "\nA sede da empresa fica em Curitiba.\n"'),
         (69, "É falso que a sede da empresa fica em Curitiba?"),
+        (79, "A sede da empresa fica em Curitiba. Talvez isso seja falso."),
     ]
     accepted_cases = [
         (70, "A sede da empresa fica em Curitiba, mas o endereço do fornecedor é falso"),
@@ -286,6 +289,9 @@ def test_multiline_quotes_scoped_refutations_and_clause_questions(tmp_path: Path
         (74, "A sede da empresa fica em Curitiba. Pensando melhor, o endereço do fornecedor é falso."),
         (75, "A sede da empresa fica em Curitiba. O endereço do fornecedor mudou. Pensando melhor, isso é falso."),
         (76, "A sede da empresa fica em Curitiba. O endereço do fornecedor é falso, entendeu?"),
+        (80, "A sede da empresa fica em Curitiba. Isso é falso, ou é verdade?"),
+        (81, "A sede da empresa fica em Curitiba. Talvez chova, o fornecedor já enviou a documentação completa."),
+        (82, "A sede da empresa fica em Curitiba. Ou melhor o endereço do fornecedor é falso."),
     ]
     conn.executemany(
         "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
@@ -296,7 +302,7 @@ def test_multiline_quotes_scoped_refutations_and_clause_questions(tmp_path: Path
         "INSERT INTO user_facts_v2 (id, user_id, fact_category, fact_type, fact_attribute, fact_value, "
         "confidence, source_conversation_id, version, is_current, relation_id, agent_instance) "
         "VALUES (?, 'user-a', 'TRABALHO', 'empresa', 'sede', 'Sao Paulo', 1.0, 15, 1, 1, 'rel-a1', 'inst-a')",
-        [(26,), (27,), (28,), (29,), (30,), (31,), (32,)],
+        [(26,), (27,), (28,), (29,), (30,), (31,), (32,), (33,), (34,), (35,)],
     )
     conn.commit()
     conn.close()
@@ -311,5 +317,5 @@ def test_multiline_quotes_scoped_refutations_and_clause_questions(tmp_path: Path
     )
     _assert_accepted_cases_apply(
         db_path,
-        [(26, 70), (27, 71), (28, 72), (29, 73), (30, 74), (31, 75), (32, 76)],
+        [(26, 70), (27, 71), (28, 72), (29, 73), (30, 74), (31, 75), (32, 76), (33, 80), (34, 81), (35, 82)],
     )

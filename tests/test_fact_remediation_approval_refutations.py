@@ -351,10 +351,13 @@ def test_correction_marker_and_indirect_question_block_paraphrase_approval_and_a
         (34, 24, "É falso que a sede da empresa fica em Curitiba, talvez eu tenha entendido mal?"),
         (35, 25, "A sede da empresa fica em Curitiba. Pensando melhor, isso é falso."),
         (36, 26, "A sede da empresa fica em Curitiba. Isso é falso, entendeu?"),
+        (39, 29, "A sede da empresa fica em Curitiba. Ou melhor isso é falso."),
     ]
     eligible_sources = [
         (37, 27, "Mudamos nosso escritorio central para Curitiba ontem. Pensando melhor, o endereco do fornecedor anterior e falso."),
         (38, 28, "Mudamos nosso escritorio central para Curitiba ontem. O endereco do fornecedor anterior e falso, entendeu?"),
+        (40, 30, "Mudamos nosso escritorio central para Curitiba ontem. Isso é falso, ou é verdade?"),
+        (41, 31, "Mudamos nosso escritorio central para Curitiba ontem. Talvez chova, o fornecedor já enviou a documentação completa."),
     ]
     conn = sqlite3.connect(str(db_path))
     for conv_id, fact_id, text in blocked_sources + eligible_sources:
