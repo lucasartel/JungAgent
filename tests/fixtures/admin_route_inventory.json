@@ -275,7 +275,16 @@
     "path": "",
     "full_path": "/admin/instances",
     "endpoint": "list_agent_instances",
-    "line": 45,
+    "line": 46,
+    "migration_bucket": "agent_instances_routes"
+  },
+  {
+    "module": "admin_web/routes/agent_instances_routes.py",
+    "method": "GET",
+    "path": "/{instance_id}/cycle",
+    "full_path": "/admin/instances/{instance_id}/cycle",
+    "endpoint": "instance_cycle_dashboard",
+    "line": 64,
     "migration_bucket": "agent_instances_routes"
   },
   {
@@ -284,7 +293,7 @@
     "path": "",
     "full_path": "/admin/instances",
     "endpoint": "create_agent_instance",
-    "line": 63,
+    "line": 83,
     "migration_bucket": "agent_instances_routes"
   },
   {
@@ -293,7 +302,7 @@
     "path": "/{instance_id}/status",
     "full_path": "/admin/instances/{instance_id}/status",
     "endpoint": "update_agent_instance_status",
-    "line": 86,
+    "line": 106,
     "migration_bucket": "agent_instances_routes"
   },
   {
@@ -302,7 +311,7 @@
     "path": "/{instance_id}/proactivity",
     "full_path": "/admin/instances/{instance_id}/proactivity",
     "endpoint": "update_agent_instance_proactivity",
-    "line": 100,
+    "line": 120,
     "migration_bucket": "agent_instances_routes"
   },
   {
@@ -455,7 +464,7 @@
     "path": "/org/users",
     "full_path": "/admin/org/users",
     "endpoint": "org_users_list",
-    "line": 268,
+    "line": 269,
     "migration_bucket": "dashboard_routes"
   },
   {
@@ -464,7 +473,7 @@
     "path": "/user/{user_id}/delete",
     "full_path": "/admin/user/{user_id}/delete",
     "endpoint": "delete_telegram_user",
-    "line": 367,
+    "line": 368,
     "migration_bucket": "dashboard_routes"
   },
   {

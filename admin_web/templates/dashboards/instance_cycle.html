@@ -1,0 +1,60 @@
+{% extends "base_v2.html" %}
+{% block head_extra %}<title>Ciclo circadiano · {{ cycle.display_name }}</title>{% endblock %}
+{% block content %}
+{% set phase_labels = {
+    "dream": "Sonho", "identity": "Identidade", "rumination_intro": "Ruminação introvertida",
+    "world": "Mundo", "work": "Trabalho", "hobby": "Hobby e arte",
+    "rumination_extro": "Ruminação extrovertida", "will": "Vontade"
+} %}
+{% set status_labels = {
+    "active": "Ativa", "paused": "Pausada", "archived": "Arquivada",
+    "running": "Em andamento", "idle": "Em espera", "success": "Concluída",
+    "partial_success": "Parcial", "failed": "Falhou", "skipped": "Ignorada",
+    "satisfied_by_will": "Atendida pela vontade", "placeholder": "Execução provisória"
+} %}
+<section class="page-shell-v2" lang="pt-BR">
+    <header class="page-header-v2"><div>
+        <a href="{{ '/admin/instances' if is_master_admin else '/admin/org/dashboard' }}">Voltar às instâncias</a>
+        <h1 class="page-title-v2">Ciclo circadiano de {{ cycle.display_name }}</h1>
+        <p class="page-subtitle-v2">{{ cycle.instance_id }} · {{ status_labels.get(cycle.instance_status, "Estado desconhecido") }}</p>
+    </div></header>
+
+    {% if not cycle.loop_status %}
+    <div class="notice-v2">Ainda não há estado do ciclo registrado para esta instância.</div>
+    {% elif cycle.overdue %}
+    <div class="notice-v2" role="status">A janela da última fase registrada venceu. A transição ainda não aparece no registro.</div>
+    {% endif %}
+
+    {% if cycle.loop_status %}
+    <section class="panel-v2">
+        <div class="panel-header-v2"><h2 class="panel-title-v2">Último estado registrado</h2></div>
+        <div class="panel-body-v2">
+            <dl>
+                <dt>Estado do ciclo</dt><dd>{{ status_labels.get(cycle.loop_status, "Estado desconhecido") }}</dd>
+                <dt>Ciclo</dt><dd>{{ cycle.cycle_id or "—" }}</dd>
+                <dt>Fase registrada</dt><dd>{{ phase_labels.get(cycle.current_phase, "—") }}</dd>
+                <dt>Próxima fase prevista</dt><dd>{{ phase_labels.get(cycle.next_phase, "—") }}{% if cycle.phase_deadline_at %} · {{ cycle.phase_deadline_at }}{% endif %}</dd>
+                <dt>Última atualização</dt><dd>{{ cycle.updated_at or "—" }}</dd>
+                <dt>Último ciclo completo</dt><dd>{{ cycle.last_cycle_completed_at or "—" }}</dd>
+            </dl>
+        </div>
+    </section>
+    {% endif %}
+
+    <section class="panel-v2">
+        <div class="panel-header-v2"><h2 class="panel-title-v2">Último resultado de cada fase</h2></div>
+        <div class="table-shell-v2">
+            <table class="data-table-v2">
+                <thead><tr><th scope="col">Fase</th><th scope="col">Resultado</th><th scope="col">Ciclo</th><th scope="col">Horário</th></tr></thead>
+                <tbody>
+                {% for phase in cycle.phases %}
+                    <tr><th scope="row">{{ phase_labels[phase.phase] }}</th>
+                    <td>{{ status_labels.get(phase.status, "Resultado desconhecido" if phase.status else "Sem registro") }}</td>
+                    <td>{{ phase.cycle_id or "—" }}</td><td>{{ phase.recorded_at or "—" }}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+</section>
+{% endblock %}

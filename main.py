@@ -1796,7 +1796,7 @@ try:
     if hasattr(bot_state, 'db') and bot_state.db:
         init_agent_instances_routes(bot_state.db)
         app.include_router(agent_instances_router)
-        logger.info("✅ Rotas de agent instances carregadas (Master Admin only)")
+        logger.info("✅ Rotas de agent instances carregadas")
     else:
         logger.warning("⚠️  DatabaseManager não disponível - agent instances routes não carregadas")
 except Exception as e:
