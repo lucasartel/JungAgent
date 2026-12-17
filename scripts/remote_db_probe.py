@@ -15,6 +15,7 @@ DEFAULT_AGENT_INSTANCE = "jung_v1"
 # parser below, so every other probe keeps its current parser, registry and
 # output byte for byte.
 RESUMPTION_PROBE = "resumption"
+MCP_SCOPE_PROBE = "mcp_scope"
 
 
 def resolve_default_db_path() -> str:
@@ -55,9 +56,24 @@ def resolve_default_world_cache_path() -> str:
 
 
 def connect_read_only(db_path: str) -> sqlite3.Connection:
-    uri = f"file:{Path(db_path).as_posix()}?mode=ro"
+    if isinstance(db_path, os.PathLike):
+        raw = os.fspath(db_path)
+    elif isinstance(db_path, str):
+        raw = db_path
+    else:
+        raw = ""
+    if not isinstance(raw, str) or not raw:
+        raise sqlite3.OperationalError("unable to open database file")
+    try:
+        resolved = Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise sqlite3.OperationalError("unable to open database file") from None
+    if not resolved.is_file():
+        raise sqlite3.OperationalError("unable to open database file")
+    uri = f"{resolved.as_uri()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA query_only = ON")
     return connection
 
 
@@ -2986,10 +3002,21 @@ def _run_resumption_probe(argv: List[str]) -> int:
     return resumption_probe.main(argv, connect=connect_read_only)
 
 
+def _run_mcp_scope_probe(argv: List[str]) -> int:
+    """Dispatch the read-only, text-free MCP scope/window probe (explicit CLI)."""
+    try:
+        from diagnostics import mcp_scope_probe
+    except ImportError:  # package import: ``python -m scripts.remote_db_probe``
+        from scripts.diagnostics import mcp_scope_probe
+    return mcp_scope_probe.main(argv, connect=connect_read_only)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == RESUMPTION_PROBE:
         return _run_resumption_probe(argv[1:])
+    if argv and argv[0] == MCP_SCOPE_PROBE:
+        return _run_mcp_scope_probe(argv[1:])
     args = build_parser().parse_args(argv)
     if args.probe == "world":
         payload = query_world(None, args)

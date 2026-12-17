@@ -114,6 +114,10 @@ _ERASE_DELETE_TABLES = (
     "interiority_mcp_host_anchors",
     "interiority_experience_tokens",
     "interiority_experience_anchor_refs",
+    # PR #162: aprovacoes e atestados carregam identificadores de participante/
+    # conversa e digests da Relation; apagar as linhas inteiras no expurgo.
+    "fact_paraphrase_approvals",
+    "fact_remediation_attestations",
 )
 
 # Revisao da PR #59 (Rodada 5, conferencia de produtores): conteudo
@@ -535,6 +539,26 @@ _ERASE_FIELDS: Dict[str, list] = {
     "interiority_mcp_host_anchors": ["host_operation", "operation_version"],
     "interiority_experience_tokens": ["token", "anchor_eligible", "anchor_stale"],
     "interiority_experience_anchor_refs": ["anchor_table", "anchor_row_id", "valid", "stale", "polarity_claims_json"],
+    # PR #162: linhas inteiras apagadas com a Relation (``_ERASE_DELETE_TABLES``);
+    # o mapa cobre os campos de conteudo para o inventario de colunas sem decisao.
+    "fact_paraphrase_approvals": [
+        "table_name",
+        "fact_type",
+        "fact_attribute",
+        "new_value",
+        "context",
+        "confidence",
+        "source_digest",
+        "change_digest",
+        "attestation_text",
+    ],
+    "fact_remediation_attestations": [
+        "table_name",
+        "match_mode",
+        "paraphrase_attestation",
+        "source_digest",
+        "change_digest",
+    ],
     # M2 (item 3): pedido de correcao/retratacao de material derivado e a
     # trilha de revisao dos impactos. O alegado (action/reason/referencias) e
     # a decisao final (state/motivo) sao conteudo da Relation (mesmo criterio

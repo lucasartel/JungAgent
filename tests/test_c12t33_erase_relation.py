@@ -136,6 +136,10 @@ def _schema_db():
     from core.db import transport_credentials
 
     transport_credentials.ensure_schema(db)
+    # PR #162: aprovacoes e atestados de parafrase carimbados com a Relation.
+    from core.db import fact_paraphrase_approvals
+
+    fact_paraphrase_approvals.ensure_remediation_audit_tables(db.conn.cursor())
     from jung_memory_consolidation import MemoryConsolidator
 
     MemoryConsolidator._progress_table(db.conn)

@@ -1,0 +1,366 @@
+"""Regression tests for verifiable paraphrase approvals and persisted attestations."""
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.db.fact_remediation import (
+    FactRemediationError,
+    apply_fact_replacement,
+    approve_fact_paraphrase,
+    preview_fact_remediation,
+)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _seed_approval_db(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executescript(
+        """
+        CREATE TABLE users (user_id TEXT PRIMARY KEY, user_name TEXT NOT NULL);
+        CREATE TABLE agent_relations (
+            relation_id TEXT PRIMARY KEY, agent_instance TEXT NOT NULL, org_id TEXT,
+            participant_user_id TEXT NOT NULL, participant_kind TEXT NOT NULL DEFAULT 'human',
+            relation_type TEXT NOT NULL DEFAULT 'participant', role TEXT,
+            status TEXT NOT NULL DEFAULT 'active', consent_status TEXT NOT NULL DEFAULT 'pending',
+            consented_at DATETIME, revoked_at DATETIME, scope_json TEXT NOT NULL DEFAULT '{}',
+            cadence_baseline_hours REAL, last_interaction_at DATETIME,
+            metadata_json TEXT NOT NULL DEFAULT '{}', created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL, UNIQUE(agent_instance, participant_user_id)
+        );
+        CREATE TABLE conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL,
+            user_name TEXT NOT NULL, user_input TEXT NOT NULL, ai_response TEXT NOT NULL,
+            relation_id TEXT, agent_instance TEXT
+        );
+        CREATE TABLE user_facts_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL,
+            fact_category TEXT NOT NULL, fact_type TEXT NOT NULL,
+            fact_attribute TEXT NOT NULL, fact_value TEXT NOT NULL,
+            confidence REAL DEFAULT 1.0, extraction_method TEXT DEFAULT 'llm',
+            context TEXT, source_conversation_id INTEGER,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            is_current BOOLEAN DEFAULT 1, version INTEGER DEFAULT 1,
+            replaced_by INTEGER, relation_id TEXT, agent_instance TEXT
+        );
+        """
+    )
+    conn.execute("INSERT INTO users VALUES ('user-a', 'Alice')")
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, status, "
+        "consent_status, consented_at, created_at, updated_at) VALUES (?, ?, ?, 'active', 'granted', ?, ?, ?)",
+        ("rel-a1", "inst-a", "user-a", now, now, now),
+    )
+    conn.executemany(
+        "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (8, "user-a", "Alice", "   ", "O contrato foi revogado ontem.", "rel-a1", "inst-a"),
+            (9, "user-a", "Alice", "Encerrei o vinculo empregaticio ontem.", "Entendido.", "rel-a1", "inst-a"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO user_facts_v2 (id, user_id, fact_category, fact_type, fact_attribute, fact_value, "
+        "confidence, source_conversation_id, version, is_current, relation_id, agent_instance) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (10, "user-a", "TRABALHO", "contrato", "status", "contrato ativo", 1.0, 9, 1, 1, "rel-a1", "inst-a"),
+            (15, "user-a", "TRABALHO", "contrato", "zero_conf", "contrato ativo", 0.0, 9, 1, 1, "rel-a1", "inst-a"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_paraphrase_attestation_requires_verifiable_bound_approval_and_persists_it(tmp_path: Path):
+    db_path = tmp_path / "facts_approvals.db"
+    _seed_approval_db(db_path)
+    before_hash = _sha256(db_path)
+
+    with pytest.raises(FactRemediationError) as silent_exc:
+        apply_fact_replacement(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=10,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="contrato revogado",
+            source_conversation_id=8,
+            paraphrase_attestation="mantenedor confirma parafrase",
+        )
+    assert silent_exc.value.code == "source_unconfirmed"
+    assert _sha256(db_path) == before_hash
+
+    with pytest.raises(FactRemediationError) as bad_att_exc:
+        preview_fact_remediation(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=10,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="sem emprego formal",
+            source_conversation_id=9,
+            paraphrase_attestation="ok",
+        )
+    assert bad_att_exc.value.code == "invalid_paraphrase_attestation"
+
+    unattested = preview_fact_remediation(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+    )
+    assert unattested["eligible_for_apply"] is False
+    assert unattested["reason"] == "source_unconfirmed"
+
+    # Free-text attestation without verifiable approval must refuse in preview and apply.
+    free_text_preview = preview_fact_remediation(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        paraphrase_attestation="mantenedor confirma encerramento como sem emprego formal",
+    )
+    assert free_text_preview["eligible_for_apply"] is False
+    assert free_text_preview["reason"] == "paraphrase_approval_required"
+    with pytest.raises(FactRemediationError) as free_text_exc:
+        apply_fact_replacement(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=10,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="sem emprego formal",
+            source_conversation_id=9,
+            paraphrase_attestation="mantenedor confirma encerramento como sem emprego formal",
+        )
+    assert free_text_exc.value.code == "paraphrase_approval_required"
+    assert _sha256(db_path) == before_hash
+
+    attestation_note = "mantenedor confirma encerramento como sem emprego formal"
+    approval = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        approver_id="maintainer-alice",
+        paraphrase_attestation=attestation_note,
+    )
+    assert approval["status"] == "approved"
+    approval_id = approval["approval_id"]
+
+    for mismatch_kwargs in (
+        {"new_value": "valor adulterado"},
+        {"fact_id": 15},
+        {"confidence": 0.25},
+        {"paraphrase_attestation": "outro texto qualquer"},
+        {"paraphrase_approval_id": "fpa_inexistente"},
+    ):
+        kwargs = dict(
+            table="user_facts_v2",
+            fact_id=10,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="sem emprego formal",
+            source_conversation_id=9,
+            paraphrase_attestation=attestation_note,
+            paraphrase_approval_id=approval_id,
+        )
+        kwargs.update(mismatch_kwargs)
+        with pytest.raises(FactRemediationError) as mismatch_exc:
+            apply_fact_replacement(str(db_path), **kwargs)
+        assert mismatch_exc.value.code == "paraphrase_approval_unverified"
+
+    applied = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        paraphrase_attestation=attestation_note,
+        paraphrase_approval_id=approval_id,
+    )
+    assert applied["status"] == "applied"
+    assert applied["attestation_preserved"] is True
+    assert applied["source_verification"]["match_mode"] == "paraphrase_attested"
+    assert applied["source_verification"]["paraphrase_attested"] is True
+    assert applied["source_verification"]["paraphrase_approval_id"] == approval_id
+    assert applied["source_verification"]["approver_id"] == "maintainer-alice"
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    att_row = conn.execute(
+        "SELECT * FROM fact_remediation_attestations WHERE fact_id = ?",
+        (applied["new_fact_id"],),
+    ).fetchone()
+    app_row = conn.execute(
+        "SELECT consumed_by_fact_id FROM fact_paraphrase_approvals WHERE approval_id = ?",
+        (approval_id,),
+    ).fetchone()
+    conn.close()
+    assert att_row is not None
+    assert att_row["approval_id"] == approval_id
+    assert att_row["approver_id"] == "maintainer-alice"
+    assert att_row["paraphrase_attestation"] == attestation_note
+    assert att_row["source_digest"] == approval["source_digest"]
+    assert att_row["change_digest"] == approval["change_digest"]
+    assert app_row is not None
+    assert app_row["consumed_by_fact_id"] == applied["new_fact_id"]
+
+    # Consumed approval cannot be reused even if expected_version advances.
+    with pytest.raises(FactRemediationError) as reuse_exc:
+        apply_fact_replacement(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=applied["new_fact_id"],
+            expected_version=2,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="sem emprego formal",
+            source_conversation_id=9,
+            paraphrase_attestation=attestation_note,
+            paraphrase_approval_id=approval_id,
+        )
+    assert reuse_exc.value.code == "paraphrase_approval_unverified"
+
+
+def test_paraphrase_approval_binds_effective_confidence_and_preserves_fact_on_mismatch(tmp_path: Path):
+    db_path = tmp_path / "facts_conf_approvals.db"
+    _seed_approval_db(db_path)
+
+    attestation_note = "mantenedor confirma parafrase com confianca ajustada"
+    approval = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        approver_id="maintainer-alice",
+        paraphrase_attestation=attestation_note,
+        confidence=0.4,
+    )
+    assert approval["confidence"] == 0.4
+    approval_id = approval["approval_id"]
+
+    before_hash = _sha256(db_path)
+    for bad_conf in (None, 0.9, 0.0):
+        preview = preview_fact_remediation(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=10,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="sem emprego formal",
+            source_conversation_id=9,
+            confidence=bad_conf,
+            paraphrase_attestation=attestation_note,
+            paraphrase_approval_id=approval_id,
+        )
+        assert preview["eligible_for_apply"] is False
+        assert preview["reason"] == "paraphrase_approval_unverified"
+
+        with pytest.raises(FactRemediationError) as exc:
+            apply_fact_replacement(
+                str(db_path),
+                table="user_facts_v2",
+                fact_id=10,
+                expected_version=1,
+                agent_instance="inst-a",
+                relation_id="rel-a1",
+                participant_user_id="user-a",
+                new_value="sem emprego formal",
+                source_conversation_id=9,
+                confidence=bad_conf,
+                paraphrase_attestation=attestation_note,
+                paraphrase_approval_id=approval_id,
+            )
+        assert exc.value.code == "paraphrase_approval_unverified"
+    assert _sha256(db_path) == before_hash
+
+    applied = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        confidence=0.4,
+        paraphrase_attestation=attestation_note,
+        paraphrase_approval_id=approval_id,
+    )
+    assert applied["status"] == "applied"
+    assert applied["confidence"] == 0.4
+
+
+def test_record_paraphrase_approval_imports_independently_in_clean_python_processes():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    for import_stmt in (
+        "from core.db.fact_paraphrase_approval_record import record_paraphrase_approval; assert callable(record_paraphrase_approval)",
+        "from core.db.fact_paraphrase_approvals import record_paraphrase_approval; assert callable(record_paraphrase_approval)",
+        "from core.db.fact_paraphrase_approval_record import record_paraphrase_approval as r1; "
+        "from core.db.fact_paraphrase_approvals import record_paraphrase_approval as r2; "
+        "assert r1 is r2",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", import_stmt],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{import_stmt} failed: {proc.stderr}"
