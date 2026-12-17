@@ -161,6 +161,37 @@ _CORRECTION_MARKER_PHRASES: tuple[tuple[str, ...], ...] = (
     ("sorry",),
     ("wait",),
 )
+_PARENTHETICAL_EPISTEMIC_PHRASES: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("se", "nao", "me", "engano"),
+        ("se", "eu", "nao", "me", "engano"),
+        ("se", "nao", "estou", "enganado"),
+        ("se", "nao", "estou", "enganada"),
+        ("se", "nao", "me", "falha", "a", "memoria"),
+        ("pelo", "que", "lembro"),
+        ("pelo", "que", "eu", "lembro"),
+        ("pelo", "que", "me", "lembro"),
+        ("pelo", "que", "sei"),
+        ("pelo", "que", "eu", "sei"),
+        ("ate", "onde", "sei"),
+        ("ate", "onde", "me", "lembro"),
+        ("que", "eu", "saiba"),
+        ("que", "eu", "me", "lembre"),
+        ("ao", "que", "parece"),
+        ("ao", "que", "tudo", "indica"),
+        ("na", "minha", "opiniao"),
+        ("no", "meu", "entendimento"),
+        ("creio", "eu"),
+        ("acho", "eu"),
+        ("quem", "sabe"),
+        ("if", "i", "recall"),
+        ("if", "i", "remember"),
+        ("if", "i", "am", "not", "mistaken"),
+        ("as", "far", "as", "i", "know"),
+        ("as", "far", "as", "i", "remember"),
+        ("to", "the", "best", "of", "my", "knowledge"),
+    }
+)
 
 
 def _find_subsequence_starts(haystack: list[str], needle: list[str]) -> list[int]:
@@ -342,6 +373,19 @@ def _strip_correction_markers(tokens: list[str], claim_tokens: set[str]) -> list
         if not matched:
             break
     return remaining
+
+
+def _is_parenthetical_epistemic_clause(
+    tokens: list[str],
+    claim_tokens: set[str],
+) -> bool:
+    """Return True when ``tokens`` form a parenthetical epistemic or memory hedge."""
+    if not tokens:
+        return False
+    phrase = tuple(tokens)
+    return phrase in _PARENTHETICAL_EPISTEMIC_PHRASES and not any(
+        tok in claim_tokens for tok in phrase
+    )
 
 
 def _clause_negates_truth(clause_tokens: list[str], claim_tokens: set[str]) -> bool:

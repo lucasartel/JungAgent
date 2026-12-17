@@ -19,6 +19,7 @@ from core.db.fact_remediation_clauses import (
     _is_anaphoric_modality_sentence,
     _is_anaphoric_refutation_sentence,
     _is_elliptical_claim_negation,
+    _is_parenthetical_epistemic_clause,
     _prepare_blockquotes_for_split,
     _split_sentences,
     _strip_correction_markers,
@@ -46,6 +47,24 @@ def _clause_modality_state(
         )
     )
     return has_modality, is_isolated
+
+
+def _resolve_clause_modality(
+    stripped_tokens: list[str],
+    claim_tokens: set[str],
+    *,
+    pending_modality: bool,
+    allow_new_pending: bool = True,
+) -> tuple[bool, bool, bool]:
+    """Return ``(effective_has_modality, next_pending_modality, should_skip_clause)``."""
+    if pending_modality and _is_parenthetical_epistemic_clause(
+        stripped_tokens, claim_tokens
+    ):
+        return True, True, True
+    has_modality, is_isolated = _clause_modality_state(stripped_tokens, claim_tokens)
+    if is_isolated and allow_new_pending:
+        return True, True, True
+    return has_modality or pending_modality, False, False
 
 
 def _is_foreign_possessive_head(
@@ -306,14 +325,13 @@ def _classify_participant_grounding(
             )
             if not stripped_tokens:
                 continue
-            has_modality, is_isolated = _clause_modality_state(
-                stripped_tokens, claim_tokens
+            effective_modality, pending_modality, skip_clause = _resolve_clause_modality(
+                stripped_tokens,
+                claim_tokens,
+                pending_modality=pending_modality,
             )
-            if is_isolated:
-                pending_modality = True
+            if skip_clause:
                 continue
-            effective_modality = has_modality or pending_modality
-            pending_modality = False
             if not effective_modality:
                 continue
             targets_claim, _ = _sentence_targets_claim(
@@ -371,15 +389,14 @@ def _classify_participant_grounding(
             clause_tokens = _strip_correction_markers(_TOKEN_RE.findall(clause), claim_tokens)
             if not clause_tokens:
                 continue
-            clause_has_modality, is_isolated_modality = _clause_modality_state(
-                clause_tokens, claim_tokens
+            effective_clause_has_modality, pending_modality_marker, skip_clause = (
+                _resolve_clause_modality(
+                    clause_tokens,
+                    claim_tokens,
+                    pending_modality=pending_modality_marker,
+                )
             )
-            if is_isolated_modality:
-                pending_modality_marker = True
-                continue
-            effective_clause_has_modality = clause_has_modality or pending_modality_marker
-            pending_modality_marker = False
-            if effective_clause_has_modality:
+            if skip_clause or effective_clause_has_modality:
                 continue
             c_matches_any, c_matches_same = _sentence_targets_claim(
                 clause,
@@ -438,14 +455,16 @@ def _classify_participant_grounding(
             stripped_tokens = _strip_correction_markers(clause_tokens, claim_tokens)
             if not stripped_tokens:
                 continue
-            clause_has_modality, is_isolated_modality = _clause_modality_state(
-                stripped_tokens, claim_tokens
+            effective_clause_has_modality, pending_modality_marker, skip_clause = (
+                _resolve_clause_modality(
+                    stripped_tokens,
+                    claim_tokens,
+                    pending_modality=pending_modality_marker,
+                    allow_new_pending=not sentence_chain_active,
+                )
             )
-            if is_isolated_modality and not sentence_chain_active:
-                pending_modality_marker = True
+            if skip_clause:
                 continue
-            effective_clause_has_modality = clause_has_modality or pending_modality_marker
-            pending_modality_marker = False
             _, clause_matches_same = _sentence_targets_claim(
                 clause,
                 type_sig=type_sig,
