@@ -41,10 +41,53 @@ _MODALITY_AMBIGUITY_TOKENS = frozenset(
         "supostamente", "duvido", "acho", "parece", "ou",
     }
 )
+_REFUTATION_TOKENS = frozenset(
+    {
+        "falso", "falsa", "falsos", "falsas", "falsidade",
+        "inveridico", "inveridica", "inverdade",
+        "incorreto", "incorreta", "incorretos", "incorretas",
+        "errado", "errada", "errados", "erradas",
+        "equivoco", "equivocado", "equivocada",
+        "enganoso", "enganosa", "engano",
+        "mentira", "mentiroso", "mentirosa",
+        "boato", "rumor", "fake", "mito",
+        "infundado", "infundada", "improcedente",
+        "inexato", "inexata", "impreciso", "imprecisa",
+        "invalido", "invalida", "ficticio", "ficticia",
+        "inventado", "inventada", "inventou", "inventei", "inventaram",
+        "nego", "nega", "negam", "neguei", "negou", "negar", "negado", "negada", "negando", "negacao",
+        "refuto", "refuta", "refutam", "refutei", "refutou", "refutar", "refutado", "refutada", "refutando",
+        "desminto", "desmente", "desmentem", "desmenti", "desmentiu", "desmentir", "desmentido", "desmentida", "desmentindo",
+        "contesto", "contesta", "contestam", "contestei", "contestou", "contestar", "contestado", "contestada", "contestando",
+        "discordo", "discorda", "discordam", "discordei", "discordou", "discordar", "discordando",
+        "rejeito", "rejeita", "rejeitam", "rejeitei", "rejeitou", "rejeitar", "rejeitado", "rejeitada", "rejeitando",
+        "descarto", "descarta", "descartam", "descartei", "descartou", "descartar", "descartado", "descartada", "descartando",
+        "false", "untrue", "incorrect", "wrong", "bogus", "lie", "myth",
+        "deny", "denies", "denied", "refute", "refutes", "refuted",
+        "dispute", "disputed", "debunked", "reject", "rejected", "disagree",
+    }
+)
+_EPISTEMIC_TRUTH_TOKENS = frozenset(
+    {
+        "verdade", "verdadeiro", "verdadeira", "procede", "confere",
+        "certo", "certa", "correto", "correta", "exato", "exata",
+        "real", "fato", "caso", "assim",
+        "disse", "falei", "afirmei", "escrevi", "confirmo", "aceito", "concordo",
+        "true", "right", "correct", "accurate", "so",
+    }
+)
+_ANAPHORA_OR_META_TOKENS = frozenset(
+    {
+        "isso", "isto", "aquilo", "essa", "esta", "esse", "este",
+        "frase", "afirmacao", "declaracao", "alegacao", "texto",
+        "citacao", "fala", "informacao", "dado", "fato", "noticia", "historia",
+        "that", "this", "claim", "statement",
+    }
+)
 _NEGATION_TOKENS = frozenset({"nao", "nunca", "jamais", "nem", "sem"})
-_SENTENCE_SPLIT_RE = re.compile(r"[^\n.;!?]+[\n.;!?]*")
-_CLAUSE_SPLIT_RE = re.compile(r"[,]+|\s+(?:mas|porem|contudo|todavia)\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"[,;]+|\s+(?:mas|porem|contudo|todavia)\s+")
 _TOKEN_RE = re.compile(r"[^\W_]+")
+_QUOTE_PAIRS = {'"': '"', "“": "”", "«": "»"}
 
 
 class FactRemediationError(ValueError):
@@ -249,6 +292,123 @@ def _has_attribute_head(
     return start >= 0 and clause_sig_tokens[start:target_sig_start] == attr_sig
 
 
+def _split_sentences(text: str) -> list[str]:
+    """Split normalized text into sentences without breaking inside balanced quotes on a line."""
+    sentences: list[str] = []
+    for line in str(text or "").splitlines():
+        start = 0
+        closing_quote: Optional[str] = None
+        for idx, ch in enumerate(line):
+            if closing_quote is not None:
+                if ch == closing_quote:
+                    closing_quote = None
+                continue
+            if ch in _QUOTE_PAIRS and line.find(_QUOTE_PAIRS[ch], idx + 1) != -1:
+                closing_quote = _QUOTE_PAIRS[ch]
+                continue
+            if ch in ".!?":
+                segment = line[start : idx + 1].strip()
+                if segment:
+                    sentences.append(segment)
+                start = idx + 1
+        tail = line[start:].strip()
+        if tail:
+            sentences.append(tail)
+    return sentences
+
+
+def _clause_negates_truth(clause_tokens: list[str], claim_tokens: set[str]) -> bool:
+    has_negation = any(
+        tok in _NEGATION_TOKENS and tok not in claim_tokens for tok in clause_tokens
+    )
+    if not has_negation:
+        return False
+    return any(
+        tok in _EPISTEMIC_TRUTH_TOKENS and tok not in claim_tokens
+        for tok in clause_tokens
+    )
+
+
+def _is_anaphoric_refutation_sentence(
+    sentence: str,
+    claim_tokens: set[str],
+    claim_negated: bool,
+) -> bool:
+    if not sentence or "?" in sentence:
+        return False
+    tokens = _TOKEN_RE.findall(sentence)
+    if not tokens:
+        return False
+    has_refutation = any(
+        tok in _REFUTATION_TOKENS and tok not in claim_tokens for tok in tokens
+    )
+    has_negated_truth = (not claim_negated) and _clause_negates_truth(tokens, claim_tokens)
+    if not (has_refutation or has_negated_truth):
+        return False
+    return len(tokens) <= 5 or any(
+        tok in _ANAPHORA_OR_META_TOKENS and tok not in claim_tokens for tok in tokens
+    )
+
+
+def _clause_matches_claim(
+    clause_tokens: list[str],
+    *,
+    type_sig: list[str],
+    attr_sig: list[str],
+    val_sig: list[str],
+    type_offsets_in_val: list[int],
+    attr_in_val: bool,
+    allowed_bridge: set[str],
+    allowed_head_tokens: set[str],
+) -> bool:
+    sig_positions = [
+        (idx, tok) for idx, tok in enumerate(clause_tokens) if tok not in _GROUNDING_STOPWORDS
+    ]
+    clause_sig_tokens = [tok for _, tok in sig_positions]
+    val_sig_starts = _find_subsequence_starts(clause_sig_tokens, val_sig)
+    if not val_sig_starts:
+        return False
+
+    if type_offsets_in_val:
+        for val_start in val_sig_starts:
+            for offset in type_offsets_in_val:
+                if _is_foreign_possessive_head(
+                    clause_tokens, sig_positions, val_start + offset, allowed_head_tokens
+                ):
+                    continue
+                if (
+                    attr_in_val
+                    or _has_attribute_head(clause_tokens, sig_positions, val_start + offset, attr_sig)
+                    or _has_attribute_head(clause_tokens, sig_positions, val_start, attr_sig)
+                ):
+                    return True
+        return False
+
+    type_sig_starts = _find_subsequence_starts(clause_sig_tokens, type_sig)
+    for type_start in type_sig_starts:
+        if _is_foreign_possessive_head(
+            clause_tokens, sig_positions, type_start, allowed_head_tokens
+        ):
+            continue
+        attr_before_type = _has_attribute_head(
+            clause_tokens, sig_positions, type_start, attr_sig
+        )
+        type_end = type_start + len(type_sig)
+        for val_start in val_sig_starts:
+            if val_start < type_end:
+                continue
+            between_sig = clause_sig_tokens[type_end:val_start]
+            if not all(tok in allowed_bridge for tok in between_sig):
+                continue
+            if (
+                attr_before_type
+                or attr_in_val
+                or bool(_find_subsequence_starts(between_sig, attr_sig))
+            ):
+                return True
+    return False
+
+
 def _has_positive_participant_grounding(
     fact_type: str,
     fact_attribute: str,
@@ -279,68 +439,46 @@ def _has_positive_participant_grounding(
     claim_tokens = set(type_tokens) | set(attr_tokens) | set(val_tokens)
     claim_negated = any(tok in _NEGATION_TOKENS for tok in val_tokens)
 
-    for sentence in _SENTENCE_SPLIT_RE.findall(norm_input):
+    sentences = _split_sentences(norm_input)
+    for sent_idx, sentence in enumerate(sentences):
         if "?" in sentence:
             continue
         sentence_tokens = _TOKEN_RE.findall(sentence)
         if any(
-            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+            (tok in _MODALITY_AMBIGUITY_TOKENS or tok in _REFUTATION_TOKENS)
+            and tok not in claim_tokens
             for tok in sentence_tokens
         ):
             continue
-        for clause in _CLAUSE_SPLIT_RE.split(sentence):
-            clause_tokens = _TOKEN_RE.findall(clause)
+        clauses = _CLAUSE_SPLIT_RE.split(sentence)
+        clause_token_lists = [_TOKEN_RE.findall(clause) for clause in clauses]
+        if (not claim_negated) and any(
+            _clause_negates_truth(tokens, claim_tokens)
+            for tokens in clause_token_lists
+            if tokens
+        ):
+            continue
+        for clause_tokens in clause_token_lists:
             if not clause_tokens:
                 continue
             clause_negated = any(tok in _NEGATION_TOKENS for tok in clause_tokens)
             if clause_negated != claim_negated:
                 continue
-
-            sig_positions = [
-                (idx, tok) for idx, tok in enumerate(clause_tokens) if tok not in _GROUNDING_STOPWORDS
-            ]
-            clause_sig_tokens = [tok for _, tok in sig_positions]
-            val_sig_starts = _find_subsequence_starts(clause_sig_tokens, val_sig)
-            if not val_sig_starts:
-                continue
-
-            if type_offsets_in_val:
-                for val_start in val_sig_starts:
-                    for offset in type_offsets_in_val:
-                        if _is_foreign_possessive_head(
-                            clause_tokens, sig_positions, val_start + offset, allowed_head_tokens
-                        ):
-                            continue
-                        if (
-                            attr_in_val
-                            or _has_attribute_head(clause_tokens, sig_positions, val_start + offset, attr_sig)
-                            or _has_attribute_head(clause_tokens, sig_positions, val_start, attr_sig)
-                        ):
-                            return True
-                continue
-
-            type_sig_starts = _find_subsequence_starts(clause_sig_tokens, type_sig)
-            for type_start in type_sig_starts:
-                if _is_foreign_possessive_head(
-                    clause_tokens, sig_positions, type_start, allowed_head_tokens
+            if _clause_matches_claim(
+                clause_tokens,
+                type_sig=type_sig,
+                attr_sig=attr_sig,
+                val_sig=val_sig,
+                type_offsets_in_val=type_offsets_in_val,
+                attr_in_val=attr_in_val,
+                allowed_bridge=allowed_bridge,
+                allowed_head_tokens=allowed_head_tokens,
+            ):
+                if sent_idx + 1 < len(sentences) and _is_anaphoric_refutation_sentence(
+                    sentences[sent_idx + 1], claim_tokens, claim_negated
                 ):
-                    continue
-                attr_before_type = _has_attribute_head(
-                    clause_tokens, sig_positions, type_start, attr_sig
-                )
-                type_end = type_start + len(type_sig)
-                for val_start in val_sig_starts:
-                    if val_start < type_end:
-                        continue
-                    between_sig = clause_sig_tokens[type_end:val_start]
-                    if not all(tok in allowed_bridge for tok in between_sig):
-                        continue
-                    if (
-                        attr_before_type
-                        or attr_in_val
-                        or bool(_find_subsequence_starts(between_sig, attr_sig))
-                    ):
-                        return True
+                    break
+                return True
     return False
 
 

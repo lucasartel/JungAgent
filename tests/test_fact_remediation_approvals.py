@@ -449,37 +449,19 @@ def test_erase_relation_redacts_paraphrase_approvals_and_attestations_preserving
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     counts = erase_relation(conn, "rel-a1")
-    assert counts.get("fact_paraphrase_approvals", 0) > 0
-    assert counts.get("fact_remediation_attestations", 0) > 0
+    assert counts.get("fact_paraphrase_approvals") == 2
+    assert counts.get("fact_remediation_attestations") == 1
     assert verify_relation_erase(conn, "rel-a1") == {}
 
-    erased_apps = conn.execute(
-        "SELECT table_name, fact_type, fact_attribute, new_value, context, confidence, "
-        "attestation_text, source_digest, change_digest "
-        "FROM fact_paraphrase_approvals WHERE relation_id = 'rel-a1'"
-    ).fetchall()
-    assert len(erased_apps) == 2
-    for row in erased_apps:
-        assert row["table_name"] == ""
-        assert row["fact_type"] == ""
-        assert row["fact_attribute"] == ""
-        assert row["new_value"] == ""
-        assert row["context"] is None
-        assert row["confidence"] is None
-        assert row["attestation_text"] == ""
-        assert row["source_digest"] == ""
-        assert row["change_digest"] == ""
+    remaining_apps_a1 = conn.execute(
+        "SELECT COUNT(*) FROM fact_paraphrase_approvals WHERE relation_id = 'rel-a1'"
+    ).fetchone()[0]
+    assert remaining_apps_a1 == 0
 
-    erased_atts = conn.execute(
-        "SELECT table_name, match_mode, paraphrase_attestation, source_digest, change_digest "
-        "FROM fact_remediation_attestations WHERE relation_id = 'rel-a1'"
-    ).fetchall()
-    assert len(erased_atts) == 1
-    assert erased_atts[0]["table_name"] == ""
-    assert erased_atts[0]["match_mode"] == ""
-    assert erased_atts[0]["paraphrase_attestation"] is None
-    assert erased_atts[0]["source_digest"] is None
-    assert erased_atts[0]["change_digest"] is None
+    remaining_atts_a1 = conn.execute(
+        "SELECT COUNT(*) FROM fact_remediation_attestations WHERE relation_id = 'rel-a1'"
+    ).fetchone()[0]
+    assert remaining_atts_a1 == 0
 
     # Sibling relation remains completely intact.
     sibling_remaining = verify_relation_erase(conn, "rel-b2")

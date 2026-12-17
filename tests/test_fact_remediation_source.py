@@ -465,3 +465,84 @@ def test_zero_confidence_is_preserved_in_preview_and_apply(tmp_path: Path):
     ).fetchone()[0]
     conn.close()
     assert stored_conf == 0.0
+
+
+def test_refuted_or_false_marked_claim_is_refused_and_preserves_original_fact(tmp_path: Path):
+    db_path = tmp_path / "refuted_facts.db"
+    _seed_source_db(db_path)
+
+    conn = sqlite3.connect(str(db_path))
+    refuted_cases = [
+        (30, "E falso que a sede da empresa fica em Curitiba."),
+        (31, 'A afirmacao "a sede da empresa fica em Curitiba." e falsa.'),
+        (32, "A sede da empresa fica em Curitiba, mas isso e falso."),
+        (33, "A sede da empresa fica em Curitiba, mas nao e verdade."),
+        (34, "A sede da empresa fica em Curitiba. Isso e falso."),
+        (35, "Nego que a sede da empresa fica em Curitiba."),
+    ]
+    conn.executemany(
+        "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (?, 'user-a', 'Alice', ?, 'Ok.', 'rel-a1', 'inst-a')",
+        refuted_cases,
+    )
+    conn.commit()
+    conn.close()
+
+    before_hash = _sha256(db_path)
+    for conv_id, _ in refuted_cases:
+        preview = preview_fact_remediation(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=22,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="Curitiba",
+            source_conversation_id=conv_id,
+        )
+        assert preview["eligible_for_apply"] is False
+        assert preview["reason"] == "source_unconfirmed"
+
+        with pytest.raises(FactRemediationError) as exc:
+            apply_fact_replacement(
+                str(db_path),
+                table="user_facts_v2",
+                fact_id=22,
+                expected_version=1,
+                agent_instance="inst-a",
+                relation_id="rel-a1",
+                participant_user_id="user-a",
+                new_value="Curitiba",
+                source_conversation_id=conv_id,
+            )
+        assert exc.value.code == "source_unconfirmed"
+
+    assert _sha256(db_path) == before_hash
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    original_row = conn.execute(
+        "SELECT id, fact_value, is_current, version FROM user_facts_v2 WHERE id = 22"
+    ).fetchone()
+    conn.close()
+    assert dict(original_row) == {
+        "id": 22,
+        "fact_value": "Sao Paulo",
+        "is_current": 1,
+        "version": 1,
+    }
+
+    # Positive case confirming the headquarters location still succeeds.
+    applied = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=22,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="Curitiba",
+        source_conversation_id=16,
+    )
+    assert applied["status"] == "applied"
+    assert applied["source_verification"]["match_mode"] == "participant_source_lexical"

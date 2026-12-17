@@ -541,3 +541,64 @@ def test_mcp_scope_probe_tty_getpass_protected_input(tmp_path: Path, monkeypatch
     assert payload["refused"] is False
     assert payload["scope"]["credential_verified"] is True
     assert payload["questions"]["counts_by_scope"]["target_relation"]["total"] == 3
+
+
+def test_mcp_scope_probe_tty_getpass_warning_aborts_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    from scripts.diagnostics import mcp_scope_probe
+
+    db_path = tmp_path / "tty_unsafe.db"
+    _seed_cli_db(db_path, question_count=3)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    db = _TestDB(conn, "inst-a")
+    valid = issue_transport_credential(
+        db,
+        agent_instance="inst-a",
+        participant_user_id="user-a",
+        relation_id="rel-a1",
+    )
+    conn.close()
+
+    read_called = False
+
+    class _FakeUnsafeTTY:
+        def isatty(self) -> bool:
+            return True
+
+        def fileno(self) -> int:
+            raise ValueError("no file descriptor")
+
+        def readline(self) -> str:
+            nonlocal read_called
+            read_called = True
+            return f"{valid['secret']}\n"
+
+    real_open = mcp_scope_probe.getpass.os.open
+
+    def _fail_tty_open(path, *args, **kwargs):
+        if path == "/dev/tty":
+            raise OSError("no tty")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "stdin", _FakeUnsafeTTY())
+    monkeypatch.setattr(mcp_scope_probe.getpass.os, "open", _fail_tty_open)
+
+    rc = mcp_scope_probe.main(
+        ["--db-path", str(db_path), "--credential-stdin"],
+        connect=connect_read_only,
+    )
+    assert rc == 1
+    assert read_called is False
+    captured = capsys.readouterr()
+    assert valid["secret"] not in captured.out
+    assert valid["secret"] not in captured.err
+    assert "Password input may be echoed" not in captured.err
+    payload = json.loads(captured.out)
+    assert payload == {
+        "probe": "mcp_scope",
+        "error": "unprotected_tty_input",
+        "field": "credential_stdin",
+    }

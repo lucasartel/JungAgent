@@ -19,6 +19,7 @@ import logging
 import os
 import sqlite3
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -100,18 +101,27 @@ def _parse_bounded_int(value: Any, *, minimum: int, maximum: int) -> Optional[in
     return parsed if minimum <= parsed <= maximum else None
 
 
-def _read_protected_credential(args: argparse.Namespace) -> str:
+def _read_protected_credential(
+    args: argparse.Namespace,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     cached = getattr(args, "_cached_stdin_credential", None)
     if cached is not None:
-        return str(cached)
+        return str(cached), None
     if sys.stdin is not None and sys.stdin.isatty():
-        secret = str(getpass.getpass("Transport credential: ") or "").strip()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                secret = str(getpass.getpass("Transport credential: ") or "").strip()
+        except getpass.GetPassWarning:
+            return None, _error("unprotected_tty_input", "credential_stdin")
+        except EOFError:
+            secret = ""
     elif sys.stdin is not None:
         secret = str(sys.stdin.read() or "").strip()
     else:
         secret = ""
     setattr(args, "_cached_stdin_credential", secret)
-    return secret
+    return secret, None
 
 
 def _resolve_credential(args: argparse.Namespace) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
@@ -132,7 +142,9 @@ def _resolve_credential(args: argparse.Namespace) -> Tuple[Optional[str], Option
             return None, _error("transport_identity_required", "credential_env")
         return secret, None
     if has_stdin:
-        secret = _read_protected_credential(args)
+        secret, read_err = _read_protected_credential(args)
+        if read_err is not None:
+            return None, read_err
         if not secret:
             return None, _error("transport_identity_required", "credential_stdin")
         return secret, None
