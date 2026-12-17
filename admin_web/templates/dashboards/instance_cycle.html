@@ -35,7 +35,7 @@
                 <dt>Fase registrada</dt><dd>{{ phase_labels.get(cycle.current_phase, "—") }}</dd>
                 <dt>Próxima fase prevista</dt><dd>{{ phase_labels.get(cycle.next_phase, "—") }}{% if cycle.phase_deadline_at %} · {{ cycle.phase_deadline_at }}{% endif %}</dd>
                 <dt>Última atualização</dt><dd>{{ cycle.updated_at or "—" }}</dd>
-                <dt>Último ciclo completo</dt><dd>{{ cycle.last_cycle_completed_at or "—" }}</dd>
+                <dt>Última virada registrada</dt><dd>{{ cycle.last_cycle_completed_at or "—" }}</dd>
             </dl>
         </div>
     </section>
