@@ -91,6 +91,15 @@ _QUOTE_PAIRS = {'"': '"', "“": "”", "«": "»", "‘": "’", "'": "'", "`":
 _ELLIPTICAL_CONNECTORS = _CLAIM_CONNECTOR_TOKENS | _ANAPHORA_OR_META_TOKENS | frozenset(
     {"mas", "porem", "contudo", "todavia", "na", "verdade"}
 )
+_ANAPHORA_ALLOWED_TOKENS = (
+    _GROUNDING_STOPWORDS
+    | _POSSESSIVE_PREPOSITIONS
+    | _ELLIPTICAL_CONNECTORS
+    | _NEGATION_TOKENS
+    | _REFUTATION_TOKENS
+    | _EPISTEMIC_TRUTH_TOKENS
+    | frozenset({"sobre", "nisso", "disso", "nisto", "disto", "naquilo", "daquilo"})
+)
 
 
 class FactRemediationError(ValueError):
@@ -307,6 +316,34 @@ def _find_closing_quote(text: str, start_idx: int, open_q: str, close_q: str) ->
     return -1
 
 
+def _split_line_sentences(line: str) -> list[str]:
+    """Split one line on terminal punctuation outside balanced quotes."""
+    sentences: list[str] = []
+    start = 0
+    closing_quote: Optional[str] = None
+    for idx, ch in enumerate(line):
+        if closing_quote is not None:
+            if ch == closing_quote and not (
+                closing_quote in ("'", "`")
+                and idx + 1 < len(line)
+                and line[idx + 1].isalnum()
+            ):
+                closing_quote = None
+            continue
+        if ch in _QUOTE_PAIRS and _find_closing_quote(line, idx, ch, _QUOTE_PAIRS[ch]) != -1:
+            closing_quote = _QUOTE_PAIRS[ch]
+            continue
+        if ch in ".!?":
+            segment = line[start : idx + 1].strip()
+            if segment:
+                sentences.append(segment)
+            start = idx + 1
+    tail = line[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
 def _prepare_blockquotes_for_split(text: str) -> str:
     lines: list[str] = []
     for raw_line in str(text or "").splitlines():
@@ -314,10 +351,19 @@ def _prepare_blockquotes_for_split(text: str) -> str:
         if stripped.startswith(">"):
             if lines and lines[-1].strip() and lines[-1].strip()[-1] not in ".!?":
                 lines[-1] = lines[-1] + "."
-            if stripped[-1] not in ".!?":
-                lines.append(stripped + ".")
-            else:
-                lines.append(stripped)
+            quote_sentences = _split_line_sentences(stripped)
+            if not quote_sentences:
+                lines.append(">")
+                continue
+            for idx, segment in enumerate(quote_sentences):
+                marked = segment if segment.lstrip().startswith(">") else f"> {segment}"
+                if (
+                    idx == len(quote_sentences) - 1
+                    and marked.lstrip(">").strip()
+                    and marked[-1] not in ".!?"
+                ):
+                    marked = marked + "."
+                lines.append(marked)
         else:
             lines.append(raw_line)
     return "\n".join(lines)
@@ -349,28 +395,12 @@ def _split_sentences(text: str) -> list[str]:
     """Split normalized text into sentences without breaking inside balanced quotes on a line."""
     sentences: list[str] = []
     for line in str(text or "").splitlines():
-        start = 0
-        closing_quote: Optional[str] = None
-        for idx, ch in enumerate(line):
-            if closing_quote is not None:
-                if ch == closing_quote and not (
-                    closing_quote in ("'", "`")
-                    and idx + 1 < len(line)
-                    and line[idx + 1].isalnum()
-                ):
-                    closing_quote = None
-                continue
-            if ch in _QUOTE_PAIRS and _find_closing_quote(line, idx, ch, _QUOTE_PAIRS[ch]) != -1:
-                closing_quote = _QUOTE_PAIRS[ch]
-                continue
-            if ch in ".!?":
-                segment = line[start : idx + 1].strip()
-                if segment:
-                    sentences.append(segment)
-                start = idx + 1
-        tail = line[start:].strip()
-        if tail:
-            sentences.append(tail)
+        is_blockquote = line.lstrip().startswith(">")
+        for segment in _split_line_sentences(line):
+            if is_blockquote and not segment.lstrip().startswith(">"):
+                sentences.append(f"> {segment}")
+            else:
+                sentences.append(segment)
     return sentences
 
 
@@ -393,18 +423,31 @@ def _is_anaphoric_refutation_sentence(
 ) -> bool:
     if not sentence or "?" in sentence:
         return False
-    tokens = _TOKEN_RE.findall(sentence)
-    if not tokens:
+    allowed_tokens = claim_tokens | _ANAPHORA_ALLOWED_TOKENS
+    non_modality_tokens: list[str] = []
+    has_unhedged_refutation = False
+    for clause in _CLAUSE_SPLIT_RE.split(sentence):
+        clause_tokens = _TOKEN_RE.findall(clause)
+        if not clause_tokens:
+            continue
+        if any(
+            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+            for tok in clause_tokens
+        ):
+            continue
+        non_modality_tokens.extend(clause_tokens)
+        has_refutation = any(
+            tok in _REFUTATION_TOKENS and tok not in claim_tokens
+            for tok in clause_tokens
+        )
+        has_negated_truth = (not claim_negated) and _clause_negates_truth(
+            clause_tokens, claim_tokens
+        )
+        if has_refutation or has_negated_truth:
+            has_unhedged_refutation = True
+    if not has_unhedged_refutation or not non_modality_tokens:
         return False
-    has_refutation = any(
-        tok in _REFUTATION_TOKENS and tok not in claim_tokens for tok in tokens
-    )
-    has_negated_truth = (not claim_negated) and _clause_negates_truth(tokens, claim_tokens)
-    if not (has_refutation or has_negated_truth):
-        return False
-    return len(tokens) <= 8 or any(
-        tok in _ANAPHORA_OR_META_TOKENS and tok not in claim_tokens for tok in tokens
-    )
+    return all(tok in allowed_tokens for tok in non_modality_tokens)
 
 
 def _is_anaphoric_modality_sentence(sentence: str, claim_tokens: set[str]) -> bool:
@@ -519,7 +562,9 @@ def _sentence_targets_claim(
     allowed_bridge: set[str],
     allowed_head_tokens: set[str],
     claim_negated: bool,
+    claim_tokens: Optional[set[str]] = None,
     allow_negation_in_clause: bool = False,
+    ignore_modality_clauses: bool = False,
     strip_quotes: bool = False,
 ) -> tuple[bool, bool]:
     """Return ``(matches_any_polarity, matches_same_polarity)`` for one sentence."""
@@ -528,9 +573,16 @@ def _sentence_targets_claim(
         return False, False
     matches_any = False
     matches_same = False
+    matches_opposite = False
+    ignored_tokens = claim_tokens or set()
     for clause in _CLAUSE_SPLIT_RE.split(text):
         clause_tokens = _TOKEN_RE.findall(clause)
         if not clause_tokens:
+            continue
+        if ignore_modality_clauses and any(
+            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in ignored_tokens
+            for tok in clause_tokens
+        ):
             continue
         clause_negated = any(tok in _NEGATION_TOKENS for tok in clause_tokens)
         matched = _clause_matches_claim(
@@ -559,7 +611,17 @@ def _sentence_targets_claim(
             matches_any = True
             if clause_negated == claim_negated:
                 matches_same = True
-    return matches_any, matches_same
+            else:
+                matches_opposite = True
+        elif (
+            allow_negation_in_clause
+            and matches_any
+            and _is_elliptical_claim_negation(
+                clause, val_sig=val_sig, claim_negated=claim_negated
+            )
+        ):
+            matches_opposite = True
+    return matches_any, matches_same and not matches_opposite
 
 
 def _classify_participant_grounding(
@@ -572,7 +634,11 @@ def _classify_participant_grounding(
     norm_type = search_text(fact_type)
     norm_attr = search_text(fact_attribute)
     norm_value = search_text(fact_value)
-    norm_input = search_text(_prepare_blockquotes_for_split(user_input))
+    prepared_lines = [
+        search_text(line)
+        for line in _prepare_blockquotes_for_split(user_input).splitlines()
+    ]
+    norm_input = "\n".join(line for line in prepared_lines if line)
     if not norm_type or not norm_attr or not norm_value or not norm_input or "?" in norm_value:
         return "unconfirmed"
 
@@ -596,13 +662,6 @@ def _classify_participant_grounding(
 
     # Pass 1: detect explicit participant refutations across the entire message.
     for sent_idx, sentence in enumerate(sentences):
-        sentence_tokens = _TOKEN_RE.findall(sentence)
-        has_modality = any(
-            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
-            for tok in sentence_tokens
-        )
-        if has_modality:
-            continue
         matches_any, matches_same = _sentence_targets_claim(
             sentence,
             type_sig=type_sig,
@@ -613,24 +672,34 @@ def _classify_participant_grounding(
             allowed_bridge=allowed_bridge,
             allowed_head_tokens=allowed_head_tokens,
             claim_negated=claim_negated,
+            claim_tokens=claim_tokens,
             allow_negation_in_clause=True,
+            ignore_modality_clauses=True,
             strip_quotes=False,
         )
         if not matches_any:
             continue
         if "?" not in sentence:
-            has_refutation = any(
-                tok in _REFUTATION_TOKENS and tok not in claim_tokens
-                for tok in sentence_tokens
-            )
-            clause_token_lists = [
-                _TOKEN_RE.findall(clause) for clause in _CLAUSE_SPLIT_RE.split(sentence)
-            ]
-            has_negated_truth = (not claim_negated) and any(
-                _clause_negates_truth(tokens, claim_tokens)
-                for tokens in clause_token_lists
-                if tokens
-            )
+            has_refutation = False
+            has_negated_truth = False
+            for clause in _CLAUSE_SPLIT_RE.split(sentence):
+                clause_tokens = _TOKEN_RE.findall(clause)
+                if not clause_tokens:
+                    continue
+                if any(
+                    tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+                    for tok in clause_tokens
+                ):
+                    continue
+                if any(
+                    tok in _REFUTATION_TOKENS and tok not in claim_tokens
+                    for tok in clause_tokens
+                ):
+                    has_refutation = True
+                if (not claim_negated) and _clause_negates_truth(
+                    clause_tokens, claim_tokens
+                ):
+                    has_negated_truth = True
             if has_refutation or has_negated_truth or not matches_same:
                 return "contradicted"
         for later_sent in sentences[sent_idx + 1 :]:

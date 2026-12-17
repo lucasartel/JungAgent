@@ -562,3 +562,118 @@ def test_refuted_or_false_marked_claim_is_refused_and_preserves_original_fact(tm
     )
     assert applied["status"] == "applied"
     assert applied["source_verification"]["match_mode"] == "participant_source_lexical"
+
+
+def test_negation_precedence_multiline_blockquote_clause_modality_and_linked_refutation(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "grounding_regressions.db"
+    _seed_source_db(db_path)
+
+    conn = sqlite3.connect(str(db_path))
+    refuted_cases = [
+        (50, "A sede da empresa fica em Curitiba, mas a sede da empresa não fica em Curitiba."),
+        (51, "A sede da empresa fica em Curitiba, mas não fica em Curitiba."),
+        (52, "A sede da empresa não fica em Curitiba, mas a sede da empresa fica em Curitiba."),
+        (53, "É falso que a sede da empresa fica em Curitiba, talvez eu tenha entendido mal."),
+        (54, "A sede da empresa fica em Curitiba. Isso é falso."),
+    ]
+    unconfirmed_cases = [
+        (55, "> Introdução. A sede da empresa fica em Curitiba."),
+        (56, "> Introdução! Outra frase? A sede da empresa fica em Curitiba."),
+    ]
+    accepted_cases = [
+        (57, "> Introdução. A sede da empresa fica em Curitiba.\nA sede da empresa fica em Curitiba."),
+        (58, "A sede da empresa fica em Curitiba. O endereço do fornecedor é falso."),
+    ]
+    conn.executemany(
+        "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (?, 'user-a', 'Alice', ?, 'Ok.', 'rel-a1', 'inst-a')",
+        refuted_cases + unconfirmed_cases + accepted_cases,
+    )
+    conn.executemany(
+        "INSERT INTO user_facts_v2 (id, user_id, fact_category, fact_type, fact_attribute, fact_value, "
+        "confidence, source_conversation_id, version, is_current, relation_id, agent_instance) "
+        "VALUES (?, 'user-a', 'TRABALHO', 'empresa', 'sede', 'Sao Paulo', 1.0, 15, 1, 1, 'rel-a1', 'inst-a')",
+        [(24,), (25,)],
+    )
+    conn.commit()
+    conn.close()
+
+    expected_refusals = [
+        *((conv_id, "source_contradicted") for conv_id, _ in refuted_cases),
+        *((conv_id, "source_unconfirmed") for conv_id, _ in unconfirmed_cases),
+    ]
+    before_hash = _sha256(db_path)
+    for conv_id, expected_reason in expected_refusals:
+        preview = preview_fact_remediation(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=22,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="Curitiba",
+            source_conversation_id=conv_id,
+        )
+        assert preview["eligible_for_apply"] is False
+        assert preview["reason"] == expected_reason
+
+        with pytest.raises(FactRemediationError) as exc:
+            apply_fact_replacement(
+                str(db_path),
+                table="user_facts_v2",
+                fact_id=22,
+                expected_version=1,
+                agent_instance="inst-a",
+                relation_id="rel-a1",
+                participant_user_id="user-a",
+                new_value="Curitiba",
+                source_conversation_id=conv_id,
+            )
+        assert exc.value.code == expected_reason
+
+    assert _sha256(db_path) == before_hash
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    preserved = dict(
+        conn.execute(
+            "SELECT id, fact_value, is_current, version FROM user_facts_v2 WHERE id = 22"
+        ).fetchone()
+    )
+    conn.close()
+    assert preserved == {
+        "id": 22,
+        "fact_value": "Sao Paulo",
+        "is_current": 1,
+        "version": 1,
+    }
+
+    for target_fact_id, conv_id in ((24, 57), (25, 58)):
+        preview = preview_fact_remediation(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=target_fact_id,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="Curitiba",
+            source_conversation_id=conv_id,
+        )
+        assert preview["eligible_for_apply"] is True
+        applied = apply_fact_replacement(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=target_fact_id,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="Curitiba",
+            source_conversation_id=conv_id,
+        )
+        assert applied["status"] == "applied"
+        assert applied["fact_value"] == "Curitiba"
+        assert applied["source_verification"]["match_mode"] == "participant_source_lexical"
