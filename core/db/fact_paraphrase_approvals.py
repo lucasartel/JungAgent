@@ -436,8 +436,8 @@ def record_paraphrase_approval(
 
         source_check = inspection["source_verification"]
         source_reason = source_check.get("reason")
-        if source_reason not in (None, "source_unconfirmed"):
-            raise error_cls(str(source_reason))
+        if source_check.get("explicit_refutation") or source_reason not in (None, "source_unconfirmed"):
+            raise error_cls(str(source_reason or "source_contradicted"))
 
         resolved_source_id = source_check.get("source_conversation_id")
         conv = cursor.execute(

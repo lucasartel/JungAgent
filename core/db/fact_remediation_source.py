@@ -87,7 +87,10 @@ _ANAPHORA_OR_META_TOKENS = frozenset(
 _NEGATION_TOKENS = frozenset({"nao", "nunca", "jamais", "nem", "sem"})
 _CLAUSE_SPLIT_RE = re.compile(r"[,;]+|\s+(?:mas|porem|contudo|todavia)\s+")
 _TOKEN_RE = re.compile(r"[^\W_]+")
-_QUOTE_PAIRS = {'"': '"', "“": "”", "«": "»"}
+_QUOTE_PAIRS = {'"': '"', "“": "”", "«": "»", "‘": "’", "'": "'", "`": "`"}
+_ELLIPTICAL_CONNECTORS = _CLAIM_CONNECTOR_TOKENS | _ANAPHORA_OR_META_TOKENS | frozenset(
+    {"mas", "porem", "contudo", "todavia", "na", "verdade"}
+)
 
 
 class FactRemediationError(ValueError):
@@ -292,6 +295,56 @@ def _has_attribute_head(
     return start >= 0 and clause_sig_tokens[start:target_sig_start] == attr_sig
 
 
+def _find_closing_quote(text: str, start_idx: int, open_q: str, close_q: str) -> int:
+    if open_q in ("'", "`") and start_idx > 0 and text[start_idx - 1].isalnum():
+        return -1
+    pos = text.find(close_q, start_idx + 1)
+    while pos != -1:
+        if close_q in ("'", "`") and pos + 1 < len(text) and text[pos + 1].isalnum():
+            pos = text.find(close_q, pos + 1)
+            continue
+        return pos
+    return -1
+
+
+def _prepare_blockquotes_for_split(text: str) -> str:
+    lines: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith(">"):
+            if lines and lines[-1].strip() and lines[-1].strip()[-1] not in ".!?":
+                lines[-1] = lines[-1] + "."
+            if stripped[-1] not in ".!?":
+                lines.append(stripped + ".")
+            else:
+                lines.append(stripped)
+        else:
+            lines.append(raw_line)
+    return "\n".join(lines)
+
+
+def _unquoted_sentence(sentence: str) -> str:
+    """Return sentence text with markdown blockquotes and quoted segments removed."""
+    stripped = sentence.lstrip()
+    if not stripped or stripped.startswith(">"):
+        return ""
+    parts: list[str] = []
+    idx = 0
+    while idx < len(sentence):
+        ch = sentence[idx]
+        if ch in _QUOTE_PAIRS:
+            close_idx = _find_closing_quote(sentence, idx, ch, _QUOTE_PAIRS[ch])
+            if close_idx != -1:
+                parts.append(" ")
+                idx = close_idx + 1
+                continue
+            if not "".join(parts).strip():
+                return ""
+        parts.append(ch)
+        idx += 1
+    return "".join(parts).strip()
+
+
 def _split_sentences(text: str) -> list[str]:
     """Split normalized text into sentences without breaking inside balanced quotes on a line."""
     sentences: list[str] = []
@@ -300,10 +353,14 @@ def _split_sentences(text: str) -> list[str]:
         closing_quote: Optional[str] = None
         for idx, ch in enumerate(line):
             if closing_quote is not None:
-                if ch == closing_quote:
+                if ch == closing_quote and not (
+                    closing_quote in ("'", "`")
+                    and idx + 1 < len(line)
+                    and line[idx + 1].isalnum()
+                ):
                     closing_quote = None
                 continue
-            if ch in _QUOTE_PAIRS and line.find(_QUOTE_PAIRS[ch], idx + 1) != -1:
+            if ch in _QUOTE_PAIRS and _find_closing_quote(line, idx, ch, _QUOTE_PAIRS[ch]) != -1:
                 closing_quote = _QUOTE_PAIRS[ch]
                 continue
             if ch in ".!?":
@@ -345,9 +402,51 @@ def _is_anaphoric_refutation_sentence(
     has_negated_truth = (not claim_negated) and _clause_negates_truth(tokens, claim_tokens)
     if not (has_refutation or has_negated_truth):
         return False
+    return len(tokens) <= 8 or any(
+        tok in _ANAPHORA_OR_META_TOKENS and tok not in claim_tokens for tok in tokens
+    )
+
+
+def _is_anaphoric_modality_sentence(sentence: str, claim_tokens: set[str]) -> bool:
+    if not sentence or "?" in sentence:
+        return False
+    tokens = _TOKEN_RE.findall(sentence)
+    if not tokens:
+        return False
+    if not any(tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens for tok in tokens):
+        return False
     return len(tokens) <= 5 or any(
         tok in _ANAPHORA_OR_META_TOKENS and tok not in claim_tokens for tok in tokens
     )
+
+
+def _is_elliptical_claim_negation(
+    sentence: str,
+    *,
+    val_sig: list[str],
+    claim_negated: bool,
+) -> bool:
+    if claim_negated or not sentence or "?" in sentence:
+        return False
+    tokens = _TOKEN_RE.findall(sentence)
+    if not tokens or len(tokens) > 8:
+        return False
+    if not any(tok in _NEGATION_TOKENS for tok in tokens):
+        return False
+    sig_tokens = [
+        tok
+        for tok in tokens
+        if tok not in _GROUNDING_STOPWORDS and tok not in _NEGATION_TOKENS
+    ]
+    starts = _find_subsequence_starts(sig_tokens, val_sig)
+    if not starts:
+        return False
+    for start in starts:
+        before = sig_tokens[:start]
+        after = sig_tokens[start + len(val_sig) :]
+        if all(tok in _ELLIPTICAL_CONNECTORS for tok in before + after):
+            return True
+    return False
 
 
 def _clause_matches_claim(
@@ -409,19 +508,73 @@ def _clause_matches_claim(
     return False
 
 
-def _has_positive_participant_grounding(
+def _sentence_targets_claim(
+    sentence: str,
+    *,
+    type_sig: list[str],
+    attr_sig: list[str],
+    val_sig: list[str],
+    type_offsets_in_val: list[int],
+    attr_in_val: bool,
+    allowed_bridge: set[str],
+    allowed_head_tokens: set[str],
+    claim_negated: bool,
+    allow_negation_in_clause: bool = False,
+    strip_quotes: bool = False,
+) -> tuple[bool, bool]:
+    """Return ``(matches_any_polarity, matches_same_polarity)`` for one sentence."""
+    text = _unquoted_sentence(sentence) if strip_quotes else sentence
+    if not text:
+        return False, False
+    matches_any = False
+    matches_same = False
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        clause_tokens = _TOKEN_RE.findall(clause)
+        if not clause_tokens:
+            continue
+        clause_negated = any(tok in _NEGATION_TOKENS for tok in clause_tokens)
+        matched = _clause_matches_claim(
+            clause_tokens,
+            type_sig=type_sig,
+            attr_sig=attr_sig,
+            val_sig=val_sig,
+            type_offsets_in_val=type_offsets_in_val,
+            attr_in_val=attr_in_val,
+            allowed_bridge=allowed_bridge,
+            allowed_head_tokens=allowed_head_tokens,
+        )
+        if (not matched) and allow_negation_in_clause and (not claim_negated) and clause_negated:
+            non_neg_tokens = [tok for tok in clause_tokens if tok not in _NEGATION_TOKENS]
+            matched = _clause_matches_claim(
+                non_neg_tokens,
+                type_sig=type_sig,
+                attr_sig=attr_sig,
+                val_sig=val_sig,
+                type_offsets_in_val=type_offsets_in_val,
+                attr_in_val=attr_in_val,
+                allowed_bridge=allowed_bridge,
+                allowed_head_tokens=allowed_head_tokens,
+            )
+        if matched:
+            matches_any = True
+            if clause_negated == claim_negated:
+                matches_same = True
+    return matches_any, matches_same
+
+
+def _classify_participant_grounding(
     fact_type: str,
     fact_attribute: str,
     fact_value: str,
     user_input: str,
-) -> bool:
-    """Conservatively check full claim grounding (entity + attribute + value) in one declarative clause."""
+) -> str:
+    """Classify participant message grounding as ``confirmed``, ``contradicted``, or ``unconfirmed``."""
     norm_type = search_text(fact_type)
     norm_attr = search_text(fact_attribute)
     norm_value = search_text(fact_value)
-    norm_input = search_text(user_input)
+    norm_input = search_text(_prepare_blockquotes_for_split(user_input))
     if not norm_type or not norm_attr or not norm_value or not norm_input or "?" in norm_value:
-        return False
+        return "unconfirmed"
 
     type_tokens = _TOKEN_RE.findall(norm_type)
     type_sig = [tok for tok in type_tokens if tok not in _GROUNDING_STOPWORDS]
@@ -430,7 +583,7 @@ def _has_positive_participant_grounding(
     val_tokens = _TOKEN_RE.findall(norm_value)
     val_sig = [tok for tok in val_tokens if tok not in _GROUNDING_STOPWORDS]
     if not type_sig or not attr_sig or not val_sig:
-        return False
+        return "unconfirmed"
 
     type_offsets_in_val = _find_subsequence_starts(val_sig, type_sig)
     attr_in_val = bool(_find_subsequence_starts(val_sig, attr_sig))
@@ -440,6 +593,55 @@ def _has_positive_participant_grounding(
     claim_negated = any(tok in _NEGATION_TOKENS for tok in val_tokens)
 
     sentences = _split_sentences(norm_input)
+
+    # Pass 1: detect explicit participant refutations across the entire message.
+    for sent_idx, sentence in enumerate(sentences):
+        sentence_tokens = _TOKEN_RE.findall(sentence)
+        has_modality = any(
+            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+            for tok in sentence_tokens
+        )
+        if has_modality:
+            continue
+        matches_any, matches_same = _sentence_targets_claim(
+            sentence,
+            type_sig=type_sig,
+            attr_sig=attr_sig,
+            val_sig=val_sig,
+            type_offsets_in_val=type_offsets_in_val,
+            attr_in_val=attr_in_val,
+            allowed_bridge=allowed_bridge,
+            allowed_head_tokens=allowed_head_tokens,
+            claim_negated=claim_negated,
+            allow_negation_in_clause=True,
+            strip_quotes=False,
+        )
+        if not matches_any:
+            continue
+        if "?" not in sentence:
+            has_refutation = any(
+                tok in _REFUTATION_TOKENS and tok not in claim_tokens
+                for tok in sentence_tokens
+            )
+            clause_token_lists = [
+                _TOKEN_RE.findall(clause) for clause in _CLAUSE_SPLIT_RE.split(sentence)
+            ]
+            has_negated_truth = (not claim_negated) and any(
+                _clause_negates_truth(tokens, claim_tokens)
+                for tokens in clause_token_lists
+                if tokens
+            )
+            if has_refutation or has_negated_truth or not matches_same:
+                return "contradicted"
+        for later_sent in sentences[sent_idx + 1 :]:
+            if _is_anaphoric_refutation_sentence(
+                later_sent, claim_tokens, claim_negated
+            ) or _is_elliptical_claim_negation(
+                later_sent, val_sig=val_sig, claim_negated=claim_negated
+            ):
+                return "contradicted"
+
+    # Pass 2: require an unquoted declarative match unundermined by the rest of the message.
     for sent_idx, sentence in enumerate(sentences):
         if "?" in sentence:
             continue
@@ -450,36 +652,63 @@ def _has_positive_participant_grounding(
             for tok in sentence_tokens
         ):
             continue
-        clauses = _CLAUSE_SPLIT_RE.split(sentence)
-        clause_token_lists = [_TOKEN_RE.findall(clause) for clause in clauses]
+        clause_token_lists = [
+            _TOKEN_RE.findall(clause) for clause in _CLAUSE_SPLIT_RE.split(sentence)
+        ]
         if (not claim_negated) and any(
             _clause_negates_truth(tokens, claim_tokens)
             for tokens in clause_token_lists
             if tokens
         ):
             continue
-        for clause_tokens in clause_token_lists:
-            if not clause_tokens:
-                continue
-            clause_negated = any(tok in _NEGATION_TOKENS for tok in clause_tokens)
-            if clause_negated != claim_negated:
-                continue
-            if _clause_matches_claim(
-                clause_tokens,
-                type_sig=type_sig,
-                attr_sig=attr_sig,
-                val_sig=val_sig,
-                type_offsets_in_val=type_offsets_in_val,
-                attr_in_val=attr_in_val,
-                allowed_bridge=allowed_bridge,
-                allowed_head_tokens=allowed_head_tokens,
-            ):
-                if sent_idx + 1 < len(sentences) and _is_anaphoric_refutation_sentence(
-                    sentences[sent_idx + 1], claim_tokens, claim_negated
-                ):
-                    break
-                return True
-    return False
+        _, matches_same = _sentence_targets_claim(
+            sentence,
+            type_sig=type_sig,
+            attr_sig=attr_sig,
+            val_sig=val_sig,
+            type_offsets_in_val=type_offsets_in_val,
+            attr_in_val=attr_in_val,
+            allowed_bridge=allowed_bridge,
+            allowed_head_tokens=allowed_head_tokens,
+            claim_negated=claim_negated,
+            allow_negation_in_clause=False,
+            strip_quotes=True,
+        )
+        if not matches_same:
+            continue
+        if any(
+            _is_anaphoric_refutation_sentence(later_sent, claim_tokens, claim_negated)
+            or _is_anaphoric_modality_sentence(later_sent, claim_tokens)
+            or _is_elliptical_claim_negation(
+                later_sent, val_sig=val_sig, claim_negated=claim_negated
+            )
+            for later_sent in sentences[sent_idx + 1 :]
+        ):
+            continue
+        if any(
+            any(tok in _ANAPHORA_OR_META_TOKENS and tok not in claim_tokens for tok in _TOKEN_RE.findall(earlier_sent))
+            and _is_anaphoric_refutation_sentence(earlier_sent, claim_tokens, claim_negated)
+            for earlier_sent in sentences[:sent_idx]
+        ):
+            continue
+        return "confirmed"
+
+    return "unconfirmed"
+
+
+def _has_positive_participant_grounding(
+    fact_type: str,
+    fact_attribute: str,
+    fact_value: str,
+    user_input: str,
+) -> bool:
+    """Conservatively check full claim grounding (entity + attribute + value) in one declarative clause."""
+    return (
+        _classify_participant_grounding(
+            fact_type, fact_attribute, fact_value, user_input
+        )
+        == "confirmed"
+    )
 
 
 def verify_fact_source(
@@ -591,7 +820,19 @@ def verify_fact_source(
                 "source_ref": source_ref,
             }
 
-    if _has_positive_participant_grounding(fact_type, fact_attribute, fact_value, user_input):
+    grounding = _classify_participant_grounding(
+        fact_type, fact_attribute, fact_value, user_input
+    )
+    if grounding == "contradicted":
+        return {
+            "confirmed": False,
+            "reason": "source_contradicted",
+            "explicit_refutation": True,
+            "source_conversation_id": source_id,
+            "source_ref": source_ref,
+        }
+
+    if grounding == "confirmed":
         source_digest = compute_source_digest(
             source_conversation_id=source_id,
             agent_instance=agent_instance,

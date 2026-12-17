@@ -479,17 +479,33 @@ def test_refuted_or_false_marked_claim_is_refused_and_preserves_original_fact(tm
         (33, "A sede da empresa fica em Curitiba, mas nao e verdade."),
         (34, "A sede da empresa fica em Curitiba. Isso e falso."),
         (35, "Nego que a sede da empresa fica em Curitiba."),
+        (36, "A sede da empresa fica em Curitiba. Recebi essa informacao ontem. Isso e falso."),
+        (37, "A sede da empresa nao fica em Curitiba."),
+        (38, "A sede da empresa fica em Curitiba. Mas nao fica em Curitiba."),
+    ]
+    unconfirmed_quote_cases = [
+        (39, '"A sede da empresa fica em Curitiba."'),
+        (40, "“A sede da empresa fica em Curitiba.”"),
+        (41, "'A sede da empresa fica em Curitiba.'"),
+        (42, "«A sede da empresa fica em Curitiba.»"),
+        (43, "> A sede da empresa fica em Curitiba."),
+        (44, 'Disseram: "A sede da empresa fica em Curitiba."'),
+        (45, 'A afirmacao "a sede da empresa fica em Curitiba."'),
     ]
     conn.executemany(
         "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
         "VALUES (?, 'user-a', 'Alice', ?, 'Ok.', 'rel-a1', 'inst-a')",
-        refuted_cases,
+        refuted_cases + unconfirmed_quote_cases,
     )
     conn.commit()
     conn.close()
 
+    expected_cases = [
+        *((conv_id, "source_contradicted") for conv_id, _ in refuted_cases),
+        *((conv_id, "source_unconfirmed") for conv_id, _ in unconfirmed_quote_cases),
+    ]
     before_hash = _sha256(db_path)
-    for conv_id, _ in refuted_cases:
+    for conv_id, expected_reason in expected_cases:
         preview = preview_fact_remediation(
             str(db_path),
             table="user_facts_v2",
@@ -502,7 +518,7 @@ def test_refuted_or_false_marked_claim_is_refused_and_preserves_original_fact(tm
             source_conversation_id=conv_id,
         )
         assert preview["eligible_for_apply"] is False
-        assert preview["reason"] == "source_unconfirmed"
+        assert preview["reason"] == expected_reason
 
         with pytest.raises(FactRemediationError) as exc:
             apply_fact_replacement(
@@ -516,7 +532,7 @@ def test_refuted_or_false_marked_claim_is_refused_and_preserves_original_fact(tm
                 new_value="Curitiba",
                 source_conversation_id=conv_id,
             )
-        assert exc.value.code == "source_unconfirmed"
+        assert exc.value.code == expected_reason
 
     assert _sha256(db_path) == before_hash
     conn = sqlite3.connect(str(db_path))
@@ -532,7 +548,7 @@ def test_refuted_or_false_marked_claim_is_refused_and_preserves_original_fact(tm
         "version": 1,
     }
 
-    # Positive case confirming the headquarters location still succeeds.
+    # Positive case confirming the headquarters location directly still succeeds.
     applied = apply_fact_replacement(
         str(db_path),
         table="user_facts_v2",

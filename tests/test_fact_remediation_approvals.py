@@ -14,6 +14,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.db.erase import erase_relation, verify_relation_erase
+from core.db.fact_paraphrase_approvals import (
+    compute_change_digest,
+    compute_source_digest,
+    insert_paraphrase_approval,
+)
 from core.db.fact_remediation import (
     FactRemediationError,
     apply_fact_replacement,
@@ -478,3 +483,183 @@ def test_erase_relation_redacts_paraphrase_approvals_and_attestations_preserving
     assert tuple(sib_app) == ("mudou de domicilio", "contexto privado Bob", 0.9, att_b)
     assert sib_att["paraphrase_attestation"] == att_b
     assert app_a_pending["approval_id"] != app_b["approval_id"]
+
+
+def test_refuted_source_blocks_paraphrase_approval_and_existing_approval_apply(tmp_path: Path):
+    db_path = tmp_path / "facts_refuted_paraphrase.db"
+    _seed_approval_db(db_path)
+
+    refuted_text = "É falso que a sede da empresa fica em Curitiba"
+    paraphrase_text = "Mudamos nosso escritorio central para Curitiba ontem."
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (30, 'user-a', 'Alice', ?, 'Entendido.', 'rel-a1', 'inst-a')",
+        (refuted_text,),
+    )
+    conn.execute(
+        "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (31, 'user-a', 'Alice', ?, 'Entendido.', 'rel-a1', 'inst-a')",
+        (paraphrase_text,),
+    )
+    conn.execute(
+        "INSERT INTO user_facts_v2 (id, user_id, fact_category, fact_type, fact_attribute, fact_value, "
+        "confidence, source_conversation_id, version, is_current, relation_id, agent_instance) "
+        "VALUES (22, 'user-a', 'TRABALHO', 'empresa', 'sede', 'Sao Paulo', 1.0, 9, 1, 1, 'rel-a1', 'inst-a')"
+    )
+    conn.commit()
+    conn.close()
+
+    attestation_note = "mantenedor tenta aprovar parafrase de fonte refutada"
+    before_register_hash = _sha256(db_path)
+    with pytest.raises(FactRemediationError) as register_exc:
+        approve_fact_paraphrase(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=22,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="Curitiba",
+            source_conversation_id=30,
+            approver_id="maintainer-alice",
+            paraphrase_attestation=attestation_note,
+        )
+    assert register_exc.value.code == "source_contradicted"
+    assert _sha256(db_path) == before_register_hash
+
+    # Even if an approval row already exists in the DB, applying against a refuted source must fail.
+    conn = sqlite3.connect(str(db_path))
+    cursor = conn.cursor()
+    seeded_approval = insert_paraphrase_approval(
+        cursor,
+        table_name="user_facts_v2",
+        fact_id=22,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        fact_type="empresa",
+        fact_attribute="sede",
+        new_value="Curitiba",
+        confidence=1.0,
+        context=None,
+        source_conversation_id=30,
+        source_digest=compute_source_digest(
+            source_conversation_id=30,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            user_input=refuted_text,
+            ai_response="Entendido.",
+        ),
+        change_digest=compute_change_digest(
+            table_name="user_facts_v2",
+            fact_id=22,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            fact_type="empresa",
+            fact_attribute="sede",
+            new_value="Curitiba",
+            confidence=1.0,
+            context=None,
+            source_conversation_id=30,
+            attestation_text=attestation_note,
+        ),
+        attestation_text=attestation_note,
+        approver_id="maintainer-alice",
+    )
+    conn.commit()
+    conn.close()
+    seeded_id = seeded_approval["approval_id"]
+    before_apply_hash = _sha256(db_path)
+
+    preview = preview_fact_remediation(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=22,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="Curitiba",
+        source_conversation_id=30,
+        paraphrase_attestation=attestation_note,
+        paraphrase_approval_id=seeded_id,
+    )
+    assert preview["eligible_for_apply"] is False
+    assert preview["reason"] == "source_contradicted"
+
+    with pytest.raises(FactRemediationError) as apply_exc:
+        apply_fact_replacement(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=22,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="Curitiba",
+            source_conversation_id=30,
+            paraphrase_attestation=attestation_note,
+            paraphrase_approval_id=seeded_id,
+        )
+    assert apply_exc.value.code == "source_contradicted"
+    assert _sha256(db_path) == before_apply_hash
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    original_fact = dict(
+        conn.execute(
+            "SELECT id, fact_value, is_current, version FROM user_facts_v2 WHERE id = 22"
+        ).fetchone()
+    )
+    approval_row = dict(
+        conn.execute(
+            "SELECT status, consumed_by_fact_id FROM fact_paraphrase_approvals WHERE approval_id = ?",
+            (seeded_id,),
+        ).fetchone()
+    )
+    conn.close()
+    assert original_fact == {
+        "id": 22,
+        "fact_value": "Sao Paulo",
+        "is_current": 1,
+        "version": 1,
+    }
+    assert approval_row == {"status": "approved", "consumed_by_fact_id": None}
+
+    # Legitimate paraphrase (unconfirmed literally, not refuted) continues to work end-to-end.
+    valid_att = "mantenedor confirma mudanca do escritorio central como sede"
+    valid_approval = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=22,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="Curitiba",
+        source_conversation_id=31,
+        approver_id="maintainer-alice",
+        paraphrase_attestation=valid_att,
+    )
+    applied = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=22,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="Curitiba",
+        source_conversation_id=31,
+        paraphrase_attestation=valid_att,
+        paraphrase_approval_id=valid_approval["approval_id"],
+    )
+    assert applied["status"] == "applied"
+    assert applied["fact_value"] == "Curitiba"
+    assert applied["source_verification"]["match_mode"] == "paraphrase_attested"
