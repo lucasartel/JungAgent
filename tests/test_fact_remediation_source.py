@@ -70,8 +70,8 @@ def _seed_source_db(db_path: Path) -> None:
         "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
-            (1, "user-a", "Alice", "O contrato foi revogado ontem.", "Entendido.", "rel-a1", "inst-a"),
-            (2, "user-a", "Alice", "O contrato esta ativo e valido.", "Registrado.", "rel-a1", "inst-a"),
+            (1, "user-a", "Alice", "O status do contrato foi revogado ontem.", "Entendido.", "rel-a1", "inst-a"),
+            (2, "user-a", "Alice", "O status do contrato esta ativo e valido.", "Registrado.", "rel-a1", "inst-a"),
             (3, "user-b", "Bob", "Trabalho como designer em outro escopo.", "Certo.", "rel-a2", "inst-a"),
             (4, "user-a", "Alice", "Conversa de outra instancia.", "Ok.", "rel-b1", "inst-b"),
             (5, "user-a", "Alice", "Conversa legada sem escopo.", "Ok.", None, "inst-a"),
@@ -79,14 +79,21 @@ def _seed_source_db(db_path: Path) -> None:
             (7, "user-a", "Alice", "Oi, tudo bem por ai?", "A cor do foguete e laranja.", "rel-a1", "inst-a"),
             (8, "user-a", "Alice", "   ", "O contrato foi revogado ontem.", "rel-a1", "inst-a"),
             (9, "user-a", "Alice", "Encerrei o vinculo empregaticio ontem.", "Entendido.", "rel-a1", "inst-a"),
-            (10, "user-a", "Alice", "Ana vendeu o apartamento para Bruno.", "Ok.", "rel-a1", "inst-a"),
-            (11, "user-a", "Alice", "Ana vendeu o apartamento para Bruno?", "Ok.", "rel-a1", "inst-a"),
+            (10, "user-a", "Alice", "Venda: Ana vendeu o apartamento para Bruno.", "Ok.", "rel-a1", "inst-a"),
+            (11, "user-a", "Alice", "Venda: Ana vendeu o apartamento para Bruno?", "Ok.", "rel-a1", "inst-a"),
             (12, "user-a", "Alice", "Se Ana vendeu o apartamento para Bruno, fale comigo.", "Ok.", "rel-a1", "inst-a"),
-            (13, "user-a", "Alice", "O projeto Beta foi aprovado hoje.", "Ok.", "rel-a1", "inst-a"),
-            (14, "user-a", "Alice", "O projeto Alpha foi aprovado hoje.", "Ok.", "rel-a1", "inst-a"),
+            (13, "user-a", "Alice", "O status do projeto Beta foi aprovado hoje.", "Ok.", "rel-a1", "inst-a"),
+            (14, "user-a", "Alice", "O status do projeto Alpha foi aprovado hoje.", "Ok.", "rel-a1", "inst-a"),
             (15, "user-a", "Alice", "O fornecedor da empresa fica em Curitiba.", "Ok.", "rel-a1", "inst-a"),
             (16, "user-a", "Alice", "A sede da empresa fica em Curitiba.", "Ok.", "rel-a1", "inst-a"),
-            (17, "user-a", "Alice", "O contrato do Bruno foi revogado.", "Ok.", "rel-a1", "inst-a"),
+            (17, "user-a", "Alice", "O status do contrato do Bruno foi revogado.", "Ok.", "rel-a1", "inst-a"),
+            (18, "user-a", "Alice", "O contrato foi revogado ontem.", "Ok.", "rel-a1", "inst-a"),
+            (19, "user-a", "Alice", "A filial da empresa fica em Curitiba.", "Ok.", "rel-a1", "inst-a"),
+            (20, "user-a", "Alice", "A empresa tem filial em Curitiba.", "Ok.", "rel-a1", "inst-a"),
+            (21, "user-a", "Alice", "A empresa fica em Curitiba.", "Ok.", "rel-a1", "inst-a"),
+            (22, "user-a", "Alice", "A empresa em Curitiba abriu uma filial.", "Ok.", "rel-a1", "inst-a"),
+            (23, "user-a", "Alice", "A empresa em Curitiba tem sede em Campinas.", "Ok.", "rel-a1", "inst-a"),
+            (24, "user-a", "Alice", "A sede da empresa em Curitiba foi inaugurada.", "Ok.", "rel-a1", "inst-a"),
         ],
     )
     conn.executemany(
@@ -95,7 +102,7 @@ def _seed_source_db(db_path: Path) -> None:
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (10, "user-a", "TRABALHO", "contrato", "status", "contrato ativo", 1.0, 1, 1, 1, "rel-a1", "inst-a"),
-            (15, "user-a", "TRABALHO", "contrato", "zero_conf", "contrato ativo", 0.0, 2, 1, 1, "rel-a1", "inst-a"),
+            (15, "user-a", "ZERO_CONF", "contrato", "status", "contrato ativo", 0.0, 2, 1, 1, "rel-a1", "inst-a"),
             (16, "user-b", "TRABALHO", "legado", "cargo_user_b", "SEGREDO_LEGACY_USER_B", 1.0, None, 1, 1, None, "inst-a"),
             (17, "user-a", "TRABALHO", "legado", "cargo_inst_b", "SEGREDO_LEGACY_INST_B", 1.0, None, 1, 1, None, "inst-b"),
             (18, "user-a", "TRABALHO", "legado", "cargo_same", "SEGREDO_LEGACY_SAME_OWNER", 1.0, None, 1, 1, None, "inst-a"),
@@ -103,6 +110,7 @@ def _seed_source_db(db_path: Path) -> None:
             (20, "user-a", "PATRIMONIO", "apartamento", "venda", "imovel disponivel", 1.0, 10, 1, 1, "rel-a1", "inst-a"),
             (21, "user-a", "TRABALHO", "projeto_alpha", "status", "pendente", 1.0, 13, 1, 1, "rel-a1", "inst-a"),
             (22, "user-a", "TRABALHO", "empresa", "sede", "Sao Paulo", 1.0, 15, 1, 1, "rel-a1", "inst-a"),
+            (23, "user-a", "TRABALHO", "empresa", "sede", "empresa em Sao Paulo", 1.0, 22, 1, 1, "rel-a1", "inst-a"),
         ],
     )
     conn.commit()
@@ -132,6 +140,12 @@ def test_source_missing_out_of_scope_empty_contradicted_and_inverted_refuse(tmp_
         (20, 12, "Ana vendeu o apartamento para Bruno", "source_unconfirmed"),
         (21, 13, "aprovado", "source_unconfirmed"),
         (22, 15, "Curitiba", "source_unconfirmed"),
+        (10, 18, "contrato revogado", "source_unconfirmed"),
+        (22, 19, "Curitiba", "source_unconfirmed"),
+        (22, 20, "Curitiba", "source_unconfirmed"),
+        (22, 21, "Curitiba", "source_unconfirmed"),
+        (23, 22, "empresa em Curitiba", "source_unconfirmed"),
+        (23, 23, "empresa em Curitiba", "source_unconfirmed"),
     ]
     before_hash = _sha256(db_path)
     for target_fact_id, source_id, candidate_value, expected_reason in cases:
@@ -203,6 +217,19 @@ def test_source_missing_out_of_scope_empty_contradicted_and_inverted_refuse(tmp_
         source_conversation_id=16,
     )
     assert valid_hq["status"] == "applied"
+
+    valid_hq_embedded = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=23,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="empresa em Curitiba",
+        source_conversation_id=24,
+    )
+    assert valid_hq_embedded["status"] == "applied"
 
 
 def test_uri_encoding_preserves_special_chars_trailing_space_and_missing_paths(tmp_path: Path):

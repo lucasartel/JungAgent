@@ -83,7 +83,7 @@ def _seed_v1_and_legacy_db(db_path: Path, *, include_v2: bool = True) -> None:
         ("rel-a1", "inst-a", "user-a", now, now, now),
     )
     conn.execute(
-        "INSERT INTO conversations VALUES (1, 'user-a', 'Alice', 'O contrato foi revogado.', 'Ok.', 'rel-a1', 'inst-a')"
+        "INSERT INTO conversations VALUES (1, 'user-a', 'Alice', 'O status do contrato foi revogado.', 'Ok.', 'rel-a1', 'inst-a')"
     )
     conn.executemany(
         "INSERT INTO user_facts (id, user_id, fact_category, fact_key, fact_value, "
@@ -297,6 +297,7 @@ def test_cli_preview_and_apply_subprocess(tmp_path: Path):
             "--participant-user-id", "user-a",
             "--new-value", "contrato encerrado definitivamente",
             "--source-conversation-id", "1",
+            "--confidence", "0.0",
             "--approver-id", "maintainer-alice",
             "--paraphrase-attestation", "mantenedor confirma parafrase de revogacao",
         ],
@@ -309,6 +310,34 @@ def test_cli_preview_and_apply_subprocess(tmp_path: Path):
     assert approve_proc.returncode == 0
     approval_json = json.loads(approve_proc.stdout)
     assert approval_json["status"] == "approved"
+    assert approval_json["confidence"] == 0.0
+
+    divergent_conf_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "maintainer_facts.py"),
+            "apply",
+            "--db-path", str(db_path),
+            "--table", "user_facts_v2",
+            "--fact-id", str(apply_json["new_fact_id"]),
+            "--expected-version", "2",
+            "--agent-instance", "inst-a",
+            "--relation-id", "rel-a1",
+            "--participant-user-id", "user-a",
+            "--new-value", "contrato encerrado definitivamente",
+            "--source-conversation-id", "1",
+            "--confidence", "0.5",
+            "--paraphrase-attestation", "mantenedor confirma parafrase de revogacao",
+            "--paraphrase-approval-id", approval_json["approval_id"],
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert divergent_conf_proc.returncode == 1
+    assert json.loads(divergent_conf_proc.stdout)["error"] == "paraphrase_approval_unverified"
 
     att_proc = subprocess.run(
         [

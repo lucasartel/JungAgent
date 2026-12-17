@@ -137,6 +137,21 @@ def inspect_fact_row(
             {"expected_version": expected_version, "actual_version": current_version},
         )
 
+    if confidence is not None:
+        if isinstance(confidence, bool):
+            raise FactRemediationError("invalid_confidence")
+        try:
+            parsed_conf = float(confidence)
+        except (TypeError, ValueError):
+            raise FactRemediationError("invalid_confidence") from None
+        if not math.isfinite(parsed_conf) or not (0.0 <= parsed_conf <= 1.0):
+            raise FactRemediationError("invalid_confidence")
+    else:
+        parsed_conf = None
+
+    current_confidence = _row_confidence(row)
+    next_confidence = 0.0 + (parsed_conf if parsed_conf is not None else current_confidence)
+
     effective_source_id = (
         source_conversation_id
         if source_conversation_id is not None
@@ -161,6 +176,7 @@ def inspect_fact_row(
         fact_type=fact_type,
         fact_attribute=fact_attribute,
         fact_value=candidate_value,
+        confidence=next_confidence,
         context=candidate_context,
         paraphrase_attestation=paraphrase_attestation,
         paraphrase_approval_id=paraphrase_approval_id,
@@ -198,20 +214,6 @@ def inspect_fact_row(
             "v1_summary": v1_info,
         }
 
-    if confidence is not None:
-        if isinstance(confidence, bool):
-            raise FactRemediationError("invalid_confidence")
-        try:
-            parsed_conf = float(confidence)
-        except (TypeError, ValueError):
-            raise FactRemediationError("invalid_confidence") from None
-        if not math.isfinite(parsed_conf) or not (0.0 <= parsed_conf <= 1.0):
-            raise FactRemediationError("invalid_confidence")
-    else:
-        parsed_conf = None
-
-    current_confidence = _row_confidence(row)
-    next_confidence = parsed_conf if parsed_conf is not None else current_confidence
     changed = True
     reason = None
     if new_value is not None:

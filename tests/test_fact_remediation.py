@@ -126,8 +126,8 @@ def _seed_db(db_path: Path) -> None:
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         [
-            (1, "user-a", "Alice", "O contrato foi revogado ontem.", "Entendido.", "rel-a1", "inst-a"),
-            (2, "user-a", "Alice", "O contrato esta ativo e valido.", "Registrado.", "rel-a1", "inst-a"),
+            (1, "user-a", "Alice", "O status do contrato foi revogado ontem.", "Entendido.", "rel-a1", "inst-a"),
+            (2, "user-a", "Alice", "O status do contrato esta ativo e valido.", "Registrado.", "rel-a1", "inst-a"),
             (3, "user-b", "Bob", "Trabalho como designer em outro escopo.", "Certo.", "rel-a2", "inst-a"),
             (4, "user-a", "Alice", "Conversa de outra instancia.", "Ok.", "rel-b1", "inst-b"),
         ],

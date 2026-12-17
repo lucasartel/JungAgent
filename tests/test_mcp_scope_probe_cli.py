@@ -402,3 +402,142 @@ def test_remote_db_probe_authenticated_mode_requires_valid_bound_credential(tmp_
     assert ok_payload["scope"]["verification_mode"] == "transport_credential"
     assert ok_payload["scope"]["credential_verified"] is True
     assert ok_payload["questions"]["counts_by_scope"]["target_relation"]["total"] == 7
+    assert valid["secret"] not in ok_proc.stdout
+    assert valid["secret"] not in ok_proc.stderr
+
+    # Legacy --credential CLI flag must be rejected without echoing the secret.
+    secret_marker = valid["secret"]
+    legacy_flag_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "remote_db_probe.py"),
+            "mcp_scope",
+            "--db-path", str(db_path),
+            "--credential", secret_marker,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert legacy_flag_proc.returncode == 2
+    assert secret_marker not in legacy_flag_proc.stdout
+    assert secret_marker not in legacy_flag_proc.stderr
+
+    # Protected stdin credential flow succeeds and keeps secret out of args and outputs.
+    stdin_cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "remote_db_probe.py"),
+        "mcp_scope",
+        "--db-path", str(db_path),
+        "--credential-stdin",
+    ]
+    assert all(secret_marker not in arg for arg in stdin_cmd)
+    stdin_proc = subprocess.run(
+        stdin_cmd,
+        input=secret_marker + "\n",
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert stdin_proc.returncode == 0
+    stdin_payload = json.loads(stdin_proc.stdout)
+    assert stdin_payload["refused"] is False
+    assert stdin_payload["scope"]["verification_mode"] == "transport_credential"
+    assert stdin_payload["scope"]["credential_verified"] is True
+    assert stdin_payload["questions"]["counts_by_scope"]["target_relation"]["total"] == 7
+    assert secret_marker not in stdin_proc.stdout
+    assert secret_marker not in stdin_proc.stderr
+
+    empty_stdin_proc = subprocess.run(
+        stdin_cmd,
+        input="   \n",
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert empty_stdin_proc.returncode == 1
+    assert json.loads(empty_stdin_proc.stdout)["error"] == "transport_identity_required"
+
+    ambiguous_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "remote_db_probe.py"),
+            "mcp_scope",
+            "--db-path", str(db_path),
+            "--credential-env", "TEST_PROBE_SECRET",
+            "--credential-stdin",
+        ],
+        input=secret_marker,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=ok_env,
+        timeout=60,
+    )
+    assert ambiguous_proc.returncode == 1
+    assert json.loads(ambiguous_proc.stdout)["error"] == "ambiguous_credential_source"
+
+    declared_stdin_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "remote_db_probe.py"),
+            "mcp_scope",
+            "--scope-mode", "declared",
+            "--agent-instance", "inst-a",
+            "--relation-id", "rel-a1",
+            "--participant-user-id", "user-a",
+            "--db-path", str(db_path),
+            "--credential-stdin",
+        ],
+        input=secret_marker,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert declared_stdin_proc.returncode == 1
+    assert json.loads(declared_stdin_proc.stdout)["error"] == "credential_not_allowed_in_declared_mode"
+
+
+def test_mcp_scope_probe_tty_getpass_protected_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    from scripts.diagnostics import mcp_scope_probe
+
+    db_path = tmp_path / "tty_auth.db"
+    _seed_cli_db(db_path, question_count=3)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    db = _TestDB(conn, "inst-a")
+    valid = issue_transport_credential(
+        db,
+        agent_instance="inst-a",
+        participant_user_id="user-a",
+        relation_id="rel-a1",
+    )
+    conn.close()
+
+    class _FakeTTY:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sys, "stdin", _FakeTTY())
+    monkeypatch.setattr(mcp_scope_probe.getpass, "getpass", lambda _prompt="": valid["secret"])
+
+    argv = ["--db-path", str(db_path), "--credential-stdin"]
+    assert all(valid["secret"] not in part for part in argv)
+    rc = mcp_scope_probe.main(argv, connect=connect_read_only)
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert valid["secret"] not in captured.out
+    assert valid["secret"] not in captured.err
+    payload = json.loads(captured.out)
+    assert payload["refused"] is False
+    assert payload["scope"]["credential_verified"] is True
+    assert payload["questions"]["counts_by_scope"]["target_relation"]["total"] == 3

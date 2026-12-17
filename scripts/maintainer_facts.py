@@ -102,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve_parser.add_argument("--new-value", required=True)
     approve_parser.add_argument("--approver-id", required=True)
     approve_parser.add_argument("--paraphrase-attestation", required=True)
+    approve_parser.add_argument("--confidence", default=None)
     approve_parser.add_argument("--context", default=None)
     approve_parser.add_argument("--ttl-seconds", default=None)
     approve_parser.add_argument("--pretty", action="store_true")
@@ -201,6 +202,7 @@ def _validate_args(args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], 
     }
     if mode == "approve-paraphrase":
         base_payload["approver_id"] = approver_id
+        base_payload["confidence"] = confidence
         base_payload["ttl_seconds"] = ttl_seconds
         return base_payload, None
     base_payload["confidence"] = confidence

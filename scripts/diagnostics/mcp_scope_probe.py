@@ -13,6 +13,7 @@ Deliberate guarantees:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import logging
 import os
@@ -69,8 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="authenticated",
         help="Use 'authenticated' (bound transport credential) or 'declared' (offline identifier check).",
     )
-    parser.add_argument("--credential", default=None)
     parser.add_argument("--credential-env", default=None)
+    parser.add_argument(
+        "--credential-stdin",
+        action="store_true",
+        help="Read bound transport credential from protected stdin or TTY prompt.",
+    )
     parser.add_argument("--agent-instance", default=None)
     parser.add_argument("--relation-id", default=None)
     parser.add_argument("--participant-user-id", default=None)
@@ -95,14 +100,28 @@ def _parse_bounded_int(value: Any, *, minimum: int, maximum: int) -> Optional[in
     return parsed if minimum <= parsed <= maximum else None
 
 
+def _read_protected_credential(args: argparse.Namespace) -> str:
+    cached = getattr(args, "_cached_stdin_credential", None)
+    if cached is not None:
+        return str(cached)
+    if sys.stdin is not None and sys.stdin.isatty():
+        secret = str(getpass.getpass("Transport credential: ") or "").strip()
+    elif sys.stdin is not None:
+        secret = str(sys.stdin.read() or "").strip()
+    else:
+        secret = ""
+    setattr(args, "_cached_stdin_credential", secret)
+    return secret
+
+
 def _resolve_credential(args: argparse.Namespace) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-    has_raw = args.credential is not None
     has_env = args.credential_env is not None
+    has_stdin = bool(getattr(args, "credential_stdin", False))
     if args.scope_mode == "declared":
-        if has_raw or has_env:
+        if has_env or has_stdin:
             return None, _error("credential_not_allowed_in_declared_mode", "scope_mode")
         return None, None
-    if has_raw and has_env:
+    if has_env and has_stdin:
         return None, _error("ambiguous_credential_source", "credential")
     if has_env:
         env_name = str(args.credential_env or "").strip()
@@ -112,18 +131,23 @@ def _resolve_credential(args: argparse.Namespace) -> Tuple[Optional[str], Option
         if not secret:
             return None, _error("transport_identity_required", "credential_env")
         return secret, None
-    if has_raw:
-        secret = str(args.credential or "").strip()
+    if has_stdin:
+        secret = _read_protected_credential(args)
         if not secret:
-            return None, _error("transport_identity_required", "credential")
+            return None, _error("transport_identity_required", "credential_stdin")
         return secret, None
     return None, _error("transport_identity_required", "credential")
 
 
 def validate_args(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
-    _, cred_err = _resolve_credential(args)
-    if cred_err is not None:
-        return cred_err
+    has_env = args.credential_env is not None
+    has_stdin = bool(getattr(args, "credential_stdin", False))
+    if args.scope_mode == "declared" and (has_env or has_stdin):
+        return _error("credential_not_allowed_in_declared_mode", "scope_mode")
+    if has_env and has_stdin:
+        return _error("ambiguous_credential_source", "credential")
+    if args.scope_mode == "authenticated" and not has_env and not has_stdin:
+        return _error("transport_identity_required", "credential")
     if args.scope_mode == "declared":
         for flag in ("agent_instance", "relation_id", "participant_user_id"):
             val = getattr(args, flag, None)
@@ -152,6 +176,9 @@ def validate_args(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
         return _error("database_not_found", "db_path")
     if not resolved_db.is_file():
         return _error("database_not_found", "db_path")
+    _, cred_err = _resolve_credential(args)
+    if cred_err is not None:
+        return cred_err
     return None
 
 

@@ -227,18 +227,40 @@ def _is_foreign_possessive_head(
     return sig_positions[lookback][1] not in allowed_head_tokens
 
 
+def _has_attribute_head(
+    clause_tokens: list[str],
+    sig_positions: list[tuple[int, str]],
+    target_sig_start: int,
+    attr_sig: list[str],
+) -> bool:
+    if not attr_sig or target_sig_start <= 0:
+        return False
+    clause_sig_tokens = [tok for _, tok in sig_positions]
+    raw_target_start = sig_positions[target_sig_start][0]
+    if raw_target_start >= 2 and clause_tokens[raw_target_start - 1] in _POSSESSIVE_PREPOSITIONS:
+        lookback = target_sig_start - 1
+        while lookback >= 0 and sig_positions[lookback][1] in _POSSESSIVE_PREPOSITIONS:
+            lookback -= 1
+        if lookback < 0 or sig_positions[lookback][0] != raw_target_start - 2:
+            return False
+        start = lookback - len(attr_sig) + 1
+        return start >= 0 and clause_sig_tokens[start : lookback + 1] == attr_sig
+    start = target_sig_start - len(attr_sig)
+    return start >= 0 and clause_sig_tokens[start:target_sig_start] == attr_sig
+
+
 def _has_positive_participant_grounding(
     fact_type: str,
     fact_attribute: str,
     fact_value: str,
     user_input: str,
 ) -> bool:
-    """Conservatively check full claim grounding (entity + value) in one declarative clause."""
+    """Conservatively check full claim grounding (entity + attribute + value) in one declarative clause."""
     norm_type = search_text(fact_type)
     norm_attr = search_text(fact_attribute)
     norm_value = search_text(fact_value)
     norm_input = search_text(user_input)
-    if not norm_type or not norm_value or not norm_input or "?" in norm_value:
+    if not norm_type or not norm_attr or not norm_value or not norm_input or "?" in norm_value:
         return False
 
     type_tokens = _TOKEN_RE.findall(norm_type)
@@ -247,10 +269,11 @@ def _has_positive_participant_grounding(
     attr_sig = [tok for tok in attr_tokens if tok not in _GROUNDING_STOPWORDS]
     val_tokens = _TOKEN_RE.findall(norm_value)
     val_sig = [tok for tok in val_tokens if tok not in _GROUNDING_STOPWORDS]
-    if not type_sig or not val_sig:
+    if not type_sig or not attr_sig or not val_sig:
         return False
 
     type_offsets_in_val = _find_subsequence_starts(val_sig, type_sig)
+    attr_in_val = bool(_find_subsequence_starts(val_sig, attr_sig))
     allowed_bridge = set(attr_sig) | _CLAIM_CONNECTOR_TOKENS
     allowed_head_tokens = set(attr_sig) | set(type_sig)
     claim_tokens = set(type_tokens) | set(attr_tokens) | set(val_tokens)
@@ -284,8 +307,14 @@ def _has_positive_participant_grounding(
             if type_offsets_in_val:
                 for val_start in val_sig_starts:
                     for offset in type_offsets_in_val:
-                        if not _is_foreign_possessive_head(
+                        if _is_foreign_possessive_head(
                             clause_tokens, sig_positions, val_start + offset, allowed_head_tokens
+                        ):
+                            continue
+                        if (
+                            attr_in_val
+                            or _has_attribute_head(clause_tokens, sig_positions, val_start + offset, attr_sig)
+                            or _has_attribute_head(clause_tokens, sig_positions, val_start, attr_sig)
                         ):
                             return True
                 continue
@@ -296,12 +325,21 @@ def _has_positive_participant_grounding(
                     clause_tokens, sig_positions, type_start, allowed_head_tokens
                 ):
                     continue
+                attr_before_type = _has_attribute_head(
+                    clause_tokens, sig_positions, type_start, attr_sig
+                )
                 type_end = type_start + len(type_sig)
                 for val_start in val_sig_starts:
                     if val_start < type_end:
                         continue
                     between_sig = clause_sig_tokens[type_end:val_start]
-                    if all(tok in allowed_bridge for tok in between_sig):
+                    if not all(tok in allowed_bridge for tok in between_sig):
+                        continue
+                    if (
+                        attr_before_type
+                        or attr_in_val
+                        or bool(_find_subsequence_starts(between_sig, attr_sig))
+                    ):
                         return True
     return False
 
@@ -317,6 +355,7 @@ def verify_fact_source(
     fact_type: str,
     fact_attribute: str,
     fact_value: str,
+    confidence: Optional[float] = None,
     context: Optional[str] = None,
     paraphrase_attestation: Optional[str] = None,
     paraphrase_approval_id: Optional[str] = None,
@@ -398,6 +437,8 @@ def verify_fact_source(
         str(fact_value or ""),
         f"{fact_type} {fact_value}".strip(),
         f"{fact_type} {fact_attribute} {fact_value}".strip(),
+        f"{fact_attribute} {fact_value}".strip(),
+        f"{fact_attribute} {fact_type} {fact_value}".strip(),
     ]
     if context:
         candidate_texts.append(str(context))
@@ -445,6 +486,7 @@ def verify_fact_source(
             fact_type=fact_type,
             fact_attribute=fact_attribute,
             new_value=fact_value,
+            confidence=confidence,
             context=context,
             source_conversation_id=source_id,
             user_input=user_input,

@@ -70,14 +70,17 @@ def compute_change_digest(
     fact_type: str,
     fact_attribute: str,
     new_value: str,
+    confidence: float,
     context: Optional[str],
     source_conversation_id: int,
     attestation_text: str,
 ) -> str:
     """Compute a deterministic digest binding the exact replacement and attestation."""
+    normalized_confidence = 0.0 + float(confidence)
     payload = {
         "agent_instance": agent_instance,
         "attestation_text": attestation_text,
+        "confidence": normalized_confidence,
         "context": context,
         "expected_version": int(expected_version),
         "fact_attribute": fact_attribute,
@@ -108,6 +111,7 @@ def ensure_remediation_audit_tables(cursor: sqlite3.Cursor) -> None:
             fact_type TEXT NOT NULL,
             fact_attribute TEXT NOT NULL,
             new_value TEXT NOT NULL,
+            confidence REAL DEFAULT 1.0,
             context TEXT,
             source_conversation_id INTEGER NOT NULL,
             source_digest TEXT NOT NULL,
@@ -123,6 +127,9 @@ def ensure_remediation_audit_tables(cursor: sqlite3.Cursor) -> None:
         )
         """
     )
+    approval_cols = {str(row[1]) for row in cursor.execute(f"PRAGMA table_info({PARAPHRASE_APPROVALS_TABLE})")}
+    if "confidence" not in approval_cols:
+        cursor.execute(f"ALTER TABLE {PARAPHRASE_APPROVALS_TABLE} ADD COLUMN confidence REAL DEFAULT 1.0")
     cursor.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {FACT_ATTESTATIONS_TABLE} (
@@ -158,6 +165,7 @@ def insert_paraphrase_approval(
     fact_type: str,
     fact_attribute: str,
     new_value: str,
+    confidence: float,
     context: Optional[str],
     source_conversation_id: int,
     source_digest: str,
@@ -170,15 +178,16 @@ def insert_paraphrase_approval(
     ensure_remediation_audit_tables(cursor)
     approval_id = "fpa_" + uuid.uuid4().hex
     approved_at = datetime.now(timezone.utc).isoformat()
+    normalized_confidence = 0.0 + float(confidence)
     cursor.execute(
         f"""
         INSERT INTO {PARAPHRASE_APPROVALS_TABLE} (
             approval_id, table_name, fact_id, expected_version,
             agent_instance, relation_id, participant_user_id,
-            fact_type, fact_attribute, new_value, context,
+            fact_type, fact_attribute, new_value, confidence, context,
             source_conversation_id, source_digest, change_digest,
             attestation_text, approver_id, status, approved_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)
         """,
         (
             approval_id,
@@ -191,6 +200,7 @@ def insert_paraphrase_approval(
             fact_type,
             fact_attribute,
             str(new_value).strip(),
+            normalized_confidence,
             context,
             int(source_conversation_id),
             source_digest,
@@ -205,6 +215,7 @@ def insert_paraphrase_approval(
         "approval_id": approval_id,
         "approver_id": approver_id,
         "status": "approved",
+        "confidence": normalized_confidence,
         "approved_at": approved_at,
         "expires_at": expires_at,
         "source_digest": source_digest,
@@ -226,6 +237,7 @@ def verify_paraphrase_approval(
     fact_type: str,
     fact_attribute: str,
     new_value: str,
+    confidence: Optional[float] = None,
     context: Optional[str],
     source_conversation_id: int,
     user_input: str,
@@ -234,7 +246,7 @@ def verify_paraphrase_approval(
     """Verify an active, unconsumed approval bound to both source and change."""
     if not approval_id:
         return {"verified": False, "reason": "paraphrase_approval_required"}
-    if fact_id is None or expected_version is None or attestation_text is None:
+    if fact_id is None or expected_version is None or attestation_text is None or confidence is None:
         return {"verified": False, "reason": "paraphrase_approval_unverified"}
     if not _table_exists(cursor, PARAPHRASE_APPROVALS_TABLE):
         return {"verified": False, "reason": "paraphrase_approval_unverified"}
@@ -275,6 +287,7 @@ def verify_paraphrase_approval(
         fact_type=fact_type,
         fact_attribute=fact_attribute,
         new_value=new_value,
+        confidence=confidence,
         context=context,
         source_conversation_id=source_conversation_id,
         attestation_text=attestation_text,
@@ -366,6 +379,7 @@ def record_paraphrase_approval(
     source_conversation_id: int,
     approver_id: str,
     paraphrase_attestation: str,
+    confidence: Optional[float],
     context: Optional[str],
     ttl_seconds: Optional[int],
     inspect_row: Callable[..., Dict[str, Any]],
@@ -414,6 +428,7 @@ def record_paraphrase_approval(
             participant_user_id=clean_participant,
             new_value=clean_new_value,
             source_conversation_id=source_conversation_id,
+            confidence=confidence,
             context=context,
         )
         if inspection.get("status") == "needs_review":
@@ -433,6 +448,9 @@ def record_paraphrase_approval(
             raise error_cls("source_unconfirmed")
 
         current = inspection["current_fact"]
+        planned = inspection["planned_replacement"]
+        assert planned is not None
+        effective_confidence = float(planned["confidence"])
         source_digest = compute_source_digest(
             source_conversation_id=int(resolved_source_id),
             agent_instance=clean_instance,
@@ -451,7 +469,8 @@ def record_paraphrase_approval(
             fact_type=str(current.get("fact_type") or ""),
             fact_attribute=str(current.get("fact_attribute") or ""),
             new_value=clean_new_value,
-            context=inspection["planned_replacement"]["context"],
+            confidence=effective_confidence,
+            context=planned["context"],
             source_conversation_id=int(resolved_source_id),
             attestation_text=clean_attestation,
         )
@@ -466,7 +485,8 @@ def record_paraphrase_approval(
             fact_type=str(current.get("fact_type") or ""),
             fact_attribute=str(current.get("fact_attribute") or ""),
             new_value=clean_new_value,
-            context=inspection["planned_replacement"]["context"],
+            confidence=effective_confidence,
+            context=planned["context"],
             source_conversation_id=int(resolved_source_id),
             source_digest=source_digest,
             change_digest=change_digest,

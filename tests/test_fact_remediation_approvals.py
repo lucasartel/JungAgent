@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.db.erase import erase_relation, verify_relation_erase
 from core.db.fact_remediation import (
     FactRemediationError,
     apply_fact_replacement,
@@ -187,6 +188,7 @@ def test_paraphrase_attestation_requires_verifiable_bound_approval_and_persists_
     for mismatch_kwargs in (
         {"new_value": "valor adulterado"},
         {"fact_id": 15},
+        {"confidence": 0.25},
         {"paraphrase_attestation": "outro texto qualquer"},
         {"paraphrase_approval_id": "fpa_inexistente"},
     ):
@@ -263,3 +265,234 @@ def test_paraphrase_attestation_requires_verifiable_bound_approval_and_persists_
             paraphrase_approval_id=approval_id,
         )
     assert reuse_exc.value.code == "paraphrase_approval_unverified"
+
+
+def test_paraphrase_approval_binds_effective_confidence_and_preserves_fact_on_mismatch(tmp_path: Path):
+    db_path = tmp_path / "facts_conf_approvals.db"
+    _seed_approval_db(db_path)
+
+    attestation_note = "mantenedor confirma parafrase com confianca ajustada"
+    approval = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        approver_id="maintainer-alice",
+        paraphrase_attestation=attestation_note,
+        confidence=0.4,
+    )
+    assert approval["confidence"] == 0.4
+    approval_id = approval["approval_id"]
+
+    before_hash = _sha256(db_path)
+    for bad_conf in (None, 0.9, 0.0):
+        preview = preview_fact_remediation(
+            str(db_path),
+            table="user_facts_v2",
+            fact_id=10,
+            expected_version=1,
+            agent_instance="inst-a",
+            relation_id="rel-a1",
+            participant_user_id="user-a",
+            new_value="sem emprego formal",
+            source_conversation_id=9,
+            confidence=bad_conf,
+            paraphrase_attestation=attestation_note,
+            paraphrase_approval_id=approval_id,
+        )
+        assert preview["eligible_for_apply"] is False
+        assert preview["reason"] == "paraphrase_approval_unverified"
+
+        with pytest.raises(FactRemediationError) as exc:
+            apply_fact_replacement(
+                str(db_path),
+                table="user_facts_v2",
+                fact_id=10,
+                expected_version=1,
+                agent_instance="inst-a",
+                relation_id="rel-a1",
+                participant_user_id="user-a",
+                new_value="sem emprego formal",
+                source_conversation_id=9,
+                confidence=bad_conf,
+                paraphrase_attestation=attestation_note,
+                paraphrase_approval_id=approval_id,
+            )
+        assert exc.value.code == "paraphrase_approval_unverified"
+    assert _sha256(db_path) == before_hash
+
+    applied = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal",
+        source_conversation_id=9,
+        confidence=0.4,
+        paraphrase_attestation=attestation_note,
+        paraphrase_approval_id=approval_id,
+    )
+    assert applied["status"] == "applied"
+    assert applied["confidence"] == 0.4
+
+
+def test_erase_relation_redacts_paraphrase_approvals_and_attestations_preserving_sibling(tmp_path: Path):
+    db_path = tmp_path / "facts_erase.db"
+    _seed_approval_db(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("INSERT INTO users VALUES ('user-b', 'Bob')")
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, status, "
+        "consent_status, consented_at, created_at, updated_at) VALUES (?, ?, ?, 'active', 'granted', ?, ?, ?)",
+        ("rel-b2", "inst-a", "user-b", now, now, now),
+    )
+    conn.execute(
+        "INSERT INTO conversations (id, user_id, user_name, user_input, ai_response, relation_id, agent_instance) "
+        "VALUES (20, 'user-b', 'Bob', 'Troquei de cidade ontem.', 'Entendido.', 'rel-b2', 'inst-a')"
+    )
+    conn.execute(
+        "INSERT INTO user_facts_v2 (id, user_id, fact_category, fact_type, fact_attribute, fact_value, "
+        "confidence, context, source_conversation_id, version, is_current, relation_id, agent_instance) "
+        "VALUES (30, 'user-b', 'VIDA', 'moradia', 'cidade', 'Recife', 1.0, 'ctx-b', 20, 1, 1, 'rel-b2', 'inst-a')"
+    )
+    conn.commit()
+    conn.close()
+
+    att_a = "mantenedor confirma parafrase privada de Alice"
+    app_a_consumed = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal privado",
+        source_conversation_id=9,
+        approver_id="maintainer-alice",
+        paraphrase_attestation=att_a,
+        context="contexto privado Alice",
+        confidence=0.8,
+    )
+    applied_a = apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=10,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="sem emprego formal privado",
+        source_conversation_id=9,
+        context="contexto privado Alice",
+        confidence=0.8,
+        paraphrase_attestation=att_a,
+        paraphrase_approval_id=app_a_consumed["approval_id"],
+    )
+    app_a_pending = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=applied_a["new_fact_id"],
+        expected_version=2,
+        agent_instance="inst-a",
+        relation_id="rel-a1",
+        participant_user_id="user-a",
+        new_value="ainda sem emprego privado",
+        source_conversation_id=9,
+        approver_id="maintainer-alice",
+        paraphrase_attestation="atestado pendente Alice",
+        context="contexto pendente Alice",
+    )
+
+    att_b = "mantenedor confirma parafrase privada de Bob"
+    app_b = approve_fact_paraphrase(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=30,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-b2",
+        participant_user_id="user-b",
+        new_value="mudou de domicilio",
+        source_conversation_id=20,
+        approver_id="maintainer-bob",
+        paraphrase_attestation=att_b,
+        context="contexto privado Bob",
+        confidence=0.9,
+    )
+    apply_fact_replacement(
+        str(db_path),
+        table="user_facts_v2",
+        fact_id=30,
+        expected_version=1,
+        agent_instance="inst-a",
+        relation_id="rel-b2",
+        participant_user_id="user-b",
+        new_value="mudou de domicilio",
+        source_conversation_id=20,
+        context="contexto privado Bob",
+        confidence=0.9,
+        paraphrase_attestation=att_b,
+        paraphrase_approval_id=app_b["approval_id"],
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    counts = erase_relation(conn, "rel-a1")
+    assert counts.get("fact_paraphrase_approvals", 0) > 0
+    assert counts.get("fact_remediation_attestations", 0) > 0
+    assert verify_relation_erase(conn, "rel-a1") == {}
+
+    erased_apps = conn.execute(
+        "SELECT table_name, fact_type, fact_attribute, new_value, context, confidence, "
+        "attestation_text, source_digest, change_digest "
+        "FROM fact_paraphrase_approvals WHERE relation_id = 'rel-a1'"
+    ).fetchall()
+    assert len(erased_apps) == 2
+    for row in erased_apps:
+        assert row["table_name"] == ""
+        assert row["fact_type"] == ""
+        assert row["fact_attribute"] == ""
+        assert row["new_value"] == ""
+        assert row["context"] is None
+        assert row["confidence"] is None
+        assert row["attestation_text"] == ""
+        assert row["source_digest"] == ""
+        assert row["change_digest"] == ""
+
+    erased_atts = conn.execute(
+        "SELECT table_name, match_mode, paraphrase_attestation, source_digest, change_digest "
+        "FROM fact_remediation_attestations WHERE relation_id = 'rel-a1'"
+    ).fetchall()
+    assert len(erased_atts) == 1
+    assert erased_atts[0]["table_name"] == ""
+    assert erased_atts[0]["match_mode"] == ""
+    assert erased_atts[0]["paraphrase_attestation"] is None
+    assert erased_atts[0]["source_digest"] is None
+    assert erased_atts[0]["change_digest"] is None
+
+    # Sibling relation remains completely intact.
+    sibling_remaining = verify_relation_erase(conn, "rel-b2")
+    assert "fact_paraphrase_approvals" in sibling_remaining
+    assert "fact_remediation_attestations" in sibling_remaining
+    sib_app = conn.execute(
+        "SELECT new_value, context, confidence, attestation_text FROM fact_paraphrase_approvals WHERE approval_id = ?",
+        (app_b["approval_id"],),
+    ).fetchone()
+    sib_att = conn.execute(
+        "SELECT paraphrase_attestation FROM fact_remediation_attestations WHERE relation_id = 'rel-b2'"
+    ).fetchone()
+    conn.close()
+    assert tuple(sib_app) == ("mudou de domicilio", "contexto privado Bob", 0.9, att_b)
+    assert sib_att["paraphrase_attestation"] == att_b
+    assert app_a_pending["approval_id"] != app_b["approval_id"]
