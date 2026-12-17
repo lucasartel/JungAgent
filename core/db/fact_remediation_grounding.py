@@ -357,14 +357,30 @@ def _classify_participant_grounding(
         matched_positive_clause = False
         undermined_in_sentence = False
         sentence_chain_active = False
+        pending_modality_marker = False
         for clause in _CLAUSE_SPLIT_RE.split(unquoted):
             clause_tokens = _TOKEN_RE.findall(clause)
             if not clause_tokens:
                 continue
+            stripped_tokens = _strip_correction_markers(clause_tokens, claim_tokens)
             clause_has_modality = any(
                 tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
-                for tok in _strip_correction_markers(clause_tokens, claim_tokens)
+                for tok in stripped_tokens
             )
+            is_isolated_modality = (
+                bool(stripped_tokens)
+                and clause_has_modality
+                and all(
+                    (tok in _MODALITY_AMBIGUITY_TOKENS or tok in _GROUNDING_STOPWORDS)
+                    and tok not in claim_tokens
+                    for tok in stripped_tokens
+                )
+            )
+            if is_isolated_modality and not sentence_chain_active:
+                pending_modality_marker = True
+                continue
+            effective_clause_has_modality = clause_has_modality or pending_modality_marker
+            pending_modality_marker = False
             _, clause_matches_same = _sentence_targets_claim(
                 clause,
                 type_sig=type_sig,
@@ -383,7 +399,7 @@ def _classify_participant_grounding(
             clause_has_refutation = _clause_has_explicit_refutation(
                 clause_tokens, claim_tokens, claim_negated
             )
-            if (not clause_has_modality) and clause_matches_same and not clause_has_refutation:
+            if (not effective_clause_has_modality) and clause_matches_same and not clause_has_refutation:
                 matched_positive_clause = True
                 sentence_chain_active = True
                 continue
