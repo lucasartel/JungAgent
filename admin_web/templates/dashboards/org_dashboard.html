@@ -424,6 +424,25 @@
             </div>
         </div>
 
+        <div class="section">
+            <div class="section-header"><h2>Ciclos circadianos</h2></div>
+            {% if cycle_instances %}
+            <table>
+                <thead><tr><th scope="col">Instância</th><th scope="col">Painel</th></tr></thead>
+                <tbody>
+                    {% for instance in cycle_instances %}
+                    <tr>
+                        <td>{{ instance.display_name }}</td>
+                        <td><a href="{{ request.url_for('instance_cycle', instance_id=instance.instance_id) }}">Ver ciclo de {{ instance.display_name }}</a></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <p>Nenhuma instância vinculada à sua organização.</p>
+            {% endif %}
+        </div>
+
         <!-- Admin Users Section -->
         <div class="section">
             <div class="section-header">

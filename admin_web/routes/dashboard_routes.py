@@ -16,8 +16,8 @@ from typing import Dict
 import logging
 from security_config import proactive_messages_enabled
 
-# Importar middleware de autenticação
 from admin_web.auth.middleware import require_master, require_org_admin
+from core.db.instance_cycle_dashboard import list_cycle_instances
 
 router = APIRouter(prefix="/admin", tags=["dashboards"])
 templates = Jinja2Templates(directory="admin_web/templates")
@@ -244,6 +244,7 @@ async def org_dashboard(
             "request": request,
             "admin": admin,
             "organization": organization,
+            "cycle_instances": list_cycle_instances(_db_manager, org_id=org_id),
             "jung_users": org_users,
             "total_jung_users": len(org_users),
             "admin_users": org_admin_users,

@@ -1,4 +1,4 @@
-"""Master-only registry cockpit for the agent_instance axis."""
+"""Instance registry and scoped circadian dashboards."""
 from __future__ import annotations
 
 import logging
@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from admin_web.auth.middleware import require_master
+from admin_web.auth.middleware import require_master, require_org_admin
 from core.db.agent_instances import INSTANCE_HOST_KINDS, INSTANCE_STATUSES
 from core.db.db_lock import db_lock
+from core.db.instance_cycle_dashboard import read_instance_cycle
 
 router = APIRouter(prefix="/admin/instances", tags=["agent-instances"])
 templates = Jinja2Templates(directory="admin_web/templates")
@@ -57,6 +58,25 @@ async def list_agent_instances(
         "statuses": sorted(INSTANCE_STATUSES),
         "message": request.query_params.get("message", ""),
     })
+
+
+@router.get("/{instance_id}/cycle", response_class=HTMLResponse, name="instance_cycle")
+async def instance_cycle_dashboard(
+    request: Request,
+    instance_id: str,
+    admin: Dict = Depends(require_org_admin),
+):
+    db = _database()
+    cycle = read_instance_cycle(
+        db, instance_id, org_id=admin.get("org_id"), is_master=admin["role"] == "master"
+    )
+    if cycle is None:
+        raise HTTPException(404, "Instância não encontrada")
+    return templates.TemplateResponse(
+        "dashboards/instance_cycle.html",
+        {"request": request, "cycle": cycle},
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.post("")

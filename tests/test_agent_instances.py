@@ -748,6 +748,10 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
 
     RouteTestHTTPException = fastapi.HTTPException
     assert middleware.HTTPException is RouteTestHTTPException
+    assert agent_instances_routes.instance_cycle_dashboard.__defaults__[-1] is middleware.require_org_admin
+    with pytest.raises(RouteTestHTTPException) as denied_role:
+        middleware.require_org_admin({"role": "viewer", "email": "viewer@example.test"})
+    assert denied_role.value.status_code == 403
     assert agent_instances_routes.list_agent_instances.__defaults__[0] is middleware.require_master
     assert agent_instances_routes.create_agent_instance.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
@@ -793,3 +797,28 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
             instance_id="coder_openbot", status="archived", admin={"role": "master"},
         ))
     assert denied_update.value.status_code == 403
+
+
+    db.conn.executescript("""
+        CREATE TABLE IF NOT EXISTS organizations (org_id TEXT PRIMARY KEY);
+        INSERT INTO organizations (org_id) VALUES ('org-a');
+    """)
+    db.register_agent_instance(instance_id="test_customer", display_name="Customer", org_id="org-a")
+    monkeypatch.setattr(
+        agent_instances_routes.templates, "TemplateResponse",
+        lambda template, context, headers: (template, context, headers),
+    )
+    org_admin = {"role": "org_admin", "org_id": "org-a"}
+    request = SimpleNamespace()
+    template, context, headers = asyncio.run(agent_instances_routes.instance_cycle_dashboard(
+        request, "test_customer", org_admin,
+    ))
+    assert template == "dashboards/instance_cycle.html"
+    assert context["cycle"]["instance_id"] == "test_customer"
+    assert headers["Cache-Control"] == "private, no-store"
+    for denied_id in ("coder_openbot", "unknown"):
+        with pytest.raises(RouteTestHTTPException) as not_found:
+            asyncio.run(agent_instances_routes.instance_cycle_dashboard(
+                request, denied_id, org_admin,
+            ))
+        assert (not_found.value.status_code, not_found.value.detail) == (404, "Instância não encontrada")
