@@ -15,7 +15,9 @@ _GROUNDING_STOPWORDS = frozenset(
 _POSSESSIVE_PREPOSITIONS = frozenset({"de", "do", "da", "dos", "das"})
 _CLAIM_CONNECTOR_TOKENS = frozenset(
     {
-        "fica", "ficou", "continua", "segue", "permanece", "trabalha", "mora",
+        "fica", "ficou", "fique", "ficasse",
+        "continua", "continue", "segue", "siga",
+        "permanece", "permaneca", "trabalha", "trabalhe", "mora", "more",
         "em", "no", "na", "nos", "nas", "para", "por", "atualmente", "hoje", "agora",
     }
 )

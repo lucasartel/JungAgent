@@ -27,6 +27,27 @@ from core.db.fact_remediation_clauses import (
 from core.db.knowledge_unit_index import search_text
 
 
+def _clause_modality_state(
+    stripped_tokens: list[str],
+    claim_tokens: set[str],
+) -> tuple[bool, bool]:
+    """Return ``(has_modality, is_isolated_modality)`` for stripped clause tokens."""
+    has_modality = any(
+        tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+        for tok in stripped_tokens
+    )
+    is_isolated = (
+        bool(stripped_tokens)
+        and has_modality
+        and all(
+            (tok in _MODALITY_AMBIGUITY_TOKENS or tok in _GROUNDING_STOPWORDS)
+            and tok not in claim_tokens
+            for tok in stripped_tokens
+        )
+    )
+    return has_modality, is_isolated
+
+
 def _is_foreign_possessive_head(
     clause_tokens: list[str],
     sig_positions: list[tuple[int, str]],
@@ -270,6 +291,50 @@ def _classify_participant_grounding(
             for tok in cand_tokens
         )
 
+    def _sentence_has_modality_targeting_claim(candidate_sent: str) -> bool:
+        unquoted_cand = _unquoted_sentence(candidate_sent)
+        if not unquoted_cand:
+            return False
+        clauses = _CLAUSE_SPLIT_RE.split(unquoted_cand)
+        pending_modality = False
+        for clause_idx, clause in enumerate(clauses):
+            if _clause_is_question_or_alternative(clauses, clause_idx):
+                pending_modality = False
+                continue
+            stripped_tokens = _strip_correction_markers(
+                _TOKEN_RE.findall(clause), claim_tokens
+            )
+            if not stripped_tokens:
+                continue
+            has_modality, is_isolated = _clause_modality_state(
+                stripped_tokens, claim_tokens
+            )
+            if is_isolated:
+                pending_modality = True
+                continue
+            effective_modality = has_modality or pending_modality
+            pending_modality = False
+            if not effective_modality:
+                continue
+            targets_claim, _ = _sentence_targets_claim(
+                clause,
+                type_sig=type_sig,
+                attr_sig=attr_sig,
+                val_sig=val_sig,
+                type_offsets_in_val=type_offsets_in_val,
+                attr_in_val=attr_in_val,
+                allowed_bridge=allowed_bridge,
+                allowed_head_tokens=allowed_head_tokens,
+                claim_negated=claim_negated,
+                claim_tokens=claim_tokens,
+                allow_negation_in_clause=True,
+                ignore_modality_clauses=False,
+                strip_quotes=False,
+            )
+            if targets_claim:
+                return True
+        return False
+
     def _later_sentence_undermines_claim(
         later_sentences: list[str],
         *,
@@ -284,6 +349,8 @@ def _classify_participant_grounding(
                 claim_tokens=claim_tokens,
             ):
                 return True
+            if include_modality and _sentence_has_modality_targeting_claim(later_sent):
+                return True
             if chain_active and (
                 _is_anaphoric_refutation_sentence(later_sent, claim_tokens, claim_negated)
                 or (include_modality and _is_anaphoric_modality_sentence(later_sent, claim_tokens))
@@ -296,6 +363,7 @@ def _classify_participant_grounding(
     # Pass 1: detect explicit participant refutations across the entire message.
     for sent_idx, sentence in enumerate(sentences):
         sentence_targeted_claim = False
+        pending_modality_marker = False
         clauses = _CLAUSE_SPLIT_RE.split(sentence)
         for clause_idx, clause in enumerate(clauses):
             if _clause_is_question_or_alternative(clauses, clause_idx):
@@ -303,10 +371,15 @@ def _classify_participant_grounding(
             clause_tokens = _strip_correction_markers(_TOKEN_RE.findall(clause), claim_tokens)
             if not clause_tokens:
                 continue
-            if any(
-                tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
-                for tok in clause_tokens
-            ):
+            clause_has_modality, is_isolated_modality = _clause_modality_state(
+                clause_tokens, claim_tokens
+            )
+            if is_isolated_modality:
+                pending_modality_marker = True
+                continue
+            effective_clause_has_modality = clause_has_modality or pending_modality_marker
+            pending_modality_marker = False
+            if effective_clause_has_modality:
                 continue
             c_matches_any, c_matches_same = _sentence_targets_claim(
                 clause,
@@ -363,18 +436,10 @@ def _classify_participant_grounding(
             if not clause_tokens:
                 continue
             stripped_tokens = _strip_correction_markers(clause_tokens, claim_tokens)
-            clause_has_modality = any(
-                tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
-                for tok in stripped_tokens
-            )
-            is_isolated_modality = (
-                bool(stripped_tokens)
-                and clause_has_modality
-                and all(
-                    (tok in _MODALITY_AMBIGUITY_TOKENS or tok in _GROUNDING_STOPWORDS)
-                    and tok not in claim_tokens
-                    for tok in stripped_tokens
-                )
+            if not stripped_tokens:
+                continue
+            clause_has_modality, is_isolated_modality = _clause_modality_state(
+                stripped_tokens, claim_tokens
             )
             if is_isolated_modality and not sentence_chain_active:
                 pending_modality_marker = True
