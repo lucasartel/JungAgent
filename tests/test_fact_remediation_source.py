@@ -82,6 +82,11 @@ def _seed_source_db(db_path: Path) -> None:
             (10, "user-a", "Alice", "Ana vendeu o apartamento para Bruno.", "Ok.", "rel-a1", "inst-a"),
             (11, "user-a", "Alice", "Ana vendeu o apartamento para Bruno?", "Ok.", "rel-a1", "inst-a"),
             (12, "user-a", "Alice", "Se Ana vendeu o apartamento para Bruno, fale comigo.", "Ok.", "rel-a1", "inst-a"),
+            (13, "user-a", "Alice", "O projeto Beta foi aprovado hoje.", "Ok.", "rel-a1", "inst-a"),
+            (14, "user-a", "Alice", "O projeto Alpha foi aprovado hoje.", "Ok.", "rel-a1", "inst-a"),
+            (15, "user-a", "Alice", "O fornecedor da empresa fica em Curitiba.", "Ok.", "rel-a1", "inst-a"),
+            (16, "user-a", "Alice", "A sede da empresa fica em Curitiba.", "Ok.", "rel-a1", "inst-a"),
+            (17, "user-a", "Alice", "O contrato do Bruno foi revogado.", "Ok.", "rel-a1", "inst-a"),
         ],
     )
     conn.executemany(
@@ -95,6 +100,9 @@ def _seed_source_db(db_path: Path) -> None:
             (17, "user-a", "TRABALHO", "legado", "cargo_inst_b", "SEGREDO_LEGACY_INST_B", 1.0, None, 1, 1, None, "inst-b"),
             (18, "user-a", "TRABALHO", "legado", "cargo_same", "SEGREDO_LEGACY_SAME_OWNER", 1.0, None, 1, 1, None, "inst-a"),
             (19, "user-a", "TRABALHO", "contrato", "whitespace", "contrato ativo", 1.0, 2, 1, 1, "rel-a1", " inst-a "),
+            (20, "user-a", "PATRIMONIO", "apartamento", "venda", "imovel disponivel", 1.0, 10, 1, 1, "rel-a1", "inst-a"),
+            (21, "user-a", "TRABALHO", "projeto_alpha", "status", "pendente", 1.0, 13, 1, 1, "rel-a1", "inst-a"),
+            (22, "user-a", "TRABALHO", "empresa", "sede", "Sao Paulo", 1.0, 15, 1, 1, "rel-a1", "inst-a"),
         ],
     )
     conn.commit()
@@ -106,27 +114,31 @@ def test_source_missing_out_of_scope_empty_contradicted_and_inverted_refuse(tmp_
     _seed_source_db(db_path)
 
     cases = [
-        (999, "contrato revogado", "source_missing"),
-        (3, "contrato revogado", "source_out_of_scope"),
-        (4, "contrato revogado", "source_out_of_scope"),
-        (5, "contrato revogado", "source_unverifiable"),
-        (6, "contrato revogado", "source_empty"),
-        (1, "contrato ativo", "source_contradicted"),
-        (2, "contrato revogado", "source_contradicted"),
-        (2, "a cor do foguete e laranja", "source_unconfirmed"),
-        (7, "a cor do foguete e laranja", "source_unconfirmed"),
-        (8, "contrato revogado", "source_unconfirmed"),
-        (10, "Bruno vendeu o apartamento para Ana", "source_unconfirmed"),
-        (10, "Ana vendeu o apartamento de Bruno", "source_unconfirmed"),
-        (11, "Ana vendeu o apartamento para Bruno", "source_unconfirmed"),
-        (12, "Ana vendeu o apartamento para Bruno", "source_unconfirmed"),
+        (10, 999, "contrato revogado", "source_missing"),
+        (10, 3, "contrato revogado", "source_out_of_scope"),
+        (10, 4, "contrato revogado", "source_out_of_scope"),
+        (10, 5, "contrato revogado", "source_unverifiable"),
+        (10, 6, "contrato revogado", "source_empty"),
+        (10, 1, "contrato ativo", "source_contradicted"),
+        (10, 2, "contrato revogado", "source_contradicted"),
+        (10, 2, "a cor do foguete e laranja", "source_unconfirmed"),
+        (10, 7, "a cor do foguete e laranja", "source_unconfirmed"),
+        (10, 8, "contrato revogado", "source_unconfirmed"),
+        (10, 10, "Ana vendeu o apartamento para Bruno", "source_unconfirmed"),
+        (10, 17, "revogado", "source_unconfirmed"),
+        (20, 10, "Bruno vendeu o apartamento para Ana", "source_unconfirmed"),
+        (20, 10, "Ana vendeu o apartamento de Bruno", "source_unconfirmed"),
+        (20, 11, "Ana vendeu o apartamento para Bruno", "source_unconfirmed"),
+        (20, 12, "Ana vendeu o apartamento para Bruno", "source_unconfirmed"),
+        (21, 13, "aprovado", "source_unconfirmed"),
+        (22, 15, "Curitiba", "source_unconfirmed"),
     ]
     before_hash = _sha256(db_path)
-    for source_id, candidate_value, expected_reason in cases:
+    for target_fact_id, source_id, candidate_value, expected_reason in cases:
         preview = preview_fact_remediation(
             str(db_path),
             table="user_facts_v2",
-            fact_id=10,
+            fact_id=target_fact_id,
             expected_version=1,
             agent_instance="inst-a",
             relation_id="rel-a1",
@@ -141,7 +153,7 @@ def test_source_missing_out_of_scope_empty_contradicted_and_inverted_refuse(tmp_
             apply_fact_replacement(
                 str(db_path),
                 table="user_facts_v2",
-                fact_id=10,
+                fact_id=target_fact_id,
                 expected_version=1,
                 agent_instance="inst-a",
                 relation_id="rel-a1",
@@ -155,7 +167,7 @@ def test_source_missing_out_of_scope_empty_contradicted_and_inverted_refuse(tmp_
     valid = apply_fact_replacement(
         str(db_path),
         table="user_facts_v2",
-        fact_id=10,
+        fact_id=20,
         expected_version=1,
         agent_instance="inst-a",
         relation_id="rel-a1",
@@ -166,72 +178,31 @@ def test_source_missing_out_of_scope_empty_contradicted_and_inverted_refuse(tmp_
     assert valid["status"] == "applied"
     assert valid["source_verification"]["match_mode"] == "participant_source_lexical"
 
-
-def test_paraphrase_attestation_allows_verified_paraphrase_but_never_silence(tmp_path: Path):
-    db_path = tmp_path / "facts.db"
-    _seed_source_db(db_path)
-    before_hash = _sha256(db_path)
-
-    with pytest.raises(FactRemediationError) as silent_exc:
-        apply_fact_replacement(
-            str(db_path),
-            table="user_facts_v2",
-            fact_id=10,
-            expected_version=1,
-            agent_instance="inst-a",
-            relation_id="rel-a1",
-            participant_user_id="user-a",
-            new_value="contrato revogado",
-            source_conversation_id=8,
-            paraphrase_attestation="mantenedor confirma parafrase",
-        )
-    assert silent_exc.value.code == "source_unconfirmed"
-    assert _sha256(db_path) == before_hash
-
-    with pytest.raises(FactRemediationError) as bad_att_exc:
-        preview_fact_remediation(
-            str(db_path),
-            table="user_facts_v2",
-            fact_id=10,
-            expected_version=1,
-            agent_instance="inst-a",
-            relation_id="rel-a1",
-            participant_user_id="user-a",
-            new_value="sem emprego formal",
-            source_conversation_id=9,
-            paraphrase_attestation="ok",
-        )
-    assert bad_att_exc.value.code == "invalid_paraphrase_attestation"
-
-    unattested = preview_fact_remediation(
+    valid_alpha = apply_fact_replacement(
         str(db_path),
         table="user_facts_v2",
-        fact_id=10,
+        fact_id=21,
         expected_version=1,
         agent_instance="inst-a",
         relation_id="rel-a1",
         participant_user_id="user-a",
-        new_value="sem emprego formal",
-        source_conversation_id=9,
+        new_value="aprovado",
+        source_conversation_id=14,
     )
-    assert unattested["eligible_for_apply"] is False
-    assert unattested["reason"] == "source_unconfirmed"
+    assert valid_alpha["status"] == "applied"
 
-    applied = apply_fact_replacement(
+    valid_hq = apply_fact_replacement(
         str(db_path),
         table="user_facts_v2",
-        fact_id=10,
+        fact_id=22,
         expected_version=1,
         agent_instance="inst-a",
         relation_id="rel-a1",
         participant_user_id="user-a",
-        new_value="sem emprego formal",
-        source_conversation_id=9,
-        paraphrase_attestation="mantenedor confirma encerramento como sem emprego formal",
+        new_value="Curitiba",
+        source_conversation_id=16,
     )
-    assert applied["status"] == "applied"
-    assert applied["source_verification"]["match_mode"] == "paraphrase_attested"
-    assert applied["source_verification"]["paraphrase_attested"] is True
+    assert valid_hq["status"] == "applied"
 
 
 def test_uri_encoding_preserves_special_chars_trailing_space_and_missing_paths(tmp_path: Path):

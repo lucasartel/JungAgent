@@ -23,7 +23,7 @@ for _name, _attr in (("openai", "OpenAI"), ("anthropic", "Anthropic")):
 
 from core.db.derived_corrections import ensure_schema as ensure_corrections_schema
 from core.db.interiority_store import ensure_schema as ensure_interiority_schema
-from core.db.mcp_scope_probe import probe_mcp_scope
+from core.db.mcp_scope_probe import probe_mcp_scope_declared
 from core.db.relations import RelationsDatabaseMixin
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
@@ -196,7 +196,7 @@ def test_probe_matches_real_mcp_adapter_and_circuit_windows(tmp_path: Path):
 
     ro_conn = connect_read_only(str(db_path))
     try:
-        report_default = probe_mcp_scope(
+        report_default = probe_mcp_scope_declared(
             ro_conn,
             agent_instance="inst-a",
             relation_id="rel-a1",
@@ -204,7 +204,7 @@ def test_probe_matches_real_mcp_adapter_and_circuit_windows(tmp_path: Path):
             context_limit=5,
             question_query_limit=10,
         )
-        report_max = probe_mcp_scope(
+        report_max = probe_mcp_scope_declared(
             ro_conn,
             agent_instance="inst-a",
             relation_id="rel-a1",
@@ -287,7 +287,7 @@ def test_parity_invalid_anchor_in_window_outside_focus_and_malformed_metadata(tm
 
     ro = connect_read_only(str(db_path))
     try:
-        focus_report = probe_mcp_scope(
+        focus_report = probe_mcp_scope_declared(
             ro,
             agent_instance="inst-a",
             relation_id="rel-a1",
@@ -335,7 +335,7 @@ def test_parity_invalid_anchor_in_window_outside_focus_and_malformed_metadata(tm
 
     ro2 = connect_read_only(str(db_path))
     try:
-        broken_report = probe_mcp_scope(
+        broken_report = probe_mcp_scope_declared(
             ro2,
             agent_instance="inst-a",
             relation_id="rel-a1",

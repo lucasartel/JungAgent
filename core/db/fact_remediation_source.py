@@ -8,6 +8,10 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from core.db.fact_paraphrase_approvals import (
+    compute_source_digest,
+    verify_paraphrase_approval,
+)
 from core.db.interiority_anchor_eval import has_direct_polarity_conflict
 from core.db.knowledge_question_anchors import VERIFIED, verify_anchor_support
 from core.db.knowledge_unit_index import search_text
@@ -21,6 +25,13 @@ _GROUNDING_STOPWORDS = frozenset(
         "e", "que",
         "eu", "ele", "ela", "voce", "foi", "era", "esta", "estao",
         "sao", "ser", "ter", "tem", "como",
+    }
+)
+_POSSESSIVE_PREPOSITIONS = frozenset({"de", "do", "da", "dos", "das"})
+_CLAIM_CONNECTOR_TOKENS = frozenset(
+    {
+        "fica", "ficou", "continua", "segue", "permanece", "trabalha", "mora",
+        "em", "no", "na", "nos", "nas", "para", "por", "atualmente", "hoje", "agora",
     }
 )
 _MODALITY_AMBIGUITY_TOKENS = frozenset(
@@ -187,34 +198,70 @@ def v1_summary(
     }
 
 
-def _contains_contiguous_subsequence(haystack: list[str], needle: list[str]) -> bool:
+def _find_subsequence_starts(haystack: list[str], needle: list[str]) -> list[int]:
     if not needle or len(needle) > len(haystack):
-        return False
+        return []
     limit = len(haystack) - len(needle) + 1
-    for idx in range(limit):
-        if haystack[idx : idx + len(needle)] == needle:
-            return True
-    return False
+    return [idx for idx in range(limit) if haystack[idx : idx + len(needle)] == needle]
 
 
-def _has_positive_participant_grounding(fact_value: str, user_input: str) -> bool:
-    """Conservatively check ordered contiguous claim terms in one declarative clause."""
+def _is_foreign_possessive_head(
+    clause_tokens: list[str],
+    sig_positions: list[tuple[int, str]],
+    type_sig_start: int,
+    allowed_head_tokens: set[str],
+) -> bool:
+    raw_type_start = sig_positions[type_sig_start][0]
+    if raw_type_start < 2:
+        return False
+    prev_raw = clause_tokens[raw_type_start - 1]
+    if prev_raw not in _POSSESSIVE_PREPOSITIONS:
+        return False
+    # In ``clause_sig_tokens``, the possessive preposition may or may not be present
+    # just before ``type_sig_start``; look back to the preceding non-preposition token.
+    lookback = type_sig_start - 1
+    while lookback >= 0 and sig_positions[lookback][1] in _POSSESSIVE_PREPOSITIONS:
+        lookback -= 1
+    if lookback < 0:
+        return False
+    return sig_positions[lookback][1] not in allowed_head_tokens
+
+
+def _has_positive_participant_grounding(
+    fact_type: str,
+    fact_attribute: str,
+    fact_value: str,
+    user_input: str,
+) -> bool:
+    """Conservatively check full claim grounding (entity + value) in one declarative clause."""
+    norm_type = search_text(fact_type)
+    norm_attr = search_text(fact_attribute)
     norm_value = search_text(fact_value)
     norm_input = search_text(user_input)
-    if not norm_value or not norm_input or "?" in norm_value:
+    if not norm_type or not norm_value or not norm_input or "?" in norm_value:
         return False
+
+    type_tokens = _TOKEN_RE.findall(norm_type)
+    type_sig = [tok for tok in type_tokens if tok not in _GROUNDING_STOPWORDS]
+    attr_tokens = _TOKEN_RE.findall(norm_attr)
+    attr_sig = [tok for tok in attr_tokens if tok not in _GROUNDING_STOPWORDS]
     val_tokens = _TOKEN_RE.findall(norm_value)
-    sig_tokens = [tok for tok in val_tokens if tok not in _GROUNDING_STOPWORDS]
-    if not sig_tokens:
+    val_sig = [tok for tok in val_tokens if tok not in _GROUNDING_STOPWORDS]
+    if not type_sig or not val_sig:
         return False
-    val_token_set = set(val_tokens)
+
+    type_offsets_in_val = _find_subsequence_starts(val_sig, type_sig)
+    allowed_bridge = set(attr_sig) | _CLAIM_CONNECTOR_TOKENS
+    allowed_head_tokens = set(attr_sig) | set(type_sig)
+    claim_tokens = set(type_tokens) | set(attr_tokens) | set(val_tokens)
     claim_negated = any(tok in _NEGATION_TOKENS for tok in val_tokens)
+
     for sentence in _SENTENCE_SPLIT_RE.findall(norm_input):
         if "?" in sentence:
             continue
         sentence_tokens = _TOKEN_RE.findall(sentence)
         if any(
-            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in val_token_set
+            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
             for tok in sentence_tokens
         ):
             continue
@@ -225,13 +272,37 @@ def _has_positive_participant_grounding(fact_value: str, user_input: str) -> boo
             clause_negated = any(tok in _NEGATION_TOKENS for tok in clause_tokens)
             if clause_negated != claim_negated:
                 continue
-            if _contains_contiguous_subsequence(clause_tokens, val_tokens):
-                return True
-            clause_sig_tokens = [
-                tok for tok in clause_tokens if tok not in _GROUNDING_STOPWORDS
+
+            sig_positions = [
+                (idx, tok) for idx, tok in enumerate(clause_tokens) if tok not in _GROUNDING_STOPWORDS
             ]
-            if _contains_contiguous_subsequence(clause_sig_tokens, sig_tokens):
-                return True
+            clause_sig_tokens = [tok for _, tok in sig_positions]
+            val_sig_starts = _find_subsequence_starts(clause_sig_tokens, val_sig)
+            if not val_sig_starts:
+                continue
+
+            if type_offsets_in_val:
+                for val_start in val_sig_starts:
+                    for offset in type_offsets_in_val:
+                        if not _is_foreign_possessive_head(
+                            clause_tokens, sig_positions, val_start + offset, allowed_head_tokens
+                        ):
+                            return True
+                continue
+
+            type_sig_starts = _find_subsequence_starts(clause_sig_tokens, type_sig)
+            for type_start in type_sig_starts:
+                if _is_foreign_possessive_head(
+                    clause_tokens, sig_positions, type_start, allowed_head_tokens
+                ):
+                    continue
+                type_end = type_start + len(type_sig)
+                for val_start in val_sig_starts:
+                    if val_start < type_end:
+                        continue
+                    between_sig = clause_sig_tokens[type_end:val_start]
+                    if all(tok in allowed_bridge for tok in between_sig):
+                        return True
     return False
 
 
@@ -248,6 +319,10 @@ def verify_fact_source(
     fact_value: str,
     context: Optional[str] = None,
     paraphrase_attestation: Optional[str] = None,
+    paraphrase_approval_id: Optional[str] = None,
+    fact_id: Optional[int] = None,
+    expected_version: Optional[int] = None,
+    table_name: str = "user_facts_v2",
 ) -> Dict[str, Any]:
     """Confirm that the source conversation exists, is in scope, positively supports, and does not contradict."""
     clean_attestation: Optional[str] = None
@@ -255,6 +330,14 @@ def verify_fact_source(
         if not isinstance(paraphrase_attestation, str) or len(paraphrase_attestation.strip()) < 5:
             raise FactRemediationError("invalid_paraphrase_attestation")
         clean_attestation = paraphrase_attestation.strip()
+
+    clean_approval_id: Optional[str] = None
+    if paraphrase_approval_id is not None:
+        if not isinstance(paraphrase_approval_id, str) or not paraphrase_approval_id.strip():
+            raise FactRemediationError("invalid_paraphrase_approval_id")
+        clean_approval_id = paraphrase_approval_id.strip()
+        if clean_attestation is None:
+            raise FactRemediationError("paraphrase_attestation_required")
 
     source_id = parse_positive_int(source_conversation_id)
     if source_id is None:
@@ -329,7 +412,15 @@ def verify_fact_source(
                 "source_ref": source_ref,
             }
 
-    if _has_positive_participant_grounding(fact_value, user_input):
+    if _has_positive_participant_grounding(fact_type, fact_attribute, fact_value, user_input):
+        source_digest = compute_source_digest(
+            source_conversation_id=source_id,
+            agent_instance=agent_instance,
+            relation_id=relation_id,
+            participant_user_id=participant_user_id,
+            user_input=user_input,
+            ai_response=ai_response,
+        )
         return {
             "confirmed": True,
             "reason": None,
@@ -337,16 +428,51 @@ def verify_fact_source(
             "paraphrase_attested": False,
             "source_conversation_id": source_id,
             "source_ref": source_ref,
+            "source_digest": source_digest,
         }
+
     if clean_attestation is not None:
+        approval_check = verify_paraphrase_approval(
+            cursor,
+            approval_id=clean_approval_id,
+            attestation_text=clean_attestation,
+            table_name=table_name,
+            fact_id=fact_id,
+            expected_version=expected_version,
+            agent_instance=agent_instance,
+            relation_id=relation_id,
+            participant_user_id=participant_user_id,
+            fact_type=fact_type,
+            fact_attribute=fact_attribute,
+            new_value=fact_value,
+            context=context,
+            source_conversation_id=source_id,
+            user_input=user_input,
+            ai_response=ai_response,
+        )
+        if not approval_check["verified"]:
+            return {
+                "confirmed": False,
+                "reason": approval_check["reason"],
+                "match_mode": None,
+                "paraphrase_attested": False,
+                "source_conversation_id": source_id,
+                "source_ref": source_ref,
+            }
         return {
             "confirmed": True,
             "reason": None,
             "match_mode": "paraphrase_attested",
             "paraphrase_attested": True,
+            "paraphrase_approval_id": approval_check["approval_id"],
+            "approver_id": approval_check["approver_id"],
+            "paraphrase_attestation": clean_attestation,
+            "source_digest": approval_check["source_digest"],
+            "change_digest": approval_check["change_digest"],
             "source_conversation_id": source_id,
             "source_ref": source_ref,
         }
+
     return {
         "confirmed": False,
         "reason": "source_unconfirmed",

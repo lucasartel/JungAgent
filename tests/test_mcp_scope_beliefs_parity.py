@@ -21,7 +21,7 @@ for _name, _attr in (("openai", "OpenAI"), ("anthropic", "Anthropic")):
         sys.modules.setdefault(_name, _mod)
 
 from core.db.interiority_store import ensure_schema as ensure_interiority_schema
-from core.db.mcp_scope_probe import probe_mcp_scope
+from core.db.mcp_scope_probe import probe_mcp_scope_declared
 from core.db.relations import RelationsDatabaseMixin
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
@@ -139,7 +139,7 @@ def test_beliefs_parity_duplicates_old_refs_ties_and_weird_digits(tmp_path: Path
 
     ro = connect_read_only(str(db_path))
     try:
-        report = probe_mcp_scope(
+        report = probe_mcp_scope_declared(
             ro,
             agent_instance="inst-a",
             relation_id="rel-a1",
@@ -171,7 +171,7 @@ def test_beliefs_parity_duplicates_old_refs_ties_and_weird_digits(tmp_path: Path
 
     ro2 = connect_read_only(str(db_path))
     try:
-        ties_report = probe_mcp_scope(
+        ties_report = probe_mcp_scope_declared(
             ro2,
             agent_instance="inst-a",
             relation_id="rel-a1",
@@ -201,7 +201,7 @@ def test_beliefs_parity_duplicates_old_refs_ties_and_weird_digits(tmp_path: Path
 
     ro3 = connect_read_only(str(db_path))
     try:
-        broken_beliefs = probe_mcp_scope(
+        broken_beliefs = probe_mcp_scope_declared(
             ro3,
             agent_instance="inst-a",
             relation_id="rel-a1",

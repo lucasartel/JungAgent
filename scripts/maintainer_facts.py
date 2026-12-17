@@ -32,6 +32,7 @@ from core.db.fact_remediation import (
     SUPPORTED_FACT_TABLES,
     FactRemediationError,
     apply_fact_replacement,
+    approve_fact_paraphrase,
     parse_positive_int,
     preview_fact_remediation,
 )
@@ -61,6 +62,7 @@ def _add_common_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--confidence", default=None)
     parser.add_argument("--context", default=None)
     parser.add_argument("--paraphrase-attestation", default=None)
+    parser.add_argument("--paraphrase-approval-id", default=None)
     parser.add_argument("--pretty", action="store_true")
 
 
@@ -84,6 +86,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(apply_parser)
     apply_parser.add_argument("--new-value", required=True)
+
+    approve_parser = subparsers.add_parser(
+        "approve-paraphrase",
+        help="Record a verifiable paraphrase approval bound to source and change.",
+    )
+    approve_parser.add_argument("--db-path", required=True)
+    approve_parser.add_argument("--table", required=True, choices=SUPPORTED_FACT_TABLES)
+    approve_parser.add_argument("--fact-id", required=True)
+    approve_parser.add_argument("--expected-version", required=True)
+    approve_parser.add_argument("--agent-instance", required=True)
+    approve_parser.add_argument("--relation-id", required=True)
+    approve_parser.add_argument("--participant-user-id", required=True)
+    approve_parser.add_argument("--source-conversation-id", required=True)
+    approve_parser.add_argument("--new-value", required=True)
+    approve_parser.add_argument("--approver-id", required=True)
+    approve_parser.add_argument("--paraphrase-attestation", required=True)
+    approve_parser.add_argument("--context", default=None)
+    approve_parser.add_argument("--ttl-seconds", default=None)
+    approve_parser.add_argument("--pretty", action="store_true")
     return parser
 
 
@@ -116,7 +137,7 @@ def _validate_args(args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], 
             return None, _error_payload(mode, "invalid_source_conversation_id", "source_conversation_id")
 
     confidence: Optional[float] = None
-    if args.confidence is not None:
+    if getattr(args, "confidence", None) is not None:
         try:
             confidence = float(args.confidence)
         except (TypeError, ValueError):
@@ -124,7 +145,7 @@ def _validate_args(args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], 
         if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
             return None, _error_payload(mode, "invalid_confidence", "confidence")
 
-    if mode == "apply":
+    if mode in ("apply", "approve-paraphrase"):
         if not isinstance(args.new_value, str) or not args.new_value.strip():
             return None, _error_payload(mode, "new_value_required", "new_value")
 
@@ -133,6 +154,26 @@ def _validate_args(args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], 
         if not isinstance(args.paraphrase_attestation, str) or len(args.paraphrase_attestation.strip()) < 5:
             return None, _error_payload(mode, "invalid_paraphrase_attestation", "paraphrase_attestation")
         paraphrase_attestation = args.paraphrase_attestation.strip()
+
+    paraphrase_approval_id: Optional[str] = None
+    if getattr(args, "paraphrase_approval_id", None) is not None:
+        raw_approval_id = args.paraphrase_approval_id
+        if not isinstance(raw_approval_id, str) or not raw_approval_id.strip():
+            return None, _error_payload(mode, "invalid_paraphrase_approval_id", "paraphrase_approval_id")
+        paraphrase_approval_id = raw_approval_id.strip()
+        if paraphrase_attestation is None:
+            return None, _error_payload(mode, "paraphrase_attestation_required", "paraphrase_attestation")
+
+    approver_id: Optional[str] = None
+    ttl_seconds: Optional[int] = None
+    if mode == "approve-paraphrase":
+        if not isinstance(args.approver_id, str) or len(args.approver_id.strip()) < 2:
+            return None, _error_payload(mode, "invalid_approver_id", "approver_id")
+        approver_id = args.approver_id.strip()
+        if args.ttl_seconds is not None:
+            ttl_seconds = parse_positive_int(args.ttl_seconds)
+            if ttl_seconds is None:
+                return None, _error_payload(mode, "invalid_ttl_seconds", "ttl_seconds")
 
     db_path = args.db_path if isinstance(args.db_path, str) else ""
     if not db_path:
@@ -144,7 +185,7 @@ def _validate_args(args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], 
     if not resolved_db.is_file():
         return None, _error_payload(mode, "database_not_found", "db_path")
 
-    return {
+    base_payload: Dict[str, Any] = {
         "mode": mode,
         "db_path": db_path,
         "table": str(args.table),
@@ -155,10 +196,16 @@ def _validate_args(args: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], 
         "participant_user_id": args.participant_user_id.strip(),
         "new_value": args.new_value.strip() if isinstance(args.new_value, str) and args.new_value.strip() else args.new_value,
         "source_conversation_id": source_conv_id,
-        "confidence": confidence,
         "context": args.context,
         "paraphrase_attestation": paraphrase_attestation,
-    }, None
+    }
+    if mode == "approve-paraphrase":
+        base_payload["approver_id"] = approver_id
+        base_payload["ttl_seconds"] = ttl_seconds
+        return base_payload, None
+    base_payload["confidence"] = confidence
+    base_payload["paraphrase_approval_id"] = paraphrase_approval_id
+    return base_payload, None
 
 
 def run(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
@@ -170,6 +217,8 @@ def run(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     try:
         if mode == "preview":
             return preview_fact_remediation(**validated), 0
+        if mode == "approve-paraphrase":
+            return approve_fact_paraphrase(**validated), 0
         return apply_fact_replacement(**validated), 0
     except FactRemediationError as exc:
         logger.warning("maintainer_facts refused mode=%s code=%s", mode, exc.code)

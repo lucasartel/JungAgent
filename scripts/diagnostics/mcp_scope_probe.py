@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -26,7 +27,11 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from core.db.interiority_store import DEFAULT_CONTEXT_LIMIT, MAX_CONTEXT_ITEMS
 from core.db.knowledge_questions import MAX_QUESTION_SEARCH_LIMIT
-from core.db.mcp_scope_probe import DEFAULT_QUESTION_QUERY_LIMIT, probe_mcp_scope
+from core.db.mcp_scope_probe import (
+    DEFAULT_QUESTION_QUERY_LIMIT,
+    probe_mcp_scope_authenticated,
+    probe_mcp_scope_declared,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +63,17 @@ def build_parser() -> argparse.ArgumentParser:
             "beliefs (agent_identity_core) and historical questions (knowledge_gaps)."
         ),
     )
-    parser.add_argument("--agent-instance", required=True)
-    parser.add_argument("--relation-id", required=True)
-    parser.add_argument("--participant-user-id", required=True)
+    parser.add_argument(
+        "--scope-mode",
+        choices=("authenticated", "declared"),
+        default="authenticated",
+        help="Use 'authenticated' (bound transport credential) or 'declared' (offline identifier check).",
+    )
+    parser.add_argument("--credential", default=None)
+    parser.add_argument("--credential-env", default=None)
+    parser.add_argument("--agent-instance", default=None)
+    parser.add_argument("--relation-id", default=None)
+    parser.add_argument("--participant-user-id", default=None)
     parser.add_argument("--db-path", required=True)
     parser.add_argument("--context-limit", default=str(DEFAULT_CONTEXT_LIMIT))
     parser.add_argument("--question-query-limit", default=str(DEFAULT_QUESTION_QUERY_LIMIT))
@@ -82,11 +95,45 @@ def _parse_bounded_int(value: Any, *, minimum: int, maximum: int) -> Optional[in
     return parsed if minimum <= parsed <= maximum else None
 
 
+def _resolve_credential(args: argparse.Namespace) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    has_raw = args.credential is not None
+    has_env = args.credential_env is not None
+    if args.scope_mode == "declared":
+        if has_raw or has_env:
+            return None, _error("credential_not_allowed_in_declared_mode", "scope_mode")
+        return None, None
+    if has_raw and has_env:
+        return None, _error("ambiguous_credential_source", "credential")
+    if has_env:
+        env_name = str(args.credential_env or "").strip()
+        if not env_name:
+            return None, _error("transport_identity_required", "credential_env")
+        secret = str(os.environ.get(env_name, "")).strip()
+        if not secret:
+            return None, _error("transport_identity_required", "credential_env")
+        return secret, None
+    if has_raw:
+        secret = str(args.credential or "").strip()
+        if not secret:
+            return None, _error("transport_identity_required", "credential")
+        return secret, None
+    return None, _error("transport_identity_required", "credential")
+
+
 def validate_args(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
-    for flag in ("agent_instance", "relation_id", "participant_user_id"):
-        val = getattr(args, flag, None)
-        if not isinstance(val, str) or not val.strip():
-            return _error("missing_scope_field", flag)
+    _, cred_err = _resolve_credential(args)
+    if cred_err is not None:
+        return cred_err
+    if args.scope_mode == "declared":
+        for flag in ("agent_instance", "relation_id", "participant_user_id"):
+            val = getattr(args, flag, None)
+            if not isinstance(val, str) or not val.strip():
+                return _error("missing_scope_field", flag)
+    else:
+        for flag in ("agent_instance", "relation_id", "participant_user_id"):
+            val = getattr(args, flag, None)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                return _error("missing_scope_field", flag)
     if _parse_bounded_int(args.context_limit, minimum=1, maximum=MAX_CONTEXT_ITEMS) is None:
         return _error("invalid_context_limit", "context_limit")
     if (
@@ -153,7 +200,22 @@ def run(
         return _error("database_snapshot_failed"), 1
 
     try:
-        payload = probe_mcp_scope(
+        if args.scope_mode == "authenticated":
+            secret, _ = _resolve_credential(args)
+            payload = probe_mcp_scope_authenticated(
+                connection,
+                credential=secret,
+                agent_instance=args.agent_instance.strip() if args.agent_instance else None,
+                relation_id=args.relation_id.strip() if args.relation_id else None,
+                participant_user_id=(
+                    args.participant_user_id.strip() if args.participant_user_id else None
+                ),
+                context_limit=context_limit,
+                question_query_limit=query_limit,
+                focus=str(args.focus or ""),
+            )
+            return payload, (1 if payload.get("refused") else 0)
+        payload = probe_mcp_scope_declared(
             connection,
             agent_instance=args.agent_instance.strip(),
             relation_id=args.relation_id.strip(),

@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 from core.db.derived_corrections import ensure_schema as ensure_corrections_schema
 from core.db.interiority_store import ensure_schema as ensure_interiority_schema
 from core.db.relations import RelationsDatabaseMixin
+from engines.transport_identity import issue_transport_credential, revoke_transport_credential
 from scripts.remote_db_probe import PROBES, connect_read_only
 
 
@@ -157,6 +158,7 @@ def test_remote_db_probe_uri_escaping_trailing_space_and_huge_digit_limit(tmp_pa
             sys.executable,
             str(ROOT / "scripts" / "remote_db_probe.py"),
             "mcp_scope",
+            "--scope-mode", "declared",
             "--agent-instance", "inst-a",
             "--relation-id", "rel-a1",
             "--participant-user-id", "user-a",
@@ -192,6 +194,7 @@ def test_remote_db_probe_uri_escaping_trailing_space_and_huge_digit_limit(tmp_pa
             sys.executable,
             str(ROOT / "scripts" / "remote_db_probe.py"),
             "mcp_scope",
+            "--scope-mode", "declared",
             "--agent-instance", "inst-a",
             "--relation-id", "rel-a1",
             "--participant-user-id", "user-a",
@@ -224,6 +227,7 @@ def test_remote_db_probe_uri_escaping_trailing_space_and_huge_digit_limit(tmp_pa
                 sys.executable,
                 str(ROOT / "scripts" / "remote_db_probe.py"),
                 "mcp_scope",
+                "--scope-mode", "declared",
                 "--agent-instance", "inst-a",
                 "--relation-id", "rel-a1",
                 "--participant-user-id", "user-a",
@@ -270,6 +274,7 @@ def test_remote_db_probe_resolves_symlink_parent_traversal(tmp_path: Path):
             sys.executable,
             str(ROOT / "scripts" / "remote_db_probe.py"),
             "mcp_scope",
+            "--scope-mode", "declared",
             "--agent-instance", "inst-a",
             "--relation-id", "rel-a1",
             "--participant-user-id", "user-a",
@@ -294,6 +299,7 @@ def test_remote_db_probe_resolves_symlink_parent_traversal(tmp_path: Path):
             sys.executable,
             str(ROOT / "scripts" / "remote_db_probe.py"),
             "mcp_scope",
+            "--scope-mode", "declared",
             "--agent-instance", "inst-a",
             "--relation-id", "rel-a1",
             "--participant-user-id", "user-a",
@@ -309,3 +315,90 @@ def test_remote_db_probe_resolves_symlink_parent_traversal(tmp_path: Path):
     assert json.loads(missing_proc.stdout)["error"] == "database_not_found"
     assert not target_db.exists()
     assert _sha256(home_db) == home_hash
+
+
+def test_remote_db_probe_authenticated_mode_requires_valid_bound_credential(tmp_path: Path):
+    db_path = tmp_path / "auth_cli.db"
+    _seed_cli_db(db_path, question_count=7)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    db = _TestDB(conn, "inst-a")
+    valid = issue_transport_credential(
+        db,
+        agent_instance="inst-a",
+        participant_user_id="user-a",
+        relation_id="rel-a1",
+    )
+    revoked = issue_transport_credential(
+        db,
+        agent_instance="inst-a",
+        participant_user_id="user-a",
+        relation_id="rel-a1",
+    )
+    assert revoke_transport_credential(db, revoked["credential_id"]) is True
+    conn.close()
+
+    env = _cli_env(tmp_path)
+    missing_cred = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "remote_db_probe.py"),
+            "mcp_scope",
+            "--db-path", str(db_path),
+            "--agent-instance", "inst-a",
+            "--relation-id", "rel-a1",
+            "--participant-user-id", "user-a",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert missing_cred.returncode == 1
+    assert json.loads(missing_cred.stdout)["error"] == "transport_identity_required"
+
+    rev_env = dict(env)
+    rev_env["TEST_PROBE_SECRET"] = revoked["secret"]
+    revoked_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "remote_db_probe.py"),
+            "mcp_scope",
+            "--db-path", str(db_path),
+            "--credential-env", "TEST_PROBE_SECRET",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=rev_env,
+        timeout=60,
+    )
+    assert revoked_proc.returncode == 1
+    rev_payload = json.loads(revoked_proc.stdout)
+    assert rev_payload["refused"] is True
+    assert rev_payload["reason"] == "transport_identity_unproven"
+
+    ok_env = dict(env)
+    ok_env["TEST_PROBE_SECRET"] = valid["secret"]
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "remote_db_probe.py"),
+            "mcp_scope",
+            "--db-path", str(db_path),
+            "--credential-env", "TEST_PROBE_SECRET",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=ok_env,
+        timeout=60,
+    )
+    assert ok_proc.returncode == 0
+    ok_payload = json.loads(ok_proc.stdout)
+    assert ok_payload["refused"] is False
+    assert ok_payload["scope"]["verification_mode"] == "transport_credential"
+    assert ok_payload["scope"]["credential_verified"] is True
+    assert ok_payload["questions"]["counts_by_scope"]["target_relation"]["total"] == 7

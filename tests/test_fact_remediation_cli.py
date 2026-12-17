@@ -257,7 +257,7 @@ def test_cli_preview_and_apply_subprocess(tmp_path: Path):
     assert bad_proc.returncode == 2
     assert "SEGREDO_TOKEN" not in bad_proc.stderr
 
-    att_proc = subprocess.run(
+    unapproved_att = subprocess.run(
         [
             sys.executable,
             str(ROOT / "scripts" / "maintainer_facts.py"),
@@ -280,10 +280,78 @@ def test_cli_preview_and_apply_subprocess(tmp_path: Path):
         env=env,
         timeout=60,
     )
+    assert unapproved_att.returncode == 1
+    assert json.loads(unapproved_att.stdout)["error"] == "paraphrase_approval_required"
+
+    approve_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "maintainer_facts.py"),
+            "approve-paraphrase",
+            "--db-path", str(db_path),
+            "--table", "user_facts_v2",
+            "--fact-id", str(apply_json["new_fact_id"]),
+            "--expected-version", "2",
+            "--agent-instance", "inst-a",
+            "--relation-id", "rel-a1",
+            "--participant-user-id", "user-a",
+            "--new-value", "contrato encerrado definitivamente",
+            "--source-conversation-id", "1",
+            "--approver-id", "maintainer-alice",
+            "--paraphrase-attestation", "mantenedor confirma parafrase de revogacao",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
+    assert approve_proc.returncode == 0
+    approval_json = json.loads(approve_proc.stdout)
+    assert approval_json["status"] == "approved"
+
+    att_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "maintainer_facts.py"),
+            "apply",
+            "--db-path", str(db_path),
+            "--table", "user_facts_v2",
+            "--fact-id", str(apply_json["new_fact_id"]),
+            "--expected-version", "2",
+            "--agent-instance", "inst-a",
+            "--relation-id", "rel-a1",
+            "--participant-user-id", "user-a",
+            "--new-value", "contrato encerrado definitivamente",
+            "--source-conversation-id", "1",
+            "--confidence", "0.0",
+            "--paraphrase-attestation", "mantenedor confirma parafrase de revogacao",
+            "--paraphrase-approval-id", approval_json["approval_id"],
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=env,
+        timeout=60,
+    )
     assert att_proc.returncode == 0
     att_json = json.loads(att_proc.stdout)
     assert att_json["confidence"] == 0.0
+    assert att_json["attestation_preserved"] is True
     assert att_json["source_verification"]["paraphrase_attested"] is True
+    assert att_json["source_verification"]["paraphrase_approval_id"] == approval_json["approval_id"]
+
+    conn = sqlite3.connect(str(db_path))
+    saved_att = conn.execute(
+        "SELECT approval_id, approver_id, paraphrase_attestation FROM fact_remediation_attestations WHERE fact_id = ?",
+        (att_json["new_fact_id"],),
+    ).fetchone()
+    conn.close()
+    assert saved_att == (
+        approval_json["approval_id"],
+        "maintainer-alice",
+        "mantenedor confirma parafrase de revogacao",
+    )
 
 
 def test_cli_preserves_trailing_space_db_path_without_touching_sibling(tmp_path: Path):
