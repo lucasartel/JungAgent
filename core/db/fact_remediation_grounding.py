@@ -354,12 +354,6 @@ def _classify_participant_grounding(
         unquoted = _unquoted_sentence(sentence)
         if not unquoted or "?" in unquoted:
             continue
-        unquoted_tokens = _TOKEN_RE.findall(unquoted)
-        if any(
-            tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
-            for tok in unquoted_tokens
-        ):
-            continue
         matched_positive_clause = False
         undermined_in_sentence = False
         sentence_chain_active = False
@@ -367,6 +361,10 @@ def _classify_participant_grounding(
             clause_tokens = _TOKEN_RE.findall(clause)
             if not clause_tokens:
                 continue
+            clause_has_modality = any(
+                tok in _MODALITY_AMBIGUITY_TOKENS and tok not in claim_tokens
+                for tok in _strip_correction_markers(clause_tokens, claim_tokens)
+            )
             _, clause_matches_same = _sentence_targets_claim(
                 clause,
                 type_sig=type_sig,
@@ -385,7 +383,7 @@ def _classify_participant_grounding(
             clause_has_refutation = _clause_has_explicit_refutation(
                 clause_tokens, claim_tokens, claim_negated
             )
-            if clause_matches_same and not clause_has_refutation:
+            if (not clause_has_modality) and clause_matches_same and not clause_has_refutation:
                 matched_positive_clause = True
                 sentence_chain_active = True
                 continue
