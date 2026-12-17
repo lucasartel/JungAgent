@@ -55,14 +55,13 @@ def _resolve_clause_modality(
     allow_new_pending: bool = True,
 ) -> tuple[bool, bool, bool]:
     """Return ``(effective_has_modality, next_pending_modality, should_skip_clause)``."""
-    if pending_modality and _is_parenthetical_epistemic_clause(
-        stripped_tokens, claim_tokens
-    ):
+    is_epistemic = _is_parenthetical_epistemic_clause(stripped_tokens, claim_tokens)
+    if is_epistemic and (pending_modality or allow_new_pending):
         return True, True, True
     has_modality, is_isolated = _clause_modality_state(stripped_tokens, claim_tokens)
     if is_isolated and allow_new_pending:
         return True, True, True
-    return has_modality or pending_modality, False, False
+    return has_modality or is_epistemic or pending_modality, False, False
 
 
 def _is_foreign_possessive_head(

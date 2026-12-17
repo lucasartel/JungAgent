@@ -289,6 +289,10 @@ def test_multiline_quotes_scoped_refutations_and_clause_questions(tmp_path: Path
         (91, "Talvez, se não me engano, a sede da empresa fica em Curitiba."),
         (92, "Talvez, pelo que lembro, a sede da empresa fica em Curitiba."),
         (93, "A sede da empresa fica em Curitiba. Talvez, pelo que lembro, a sede da empresa não fique em Curitiba."),
+        (94, "Pelo que lembro, a sede da empresa fica em Curitiba."),
+        (95, "Se não me engano, a sede da empresa fica em Curitiba."),
+        (96, "Talvez, pelo que eu ainda lembro, a sede da empresa fica em Curitiba."),
+        (97, "A sede da empresa fica em Curitiba. Pelo que lembro, a sede da empresa não fica em Curitiba."),
     ]
     accepted_cases = [
         (70, "A sede da empresa fica em Curitiba, mas o endereço do fornecedor é falso"),

@@ -166,7 +166,9 @@ _PARENTHETICAL_EPISTEMIC_PHRASES: frozenset[tuple[str, ...]] = frozenset(
         ("se", "nao", "me", "engano"),
         ("se", "eu", "nao", "me", "engano"),
         ("se", "nao", "estou", "enganado"),
+        ("se", "eu", "nao", "estou", "enganado"),
         ("se", "nao", "estou", "enganada"),
+        ("se", "eu", "nao", "estou", "enganada"),
         ("se", "nao", "me", "falha", "a", "memoria"),
         ("pelo", "que", "lembro"),
         ("pelo", "que", "eu", "lembro"),
@@ -174,7 +176,9 @@ _PARENTHETICAL_EPISTEMIC_PHRASES: frozenset[tuple[str, ...]] = frozenset(
         ("pelo", "que", "sei"),
         ("pelo", "que", "eu", "sei"),
         ("ate", "onde", "sei"),
+        ("ate", "onde", "eu", "sei"),
         ("ate", "onde", "me", "lembro"),
+        ("ate", "onde", "eu", "me", "lembro"),
         ("que", "eu", "saiba"),
         ("que", "eu", "me", "lembre"),
         ("ao", "que", "parece"),
@@ -375,17 +379,21 @@ def _strip_correction_markers(tokens: list[str], claim_tokens: set[str]) -> list
     return remaining
 
 
+_EPISTEMIC_OPTIONAL_MODIFIERS: frozenset[str] = frozenset({"ainda", "ja", "bem"})
+
+
 def _is_parenthetical_epistemic_clause(
     tokens: list[str],
     claim_tokens: set[str],
 ) -> bool:
     """Return True when ``tokens`` form a parenthetical epistemic or memory hedge."""
-    if not tokens:
+    if not tokens or any(tok in claim_tokens for tok in tokens):
         return False
     phrase = tuple(tokens)
-    return phrase in _PARENTHETICAL_EPISTEMIC_PHRASES and not any(
-        tok in claim_tokens for tok in phrase
-    )
+    if phrase in _PARENTHETICAL_EPISTEMIC_PHRASES:
+        return True
+    reduced = tuple(tok for tok in tokens if tok not in _EPISTEMIC_OPTIONAL_MODIFIERS)
+    return bool(reduced) and reduced in _PARENTHETICAL_EPISTEMIC_PHRASES
 
 
 def _clause_negates_truth(clause_tokens: list[str], claim_tokens: set[str]) -> bool:
