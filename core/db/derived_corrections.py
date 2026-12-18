@@ -54,8 +54,10 @@ ACTIONS = frozenset({ACTION_CORRECTION, ACTION_RETRACTION})
 TARGET_KIND_EXPERIENCE = "experience"
 TARGET_KIND_QUESTION = "question"
 TARGET_KIND_ELABORATION = "elaboration"
+TARGET_KIND_CYCLE_PHASE = "cycle_phase"
 TARGET_KINDS = frozenset(
-    {TARGET_KIND_EXPERIENCE, TARGET_KIND_QUESTION, TARGET_KIND_ELABORATION}
+    {TARGET_KIND_EXPERIENCE, TARGET_KIND_QUESTION, TARGET_KIND_ELABORATION,
+     TARGET_KIND_CYCLE_PHASE}
 )
 KIND_VOICE = "voice"
 RECORD_KINDS = TARGET_KINDS | {KIND_VOICE}
@@ -300,6 +302,7 @@ def load_target(
         TARGET_KIND_EXPERIENCE: ("interiority_experiences", None),
         TARGET_KIND_QUESTION: ("knowledge_gaps", "question_kind"),
         TARGET_KIND_ELABORATION: ("interiority_elaborations", None),
+        TARGET_KIND_CYCLE_PHASE: ("consciousness_loop_phase_results", None),
     }
     table, required_col = tables[target_kind]
     row = db.conn.execute(
@@ -308,9 +311,10 @@ def load_target(
     if row is None or (required_col and row[required_col] is None):
         raise ValueError("correction_target_not_found")
     data = dict(row)
-    if str(data.get("agent_instance") or "") != str(agent_instance) or str(
+    wrong_relation = target_kind != TARGET_KIND_CYCLE_PHASE and str(
         data.get("origin_relation_id") or ""
-    ) != str(origin_relation_id or ""):
+    ) != str(origin_relation_id or "")
+    if str(data.get("agent_instance") or "") != str(agent_instance) or wrong_relation:
         logger.warning(
             "derived_corrections: alvo fora do escopo recusado kind=%s id=%s",
             target_kind,

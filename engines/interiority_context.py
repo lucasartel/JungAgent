@@ -364,6 +364,7 @@ def _read_scope_context(
             participant_user_id=participant_user_id,
             content=coro.get("content"),
         )
+
         anchors_valid = _anchors_currently_valid(anchor_support)
         items.append(
             {
@@ -396,6 +397,17 @@ def _read_scope_context(
             }
         )
 
+    # Instance-owned results still require an eligible Relation for this
+    # authenticated instance. Dreams remain outside the M5 gate.
+    from engines.cycle_phase_context import phase_context_items
+    phase_context = phase_context_items(
+        db, instance=str(scope.get("instance") or ""),
+        relation=str(scope.get("relation") or ""),
+        participant=participant_user_id, focus=str(focus or "").strip(),
+        limit=max_items + 1,
+    )
+    items.extend(phase_context["items"])
+
     # Calculado sobre o total buscado (antes do recorte): qualquer item alem
     # de `max_items` — mesmo vindo de uma unica categoria — declara o corte.
     truncated = len(items) > max_items
@@ -425,6 +437,7 @@ def _read_scope_context(
         },
         "out_of_personal_scope": out_of_scope,
         "correction_withheld": withheld,
+        "cycle_phase_status": phase_context["status"],
         "note": (
             "recorte limitado e rotulado por escopo; ausencia aqui NAO "
             "significa ausencia fora do escopo (ver out_of_personal_scope); "
