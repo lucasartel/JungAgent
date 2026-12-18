@@ -1,0 +1,92 @@
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+
+from engines.instance_consciousness_scheduler import (
+    _claim_lease,
+    _release_lease,
+    ensure_scheduler_schema,
+    scheduled_instance_ids,
+    sync_scheduled_instances,
+)
+
+
+class _DB:
+    def __init__(self, rows):
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._lock = threading.RLock()
+        self.rows = rows
+
+    def list_agent_instances(self, *, status=None):
+        return [row for row in self.rows if status is None or row["status"] == status]
+
+
+def test_scheduler_keeps_legacy_instance_and_requires_persisted_opt_in_for_others():
+    db = _DB([
+        {"instance_id": "jung_v1", "status": "active", "consciousness_loop_enabled": 0},
+        {"instance_id": "test_alpha", "status": "active", "consciousness_loop_enabled": 0},
+        {"instance_id": "test_beta", "status": "active", "consciousness_loop_enabled": 1},
+        {"instance_id": "test_paused", "status": "paused", "consciousness_loop_enabled": 1},
+    ])
+    assert scheduled_instance_ids(db, legacy_instance="jung_v1") == ["jung_v1", "test_beta"]
+
+
+def test_scheduler_isolates_instance_view_and_continues_after_failure():
+    db = _DB([
+        {"instance_id": "alpha", "status": "active", "consciousness_loop_enabled": 1},
+        {"instance_id": "beta", "status": "active", "consciousness_loop_enabled": 1},
+    ])
+    seen = []
+
+    class Manager:
+        def __init__(self, scoped_db, instance_id):
+            assert scoped_db.agent_instance == instance_id
+            seen.append(instance_id)
+
+        def sync_loop(self, *_args):
+            if self_instance[0] == "alpha" and failures["alpha"]:
+                failures["alpha"] = False
+                raise RuntimeError("synthetic failure")
+            return {"action": "advanced"}
+
+    self_instance = [None]
+    failures = {"alpha": True}
+    def factory(scoped_db, instance_id):
+        self_instance[0] = instance_id
+        return Manager(scoped_db, instance_id)
+
+    outcomes = sync_scheduled_instances(db, legacy_instance="legacy", manager_factory=factory)
+    assert [outcome["status"] for outcome in outcomes] == ["failed", "completed"]
+    assert seen == ["alpha", "beta"]
+    assert outcomes[1]["result"]["action"] == "advanced"
+
+    retry_outcomes = sync_scheduled_instances(db, legacy_instance="legacy", manager_factory=factory)
+    assert [outcome["status"] for outcome in retry_outcomes] == ["completed", "completed"]
+    assert seen == ["alpha", "beta", "alpha", "beta"]
+
+
+def test_scheduler_lease_is_exclusive_and_expired_lease_recovers():
+    db = _DB([])
+    ensure_scheduler_schema(db)
+    assert _claim_lease(db, "alpha", "owner-a")
+    assert not _claim_lease(db, "alpha", "owner-b")
+    expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    db.conn.execute(
+        "UPDATE consciousness_loop_scheduler_leases SET lease_until=? WHERE agent_instance=?",
+        (expired, "alpha"),
+    )
+    db.conn.commit()
+    assert _claim_lease(db, "alpha", "owner-b")
+    _release_lease(db, "alpha", "owner-b")
+    assert _claim_lease(db, "alpha", "owner-c")
+
+
+def test_world_sources_keep_instance_caches_separate(tmp_path):
+    from world_consciousness import WorldConsciousnessFetcher
+
+    alpha = WorldConsciousnessFetcher(cache_dir=str(tmp_path), agent_instance="alpha")
+    beta = WorldConsciousnessFetcher(cache_dir=str(tmp_path), agent_instance="beta")
+    assert alpha.cache_file != beta.cache_file
+    assert alpha.history_file != beta.history_file
+    assert alpha.agent_instance == "alpha"
+    assert beta.agent_instance == "beta"

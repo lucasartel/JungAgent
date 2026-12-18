@@ -784,9 +784,14 @@ class TestRelationalStateLoopClosure:
         monkeypatch.setitem(sys.modules, "agent_identity_context_builder", identity_module)
 
         world_module = types.ModuleType("world_consciousness")
-        world_module.world_consciousness = types.SimpleNamespace(
-            get_world_state=lambda force_refresh=False: {}
-        )
+        class _FakeWorldFetcher:
+            def __init__(self, agent_instance=None):
+                self.agent_instance = agent_instance
+
+            def get_world_state(self, force_refresh=False):
+                return {}
+
+        world_module.WorldConsciousnessFetcher = _FakeWorldFetcher
         monkeypatch.setitem(sys.modules, "world_consciousness", world_module)
 
         class _FakeWillEngine:

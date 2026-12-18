@@ -1,0 +1,159 @@
+"""Opt-in, instance-scoped runner for the persisted consciousness loop."""
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from core.db.db_lock import db_lock
+
+logger = logging.getLogger(__name__)
+_LEASE_SECONDS = 180
+_HEARTBEAT_SECONDS = 30
+_local_locks: dict[str, threading.Lock] = {}
+_local_locks_guard = threading.Lock()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _local_lock(instance_id: str) -> threading.Lock:
+    with _local_locks_guard:
+        return _local_locks.setdefault(instance_id, threading.Lock())
+
+
+def ensure_scheduler_schema(db: Any) -> None:
+    """Create the durable lease table. Expired leases are recoverable after restart."""
+    with db_lock(db), db.conn:
+        db.conn.execute(
+            """CREATE TABLE IF NOT EXISTS consciousness_loop_scheduler_leases (
+                agent_instance TEXT PRIMARY KEY,
+                owner_token TEXT,
+                lease_until TEXT,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+
+
+def scheduled_instance_ids(db: Any, *, legacy_instance: str) -> list[str]:
+    """Keep the configured legacy cycle; other instances require persisted opt-in."""
+    rows = db.list_agent_instances(status="active")
+    result = []
+    for row in rows:
+        instance_id = str(row.get("instance_id") or "").strip()
+        if not instance_id:
+            continue
+        if instance_id == legacy_instance or bool(row.get("consciousness_loop_enabled")):
+            result.append(instance_id)
+    return result
+
+
+def _claim_lease(db: Any, instance_id: str, owner: str) -> bool:
+    now = _now()
+    expiry = now + timedelta(seconds=_LEASE_SECONDS)
+    with db_lock(db), db.conn:
+        cursor = db.conn.execute(
+            """INSERT INTO consciousness_loop_scheduler_leases
+                   (agent_instance, owner_token, lease_until, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(agent_instance) DO UPDATE SET
+                   owner_token=excluded.owner_token,
+                   lease_until=excluded.lease_until,
+                   updated_at=excluded.updated_at
+               WHERE consciousness_loop_scheduler_leases.owner_token IS NULL
+                  OR consciousness_loop_scheduler_leases.lease_until IS NULL
+                  OR consciousness_loop_scheduler_leases.lease_until <= ?""",
+            (instance_id, owner, expiry.isoformat(), now.isoformat(), now.isoformat()),
+        )
+        return cursor.rowcount == 1
+
+
+def _renew_lease(db: Any, instance_id: str, owner: str) -> bool:
+    now = _now()
+    with db_lock(db), db.conn:
+        cursor = db.conn.execute(
+            """UPDATE consciousness_loop_scheduler_leases
+               SET lease_until=?, updated_at=?
+               WHERE agent_instance=? AND owner_token=?""",
+            ((now + timedelta(seconds=_LEASE_SECONDS)).isoformat(), now.isoformat(), instance_id, owner),
+        )
+        return cursor.rowcount == 1
+
+
+def _release_lease(db: Any, instance_id: str, owner: str) -> None:
+    now = _now()
+    with db_lock(db), db.conn:
+        db.conn.execute(
+            """UPDATE consciousness_loop_scheduler_leases
+               SET owner_token=NULL, lease_until=NULL, updated_at=?
+               WHERE agent_instance=? AND owner_token=?""",
+            (now.isoformat(), instance_id, owner),
+        )
+
+
+class _InstanceDatabaseView:
+    """Delegate database operations while giving legacy engines an explicit scope."""
+
+    def __init__(self, db: Any, instance_id: str):
+        self._db = db
+        self.agent_instance = instance_id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._db, name)
+
+
+def _run_one(db: Any, instance_id: str, manager_factory: Callable) -> dict:
+    lock = _local_lock(instance_id)
+    if not lock.acquire(blocking=False):
+        return {"instance_id": instance_id, "status": "skipped", "reason": "local_run_in_progress"}
+    owner = uuid.uuid4().hex
+    heartbeat_stop = threading.Event()
+    heartbeat_lost = threading.Event()
+    if not _claim_lease(db, instance_id, owner):
+        lock.release()
+        return {"instance_id": instance_id, "status": "skipped", "reason": "lease_held"}
+
+    def heartbeat() -> None:
+        while not heartbeat_stop.wait(_HEARTBEAT_SECONDS):
+            try:
+                if not _renew_lease(db, instance_id, owner):
+                    heartbeat_lost.set()
+                    return
+            except Exception:
+                logger.exception("Consciousness loop lease renewal failed for instance %s", instance_id)
+                heartbeat_lost.set()
+                return
+
+    thread = threading.Thread(target=heartbeat, name=f"loop-lease-{instance_id}", daemon=True)
+    thread.start()
+    try:
+        manager = manager_factory(_InstanceDatabaseView(db, instance_id), instance_id)
+        result = manager.sync_loop("scheduled_trigger", True)
+        return {"instance_id": instance_id, "status": "completed", "result": result,
+                "lease_lost": heartbeat_lost.is_set()}
+    except Exception as exc:
+        logger.exception("Consciousness loop failed for instance %s", instance_id)
+        return {"instance_id": instance_id, "status": "failed", "error": str(exc),
+                "lease_lost": heartbeat_lost.is_set()}
+    finally:
+        heartbeat_stop.set()
+        thread.join(timeout=_HEARTBEAT_SECONDS + 1)
+        try:
+            _release_lease(db, instance_id, owner)
+        finally:
+            lock.release()
+
+
+def sync_scheduled_instances(db: Any, *, legacy_instance: str, manager_factory: Callable | None = None) -> list[dict]:
+    """Run eligible instances independently; one failure never prevents the next."""
+    if manager_factory is None:
+        from consciousness_loop import ConsciousnessLoopManager
+        manager_factory = ConsciousnessLoopManager
+    ensure_scheduler_schema(db)
+    outcomes = []
+    for instance_id in scheduled_instance_ids(db, legacy_instance=legacy_instance):
+        outcomes.append(_run_one(db, instance_id, manager_factory))
+    return outcomes

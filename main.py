@@ -437,9 +437,10 @@ async def lifespan(app: FastAPI):
     logger.info("✅ Scheduler de Pressão Psíquica / Will Pulse agendado!")
 
     async def consciousness_loop_scheduler():
-        """Mantem o Loop de Consciencia sincronizado com o relogio proprio."""
+        """Sincroniza ciclos isolados por instância, mantendo o ciclo legado."""
         from telegram_bot import bot_state
-        from consciousness_loop import ConsciousnessLoopManager
+        from engines.instance_consciousness_scheduler import sync_scheduled_instances
+        from instance_config import AGENT_INSTANCE
 
         logger.info("⏳ [LOOP] Aguardando 1 min antes da primeira sincronizacao do Loop de Consciencia...")
         await asyncio.sleep(60)
@@ -447,14 +448,19 @@ async def lifespan(app: FastAPI):
         while True:
             try:
                 if getattr(bot_state, "db", None) is not None:
-                    manager = ConsciousnessLoopManager(bot_state.db)
-                    result = await asyncio.to_thread(manager.sync_loop, "scheduled_trigger", True)
-                    logger.info(
-                        "🧭 [LOOP] Sync concluido: action=%s cycle_id=%s phase=%s",
-                        result.get("action"),
-                        result.get("cycle_id"),
-                        result.get("current_phase"),
+                    outcomes = await asyncio.to_thread(
+                        sync_scheduled_instances,
+                        bot_state.db,
+                        legacy_instance=AGENT_INSTANCE,
                     )
+                    for outcome in outcomes:
+                        result = outcome.get("result") or {}
+                        logger.info(
+                            "🧭 [LOOP] instance=%s status=%s action=%s cycle_id=%s phase=%s",
+                            outcome.get("instance_id"), outcome.get("status"),
+                            result.get("action"), result.get("cycle_id"),
+                            result.get("current_phase"),
+                        )
             except Exception as e:
                 logger.error(f"❌ Erro no scheduler do Loop de Consciencia: {e}")
 

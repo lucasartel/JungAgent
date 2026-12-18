@@ -37,8 +37,13 @@ DEFAULT_DREAM_TEXT_FALLBACK_MODEL = "openai/gpt-4o-mini"
 
 
 class DreamEngine:
-    def __init__(self, db_manager: HybridDatabaseManager):
+    def __init__(self, db_manager: HybridDatabaseManager, agent_instance: Optional[str] = None):
         self.db = db_manager
+        self.agent_instance = str(
+            (agent_instance or "").strip()
+            or (getattr(db_manager, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
         self.image_style_name = (
             os.getenv("DREAM_IMAGE_STYLE")
             or os.getenv("HOBBY_ART_STYLE")
@@ -335,11 +340,7 @@ Responda APENAS com um objeto JSON valido:
     ) -> tuple[str, list[str], Optional[str]]:
         """Puxa apenas fragmentos pertencentes ao escopo relacional de origem."""
         try:
-            agent_instance = getattr(self.db, "agent_instance", None)
-            if not agent_instance:
-                from instance_config import AGENT_INSTANCE
-
-                agent_instance = AGENT_INSTANCE
+            agent_instance = self.agent_instance
             resolver = getattr(self.db, "resolve_relation_id", None)
             resolved_relation = relation_id
             if callable(resolver):
@@ -955,7 +956,7 @@ Responda APENAS com 1 ou 2 frases curtas (max 320 caracteres no total).
                 """,
                 (
                     user_id,
-                    getattr(self.db, "agent_instance", None) or AGENT_INSTANCE,
+                    self.agent_instance,
                     relation_id,
                     "tensao",
                     content,
