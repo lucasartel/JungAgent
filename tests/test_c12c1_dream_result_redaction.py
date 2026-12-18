@@ -63,7 +63,7 @@ def test_run_dream_phase_keeps_private_content_out_of_raw_result(monkeypatch):
     _seed_dreams(conn, ADMIN_USER_ID)
 
     class _StubDreamEngine:
-        def __init__(self, db):
+        def __init__(self, db, **kwargs):
             self.db = db
 
         def generate_dream(self, user_id, relation_id=None):

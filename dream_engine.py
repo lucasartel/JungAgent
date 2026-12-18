@@ -75,6 +75,13 @@ class DreamEngine:
             or DEFAULT_DREAM_TEXT_FALLBACK_MODEL
         ).strip()
 
+    def _instance_id(self) -> str:
+        return str(
+            (getattr(self, "agent_instance", None) or "").strip()
+            or (getattr(self.db, "agent_instance", None) or "").strip()
+            or AGENT_INSTANCE
+        ).strip()
+
     def _extract_response_text(self, response: Any) -> str:
         """Extrai texto de respostas de LLM sem presumir estrutura perfeita."""
         if response is None:
@@ -340,7 +347,7 @@ Responda APENAS com um objeto JSON valido:
     ) -> tuple[str, list[str], Optional[str]]:
         """Puxa apenas fragmentos pertencentes ao escopo relacional de origem."""
         try:
-            agent_instance = self.agent_instance
+            agent_instance = self._instance_id()
             resolver = getattr(self.db, "resolve_relation_id", None)
             resolved_relation = relation_id
             if callable(resolver):
@@ -956,7 +963,7 @@ Responda APENAS com 1 ou 2 frases curtas (max 320 caracteres no total).
                 """,
                 (
                     user_id,
-                    self.agent_instance,
+                    self._instance_id(),
                     relation_id,
                     "tensao",
                     content,
