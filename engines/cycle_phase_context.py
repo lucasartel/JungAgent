@@ -5,14 +5,14 @@ import json
 import sqlite3
 from typing import Any, Dict, List
 
-from core.db.derived_corrections import blocked_records
+from core.db.derived_corrections import blocked_records_for_instance
 from core.db.knowledge_question_anchors import verify_anchor_support
 
 
 def phase_context_items(db: Any, *, instance: str, relation: str,
                         participant: str, focus: str, limit: int) -> Dict[str, Any]:
     """Return non-dream phase summaries with verified sources, fail closed."""
-    withheld = blocked_records(db, agent_instance=instance, origin_relation_id=relation)
+    withheld = blocked_records_for_instance(db, agent_instance=instance)
     items: List[Dict[str, Any]] = []
     stats = {"source_unavailable": 0, "correction_withheld": 0,
              "omitted_by_focus_or_window": 0}

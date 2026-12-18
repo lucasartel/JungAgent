@@ -276,6 +276,28 @@ def blocked_records(
     return blocked
 
 
+def blocked_records_for_instance(db: Any, *, agent_instance: str) -> BlockedRecords:
+    """Return blocked records owned by an instance, across its Relations.
+
+    Cycle phase results are instance-owned. A correction submitted through
+    one Relation must therefore withhold the result from every other active
+    Relation of that same instance.
+    """
+    ensure_schema(db)
+    rows = db.conn.execute(
+        "SELECT record_kind, record_id, state FROM derived_correction_impacts"
+        " WHERE agent_instance = ? AND state IN (?, ?)",
+        (str(agent_instance), STATE_PENDING, STATE_RETRACTED),
+    ).fetchall()
+    blocked: BlockedRecords = {}
+    for row in rows:
+        key = (str(row["record_kind"]), int(row["record_id"]))
+        state = str(row["state"])
+        if key not in blocked or state == STATE_RETRACTED:
+            blocked[key] = state
+    return blocked
+
+
 # ---------------------------------------------------------------------------
 # Alvo (fonte) no escopo
 # ---------------------------------------------------------------------------

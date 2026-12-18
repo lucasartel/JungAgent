@@ -70,6 +70,14 @@ def test_phase_sources_are_instance_scoped_and_dreams_and_nulls_are_hidden(tmp_p
                                   participant="alice", focus="", limit=10)
     assert blocked["items"] == []
     assert blocked["status"]["correction_withheld"] == 1
+    # A correction created by Relation A withholds an instance-owned phase
+    # result for Relation B of the same instance as well.
+    blocked_for_bob = phase_context_items(
+        db, instance="cycle_a", relation=rel_a2,
+        participant="bob", focus="", limit=10,
+    )
+    assert blocked_for_bob["items"] == []
+    assert blocked_for_bob["status"]["correction_withheld"] == 1
 
 
 def test_phase_result_writer_persists_explicit_sources_and_legacy_null(tmp_path):
