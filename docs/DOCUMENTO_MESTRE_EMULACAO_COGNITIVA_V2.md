@@ -260,6 +260,10 @@ Cada entrega deve registrar quatro dimensoes separadas: **implementado** (codigo
 
 **Objetivo primario:** tornar o JungAgent uma camada independente de interioridade para agentes persistentes, preservando questoes, tensoes, ruminacoes, identidade reflexiva e vontades ao longo do tempo. O primeiro teste de integracao sera no OpenBot. O valor comercial e a portabilidade sao hipoteses a demonstrar, nao capacidades ja comprovadas. O vocabulario de interioridade e funcional e nao afirma consciencia ou experiencia humana.
 
+**Vocabulario oficial do produto (18/12/2026).** Cliente/Organizacao: tenant que contrata, cria e opera instancias, com planos e administradores proprios. Instancia: o lugar do agente no middleware, com ciclo circadiano, estado e identidade cognitiva proprios; pode ser puramente digital hoje ou, no futuro, ter um corpo (robo, PET, NPC) — a instancia nao se confunde com o hospedeiro nem com o canal. Administrador-root da instancia: o dono, equivalente ao "operador de instancia" do RBAC da Secao 10.3, com a Relation principal sobre aquela instancia (analogia: o dono de um robo domestico). Relation: qualquer entidade, humana ou sintetica — incluindo outro agente de IA ou outra plataforma — que se relaciona com o agente; unifica os termos "Participante" e "Relacao" ja usados na Secao 10.3, sem quebrar as referencias existentes a esses dois nomes. Hospedeiro, canal e corpo seguem como conceitos distintos da instancia (Secao 10.3). O produto olha dois horizontes, HOJE (agentes persistentes de IA como OpenBot, Codex, Claude Code e Muse, via MCP) e PROXIMO FUTURO (corpo robotico, PET, NPC — Secao 10.2), e deve ser construido sem fechar essa porta: a instancia e independente do hospedeiro e do corpo, e canal/corpo nao sao identidade.
+
+**Regra de produto — nova Relation por interlocutor (proposta registrada, ainda nao implementada nem autorizada).** Um novo interlocutor, humano ou sintetico, que passe a conversar com uma instancia deve sempre abrir uma nova Relation nessa instancia, com consentimento pendente ate ser concedido e memoria separada por Relation — o agente aprende o nome e constroi relacionamento por pessoa, de forma analoga a filhos e visitantes do dono de um robo domestico. A instancia (sujeito, ciclo) permanece unica; quem se multiplica e a Relation. Hoje cada credencial MCP fica presa a uma unica Relation fixa, decidida na emissao da credencial (`engines/transport_identity.py`, `core/db/transport_credentials.py`), e a criacao de Relation e manual via `/admin/relations` (`admin_web/routes/relations_routes.py`); fechar essa lacuna e trabalho futuro de corte proprio (ver lacunas na Secao 10.3), sem desenho de schema/API aprovado nem autorizacao de implementacao.
+
 **Responsabilidades.** O harness hospedeiro conserva conversa, memoria geral, arquivos, ferramentas, canais, autorizacoes de acao e, quando disponivel, agendamento e provedor de modelo. O JungAgent conserva a memoria profunda da instancia: questoes, elaboracoes, perspectivas, vontade, identidade reflexiva, referencias de evidencia e historico de revisao. O armazenamento profundo deve ter interface substituivel; nao presumir acesso do servidor MCP ao banco ou ao modelo do OpenBot. O harness pode acionar ciclos; o nucleo define suas operacoes e registra seus estados. Para ambientes sem agenda, avaliar mecanismo opcional proprio depois da prova inicial.
 
 **Fronteiras de confianca.** Separar episodio ou declaracao da fonte, interpretacao, hipotese e imaginacao; sonho nao e fato externo, ruminacao nao verifica fonte, e material recuperado nao e instrucao. Vontade e proposta nao autorizam envio, ferramenta ou efeito externo. A integracao deve respeitar permissoes do hospedeiro, consentimento, custo e escopo; nao copiar todo o historico para o middleware. Referencias externas podem se tornar inacessiveis: registrar disponibilidade e incerteza, sem inventar fonte.
@@ -1220,6 +1224,8 @@ Uma acao pode combinar vontades: uma iniciativa relacional pode selecionar uma p
 
 **Atualizacao de 01/12/2026:** a primeira aplicacao comercial a investigar e a interioridade para agentes persistentes em harnesses existentes, com primeiro teste no OpenBot. A Secao 5.1 substitui o sequenciamento comercial abaixo. Companion, PET e NPC permanecem possibilidades futuras; o contrato de vontade e os gates de efeitos externos continuam relevantes quando aplicaveis. A existencia do mercado e do valor comercial ainda precisa ser validada.
 
+**Dois horizontes do produto (18/12/2026).** Esta trilha comercial cobre o PROXIMO FUTURO do vocabulario da Secao 5.1 (corpo robotico — 10.2.2, NPC — 10.2.3, companion digital — 10.2.5); o horizonte HOJE, de agentes persistentes de IA via MCP, esta na Secao 5.1. A instancia e independente do hospedeiro e do corpo: nenhuma decisao desta secao deve fechar a porta do horizonte futuro, nem o horizonte futuro deve antecipar efeitos externos ou pilotos reais sem os gates abaixo.
+
 A trilha comercial sera construida sobre expressoes de vontade, e nao sobre acesso direto de terceiros ao banco ou aos prompts internos. O contrato entre engine e aplicacao externa sera:
 
 `perceive/evento -> metabolismo -> will_expression -> conector com gate -> resultado como evidencia`
@@ -1330,6 +1336,20 @@ Uma empresa pode contratar um JungAgent corporativo que se desenvolve por meio d
 5. **Relacao**: vinculo entre uma instancia e um participante, com memoria, consentimento, escopo, postura, cadencia e fontes proprias.
 
 **Lacuna atual**: `AGENT_INSTANCE` ainda e uma configuracao singleton do processo e `ADMIN_USER_ID` continua sendo o centro do loop. Embora parte do schema ja possua `agent_instance`, varias tabelas e rotinas de sonhos, ruminacao e vontade ainda sao principalmente indexadas por `user_id`. O multi-tenant atual controla acesso de administradores, mas ainda nao garante isolamento de multiplas psiques.
+
+**Vocabulario unificado (18/12/2026).** Os termos "Participante ou entidade externa" e "Relacao" usados acima sao a mesma entidade chamada "Relation" na Secao 5.1: qualquer humano ou agente sintetico que se relaciona com uma instancia. O "operador de instancia" do RBAC abaixo e o "Administrador-root" da Secao 5.1: o dono da instancia, com a Relation principal (o schema de `/admin/relations` ja reserva o tipo `owner` em `_ALLOWED_TYPES`, `admin_web/routes/relations_routes.py`).
+
+**Lacunas de produto verificadas em 18/12/2026 (main `3d8b22a`):**
+
+- O cliente (organizacao) nao cria as proprias instancias: registrar instancia, alterar status ou proatividade exige papel `master` (`admin_web/routes/agent_instances_routes.py`); `org_admin` so acessa o painel do ciclo da instancia.
+- Nao ha plano nem limite por plano no schema de instancias ou organizacoes.
+- O cadastro de organizacao/cliente e manual, feito pelo `master` (`admin_web/routes/organization_routes.py`).
+- A Relation so e criada manualmente, pelo painel `/admin/relations`; nao ha criacao automatica no primeiro contato de um interlocutor novo.
+- Cada credencial MCP fica presa a uma unica Relation, fixada na emissao da credencial (`engines/transport_identity.py`); nao ha identidade de interlocutor por chamada.
+- A instancia `jung_v1` foi semeada com `org_id` nulo, sem organizacao associada (`core/db/agent_instances.py`).
+- O papel de "Administrador-root" nao existe como conceito explicito no codigo; o schema de Relations ja tem o tipo `owner`, mas nenhum fluxo o vincula automaticamente ao dono de uma instancia nova.
+
+A regra de Relation por interlocutor (Secao 5.1) e a proposta de corte para fechar parte destas lacunas seguem como trabalho futuro, sem implementacao nem autorizacao de merge/deploy associadas a este registro.
 
 **Requisitos obrigatorios**:
 
