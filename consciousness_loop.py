@@ -102,6 +102,12 @@ class ConsciousnessLoopManager:
         ensure_schema(self.db)
         ensure_failure_schema(self.db)
 
+    def _world_fetcher(self):
+        """Return a world source whose cache belongs to this instance."""
+        from world_consciousness import WorldConsciousnessFetcher
+
+        return WorldConsciousnessFetcher(agent_instance=self.agent_instance)
+
     def _rumination_ownership_scope(self, cursor, table: str):
         columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
         relation_id = None
@@ -1617,9 +1623,7 @@ class ConsciousnessLoopManager:
                 logger.debug("LOOP RUMINATION intro sem estado identitario adicional: %s", exc)
 
             try:
-                from world_consciousness import world_consciousness
-
-                world_state = world_consciousness.get_world_state(force_refresh=False)
+                world_state = self._world_fetcher().get_world_state(force_refresh=False)
                 knowledge_decision = world_state.get("knowledge_source_decision")
                 knowledge_gap = (world_state.get("knowledge_gap") or {}).get("gap_question")
                 knowledge_findings = world_state.get("knowledge_findings")
@@ -1644,9 +1648,7 @@ class ConsciousnessLoopManager:
                 logger.debug("LOOP RUMINATION intro sem elaboracao de saber adicional: %s", exc)
         else:
             try:
-                from world_consciousness import world_consciousness
-
-                world_state = world_consciousness.get_world_state(force_refresh=False)
+                world_state = self._world_fetcher().get_world_state(force_refresh=False)
                 epistemic_object = world_state.get("epistemic_object") or {}
                 world_summary = (
                     f"[MATERIAL DE MUNDO DO CICLO {cycle_id}] "
@@ -2134,7 +2136,7 @@ class ConsciousnessLoopManager:
             (self.admin_user_id, *dream_clause_params),
         )
         dream_fragments_before = self._count_dream_rumination_fragments()
-        dream_engine = DreamEngine(self.db)
+        dream_engine = DreamEngine(self.db, agent_instance=self.agent_instance)
         success = dream_engine.generate_dream(self.admin_user_id)
         result["raw_result"]["dream_generated"] = success
         dreams_after = self._count_rows(
@@ -2294,12 +2296,11 @@ class ConsciousnessLoopManager:
         return result
 
     def _run_world_phase(self, result: Dict) -> Dict:
-        from world_consciousness import world_consciousness
         from will_engine import load_latest_will_state
 
         self._promote_from_placeholder(result)
         will_state = load_latest_will_state(self.db, self.admin_user_id, cycle_id=result["cycle_id"])
-        world_state = world_consciousness.get_world_state(force_refresh=True, will_state=will_state)
+        world_state = self._world_fetcher().get_world_state(force_refresh=True, will_state=will_state)
         result["raw_result"]["world_state"] = {
             "dominant_tensions": world_state.get("dominant_tensions", []),
             "atmosphere": world_state.get("atmosphere"),
@@ -2441,10 +2442,9 @@ class ConsciousnessLoopManager:
 
     def _run_hobby_phase(self, result: Dict) -> Dict:
         from hobby_art_engine import HobbyArtEngine
-        from world_consciousness import world_consciousness
 
         self._promote_from_placeholder(result)
-        world_state = world_consciousness.get_world_state(force_refresh=False)
+        world_state = self._world_fetcher().get_world_state(force_refresh=False)
         world_state = self._inject_working_memory_context(result, world_state)
         hobby_seeds = world_state.get("hobby_seeds", []) or []
         result["raw_result"]["hobby_inputs"] = {
@@ -2725,8 +2725,6 @@ class ConsciousnessLoopManager:
     def _run_will_phase(self, result: Dict) -> Dict:
         from agent_identity_context_builder import AgentIdentityContextBuilder
         from will_engine import WillEngine
-        from world_consciousness import world_consciousness
-
         self._promote_from_placeholder(result)
         from engines.will_scope import instance_where_clause
 
@@ -2744,7 +2742,7 @@ class ConsciousnessLoopManager:
             style="concise",
         )
         current_state = self._inject_working_memory_context(result, current_state)
-        world_state = world_consciousness.get_world_state(force_refresh=False)
+        world_state = self._world_fetcher().get_world_state(force_refresh=False)
         relational_snapshot = self._refresh_relational_state_snapshot(result)
         will_engine = WillEngine(self.db, agent_instance=self.agent_instance)
         will_result = will_engine.refresh_cycle_state(

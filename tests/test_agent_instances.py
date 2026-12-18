@@ -118,6 +118,7 @@ def test_agent_instance_registration_validation_and_status_lifecycle(tmp_path):
     assert db.get_agent_instance("gerente_openbot")["instance_id"] == "gerente_openbot"
     assert "gerente_openbot" in [row["instance_id"] for row in db.list_agent_instances()]
 
+
     for invalid_id in ("x", "Upper", "two words", "has.dot"):
         with pytest.raises(ValueError, match="agent_instance_id_invalid"):
             db.register_agent_instance(instance_id=invalid_id, display_name="Bad")
@@ -139,6 +140,19 @@ def test_agent_instance_registration_validation_and_status_lifecycle(tmp_path):
     assert db.get_agent_instance("gerente_openbot")["proactivity_enabled"] == 0
 
 
+def test_consciousness_loop_opt_in_persists_and_defaults_off(tmp_path):
+    db = _db(tmp_path)
+    instance = db.register_agent_instance(
+        instance_id="loop_test_instance", display_name="Loop test", host_kind="other"
+    )
+    assert instance["consciousness_loop_enabled"] == 0
+    enabled = db.update_agent_instance_consciousness_loop("loop_test_instance", True)
+    assert enabled["consciousness_loop_enabled"] == 1
+    assert db.get_agent_instance("loop_test_instance")["consciousness_loop_enabled"] == 1
+    disabled = db.update_agent_instance_consciousness_loop("loop_test_instance", False)
+    assert disabled["consciousness_loop_enabled"] == 0
+
+
 def test_core_context_and_engines_accept_explicit_instance_without_db_global(tmp_path):
     db = _db(tmp_path)
     from agent_identity_context_builder import AgentIdentityContextBuilder
@@ -155,6 +169,7 @@ def test_core_context_and_engines_accept_explicit_instance_without_db_global(tmp
 
 def test_explicit_instance_is_propagated_to_loop_child_engines():
     from agent_meta_consciousness import AgentMetaConsciousnessEngine
+    from dream_engine import DreamEngine
     from identity_rumination_bridge import IdentityRuminationBridge
     from will_engine import WillEngine
     from will_pressure import WillPressureEngine
@@ -163,6 +178,7 @@ def test_explicit_instance_is_propagated_to_loop_child_engines():
         agent_instance = "instance-a"
 
     db = DB()
+    assert DreamEngine(db, agent_instance="instance-b").agent_instance == "instance-b"
     assert AgentMetaConsciousnessEngine(db, agent_instance="instance-b").agent_instance == "instance-b"
     assert IdentityRuminationBridge(db, agent_instance="instance-b").agent_instance == "instance-b"
     assert WillEngine(db, agent_instance="instance-b").agent_instance == "instance-b"
