@@ -904,8 +904,8 @@ class ConsciousnessLoopManager:
                 cycle_id, agent_instance, phase, trigger_name, trigger_source,
                 started_at, completed_at, duration_ms, status,
                 input_summary, output_summary, artifacts_created_json,
-                warnings_json, errors_json, metrics_json, raw_result_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                warnings_json, errors_json, metrics_json, raw_result_json, source_refs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 result["cycle_id"],
@@ -924,6 +924,8 @@ class ConsciousnessLoopManager:
                 self._serialize(result["errors"]),
                 json.dumps(result["metrics"], ensure_ascii=False),
                 self._serialize_raw_result(result["raw_result"]),
+                json.dumps(result.get("source_refs"), ensure_ascii=False)
+                if result.get("source_refs") is not None else None,
             ),
         )
         phase_result_id = cursor.lastrowid
@@ -1037,6 +1039,9 @@ class ConsciousnessLoopManager:
             "input_summary": self._phase_input_summary(cycle_id, phase.key),
             "output_summary": phase.placeholder_summary,
             "artifacts_created": [],
+            # Sources are explicit evidence from the phase producer. Unknown
+            # sources stay NULL and cannot be served as sourced reflections.
+            "source_refs": None,
             "warnings": ["placeholder_execution"],
             "errors": [],
             "metrics": {
@@ -1098,6 +1103,11 @@ class ConsciousnessLoopManager:
             return None
 
         source_refs = snapshot.get("source_refs") or []
+        if isinstance(source_refs, list) and source_refs:
+            existing = result.get("source_refs") or []
+            result["source_refs"] = list(dict.fromkeys(
+                [*existing, *(str(ref) for ref in source_refs if isinstance(ref, str))]
+            )) or None
         compact_snapshot = {
             "available": True,
             "id": snapshot.get("id"),

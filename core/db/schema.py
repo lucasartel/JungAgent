@@ -998,9 +998,21 @@ class SchemaDatabaseMixin:
                 errors_json TEXT,
                 metrics_json TEXT,
                 raw_result_json TEXT,
+                source_refs TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Existing databases keep historical phase results without a proven
+        # source list. They remain NULL and are never promoted to sourced data.
+        phase_result_columns = {
+            row[1] for row in cursor.execute(
+                "PRAGMA table_info(consciousness_loop_phase_results)"
+            )
+        }
+        if "source_refs" not in phase_result_columns:
+            cursor.execute(
+                "ALTER TABLE consciousness_loop_phase_results ADD COLUMN source_refs TEXT"
+            )
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS consciousness_loop_artifacts (

@@ -138,6 +138,7 @@ def _create_loop_schema(conn: sqlite3.Connection) -> None:
             errors_json TEXT,
             metrics_json TEXT,
             raw_result_json TEXT,
+            source_refs TEXT,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
 
