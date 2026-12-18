@@ -75,7 +75,8 @@ def _pressure_fixture() -> sqlite3.Connection:
         CREATE TABLE agent_meta_consciousness (
             id INTEGER PRIMARY KEY, user_id TEXT);
         CREATE TABLE consciousness_loop_phase_results (
-            id INTEGER PRIMARY KEY, cycle_id TEXT, phase TEXT, status TEXT);
+            id INTEGER PRIMARY KEY, cycle_id TEXT, phase TEXT, status TEXT,
+            source_refs TEXT);
         """
     )
     return conn
