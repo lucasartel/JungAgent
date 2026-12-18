@@ -1,9 +1,16 @@
 """Synthetic acceptance coverage for the explicit compose MCP tool."""
 import json
+import logging
 import time
+from types import SimpleNamespace
 import pytest
 
 from tests.test_m3_mcp_adapter import _setup
+from tests.m2_transport_identity_support import (
+    _INSTANCE_A, _INSTANCE_B, _db, _generator, _issued, _register,
+)
+from engines.interiority_circuit import InteriorityCircuit
+from engines.interiority_mcp_adapter import InteriorityMCPAdapter
 from engines import interiority_mcp_adapter as adapter_module
 
 
@@ -66,6 +73,7 @@ def test_compose_success_is_idempotent_and_returns_only_size_metadata(tmp_path):
     assert "relation_id" not in schema["properties"]
     assert engine.calls == 1
     assert engine.scope == ("alice", relation)
+    assert engine.identity_options["mark_dream_delivered"] is False
     assert first["sizes"] == {
         "identity_block_chars": len(first["identity_block"]),
         "memory_dossier_chars": len(first["memory_dossier"]),
@@ -104,6 +112,35 @@ def test_compose_rejects_free_relation_claim_and_does_not_call_engine(tmp_path):
     assert engine.calls == 0
 
 
+def test_compose_uses_only_credential_instance_and_relation(tmp_path):
+    db = _db(tmp_path)
+    rel_a = _register(db, "alice", instance=_INSTANCE_A)
+    rel_b = _register(db, "alice", instance=_INSTANCE_B)
+    issued_a = _issued(db, "alice", rel_a, instance=_INSTANCE_A)
+    issued_b = _issued(db, "alice", rel_b, instance=_INSTANCE_B)
+    circuit_a = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_A)
+    circuit_b = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_B)
+    adapter_a = InteriorityMCPAdapter(db, circuit_a, issued_a["secret"])
+    adapter_b = InteriorityMCPAdapter(db, circuit_b, issued_b["secret"])
+    engine_a, engine_b = ComposeEngine(), ComposeEngine()
+    adapter_a.conversation_engine = engine_a
+    adapter_b.conversation_engine = engine_b
+    args = {"user_input": "pergunta", "idempotency_key": "same-key"}
+    result_a = adapter_a.call("conversation.compose", args)
+    result_b = adapter_b.call("conversation.compose", args)
+    assert engine_a.scope == ("alice", rel_a)
+    assert engine_b.scope == ("alice", rel_b)
+    assert result_a["idempotency_key"] == result_b["idempotency_key"] == "same-key"
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_compositions "
+        "WHERE agent_instance=?", (_INSTANCE_A,)
+    ).fetchone()[0] == 1
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM interiority_mcp_compositions "
+        "WHERE agent_instance=?", (_INSTANCE_B,)
+    ).fetchone()[0] == 1
+
+
 def test_compose_timeout_is_clear_and_does_not_return_partial_package(tmp_path, monkeypatch):
     _db, _relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
     adapter.conversation_engine = ComposeEngine(delay=0.15)
@@ -115,3 +152,24 @@ def test_compose_timeout_is_clear_and_does_not_return_partial_package(tmp_path, 
     with pytest.raises(ValueError, match="conversation_compose_in_progress"):
         adapter.call("conversation.compose", {
             "user_input": "pedido", "idempotency_key": "compose-timeout"})
+
+
+def test_llm_provider_errors_do_not_log_prompt_or_exception_text(caplog):
+    from core.engine import JungianEngine
+
+    class FailingProvider:
+        def create(self, **_kwargs):
+            raise RuntimeError("sensitive-conversation-content")
+
+    engine = JungianEngine.__new__(JungianEngine)
+    engine.openrouter_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=FailingProvider().create))
+    )
+    engine.anthropic_client = SimpleNamespace(
+        messages=SimpleNamespace(create=FailingProvider().create)
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValueError, match="conversation_llm_unavailable_after_fallback"):
+            engine._call_conversation_llm("prompt-private-example")
+    assert "sensitive-conversation-content" not in caplog.text
+    assert "prompt-private-example" not in caplog.text

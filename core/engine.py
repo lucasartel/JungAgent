@@ -1442,11 +1442,11 @@ class JungianEngine:
                 except Exception as exc:
                     logger.warning(
                         "Conversation LLM primary attempt failed model=%s attempt=%s/2 "
-                        "response_id=%s error=%s",
+                        "response_id=%s error_type=%s",
                         Config.CONVERSATION_MODEL,
                         attempt,
                         getattr(response, "id", None),
-                        exc,
+                        type(exc).__name__,
                     )
 
             logger.warning(
@@ -1469,9 +1469,9 @@ class JungianEngine:
             )
         except Exception as exc:
             logger.error(
-                "Conversation LLM alternate failed model=%s error=%s",
+                "Conversation LLM alternate failed model=%s error_type=%s",
                 Config.INTERNAL_MODEL,
-                exc,
+                type(exc).__name__,
             )
             raise ValueError("conversation_llm_unavailable_after_fallback") from exc
 

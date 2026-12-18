@@ -47,7 +47,7 @@ def compose(
             antithesis = {}
         if not antithesis:
             warnings.append("antithesis_weak")
-    except Exception as exc:
+    except Exception:
         # Do not include exception text: providers may echo prompt content.
         warnings.append("antithesis_failed")
     timings["antithesis_ms"] = int((time.monotonic() - step) * 1000)
