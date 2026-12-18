@@ -91,7 +91,12 @@ async def mcp_post(request: Request):
         claims = identity.claims()
         if any(key in arguments and arguments[key] != claims[key] for key in claims):
             return JSONResponse(_rpc_error(message.get("id"), -32602, "Invalid params"), status_code=200)
-        arguments = {**arguments, **claims}
+        # conversation.compose deliberately accepts no caller supplied identity
+        # fields; its adapter derives scope from the admitted credential.
+        # Keep the existing claim consistency check above, and preserve claim
+        # injection for every other tool.
+        if params.get("name") != "conversation.compose":
+            arguments = {**arguments, **claims}
     else:
         arguments = {}
     def _dispatch():
