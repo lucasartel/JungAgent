@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any, Dict, List
 
 from core.db.derived_corrections import blocked_records
@@ -12,14 +13,17 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
                         participant: str, focus: str, limit: int) -> Dict[str, Any]:
     """Return non-dream phase summaries with verified sources, fail closed."""
     withheld = blocked_records(db, agent_instance=instance, origin_relation_id=relation)
-    rows = db.conn.execute(
-        "SELECT id, phase, status, output_summary, source_refs, created_at "
-        "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-        "AND phase != 'dream' ORDER BY id DESC LIMIT ?", (instance, max(1, limit * 4)),
-    ).fetchall()
     items: List[Dict[str, Any]] = []
     stats = {"source_unavailable": 0, "correction_withheld": 0,
              "omitted_by_focus_or_window": 0}
+    try:
+        rows = db.conn.execute(
+            "SELECT id, phase, status, output_summary, source_refs, created_at "
+            "FROM consciousness_loop_phase_results WHERE agent_instance=? "
+            "AND phase != 'dream' ORDER BY id DESC LIMIT ?", (instance, max(1, limit * 4)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {"items": items, "status": stats}
     for row in rows:
         data = dict(row)
         if ("cycle_phase", int(data["id"])) in withheld:
