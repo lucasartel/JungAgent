@@ -111,6 +111,9 @@ _ERASE_DELETE_TABLES = (
     # with their scoped observability rows when the Relation is erased.
     "interiority_mcp_cycles",
     "interiority_mcp_events",
+    # MCP compose packages include private prompt text and hashes; erase the
+    # complete idempotency record with its Relation rather than retain either.
+    "interiority_mcp_compositions",
     "interiority_mcp_host_anchors",
     "interiority_experience_tokens",
     "interiority_experience_anchor_refs",
@@ -536,6 +539,10 @@ _ERASE_FIELDS: Dict[str, list] = {
         "learning_incorporated",
     ],
     "interiority_mcp_events": ["duration_ms", "tokens", "cost"],
+    "interiority_mcp_compositions": [
+        "agent_instance", "relation_id", "participant_user_id", "idempotency_key",
+        "request_hash", "status", "package_json",
+    ],
     "interiority_mcp_host_anchors": ["host_operation", "operation_version"],
     "interiority_experience_tokens": ["token", "anchor_eligible", "anchor_stale"],
     "interiority_experience_anchor_refs": ["anchor_table", "anchor_row_id", "valid", "stale", "polarity_claims_json"],

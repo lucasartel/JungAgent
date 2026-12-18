@@ -14,6 +14,8 @@ from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.transport_identity import admit_transport_request
 
+COMPOSE_TIMEOUT_SECONDS = 28.0
+
 
 def ensure_mcp_schema(db: Any) -> None:
     """Create adapter-owned tables on a compatible SQLite manager."""
@@ -37,6 +39,12 @@ def ensure_mcp_schema(db: Any) -> None:
             relation_id TEXT NOT NULL, operation TEXT NOT NULL,
             contract_version TEXT NOT NULL, duration_ms REAL NOT NULL,
             status TEXT NOT NULL, error_code TEXT, tokens INTEGER, cost REAL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_compositions (
+            agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL,
+            participant_user_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+            request_hash TEXT NOT NULL, status TEXT NOT NULL, package_json TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY(agent_instance, relation_id, participant_user_id, idempotency_key))""")
 
 
 def _reflect_identity_beliefs(
@@ -105,9 +113,11 @@ def _reflect_identity_beliefs(
 class InteriorityMCPAdapter:
     """MCP JSON-RPC dispatcher. Credential is transport configuration, never input."""
 
-    def __init__(self, db: Any, circuit: Any, credential: Optional[str] = None):
+    def __init__(self, db: Any, circuit: Any, credential: Optional[str] = None,
+                 conversation_engine: Any = None):
         self.db = db
         self.circuit = circuit
+        self.conversation_engine = conversation_engine
         self._credential = credential if credential is not None else os.environ.get(
             "JUNGAGENT_TRANSPORT_CREDENTIAL", ""
         )
@@ -122,6 +132,7 @@ class InteriorityMCPAdapter:
         self._active_scope = None
         self.tools: Dict[str, Callable[..., Any]] = {
             "conversation.exchange": self._exchange,
+            "conversation.compose": self._compose,
             "experience.intake": self._intake,
             "provenance.register_host_anchor": self._register_host_anchor,
             "question.propose": self._propose,
@@ -165,6 +176,11 @@ class InteriorityMCPAdapter:
                 "focus": {"type": "string"},
                 "limit": {"type": "integer"},
             },
+            "conversation.compose": {
+                "user_input": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "chat_history": {"type": "array", "items": {"type": "object"}},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
             "experience.intake": {"content": {"type": "string"}, "source_refs": string_array, "idempotency_key": {"type": "string"}},
             "provenance.register_host_anchor": {"host_operation": {"type": "string"}, "operation_version": {"type": "string"}},
             "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string", "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS), "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing."}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
@@ -180,7 +196,7 @@ class InteriorityMCPAdapter:
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
         }
-        properties = {**common, **fields.get(name, {})}
+        properties = {**({} if name == "conversation.compose" else common), **fields.get(name, {})}
         return {"type": "object", "properties": properties, "additionalProperties": False}
 
     def _load_cycles(self):
@@ -273,6 +289,9 @@ class InteriorityMCPAdapter:
                 "experience_content_required", "experience_not_admitted",
                 "experience_refused", "question_refused", "scope_refused",
                 "idempotency_key_required", "idempotency_key_too_long",
+                "idempotency_key_conflict", "conversation_compose_in_progress",
+                "conversation_compose_timeout", "conversation_compose_failed",
+                "conversation_compose_input_invalid", "conversation_compose_history_invalid",
                 "idempotency_key_scope_mismatch", "idempotency_key_payload_mismatch",
                 "consent_gate_unavailable_for_relation_scope",
                 "correction_target_out_of_scope", "correction_impact_material_changed",
@@ -444,6 +463,99 @@ class InteriorityMCPAdapter:
             "will_signal": will_signal,
             "identity_reflection": identity_reflection,
         }
+
+    def _compose(self, *, user_input: str, idempotency_key: str,
+                 chat_history=None, agent_instance: str,
+                 participant_user_id: str, relation_id: str, **_) -> Dict[str, Any]:
+        """Compose scoped prompt blocks without generating a host response."""
+        if not isinstance(user_input, str) or not user_input.strip() or len(user_input) > 4000:
+            raise ValueError("conversation_compose_input_invalid")
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValueError("idempotency_key_required")
+        key = idempotency_key.strip()
+        if len(key) > 128:
+            raise ValueError("idempotency_key_too_long")
+        history = [] if chat_history is None else chat_history
+        if (not isinstance(history, list) or len(history) > 18
+                or any(
+                    not isinstance(item, dict)
+                    or item.get("role") not in {"user", "assistant"}
+                    or not isinstance(item.get("content", ""), str)
+                    or len(item.get("content", "")) > 4000
+                    for item in history
+                )):
+            raise ValueError("conversation_compose_history_invalid")
+        request_hash = hashlib.sha256(json.dumps(
+            {"user_input": user_input, "chat_history": history}, sort_keys=True,
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        scope = (agent_instance, relation_id, participant_user_id, key)
+        now = datetime.now(timezone.utc).isoformat()
+        with db_lock(self.db):
+            with self.db.conn:
+                prior = self.db.conn.execute(
+                    "SELECT request_hash,status,package_json FROM interiority_mcp_compositions "
+                    "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                    "AND idempotency_key=?", scope,
+                ).fetchone()
+                if prior:
+                    if prior["request_hash"] != request_hash:
+                        raise ValueError("idempotency_key_conflict")
+                    if prior["status"] == "completed" and prior["package_json"]:
+                        return json.loads(prior["package_json"])
+                    raise ValueError("conversation_compose_in_progress")
+                self.db.conn.execute(
+                    "INSERT INTO interiority_mcp_compositions "
+                    "(agent_instance,relation_id,participant_user_id,idempotency_key,request_hash,status,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,'pending',?,?)", (*scope, request_hash, now, now),
+                )
+
+        import threading
+        result = {}
+
+        def run():
+            try:
+                engine = self.conversation_engine
+                if engine is None:
+                    from core.engine import JungianEngine
+                    engine = JungianEngine(self.db)
+                    self.conversation_engine = engine
+                from engines.conversation_compose import compose
+                result["package"] = compose(
+                    engine, self.db, instance=agent_instance, relation=relation_id,
+                    participant=participant_user_id, user_input=user_input,
+                    chat_history=history,
+                )
+            except Exception as exc:
+                result["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(COMPOSE_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            # Keep the pending key reserved: a late provider call may still be
+            # running, and a retry must not launch a duplicate composition.
+            raise ValueError("conversation_compose_timeout")
+        if "error" in result:
+            with db_write(self.db):
+                self.db.conn.execute(
+                    "UPDATE interiority_mcp_compositions SET status='failed',updated_at=? "
+                    "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                    "AND idempotency_key=? AND status='pending'",
+                    (datetime.now(timezone.utc).isoformat(), *scope),
+                )
+            raise ValueError("conversation_compose_failed") from result["error"]
+        package = result["package"]
+        package["idempotency_key"] = key
+        with db_write(self.db):
+            self.db.conn.execute(
+                "UPDATE interiority_mcp_compositions SET status='completed',package_json=?,updated_at=? "
+                "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                "AND idempotency_key=? AND request_hash=? AND status='pending'",
+                (json.dumps(package, sort_keys=True, ensure_ascii=False),
+                 datetime.now(timezone.utc).isoformat(), *scope, request_hash),
+            )
+        return package
 
     def _current_identity_reflection(self, *, agent_instance, participant_user_id,
                                      relation_id):
@@ -755,6 +867,7 @@ class InteriorityMCPAdapter:
         elif method == "tools/list":
             descriptions = {
                 "conversation.exchange": "Capture an explicitly submitted authorized turn and return its current scoped context and posture.",
+                "conversation.compose": "Compose prompt blocks for the Relation bound to the Bearer credential; the host generates the final response.",
                 "experience.intake": "Admit an anchored experience into the authenticated Relation scope.",
                 "provenance.register_host_anchor": "Register a versioned host MCP operation as an evidence anchor in this authenticated Relation.",
                 "question.propose": "Propose a knowledge question with its relevance and source anchors.",
@@ -770,7 +883,7 @@ class InteriorityMCPAdapter:
                 "observability.query": "Read operational metrics for the authenticated Relation.",
                 "capabilities": "Return the adapter's declared capabilities and limitations.",
             }
-            result = {"tools": [{"name": n, "description": descriptions[n] + " Optional agent_instance, participant_user_id, and relation_id arguments must match the Bearer credential.",
+            result = {"tools": [{"name": n, "description": descriptions[n] + ("" if n == "conversation.compose" else " Optional agent_instance, participant_user_id, and relation_id arguments must match the Bearer credential."),
                 "inputSchema": self._tool_schema(n)} for n in self.tools]}
         elif method == "tools/call":
             params = message.get("params")
