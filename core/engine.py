@@ -962,6 +962,10 @@ class JungianEngine:
         user_input: str,
         development_policy: Optional[Dict[str, Any]] = None,
         relational_cadence_decision: Optional[Dict[str, Any]] = None,
+        *,
+        relation_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
+        mark_dream_delivered: bool = True,
     ) -> str:
         from core.cognitive_context import (
             CognitiveContextAssembler,
@@ -976,8 +980,9 @@ class JungianEngine:
         scope = CognitiveContextScope.resolve(
             self.db,
             participant_user_id=str(user_id),
-            agent_instance=str(getattr(self.db, "agent_instance", Config.AGENT_INSTANCE)),
+            agent_instance=str(agent_instance or getattr(self.db, "agent_instance", Config.AGENT_INSTANCE)),
             admin_user_id=self._get_admin_user_id(),
+            relation_id=relation_id,
         )
         assembler = CognitiveContextAssembler(scope)
         scoped_origin = "relation_private" if scope.relation_id else "legacy_unscoped"
@@ -1077,7 +1082,7 @@ class JungianEngine:
             pending_dream = self.db.get_latest_dream_insight(
                 user_id, relation_id=scope.relation_id
             )
-            if pending_dream and identity_state_injected:
+            if pending_dream and identity_state_injected and mark_dream_delivered:
                 self.db.mark_dream_delivered(pending_dream["id"])
             elif pending_dream:
                 if add(
@@ -1088,7 +1093,8 @@ class JungianEngine:
                     source_refs=tuple(pending_dream.get("source_refs") or ()),
                     provenance=pending_dream.get("provenance") or {},
                 ):
-                    self.db.mark_dream_delivered(pending_dream["id"])
+                    if mark_dream_delivered:
+                        self.db.mark_dream_delivered(pending_dream["id"])
 
         add(
             "autobiography_and_meta",
@@ -2165,6 +2171,9 @@ class JungianEngine:
         user_input: str,
         thesis: str,
         chat_history: Optional[List[Dict]],
+        *,
+        relation_id: Optional[str] = None,
+        scoped_only: bool = False,
     ) -> Dict[str, Any]:
         dossier_stats = {
             "priority_fact_count": 0,
@@ -2184,13 +2193,15 @@ class JungianEngine:
         }
 
         combined_query = f"{user_input}\n\nPrimeiro impulso: {thesis}".strip()
-        priority_fact_context = self.db.build_priority_fact_context(user_id, combined_query, limit=8)
+        priority_fact_context = self.db.build_priority_fact_context(
+            user_id, combined_query, limit=8, relation_id=relation_id
+        )
         priority_facts = self._extract_relevant_memory_lines(priority_fact_context, limit=6)
         dossier_stats["priority_fact_count"] = len(priority_facts)
 
         mem0_context = ""
         fallback_context = ""
-        if self.db.mem0:
+        if getattr(self.db, "mem0", None) and not scoped_only:
             try:
                 mem0_context = self.db.mem0.get_context(user_id, combined_query, limit=10)
             except Exception as exc:
@@ -2203,6 +2214,7 @@ class JungianEngine:
                 combined_query,
                 k_memories=4,
                 chat_history=chat_history,
+                relation_id=relation_id,
             )
 
         raw_semantic_context = mem0_context or fallback_context
@@ -2224,7 +2236,7 @@ class JungianEngine:
         self_state_lines: List[str] = []
         world_learning_lines: List[str] = []
         work_lines: List[str] = []
-        if self.identity_context_builder:
+        if self.identity_context_builder and not scoped_only:
             try:
                 identity_context = self.identity_context_builder.build_identity_context(
                     user_id=user_id,
@@ -2292,7 +2304,7 @@ class JungianEngine:
 
         rumination_lines: List[str] = []
         will_lines: List[str] = []
-        if str(user_id) == self._get_admin_user_id():
+        if str(user_id) == self._get_admin_user_id() and not scoped_only:
             try:
                 rumination_items = self._fetch_recent_rumination_insights(user_id, limit=2)
                 rumination_lines = self._extract_relevant_memory_lines("\n".join(rumination_items), limit=2)
@@ -2318,13 +2330,14 @@ class JungianEngine:
                 logger.debug("[ACTIVE DOSSIER] Falha ao montar rumination/will: %s", exc)
 
         directed_memory_text = ""
-        try:
-            directed_recall = self._build_directed_memory_recall(user_id, user_input, limit=8)
-            if directed_recall.get("triggered"):
-                directed_memory_text = directed_recall.get("text") or ""
-                dossier_stats.update(directed_recall.get("stats") or {})
-        except Exception as exc:
-            logger.warning("⚠️ [DIRECTED MEMORY] Falha ao montar memoria dirigida no dossie: %s", exc)
+        if not scoped_only:
+            try:
+                directed_recall = self._build_directed_memory_recall(user_id, user_input, limit=8)
+                if directed_recall.get("triggered"):
+                    directed_memory_text = directed_recall.get("text") or ""
+                    dossier_stats.update(directed_recall.get("stats") or {})
+            except Exception as exc:
+                logger.warning("⚠️ [DIRECTED MEMORY] Falha ao montar memoria dirigida no dossie: %s", exc)
 
         lines = ["[DOSSIE DE MEMORIA ATIVA]"]
         if directed_memory_text:
