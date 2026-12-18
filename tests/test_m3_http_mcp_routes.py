@@ -291,6 +291,8 @@ def test_http_mcp_generator_is_opt_in_for_other_operations(monkeypatch, tmp_path
         "jsonrpc": "2.0", "method": "notifications/initialized", "params": None,
     })))
     assert notification.status_code == 202
+
+    monkeypatch.delenv("JUNGAGENT_VOICE_GENERATOR", raising=False)
     elaboration = asyncio.run(routes.mcp_post(_Request(auth, {
         "jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": {"name": "elaboration.elaborate", "arguments": {
@@ -299,6 +301,58 @@ def test_http_mcp_generator_is_opt_in_for_other_operations(monkeypatch, tmp_path
     })))
     assert elaboration["result"]["isError"] is True
     assert elaboration["result"]["content"][0]["text"] == "voice_generator_required"
+
+
+def test_http_compose_keeps_credential_scope_without_injecting_claims(monkeypatch, tmp_path):
+    import json
+    from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    token = _issued(db, "alice", relation, instance=_INSTANCE_A)["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    seen = []
+    original_call = InteriorityMCPAdapter.call
+
+    def recording_call(self, name, arguments=None):
+        seen.append((name, dict(arguments or {})))
+        if name == "conversation.compose":
+            if set(arguments) != {"user_input", "chat_history", "idempotency_key"}:
+                raise ValueError("invalid_arguments")
+            return {"thesis": "synthetic", "memory_dossier": "synthetic"}
+        if name == "context.retrieve":
+            return {"ok": True}
+        return original_call(self, name, arguments)
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "call", recording_call)
+
+    def rpc(number, name, arguments):
+        return asyncio.run(routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": number, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })))
+
+    compose_args = {"user_input": "synthetic input", "chat_history": [],
+                    "idempotency_key": "route-compose-1"}
+    success = rpc(1, "conversation.compose", compose_args)
+    assert "result" in success
+    assert json.loads(success["result"]["content"][0]["text"])["thesis"] == "synthetic"
+    assert seen[-1] == ("conversation.compose", compose_args)
+
+    forged = rpc(2, "conversation.compose", {**compose_args, "agent_instance": "other"})
+    assert forged["error"]["code"] == -32602
+    extra = rpc(3, "conversation.compose", {**compose_args, "unknown": "x"})
+    assert extra["result"]["isError"] is True
+    assert "invalid_arguments" in extra["result"]["content"][0]["text"]
+
+    legacy = rpc(4, "context.retrieve", {})
+    assert "result" in legacy
+    assert seen[-1][0] == "context.retrieve"
+    assert seen[-1][1]["agent_instance"] == _INSTANCE_A
+    assert seen[-1][1]["relation_id"] == relation
 
 
 def test_http_mcp_invalid_generator_configuration_is_controlled(monkeypatch, tmp_path):
