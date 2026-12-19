@@ -589,6 +589,26 @@ class InteriorityMCPAdapter:
                 "AND idempotency_key=? AND request_hash=? AND status='pending'",
                 (package_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
             )
+        # A pending dream is consumed only after this idempotent composition
+        # has become durable. Replays return above and cannot mark it twice.
+        dream_id = package.get("dream_id")
+        try:
+            from instance_config import ADMIN_USER_ID
+            is_admin = str(participant_user_id) == str(ADMIN_USER_ID)
+        except Exception:
+            is_admin = False
+        if is_admin and dream_id is not None:
+            delivered = self.db.mark_dream_delivered(int(dream_id))
+            if delivered:
+                package["dream_delivered"] = True
+                updated_json = json.dumps(package, sort_keys=True, ensure_ascii=False)
+                with db_write(self.db):
+                    self.db.conn.execute(
+                        "UPDATE interiority_mcp_compositions SET package_json=?,updated_at=? "
+                        "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                        "AND idempotency_key=? AND request_hash=? AND status='completed'",
+                        (updated_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
+                    )
         return package
 
     def _current_identity_reflection(self, *, agent_instance, participant_user_id,

@@ -228,6 +228,64 @@ def test_admin_openbot_composition_runs_real_identity_assembly(tmp_path):
     assert package["identity_block"]
 
 
+def test_admin_pending_dream_repeats_across_new_compose_keys_before_fix(tmp_path):
+    """Regression reproducer: each distinct host turn sees the pending dream."""
+    from core.engine import JungianEngine
+    from instance_config import ADMIN_USER_ID
+
+    db = _db(tmp_path)
+    db.agent_instance = "jung_openbot"
+    relation = _register(db, ADMIN_USER_ID, instance="jung_openbot")
+    issued = _issued(db, ADMIN_USER_ID, relation, instance="jung_openbot")
+    circuit = InteriorityCircuit(db, _generator, agent_instance="jung_openbot")
+    adapter = InteriorityMCPAdapter(db, circuit, issued["secret"])
+    cursor = db.conn.execute(
+        """INSERT INTO agent_dreams
+           (user_id, agent_instance, ownership_class, origin_class,
+            origin_relation_id, source_refs_json, provenance_json,
+            dream_content, symbolic_theme, extracted_insight, status)
+           VALUES (?, ?, 'relation_owned', 'synthetic', ?, '[]', '{}',
+                   'synthetic dream', 'synthetic', 'pending synthetic insight', 'pending')""",
+        (str(ADMIN_USER_ID), "jung_openbot", relation),
+    )
+    dream_id = cursor.lastrowid
+    db.conn.commit()
+    engine = JungianEngine.__new__(JungianEngine)
+    engine.db = db
+    engine._get_admin_user_id = lambda: ADMIN_USER_ID
+    engine._conversation_continuity_text = lambda history, text: ""
+    engine._infer_active_speech_act = lambda text: "information_request"
+    engine._generate_thesis = lambda text, history: {"text": "thesis"}
+    engine.build_active_memory_dossier = lambda *args, **kwargs: {"text": "dossier"}
+    engine._generate_antithesis = lambda *args, **kwargs: {"parsed": {"response_direction": "test"}}
+    engine.identity_context_builder = SimpleNamespace(
+        build_context_summary_for_llm_v2=lambda **kwargs: "identity context " * 12
+    )
+    adapter.conversation_engine = engine
+
+    original_thesis = engine._generate_thesis
+    engine._generate_thesis = lambda *_: (_ for _ in ()).throw(RuntimeError("synthetic failure"))
+    with pytest.raises(ValueError, match="conversation_compose_failed"):
+        adapter.call("conversation.compose", {
+            "user_input": "failed turn", "idempotency_key": "dream-failed"})
+    assert db.conn.execute(
+        "SELECT status FROM agent_dreams WHERE id=?", (dream_id,)
+    ).fetchone()["status"] == "pending"
+    engine._generate_thesis = original_thesis
+
+    first = adapter.call("conversation.compose", {"user_input": "turn one", "idempotency_key": "dream-1"})
+    second = adapter.call("conversation.compose", {"user_input": "turn two", "idempotency_key": "dream-2"})
+    assert first["dream_id"] == dream_id
+    assert first["dream_delivered"] is True
+    assert second["dream_id"] is None
+    assert db.conn.execute(
+        "SELECT status FROM agent_dreams WHERE id=?", (dream_id,)
+    ).fetchone()["status"] == "delivered"
+    replay = adapter.call("conversation.compose", {
+        "user_input": "turn one", "idempotency_key": "dream-1"})
+    assert replay == first
+
+
 def test_admin_compose_failure_log_contains_stage_and_no_prompt(caplog, tmp_path):
     from core.engine import JungianEngine
     from instance_config import ADMIN_USER_ID
