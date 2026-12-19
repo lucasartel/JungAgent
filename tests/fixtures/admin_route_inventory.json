@@ -315,6 +315,15 @@
     "migration_bucket": "agent_instances_routes"
   },
   {
+    "module": "admin_web/routes/agent_instances_routes.py",
+    "method": "POST",
+    "path": "/{instance_id}/consciousness-loop",
+    "full_path": "/admin/instances/{instance_id}/consciousness-loop",
+    "endpoint": "update_agent_instance_consciousness_loop",
+    "line": 139,
+    "migration_bucket": "agent_instances_routes"
+  },
+  {
     "module": "admin_web/routes/art_routes.py",
     "method": "GET",
     "path": "/state",

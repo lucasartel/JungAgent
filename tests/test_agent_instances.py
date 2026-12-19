@@ -772,6 +772,7 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     assert agent_instances_routes.create_agent_instance.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_proactivity.__defaults__[-1] is middleware.require_master
+    assert agent_instances_routes.update_agent_instance_consciousness_loop.__defaults__[-1] is middleware.require_master
     with pytest.raises(RouteTestHTTPException) as denied:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
     assert denied.value.status_code == 403
@@ -807,6 +808,27 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     ))
     assert toggled.status_code == 303
     assert db.get_agent_instance("coder_openbot")["proactivity_enabled"] == 1
+    db.register_agent_instance(instance_id="jung_v1", display_name="Legacy")
+    db.register_agent_instance(instance_id="jung_openbot", display_name="OpenBot")
+    for instance_id in ("jung_v1", "jung_openbot"):
+        enabled = asyncio.run(agent_instances_routes.update_agent_instance_consciousness_loop(
+            instance_id=instance_id, enabled="true", admin={"role": "master"},
+        ))
+        assert enabled.status_code == 303
+        assert db.get_agent_instance(instance_id)["consciousness_loop_enabled"] == 1
+        disabled = asyncio.run(agent_instances_routes.update_agent_instance_consciousness_loop(
+            instance_id=instance_id, enabled="false", admin={"role": "master"},
+        ))
+        assert disabled.status_code == 303
+        assert db.get_agent_instance(instance_id)["consciousness_loop_enabled"] == 0
+    assert db.get_agent_instance("jung_v1")["consciousness_loop_enabled"] == 0
+    assert db.get_agent_instance("jung_openbot")["consciousness_loop_enabled"] == 0
+    with pytest.raises(RouteTestHTTPException) as missing_instance:
+        asyncio.run(agent_instances_routes.update_agent_instance_consciousness_loop(
+            instance_id="missing", enabled="true", admin={"role": "master"},
+        ))
+    assert missing_instance.value.status_code == 400
+    assert "not_found" in str(missing_instance.value.detail)
     with pytest.raises(RouteTestHTTPException) as denied_update:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
         asyncio.run(agent_instances_routes.update_agent_instance_status(

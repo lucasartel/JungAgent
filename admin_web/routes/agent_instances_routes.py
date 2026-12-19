@@ -133,3 +133,25 @@ async def update_agent_instance_proactivity(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     return RedirectResponse("/admin/instances?message=Proactivity%20setting%20updated", status_code=303)
+
+
+@router.post("/{instance_id}/consciousness-loop")
+async def update_agent_instance_consciousness_loop(
+    instance_id: str,
+    enabled: str = Form("false"),
+    admin: Dict = Depends(require_master),
+):
+    del admin
+    normalized = str(enabled).strip().lower()
+    if normalized not in {"true", "false", "1", "0", "on", "off"}:
+        raise HTTPException(400, "agent_instance_consciousness_loop_invalid")
+    try:
+        _database().update_agent_instance_consciousness_loop(
+            instance_id, normalized in {"true", "1", "on"}
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return RedirectResponse(
+        "/admin/instances?message=Circadian%20loop%20setting%20updated",
+        status_code=303,
+    )
