@@ -1080,7 +1080,8 @@ class JungianEngine:
                 logger.warning("[WORLD] Falha ao obter contexto mundial: %s", exc)
 
             pending_dream = self.db.get_latest_dream_insight(
-                user_id, relation_id=scope.relation_id
+                user_id, relation_id=scope.relation_id,
+                agent_instance=scope.agent_instance,
             )
             if pending_dream and identity_state_injected and mark_dream_delivered:
                 self.db.mark_dream_delivered(pending_dream["id"])
