@@ -124,6 +124,7 @@ class HybridDatabaseManager(
             if self.mem0 and hasattr(self.mem0, "set_relation_resolver"):
                 self.mem0.set_relation_resolver(
                     lambda user_id, relation_id=None: self.resolve_relation_id(
+                        agent_instance=getattr(self, "agent_instance", None),
                         participant_user_id=str(user_id), relation_id=relation_id,
                     )
                 )

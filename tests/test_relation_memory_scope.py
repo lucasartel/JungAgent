@@ -225,8 +225,19 @@ def test_mem0_validates_explicit_relation_for_nondefault_instance():
     db.agent_instance = "jung_openbot"
     _seed_eligible_relation(db, "openbot-alice", "alice")
     _seed_eligible_relation(db, "openbot-bob", "bob")
+    now = datetime.utcnow().isoformat(timespec="seconds")
+    db.conn.execute(
+        """INSERT INTO agent_relations (
+               relation_id, agent_instance, participant_user_id, relation_type,
+               status, consent_status, created_at, updated_at
+           ) VALUES ('other-instance-alice', 'other_instance', 'alice', 'participant',
+                    'active', 'granted', ?, ?)""",
+        (now, now),
+    )
+    db.conn.commit()
     adapter = mem0_mod.Mem0MemoryAdapter.__new__(mem0_mod.Mem0MemoryAdapter)
     adapter._relation_resolver = lambda user_id, relation_id=None: db.resolve_relation_id(
+        agent_instance=getattr(db, "agent_instance", None),
         participant_user_id=user_id, relation_id=relation_id
     )
 
@@ -237,6 +248,12 @@ def test_mem0_validates_explicit_relation_for_nondefault_instance():
         assert str(exc) in {"relation_participant_mismatch", "relation_scope_resolution_failed"}
     else:
         raise AssertionError("relation owned by another participant must be rejected")
+    try:
+        adapter._memory_user_id("alice", relation_id="other-instance-alice")
+    except ValueError as exc:
+        assert str(exc) == "relation_scope_resolution_failed"
+    else:
+        raise AssertionError("relation owned by another agent instance must be rejected")
 
 
 class LegacyMemoryStub:
