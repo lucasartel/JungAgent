@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import time
@@ -15,6 +16,7 @@ from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.transport_identity import admit_transport_request
 
 COMPOSE_TIMEOUT_SECONDS = 28.0
+logger = logging.getLogger(__name__)
 
 
 def ensure_mcp_schema(db: Any) -> None:
@@ -548,6 +550,13 @@ class InteriorityMCPAdapter:
             # running, and a retry must not launch a duplicate composition.
             raise ValueError("conversation_compose_timeout")
         if "error" in result:
+            error = result["error"]
+            stage = getattr(error, "stage", "package")
+            original_error = getattr(error, "original_error", error)
+            logger.warning(
+                "conversation.compose failed stage=%s error_type=%s key_prefix=%s",
+                stage, type(original_error).__name__, key[:8],
+            )
             with db_write(self.db):
                 self.db.conn.execute(
                     "UPDATE interiority_mcp_compositions SET status='failed',updated_at=? "
@@ -555,16 +564,30 @@ class InteriorityMCPAdapter:
                     "AND idempotency_key=? AND status='pending'",
                     (datetime.now(timezone.utc).isoformat(), *scope),
                 )
-            raise ValueError("conversation_compose_failed") from result["error"]
+            raise ValueError("conversation_compose_failed") from error
         package = result["package"]
         package["idempotency_key"] = key
+        try:
+            package_json = json.dumps(package, sort_keys=True, ensure_ascii=False)
+        except Exception as exc:
+            logger.warning(
+                "conversation.compose failed stage=serialize error_type=%s key_prefix=%s",
+                type(exc).__name__, key[:8],
+            )
+            with db_write(self.db):
+                self.db.conn.execute(
+                    "UPDATE interiority_mcp_compositions SET status='failed',updated_at=? "
+                    "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                    "AND idempotency_key=? AND request_hash=? AND status='pending'",
+                    (datetime.now(timezone.utc).isoformat(), *scope, request_hash),
+                )
+            raise ValueError("conversation_compose_failed") from exc
         with db_write(self.db):
             self.db.conn.execute(
                 "UPDATE interiority_mcp_compositions SET status='completed',package_json=?,updated_at=? "
                 "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
                 "AND idempotency_key=? AND request_hash=? AND status='pending'",
-                (json.dumps(package, sort_keys=True, ensure_ascii=False),
-                 datetime.now(timezone.utc).isoformat(), *scope, request_hash),
+                (package_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
             )
         return package
 

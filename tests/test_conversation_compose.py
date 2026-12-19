@@ -12,6 +12,7 @@ from tests.m2_transport_identity_support import (
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
 from engines import interiority_mcp_adapter as adapter_module
+from engines.conversation_compose import compose
 
 
 class ComposeEngine:
@@ -201,6 +202,66 @@ def test_compose_failed_key_still_rejects_different_payload(tmp_path):
         adapter.call("conversation.compose", {
             "user_input": "pedido alterado", "idempotency_key": "failed-conflict"})
     assert engine.calls == 1
+
+
+def test_admin_openbot_composition_runs_real_identity_assembly(tmp_path):
+    from core.engine import JungianEngine
+    from instance_config import ADMIN_USER_ID
+
+    db = _db(tmp_path)
+    relation = _register(db, ADMIN_USER_ID, instance="jung_openbot")
+    engine = JungianEngine.__new__(JungianEngine)
+    engine.db = db
+    engine._get_admin_user_id = lambda: ADMIN_USER_ID
+    engine._conversation_continuity_text = lambda history, text: ""
+    engine._infer_active_speech_act = lambda text: "information_request"
+    engine._generate_thesis = lambda text, history: {"text": "thesis"}
+    engine.build_active_memory_dossier = lambda *args, **kwargs: {"text": "dossier"}
+    engine._generate_antithesis = lambda *args, **kwargs: {"parsed": {"response_direction": "test"}}
+    engine.identity_context_builder = SimpleNamespace(
+        build_context_summary_for_llm_v2=lambda **kwargs: "identity context " * 12
+    )
+    package = compose(
+        engine, db, instance="jung_openbot", relation=relation,
+        participant=ADMIN_USER_ID, user_input="SENTINELA_X7Q9",
+    )
+    assert package["identity_block"]
+
+
+def test_admin_compose_failure_log_contains_stage_and_no_prompt(caplog, tmp_path):
+    from core.engine import JungianEngine
+    from instance_config import ADMIN_USER_ID
+
+    db = _db(tmp_path)
+    db.agent_instance = "jung_openbot"
+    relation = _register(db, ADMIN_USER_ID, instance="jung_openbot")
+    issued = _issued(db, ADMIN_USER_ID, relation, instance="jung_openbot")
+    circuit = InteriorityCircuit(db, _generator, agent_instance="jung_openbot")
+    adapter = InteriorityMCPAdapter(db, circuit, issued["secret"])
+    engine = JungianEngine.__new__(JungianEngine)
+    engine.db = db
+    engine._get_admin_user_id = lambda: ADMIN_USER_ID
+    engine._conversation_continuity_text = lambda history, text: ""
+    engine._infer_active_speech_act = lambda text: "information_request"
+    engine._generate_thesis = lambda text, history: {"text": "synthetic thesis"}
+    engine.build_active_memory_dossier = lambda *args, **kwargs: {"text": "synthetic dossier"}
+    engine._generate_antithesis = lambda *args, **kwargs: {"parsed": {"response_direction": "test"}}
+    engine.identity_context_builder = SimpleNamespace(
+        build_context_summary_for_llm_v2=lambda **kwargs: "identity context " * 12
+    )
+    engine._build_ism_prompt_context = lambda *_: (_ for _ in ()).throw(
+        RuntimeError("SENTINELA_X7Q9 must not be logged")
+    )
+    adapter.conversation_engine = engine
+
+    with pytest.raises(ValueError, match="conversation_compose_failed"):
+        adapter.call("conversation.compose", {
+            "user_input": "SENTINELA_X7Q9", "idempotency_key": "secretkey-prefix-test"})
+    assert "stage=identity" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+    assert "key_prefix=secretke" in caplog.text
+    assert "SENTINELA_X7Q9" not in caplog.text
+    assert "must not be logged" not in caplog.text
 
 
 def test_llm_provider_errors_do_not_log_prompt_or_exception_text(caplog):

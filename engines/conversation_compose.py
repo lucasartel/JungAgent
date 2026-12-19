@@ -6,6 +6,22 @@ import json
 from typing import Any, Dict, List, Optional
 
 
+class ComposeStageError(RuntimeError):
+    """Failure tagged with a safe, fixed composition stage name."""
+
+    def __init__(self, stage: str, cause: Exception):
+        super().__init__(stage)
+        self.stage = stage
+        self.original_error = cause
+
+
+def _at_stage(stage, operation):
+    try:
+        return operation()
+    except Exception as exc:
+        raise ComposeStageError(stage, exc) from exc
+
+
 def compose(
     engine: Any,
     db: Any,
@@ -24,15 +40,15 @@ def compose(
     speech_act = engine._infer_active_speech_act(user_input)
 
     step = time.monotonic()
-    thesis_result = engine._generate_thesis(user_input, history)
+    thesis_result = _at_stage("thesis", lambda: engine._generate_thesis(user_input, history))
     thesis = str(thesis_result.get("text") or "")
     timings["thesis_ms"] = int((time.monotonic() - step) * 1000)
 
     step = time.monotonic()
-    dossier_result = engine.build_active_memory_dossier(
+    dossier_result = _at_stage("dossier", lambda: engine.build_active_memory_dossier(
         participant, user_input, thesis, chat_history or [],
         relation_id=relation, scoped_only=True,
-    )
+    ))
     dossier = str((dossier_result or {}).get("text") or "")
     timings["retrieval_ms"] = int((time.monotonic() - step) * 1000)
 
@@ -47,27 +63,31 @@ def compose(
             antithesis = {}
         if not antithesis:
             warnings.append("antithesis_weak")
-    except Exception:
+    except Exception as exc:
         # Do not include exception text: providers may echo prompt content.
+        if isinstance(exc, ComposeStageError):
+            raise
+        # Antithesis intentionally degrades to a warning, but records a safe stage.
         warnings.append("antithesis_failed")
     timings["antithesis_ms"] = int((time.monotonic() - step) * 1000)
 
-    identity = engine._build_agent_identity_text(
+    identity = _at_stage("identity", lambda: engine._build_agent_identity_text(
         participant, user_input, development_policy={"state": {}, "prompt_block": ""},
         relation_id=relation, agent_instance=instance,
         mark_dream_delivered=False,
-    )
+    ))
     dream = None
     if str(participant) == str(engine._get_admin_user_id()):
-        dream = db.get_latest_dream_insight(
+        dream = _at_stage("dream", lambda: db.get_latest_dream_insight(
             participant, relation_id=relation, agent_instance=instance
-        )
+        ))
     timings["total_ms"] = int((time.monotonic() - started) * 1000)
+    sizes = _at_stage("serialize", lambda: len(json.dumps(antithesis, ensure_ascii=False)))
     sizes = {
         "identity_block_chars": len(identity),
         "memory_dossier_chars": len(dossier),
         "thesis_chars": len(thesis),
-        "antithesis_chars": len(json.dumps(antithesis, ensure_ascii=False)),
+        "antithesis_chars": sizes,
         "chat_history_chars": len(history),
     }
     return {
