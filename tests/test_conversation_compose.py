@@ -154,6 +154,55 @@ def test_compose_timeout_is_clear_and_does_not_return_partial_package(tmp_path, 
             "user_input": "pedido", "idempotency_key": "compose-timeout"})
 
 
+def test_compose_retries_failed_idempotency_key_with_same_payload(tmp_path):
+    _db, _relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+
+    class FailOnceEngine(ComposeEngine):
+        def _generate_thesis(self, user_input, history):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("synthetic transient failure")
+            return {"text": "canto recuperado"}
+
+    engine = FailOnceEngine()
+    adapter.conversation_engine = engine
+    args = {"user_input": "mesmo payload", "idempotency_key": "retry-after-fail"}
+    with pytest.raises(ValueError, match="conversation_compose_failed"):
+        adapter.call("conversation.compose", args)
+    assert adapter.db.conn.execute(
+        "SELECT status FROM interiority_mcp_compositions WHERE idempotency_key=?",
+        (args["idempotency_key"],),
+    ).fetchone()[0] == "failed"
+
+    package = adapter.call("conversation.compose", args)
+    assert package["thesis"] == "canto recuperado"
+    assert package["memory_dossier"] == "dossiê sintético"
+    assert engine.calls == 2
+    assert adapter.db.conn.execute(
+        "SELECT status FROM interiority_mcp_compositions WHERE idempotency_key=?",
+        (args["idempotency_key"],),
+    ).fetchone()[0] == "completed"
+
+
+def test_compose_failed_key_still_rejects_different_payload(tmp_path):
+    _db, _relation, _conversation, _issued, _circuit, adapter, _claims = _setup(tmp_path)
+
+    class AlwaysFailEngine(ComposeEngine):
+        def _generate_thesis(self, user_input, history):
+            self.calls += 1
+            raise RuntimeError("synthetic failure")
+
+    engine = AlwaysFailEngine()
+    adapter.conversation_engine = engine
+    with pytest.raises(ValueError, match="conversation_compose_failed"):
+        adapter.call("conversation.compose", {
+            "user_input": "pedido original", "idempotency_key": "failed-conflict"})
+    with pytest.raises(ValueError, match="idempotency_key_conflict"):
+        adapter.call("conversation.compose", {
+            "user_input": "pedido alterado", "idempotency_key": "failed-conflict"})
+    assert engine.calls == 1
+
+
 def test_llm_provider_errors_do_not_log_prompt_or_exception_text(caplog):
     from core.engine import JungianEngine
 

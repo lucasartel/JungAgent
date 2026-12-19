@@ -104,7 +104,7 @@ def test_namespace_is_the_exact_relation_key():
     assert relation_namespace(REL) == f"relation:{REL}"
 
     adapter = Mem0MemoryAdapter.__new__(Mem0MemoryAdapter)
-    adapter._relation_resolver = lambda user_id: "rel-9"
+    adapter._relation_resolver = lambda user_id, relation_id=None: relation_id or "rel-9"
     adapter._relation_eligibility_checker = None
     # Com e sem relation_id expl chegam na MESMA chave.
     assert adapter._memory_user_id("user-1") == "relation:rel-9"

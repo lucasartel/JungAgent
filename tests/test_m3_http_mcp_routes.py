@@ -355,6 +355,51 @@ def test_http_compose_keeps_credential_scope_without_injecting_claims(monkeypatc
     assert seen[-1][1]["relation_id"] == relation
 
 
+def test_http_compose_retries_after_failure_with_same_key(monkeypatch, tmp_path):
+    import json
+    from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+    from tests.test_conversation_compose import ComposeEngine
+
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    token = _issued(db, "alice", relation, instance=_INSTANCE_A)["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+
+    class FailOnceEngine(ComposeEngine):
+        def _generate_thesis(self, user_input, history):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("synthetic transient failure")
+            return {"text": "canto recuperado"}
+
+    original_init = InteriorityMCPAdapter.__init__
+    engine = FailOnceEngine()
+
+    def init_with_engine(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.conversation_engine = engine
+
+    monkeypatch.setattr(InteriorityMCPAdapter, "__init__", init_with_engine)
+    request_args = {"user_input": "mesmo pedido", "chat_history": [],
+                    "idempotency_key": "http-retry-after-fail"}
+
+    def call(request_id):
+        return asyncio.run(routes.mcp_post(_Request("Bearer " + token, {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": "conversation.compose", "arguments": request_args},
+        })))
+
+    first = call(1)
+    assert first["result"]["isError"] is True
+    assert "conversation_compose_failed" in first["result"]["content"][0]["text"]
+    second = call(2)
+    assert second["result"]["isError"] is False
+    assert json.loads(second["result"]["content"][0]["text"])["thesis"] == "canto recuperado"
+    assert engine.calls == 2
+
+
 def test_http_mcp_invalid_generator_configuration_is_controlled(monkeypatch, tmp_path):
     routes = _load_routes(monkeypatch)
     db = _db(tmp_path)

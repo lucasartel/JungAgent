@@ -491,6 +491,7 @@ class InteriorityMCPAdapter:
         ).encode("utf-8")).hexdigest()
         scope = (agent_instance, relation_id, participant_user_id, key)
         now = datetime.now(timezone.utc).isoformat()
+        reopened = False
         with db_lock(self.db):
             with self.db.conn:
                 prior = self.db.conn.execute(
@@ -503,12 +504,22 @@ class InteriorityMCPAdapter:
                         raise ValueError("idempotency_key_conflict")
                     if prior["status"] == "completed" and prior["package_json"]:
                         return json.loads(prior["package_json"])
-                    raise ValueError("conversation_compose_in_progress")
-                self.db.conn.execute(
-                    "INSERT INTO interiority_mcp_compositions "
-                    "(agent_instance,relation_id,participant_user_id,idempotency_key,request_hash,status,created_at,updated_at) "
-                    "VALUES (?,?,?,?,?,'pending',?,?)", (*scope, request_hash, now, now),
-                )
+                    if prior["status"] == "pending":
+                        raise ValueError("conversation_compose_in_progress")
+                    if prior["status"] == "failed":
+                        self.db.conn.execute(
+                            "UPDATE interiority_mcp_compositions SET status='pending',updated_at=? "
+                            "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                            "AND idempotency_key=? AND request_hash=? AND status='failed'",
+                            (now, *scope, request_hash),
+                        )
+                        reopened = True
+                if not reopened:
+                    self.db.conn.execute(
+                        "INSERT INTO interiority_mcp_compositions "
+                        "(agent_instance,relation_id,participant_user_id,idempotency_key,request_hash,status,created_at,updated_at) "
+                        "VALUES (?,?,?,?,?,'pending',?,?)", (*scope, request_hash, now, now),
+                    )
 
         import threading
         result = {}

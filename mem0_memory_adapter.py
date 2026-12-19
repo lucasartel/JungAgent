@@ -736,7 +736,9 @@ class Mem0MemoryAdapter:
             or not callable(getattr(self, "_relation_resolver", None))
         ):
             return None
-        relation_id = self._relation_resolver(str(user_id))
+        relation_id = self._relation_resolver(
+            str(user_id), relation_id=scoped_user_id.removeprefix("relation:")
+        )
         if not relation_id or scoped_user_id != f"relation:{relation_id}":
             return None
         if not for_deletion:
@@ -780,14 +782,14 @@ class Mem0MemoryAdapter:
         resolved = relation_id
         if resolved and self._relation_resolver:
             try:
-                expected = self._relation_resolver(str(user_id))
+                expected = self._relation_resolver(str(user_id), relation_id=resolved)
             except Exception as exc:
                 raise ValueError("relation_scope_resolution_failed") from exc
             if str(expected or "") != str(resolved):
                 raise ValueError("relation_participant_mismatch")
         if not resolved and self._relation_resolver:
             try:
-                resolved = self._relation_resolver(str(user_id))
+                resolved = self._relation_resolver(str(user_id), relation_id=resolved)
             except Exception as exc:
                 raise ValueError("relation_scope_resolution_failed") from exc
         if not resolved and self._relation_resolver:

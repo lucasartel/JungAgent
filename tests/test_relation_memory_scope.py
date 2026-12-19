@@ -198,7 +198,7 @@ class MemoryStub:
 def test_mem0_uses_relation_namespace():
     adapter = mem0_mod.Mem0MemoryAdapter.__new__(mem0_mod.Mem0MemoryAdapter)
     adapter.mem = MemoryStub()
-    adapter.set_relation_resolver(lambda user_id: "relation-42")
+    adapter.set_relation_resolver(lambda user_id, relation_id=None: relation_id or "relation-42")
 
     context = adapter.get_context("u1", "consulta", limit=2)
     adapter.add_exchange("u1", "ola", "resposta")
@@ -211,13 +211,49 @@ def test_mem0_uses_relation_namespace():
 def test_mem0_denies_non_admin_legacy_namespace_without_relation():
     adapter = mem0_mod.Mem0MemoryAdapter.__new__(mem0_mod.Mem0MemoryAdapter)
     adapter.mem = MemoryStub()
-    adapter.set_relation_resolver(lambda user_id: None)
+    adapter.set_relation_resolver(lambda user_id, relation_id=None: relation_id)
 
     assert adapter.get_context("unregistered-participant", "consulta", limit=2) == ""
     adapter.add_exchange("unregistered-participant", "ola", "resposta")
 
     assert adapter.mem.searches == []
     assert adapter.mem.adds == []
+
+
+def test_mem0_validates_explicit_relation_for_nondefault_instance():
+    db = RelationStateDB()
+    db.agent_instance = "jung_openbot"
+    _seed_eligible_relation(db, "openbot-alice", "alice")
+    _seed_eligible_relation(db, "openbot-bob", "bob")
+    now = datetime.utcnow().isoformat(timespec="seconds")
+    db.conn.execute(
+        """INSERT INTO agent_relations (
+               relation_id, agent_instance, participant_user_id, relation_type,
+               status, consent_status, created_at, updated_at
+           ) VALUES ('other-instance-alice', 'other_instance', 'alice', 'participant',
+                    'active', 'granted', ?, ?)""",
+        (now, now),
+    )
+    db.conn.commit()
+    adapter = mem0_mod.Mem0MemoryAdapter.__new__(mem0_mod.Mem0MemoryAdapter)
+    adapter._relation_resolver = lambda user_id, relation_id=None: db.resolve_relation_id(
+        agent_instance=getattr(db, "agent_instance", None),
+        participant_user_id=user_id, relation_id=relation_id
+    )
+
+    assert adapter._memory_user_id("alice", relation_id="openbot-alice") == "relation:openbot-alice"
+    try:
+        adapter._memory_user_id("alice", relation_id="openbot-bob")
+    except ValueError as exc:
+        assert str(exc) in {"relation_participant_mismatch", "relation_scope_resolution_failed"}
+    else:
+        raise AssertionError("relation owned by another participant must be rejected")
+    try:
+        adapter._memory_user_id("alice", relation_id="other-instance-alice")
+    except ValueError as exc:
+        assert str(exc) == "relation_scope_resolution_failed"
+    else:
+        raise AssertionError("relation owned by another agent instance must be rejected")
 
 
 class LegacyMemoryStub:
@@ -258,14 +294,19 @@ def _legacy_admin_adapter(monkeypatch, *, eligible=True):
     import instance_config
 
     admin_id = str(instance_config.ADMIN_USER_ID)
-    relation_id = "admin-relation"
+    own_relation_id = "admin-relation"
     monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
     monkeypatch.setattr(mem0_mod, "_default_collection_name", lambda: "jung_memories_jung_v1")
     adapter = mem0_mod.Mem0MemoryAdapter.__new__(mem0_mod.Mem0MemoryAdapter)
-    adapter.mem = LegacyMemoryStub(admin_id, relation_id)
-    adapter.set_relation_resolver(lambda user_id: relation_id if user_id == admin_id else "other-relation")
-    adapter.set_relation_eligibility_checker(lambda rid: eligible and rid == relation_id)
-    return adapter, admin_id, relation_id
+    adapter.mem = LegacyMemoryStub(admin_id, own_relation_id)
+    def resolve(user_id, relation_id=None):
+        if user_id == admin_id:
+            return own_relation_id if relation_id in (None, own_relation_id) else None
+        return relation_id or "other-relation"
+
+    adapter.set_relation_resolver(resolve)
+    adapter.set_relation_eligibility_checker(lambda rid: eligible and rid == own_relation_id)
+    return adapter, admin_id, own_relation_id
 
 
 def test_legacy_admin_memories_return_to_own_relation_without_duplicate(monkeypatch):
