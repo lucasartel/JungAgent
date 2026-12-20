@@ -110,6 +110,19 @@ class _InstanceDatabaseView:
         self._db = db
         self.agent_instance = instance_id
 
+    def resolve_will_scope(self, **kwargs: Any) -> dict[str, Any]:
+        """Bind server-side WILL scope resolution to this view's instance."""
+        supplied_bound = kwargs.get("bound_instance")
+        if supplied_bound and str(supplied_bound).strip() != self.agent_instance:
+            raise ValueError("agent_instance_authentication_mismatch")
+        kwargs["bound_instance"] = self.agent_instance
+        resolver = getattr(self._db, "resolve_will_scope", None)
+        if callable(resolver):
+            return resolver(**kwargs)
+        from engines.will_scope import resolve_will_scope as _resolve_will_scope
+
+        return _resolve_will_scope(self, **kwargs)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._db, name)
 
