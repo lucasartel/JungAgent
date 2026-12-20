@@ -2221,16 +2221,37 @@ class ConsciousnessLoopManager:
         from agent_identity_context_builder import AgentIdentityContextBuilder
         from agent_meta_consciousness import AgentMetaConsciousnessEngine
         from will_engine import WillEngine
+        from engines.circadian_interiority_bridge import (
+            fetch_pending_for_loop,
+            mark_consumed,
+        )
 
         self._promote_from_placeholder(result)
         extractions_before = self._count_rows("agent_identity_extractions")
         consolidation_result = asyncio.run(run_agent_identity_consolidation(agent_instance=self.agent_instance))
+        relation_id = self.db.resolve_relation_id(
+            agent_instance=self.agent_instance,
+            participant_user_id=str(self.admin_user_id),
+        )
+        pending_experiences = fetch_pending_for_loop(
+            self.db, agent_instance=self.agent_instance, relation_id=relation_id,
+            admin_user_id=self.admin_user_id,
+        ) if relation_id else []
+        pending_ids = [int(row["id"]) for row in pending_experiences]
+
+        def add_bridge_context(state):
+            if pending_experiences:
+                state = dict(state)
+                state["interiority_experiences"] = [row["content"] for row in pending_experiences]
+            return state
+
         builder = AgentIdentityContextBuilder(self.db, agent_instance=self.agent_instance)
         current_state = builder.build_current_mind_state(
             user_id=self.admin_user_id,
             style="concise",
         )
         current_state = self._inject_working_memory_context(result, current_state)
+        current_state = add_bridge_context(current_state)
         meta_engine = AgentMetaConsciousnessEngine(self.db, agent_instance=self.agent_instance)
         meta_reading = meta_engine.generate_cycle_reading(
             user_id=self.admin_user_id,
@@ -2252,6 +2273,7 @@ class ConsciousnessLoopManager:
             style="concise",
         )
         current_state = self._inject_working_memory_context(result, current_state)
+        current_state = add_bridge_context(current_state)
         extractions_after = self._count_rows("agent_identity_extractions")
 
         result["raw_result"]["identity_consolidation"] = consolidation_result
@@ -2307,6 +2329,9 @@ class ConsciousnessLoopManager:
             result["status"] = "failed"
             result["errors"].extend(consolidation_result.get("errors", []) or ["identity_phase_failed"])
             result["output_summary"] = "Fase de identidade falhou ao consolidar conversas do admin."
+
+        if pending_ids and result.get("status") != "failed":
+            mark_consumed(self.db, agent_instance=self.agent_instance, experience_ids=pending_ids)
 
         return result
 
