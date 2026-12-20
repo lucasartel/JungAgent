@@ -343,6 +343,7 @@ async def lifespan(app: FastAPI):
     async def will_pulse_scheduler():
         """Dispara pulsos de vontade isolados por instância para a caixa de saída."""
         from engines.will_pulse_scheduler_instances import sync_scheduled_will_pulses
+        from jung_proactive_advanced import ProactiveAdvancedSystem
         from will_pressure import PULSE_INTERVAL_HOURS
 
         logger.info("⏳ [WILL PULSE] Aguardando 2 min antes do primeiro pulso de pressão...")
@@ -353,15 +354,20 @@ async def lifespan(app: FastAPI):
                 if not proactive_messages_enabled():
                     logger.info("⏸️ [WILL PULSE] Desligado globalmente por PROACTIVE_ENABLED=false.")
                 elif getattr(bot_state, "db", None) is not None:
-                    outcomes = await asyncio.to_thread(sync_scheduled_will_pulses, bot_state.db)
+                    outcomes = await asyncio.to_thread(
+                        sync_scheduled_will_pulses,
+                        bot_state.db,
+                        proactive_system_factory=lambda scoped_db, _instance_id: ProactiveAdvancedSystem(scoped_db),
+                    )
                     for outcome in outcomes:
                         logger.info(
-                            "⚡ [WILL PULSE] instance=%s status=%s winner=%s event_id=%s outbox_id=%s reason=%s",
+                            "⚡ [WILL PULSE] instance=%s status=%s winner=%s event_id=%s outbox_id=%s expired=%s reason=%s",
                             outcome.get("instance_id"),
                             outcome.get("status"),
                             outcome.get("winner"),
                             outcome.get("event_id"),
                             outcome.get("outbox_id"),
+                            outcome.get("expired_outbox"),
                             outcome.get("reason"),
                         )
             except Exception as e:

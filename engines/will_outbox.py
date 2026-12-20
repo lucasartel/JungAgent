@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from engines.will_delivery_receipt import atomic, delivery_connection
@@ -11,7 +12,9 @@ from engines.will_delivery_receipt import atomic, delivery_connection
 logger = logging.getLogger(__name__)
 
 VALID_WILL_NAMES = {"saber", "relacionar", "expressar"}
-TERMINAL_STATUSES = {"delivered", "failed"}
+TERMINAL_STATUSES = {"delivered", "failed", "expired"}
+DEFAULT_PENDING_TTL_HOURS = 24
+EXPIRED_REASON = "pending_ttl_expired"
 OUTBOX_COLUMNS = (
     "id",
     "agent_instance",
@@ -31,6 +34,111 @@ OUTBOX_COLUMNS = (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_utc(value: Any) -> Optional[datetime]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def resolve_pending_ttl_hours(db: Any, *, ttl_hours: Optional[float] = None) -> float:
+    """Resolve the configurable TTL for unclaimed pending outbox deliveries."""
+    if ttl_hours is not None:
+        if isinstance(ttl_hours, bool) or not isinstance(ttl_hours, (int, float)):
+            raise ValueError("will_outbox_ttl_invalid")
+        resolved = float(ttl_hours)
+        if not math.isfinite(resolved) or resolved <= 0:
+            raise ValueError("will_outbox_ttl_invalid")
+        return resolved
+    try:
+        from instance_settings import get_setting_value
+
+        configured = get_setting_value("will_outbox_pending_ttl_hours", db)
+        if configured is not None and not isinstance(configured, bool):
+            resolved = float(configured)
+            if math.isfinite(resolved) and resolved > 0:
+                return resolved
+    except Exception:
+        pass
+    return float(DEFAULT_PENDING_TTL_HOURS)
+
+
+def _expire_stale_on_conn(
+    conn: Any,
+    *,
+    agent_instance: Optional[str],
+    cutoff: datetime,
+) -> List[tuple[int, str]]:
+    if agent_instance is not None:
+        rows = conn.execute(
+            """SELECT id, agent_instance, created_at FROM will_delivery_outbox
+               WHERE agent_instance = ? AND status = 'pending'
+               ORDER BY id ASC""",
+            (agent_instance,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT id, agent_instance, created_at FROM will_delivery_outbox
+               WHERE status = 'pending'
+               ORDER BY id ASC"""
+        ).fetchall()
+    expired: List[tuple[int, str]] = []
+    for row in rows:
+        created_at = _parse_utc(row[2])
+        if created_at is None or created_at > cutoff:
+            continue
+        cursor = conn.execute(
+            """UPDATE will_delivery_outbox
+               SET status = 'expired', failure_reason = ?
+               WHERE id = ? AND status = 'pending'""",
+            (EXPIRED_REASON, row[0]),
+        )
+        if cursor.rowcount == 1:
+            expired.append((row[0], str(row[1])))
+    return expired
+
+
+def expire_stale_pending(
+    db: Any,
+    *,
+    agent_instance: Optional[str] = None,
+    ttl_hours: Optional[float] = None,
+    now: Optional[datetime] = None,
+) -> int:
+    """Mark stale pending rows as expired without deleting rows or payloads."""
+    clean_instance = (
+        _clean_text(agent_instance, "agent_instance")
+        if agent_instance is not None
+        else None
+    )
+    resolved_ttl = resolve_pending_ttl_hours(db, ttl_hours=ttl_hours)
+    reference = _parse_utc(now.isoformat()) if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if reference is None:
+        reference = datetime.now(timezone.utc)
+    cutoff = reference - timedelta(hours=resolved_ttl)
+
+    with delivery_connection(db) as conn, atomic(conn):
+        _ensure_schema_on_conn(conn)
+        expired = _expire_stale_on_conn(conn, agent_instance=clean_instance, cutoff=cutoff)
+    if expired:
+        logger.info(
+            "WILL OUTBOX expired count=%s agent_instance=%s outbox_ids=%s ttl_hours=%s status=expired",
+            len(expired),
+            clean_instance or "*",
+            [item[0] for item in expired],
+            resolved_ttl,
+        )
+    return len(expired)
 
 
 def _clean_text(value: Any, name: str) -> str:
@@ -160,17 +268,26 @@ def claim_pending(
     agent_instance: str,
     adapter_id: str,
     limit: int = 10,
+    ttl_hours: Optional[float] = None,
+    now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
-    """Atomically claim pending deliveries for one instance in FIFO order."""
+    """Atomically claim non-expired pending deliveries for one instance in FIFO order."""
     clean_instance = _clean_text(agent_instance, "agent_instance")
     clean_adapter = _clean_text(adapter_id, "adapter_id")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         raise ValueError("will_outbox_limit_invalid")
-    now = _now()
+    resolved_ttl = resolve_pending_ttl_hours(db, ttl_hours=ttl_hours)
+    reference = _parse_utc(now.isoformat()) if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if reference is None:
+        reference = datetime.now(timezone.utc)
+    cutoff = reference - timedelta(hours=resolved_ttl)
+    now_iso = reference.isoformat(timespec="seconds")
     claimed: List[Dict[str, Any]] = []
+    expired: List[tuple[int, str]] = []
 
     with delivery_connection(db) as conn, atomic(conn):
         _ensure_schema_on_conn(conn)
+        expired = _expire_stale_on_conn(conn, agent_instance=clean_instance, cutoff=cutoff)
         candidates = conn.execute(
             """SELECT id FROM will_delivery_outbox
                WHERE agent_instance = ? AND status = 'pending'
@@ -184,12 +301,20 @@ def claim_pending(
                 """UPDATE will_delivery_outbox
                    SET status = 'claimed', claimed_by = ?, claimed_at = ?
                    WHERE id = ? AND agent_instance = ? AND status = 'pending'""",
-                (clean_adapter, now, outbox_id, clean_instance),
+                (clean_adapter, now_iso, outbox_id, clean_instance),
             )
             if cursor.rowcount == 1:
                 item = _select_by_id(conn, outbox_id)
                 if item is not None:
                     claimed.append(item)
+    if expired:
+        logger.info(
+            "WILL OUTBOX expired count=%s agent_instance=%s outbox_ids=%s ttl_hours=%s status=expired",
+            len(expired),
+            clean_instance,
+            [item[0] for item in expired],
+            resolved_ttl,
+        )
     if claimed:
         logger.info(
             "WILL OUTBOX claimed count=%s agent_instance=%s adapter_id=%s outbox_ids=%s",
@@ -219,7 +344,7 @@ def mark_delivered(
             raise ValueError("will_outbox_item_not_found")
         if current["status"] == "delivered":
             return current
-        if current["status"] == "failed":
+        if current["status"] in {"failed", "expired"}:
             raise ValueError("will_outbox_invalid_transition")
         conn.execute(
             """UPDATE will_delivery_outbox
@@ -256,7 +381,7 @@ def mark_failed(
             raise ValueError("will_outbox_item_not_found")
         if current["status"] == "failed":
             return current
-        if current["status"] == "delivered":
+        if current["status"] in {"delivered", "expired"}:
             raise ValueError("will_outbox_invalid_transition")
         conn.execute(
             """UPDATE will_delivery_outbox
