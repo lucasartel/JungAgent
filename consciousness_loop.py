@@ -944,7 +944,7 @@ class ConsciousnessLoopManager:
                     artifact.get("artifact_type"),
                     artifact.get("artifact_id"),
                     artifact.get("artifact_table"),
-                    artifact.get("summary"),
+                    self._serialize_artifact_summary(artifact.get("summary")),
                 ),
             )
 
@@ -1065,13 +1065,23 @@ class ConsciousnessLoopManager:
         except Exception:
             result["duration_ms"] = max(1, int(result.get("duration_ms") or 1))
 
-    def _record_virtual_artifact(self, result: Dict, artifact_type: str, artifact_id: Optional[str], artifact_table: str, summary: str):
+    @staticmethod
+    def _serialize_artifact_summary(summary: Any) -> Optional[str]:
+        if summary is None:
+            return None
+        if isinstance(summary, str):
+            return summary
+        if isinstance(summary, (dict, list)):
+            return json.dumps(summary, ensure_ascii=False, sort_keys=True, default=str)
+        return str(summary)
+
+    def _record_virtual_artifact(self, result: Dict, artifact_type: str, artifact_id: Optional[str], artifact_table: str, summary: Any):
         result["artifacts_created"].append(
             {
                 "artifact_type": artifact_type,
                 "artifact_id": str(artifact_id) if artifact_id is not None else None,
                 "artifact_table": artifact_table,
-                "summary": summary,
+                "summary": self._serialize_artifact_summary(summary),
             }
         )
         result["metrics"]["artifacts_created_count"] = len(result["artifacts_created"])
@@ -2289,12 +2299,18 @@ class ConsciousnessLoopManager:
         result["metrics"]["will_seeded"] = 1
         result["metrics"]["will_seeded_with_relational_state"] = 1 if relational_snapshot and relational_snapshot.get("id") else 0
 
+        current_phase = current_state.get("current_phase")
+        phase_summary = (
+            current_phase.get("name")
+            if isinstance(current_phase, dict)
+            else current_phase
+        ) or "estado mental atual sintetizado"
         self._record_virtual_artifact(
             result,
             artifact_type="current_mind_state",
             artifact_id=None,
             artifact_table="agent_identity_context_builder",
-            summary=current_state.get("current_phase", "estado mental atual sintetizado"),
+            summary=phase_summary,
         )
         self._record_virtual_artifact(
             result,
