@@ -22,7 +22,6 @@ from dotenv import load_dotenv
 from admin_web.auth.middleware import require_master
 from admin_web.template_compat import patch_jinja2_template_response
 from instance_settings import get_setting_value
-from engines.will_delivery_gate import evaluate_pretransport
 from security_config import proactive_messages_enabled, unsafe_admin_endpoints_enabled
 
 # Desabilitar telemetria do ChromaDB
@@ -342,90 +341,31 @@ async def lifespan(app: FastAPI):
     logger.info("✅ Job de ciclo de vida dos anexos (C12g) agendado!")
 
     async def will_pulse_scheduler():
-        """Mede pressão psíquica e aciona proatividade endógena quando houver transbordamento."""
-        from instance_config import ADMIN_USER_ID
-        from will_pressure import PULSE_INTERVAL_HOURS, WillPressureEngine
+        """Dispara pulsos de vontade isolados por instância para a caixa de saída."""
+        from engines.will_pulse_scheduler_instances import sync_scheduled_will_pulses
+        from will_pressure import PULSE_INTERVAL_HOURS
 
         logger.info("⏳ [WILL PULSE] Aguardando 2 min antes do primeiro pulso de pressão...")
         await asyncio.sleep(120)
 
         while True:
             try:
-                engine = WillPressureEngine(bot_state.db)
-                recovery = await asyncio.to_thread(engine.reconcile_pending_deliveries, ADMIN_USER_ID)
-                if any(recovery.values()):
-                    logger.info("[WILL RECOVERY] %s", recovery)
-                proactive_executor = bot_state.proactive if proactive_messages_enabled() else None
-                pulse = await asyncio.to_thread(
-                    engine.run_pulse,
-                    ADMIN_USER_ID,
-                    "will_pulse_scheduler",
-                    proactive_executor,
-                )
-                logger.info(
-                    "⚡ [WILL PULSE] status=%s winner=%s event_id=%s",
-                    pulse.get("status"),
-                    pulse.get("winner"),
-                    pulse.get("event_id"),
-                )
-
-                if pulse.get("status") == "triggered" and pulse.get("pending_delivery"):
-                    delivery = pulse["pending_delivery"]
-                    user = bot_state.db.get_user(ADMIN_USER_ID) or {}
-                    user_name = user.get("user_name", "Admin")
-                    delivery_label = _describe_will_delivery(delivery, pulse.get("winner"))
-                    evidence = {}
-                    scope = delivery.get("will_scope") or {}
-                    gate = await asyncio.to_thread(
-                        evaluate_pretransport, bot_state.db,
-                        expression_id=delivery.get("will_expression_id"),
-                        expected={**scope, "user_id": ADMIN_USER_ID, "will_name": pulse.get("winner")},
-                        recipient=delivery.get("platform_id"),
-                    )
-                    if not gate["allowed"]:
-                        await asyncio.to_thread(
-                            engine.finalize_pending_delivery,
-                            pulse["event_id"], ADMIN_USER_ID, delivery.get("cycle_id"),
-                            pulse.get("winner"), False, gate["reason"],
-                            expression_id=delivery.get("will_expression_id"),
-                            delivery_evidence={}, **scope,
+                if not proactive_messages_enabled():
+                    logger.info("⏸️ [WILL PULSE] Desligado globalmente por PROACTIVE_ENABLED=false.")
+                elif getattr(bot_state, "db", None) is not None:
+                    outcomes = await asyncio.to_thread(sync_scheduled_will_pulses, bot_state.db)
+                    for outcome in outcomes:
+                        logger.info(
+                            "⚡ [WILL PULSE] instance=%s status=%s winner=%s event_id=%s outbox_id=%s reason=%s",
+                            outcome.get("instance_id"),
+                            outcome.get("status"),
+                            outcome.get("winner"),
+                            outcome.get("event_id"),
+                            outcome.get("outbox_id"),
+                            outcome.get("reason"),
                         )
-                        logger.info("[WILL PULSE] Entrega bloqueada antes do transporte: %s", gate["reason"])
-                    else:
-                        try:
-                            await _send_will_delivery_via_telegram(telegram_app.bot, delivery, evidence)
-                        except Exception as send_exc:
-                            failure_summary = f"Entrega de {delivery_label} sem confirmacao integral: {send_exc}"
-                            await asyncio.to_thread(
-                                engine.finalize_pending_delivery,
-                                pulse["event_id"], ADMIN_USER_ID, delivery.get("cycle_id"),
-                                pulse.get("winner"), False, failure_summary,
-                                expression_id=delivery.get("will_expression_id"),
-                                delivery_evidence=evidence, delivery_uncertain=True, **scope,
-                            )
-                            logger.error("[WILL PULSE] %s; requer reconciliacao, sem reenvio automatico.", failure_summary)
-                        else:
-                            await asyncio.to_thread(
-                                engine.finalize_pending_delivery,
-                                pulse["event_id"],
-                                ADMIN_USER_ID,
-                                delivery.get("cycle_id"),
-                                pulse.get("winner"),
-                                True,
-                                delivery.get("text"),
-                                expression_id=delivery.get("will_expression_id"),
-                                delivery_evidence=evidence, **scope,
-                            )
-                            if pulse.get("winner") == "relacionar":
-                                await asyncio.to_thread(
-                                    bot_state.proactive.record_pressure_based_message,
-                                    ADMIN_USER_ID, user_name, delivery,
-                                )
-                            logger.info("✅ [WILL PULSE] %s enviada ao admin.", delivery_label)
-                elif pulse.get("winner") == "relacionar" and not proactive_messages_enabled():
-                    logger.info("⏸️ [WILL PULSE] Pressão relacional medida, mas envio externo bloqueado por PROACTIVE_ENABLED=false.")
             except Exception as e:
-                logger.error(f"❌ Erro no scheduler de Pressão Psíquica: {e}")
+                logger.error("❌ Erro no scheduler de Pressão Psíquica: %s", type(e).__name__)
 
             try:
                 interval_hours = float(get_setting_value("will_pulse_interval_hours", bot_state.db) or PULSE_INTERVAL_HOURS)

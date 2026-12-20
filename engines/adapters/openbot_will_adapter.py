@@ -122,8 +122,16 @@ class _BoundWillDatabase:
         self.agent_instance = agent_instance
 
     def resolve_will_scope(self, **kwargs: Any) -> Dict[str, Optional[str]]:
+        supplied_bound = kwargs.get("bound_instance")
+        if supplied_bound and str(supplied_bound).strip() != self.agent_instance:
+            raise ValueError("agent_instance_authentication_mismatch")
         kwargs["bound_instance"] = self.agent_instance
-        return self._db.resolve_will_scope(**kwargs)
+        resolver = getattr(self._db, "resolve_will_scope", None)
+        if callable(resolver):
+            return resolver(**kwargs)
+        from engines.will_scope import resolve_will_scope as _resolve_will_scope
+
+        return _resolve_will_scope(self, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._db, name)

@@ -567,126 +567,58 @@ def test_reused_pulse_does_not_record_frustration(
     assert delivery.db.conn.execute("SELECT COUNT(*) FROM rumination_log").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("failure_at", ["finalize", "record"])
-def test_scheduler_does_not_reclassify_post_send_failure(monkeypatch, failure_at):
+def test_main_will_pulse_scheduler_uses_instance_outbox_and_respects_master_flag(monkeypatch):
     import logging
+    import sys
+    import types
     import will_pressure
 
     path = Path(__file__).resolve().parents[1] / "main.py"
-    tree = ast.parse(path.read_text())
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
     function = next(node for node in ast.walk(tree)
                     if isinstance(node, ast.AsyncFunctionDef) and node.name == "will_pulse_scheduler")
-    confirmations = []
+    fn_source = ast.get_source_segment(source, function) or ""
+    assert "ADMIN_USER_ID" not in fn_source
+    assert "_send_will_delivery_via_telegram" not in fn_source
+    assert "evaluate_pretransport" not in fn_source
+
+    calls = []
     sleeps = []
-    stages = []
-
-    class Engine:
-        def reconcile_pending_deliveries(self, *args):
-            stages.append("recovery")
-            return {"recovered": 0}
-
-        def run_pulse(self, *args):
-            stages.append("pulse")
-            return {"status": "triggered", "event_id": 1, "winner": "relacionar",
-                    "pending_delivery": {"delivery_type": "pressure_relational", "cycle_id": CYCLE,
-                                         "will_expression_id": 1, "text": "message"}}
-
-        def finalize_pending_delivery(self, *args, **kwargs):
-            confirmations.append(args[4])
-            if failure_at == "finalize":
-                raise RuntimeError("pressure integration failed")
 
     async def sleep(seconds):
         sleeps.append(seconds)
         if len(sleeps) > 1:
             raise asyncio.CancelledError()
 
-    async def to_thread(function, *args, **kwargs):
-        return function(*args, **kwargs)
+    async def to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
 
-    async def send(bot, delivery, evidence):
-        evidence.update(EVIDENCE)
+    fake_mod = types.ModuleType("engines.will_pulse_scheduler_instances")
+    fake_mod.sync_scheduled_will_pulses = lambda db: (
+        calls.append(db) or [{"instance_id": "jung_v1", "status": "triggered", "winner": "saber",
+                              "event_id": 1, "outbox_id": 9, "reason": None}]
+    )
+    monkeypatch.setitem(sys.modules, "engines.will_pulse_scheduler_instances", fake_mod)
+    monkeypatch.setattr(will_pressure, "PULSE_INTERVAL_HOURS", 3, raising=False)
 
-    def record(*args):
-        raise RuntimeError("proactive integration failed")
-
-    monkeypatch.setattr(will_pressure, "WillPressureEngine", lambda db: Engine())
+    fake_db = object()
+    flag = [False]
     namespace = {
         "asyncio": SimpleNamespace(sleep=sleep, to_thread=to_thread),
-        "logger": logging.getLogger("test-receipt-scheduler"),
-        "bot_state": SimpleNamespace(db=SimpleNamespace(get_user=lambda _: {}),
-                                     proactive=SimpleNamespace(record_pressure_based_message=record)),
-        "proactive_messages_enabled": lambda: True,
-        "_describe_will_delivery": lambda *args: "delivery",
-        "_send_will_delivery_via_telegram": send,
-        "evaluate_pretransport": lambda *args, **kwargs: {"allowed": True},
-        "telegram_app": SimpleNamespace(bot=object()),
+        "logger": logging.getLogger("test-outbox-scheduler"),
+        "bot_state": SimpleNamespace(db=fake_db),
+        "proactive_messages_enabled": lambda: flag[0],
         "get_setting_value": lambda *args: 3,
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(namespace["will_pulse_scheduler"]())
-    assert confirmations == [True]
-    assert stages == ["recovery", "pulse"]
+    assert calls == []
 
-
-def test_scheduler_blocks_revoked_delivery_without_transport_or_pressure_relief(monkeypatch):
-    import logging
-    import will_pressure
-
-    path = Path(__file__).resolve().parents[1] / "main.py"
-    tree = ast.parse(path.read_text())
-    function = next(node for node in ast.walk(tree)
-                    if isinstance(node, ast.AsyncFunctionDef) and node.name == "will_pulse_scheduler")
-    stages = []
-    finalized = []
-
-    class Engine:
-        def reconcile_pending_deliveries(self, *args):
-            return {"recovered": 0}
-
-        def run_pulse(self, *args):
-            return {"status": "triggered", "event_id": 1, "winner": "relacionar",
-                    "pending_delivery": {"cycle_id": CYCLE, "will_expression_id": 1,
-                                         "platform_id": 42, "text": "private message",
-                                         "will_scope": {"agent_instance": TEST_INSTANCE,
-                                                        "scope_kind": "relation", "relation_id": "r1"}}}
-
-        def finalize_pending_delivery(self, *args, **kwargs):
-            finalized.append((args[4], args[5], kwargs))
-
-    async def sleep(seconds):
-        if seconds != 120:
-            raise asyncio.CancelledError()
-
-    async def to_thread(function, *args, **kwargs):
-        return function(*args, **kwargs)
-
-    async def send(*args):
-        pytest.fail("revoked relation must not reach Telegram")
-
-    def gate(*args, **kwargs):
-        stages.append("gate")
-        return {"allowed": False, "reason": "relation_consent_required"}
-
-    monkeypatch.setattr(will_pressure, "WillPressureEngine", lambda db: Engine())
-    namespace = {
-        "asyncio": SimpleNamespace(sleep=sleep, to_thread=to_thread),
-        "logger": logging.getLogger("test-revoked-scheduler"),
-        "bot_state": SimpleNamespace(db=SimpleNamespace(get_user=lambda _: {}),
-                                     proactive=SimpleNamespace(record_pressure_based_message=send)),
-        "proactive_messages_enabled": lambda: True,
-        "_describe_will_delivery": lambda *args: "delivery",
-        "_send_will_delivery_via_telegram": send,
-        "evaluate_pretransport": gate,
-        "telegram_app": SimpleNamespace(bot=object()),
-        "get_setting_value": lambda *args: 3,
-    }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    sleeps.clear()
+    flag[0] = True
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(namespace["will_pulse_scheduler"]())
-    assert stages == ["gate"]
-    assert finalized == [(False, "relation_consent_required", {
-        "expression_id": 1, "delivery_evidence": {},
-        "agent_instance": TEST_INSTANCE, "scope_kind": "relation", "relation_id": "r1",
-    })]
+    assert calls == [fake_db]
