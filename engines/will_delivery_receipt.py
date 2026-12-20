@@ -8,6 +8,48 @@ from datetime import datetime, timedelta, timezone
 
 FIELDS = ("agent_instance", "relation_id", "scope_kind", "user_id", "cycle_id")
 TERMINAL = {"completed", "failed"}
+SUPPORTED_DELIVERY_TRANSPORTS = frozenset({"telegram", "openbot"})
+
+
+def validate_delivery_confirmation_shape(evidence) -> bool:
+    """Validate receipt shape for supported delivery transports."""
+    if not isinstance(evidence, dict):
+        return False
+    transport = evidence.get("transport")
+    if transport not in SUPPORTED_DELIVERY_TRANSPORTS:
+        return False
+    ids = evidence.get("message_ids")
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(
+            not isinstance(item, (str, int)) or isinstance(item, bool) or not str(item).strip()
+            for item in ids
+        )
+    ):
+        return False
+    if transport == "telegram":
+        return evidence.get("chat_id") is not None
+    recipient = evidence.get("chat_id")
+    if recipient is None:
+        recipient = evidence.get("recipient_id")
+    return recipient is not None and bool(str(recipient).strip())
+
+
+def delivery_confirmation_recipient_matches(evidence, payload, *, relation_id=None) -> bool:
+    """Confirm the receipt recipient matches the prepared target (fail-closed)."""
+    transport = evidence.get("transport")
+    if transport == "telegram":
+        return str(evidence.get("chat_id")) == str(payload.get("platform_id"))
+    if transport == "openbot":
+        recipient = evidence.get("chat_id")
+        if recipient is None:
+            recipient = evidence.get("recipient_id")
+        expected = payload.get("relation_id") or relation_id or payload.get("platform_id")
+        if recipient is None or expected is None or not str(expected).strip():
+            return False
+        return str(recipient) == str(expected)
+    return False
 
 
 @contextmanager
@@ -126,10 +168,7 @@ def finalize(db, *, expression_id, event_id, expected, outcome, summary, evidenc
     if outcome not in TERMINAL | {"delivery_uncertain"}:
         raise ValueError("will_delivery_invalid_outcome")
     if outcome == "completed":
-        ids = evidence.get("message_ids")
-        if (evidence.get("transport") != "telegram" or evidence.get("chat_id") is None
-                or not isinstance(ids, list) or not ids
-                or any(not isinstance(item, (str, int)) or isinstance(item, bool) or not str(item) for item in ids)):
+        if not validate_delivery_confirmation_shape(evidence):
             raise ValueError("will_delivery_confirmation_required")
     summary = str(summary or "")
     with delivery_connection(db) as conn:
@@ -141,7 +180,9 @@ def finalize(db, *, expression_id, event_id, expected, outcome, summary, evidenc
                 raise ValueError("will_delivery_unbound_event")
             _state(conn, expression)
             payload = json.loads(expression.get("prepared_payload_json") or "{}")
-            if outcome == "completed" and str(evidence["chat_id"]) != str(payload.get("platform_id")):
+            if outcome == "completed" and not delivery_confirmation_recipient_matches(
+                evidence, payload, relation_id=expression.get("relation_id")
+            ):
                 raise ValueError("will_delivery_recipient_mismatch")
             if expression["status"] in TERMINAL:
                 if expression["status"] != outcome:

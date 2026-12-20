@@ -5,7 +5,14 @@ import json
 import logging
 from datetime import datetime
 
-from engines.will_delivery_receipt import _expression, _validate, atomic, delivery_connection
+from engines.will_delivery_receipt import (
+    _expression,
+    _validate,
+    atomic,
+    delivery_confirmation_recipient_matches,
+    delivery_connection,
+    validate_delivery_confirmation_shape,
+)
 
 logger = logging.getLogger(__name__)
 EFFECTS = ("development", "facts", "session_log", "semantic_memory")
@@ -32,11 +39,10 @@ def _validated(conn, expression_id, expected):
         raise ValueError("will_proactive_receipt_missing")
     payload = json.loads(expression["prepared_payload_json"])
     evidence = json.loads(receipt["evidence_json"])
-    ids = evidence.get("message_ids")
-    if (evidence.get("transport") != "telegram" or evidence.get("chat_id") is None
-            or str(evidence["chat_id"]) != str(payload.get("platform_id"))
-            or not isinstance(ids, list) or not ids
-            or any(not isinstance(value, (int, str)) or isinstance(value, bool) or not str(value) for value in ids)
+    if (not validate_delivery_confirmation_shape(evidence)
+            or not delivery_confirmation_recipient_matches(
+                evidence, payload, relation_id=expression.get("relation_id")
+            )
             or not isinstance(payload.get("text"), str) or not payload["text"].strip()):
         raise ValueError("will_proactive_invalid_receipt_or_payload")
     if expression["relation_id"] is not None:

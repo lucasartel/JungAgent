@@ -148,6 +148,8 @@ class InteriorityMCPAdapter:
             "cycle.record_intention": self._record_intention,
             "cycle.record_result": self._record_result,
             "observability.query": self._observability_query,
+            "will.outbox.poll": self._will_outbox_poll,
+            "will.outbox.ack": self._will_outbox_ack,
             "capabilities": self._capabilities,
         }
 
@@ -197,6 +199,14 @@ class InteriorityMCPAdapter:
             "cycle.record_result": {"cycle_ref": {"type": "string"}, "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
+            "will.outbox.poll": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+            "will.outbox.ack": {
+                "outbox_id": {"type": "integer", "minimum": 1},
+                "outcome": {"type": "string", "enum": ["delivered", "failed"]},
+                "message_ids": {"type": "array", "items": {"type": ["string", "integer"]}},
+                "recipient_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
         }
         properties = {**({} if name == "conversation.compose" else common), **fields.get(name, {})}
         return {"type": "object", "properties": properties, "additionalProperties": False}
@@ -307,6 +317,11 @@ class InteriorityMCPAdapter:
                 "cycle_result_conflict", "question_text_required",
                 "relevance_justification_required", "correction_target_not_found",
                 "correction_target_out_of_scope",
+                "proactivity_disabled",
+                "will_outbox_item_not_found", "will_outbox_scope_mismatch",
+                "will_outbox_invalid_transition", "will_outbox_limit_invalid",
+                "will_outbox_id_invalid", "will_delivery_confirmation_required",
+                "will_delivery_recipient_mismatch",
             } else "invalid_or_refused_request"
             self._record(name, started, "refused", code)
             raise ValueError(code) from None
@@ -903,6 +918,57 @@ class InteriorityMCPAdapter:
                 (agent_instance, relation_id, limit)).fetchall()
         return {"operation": "observability.query", "items": [dict(row) for row in rows]}
 
+    def _will_outbox_poll(
+        self,
+        agent_instance: str,
+        participant_user_id: str,
+        relation_id: str,
+        limit: int = 10,
+    ):
+        from engines.adapters.openbot_will_adapter import poll_outbox
+
+        return poll_outbox(
+            self.db,
+            agent_instance=agent_instance,
+            participant_user_id=participant_user_id,
+            relation_id=relation_id,
+            limit=limit,
+        )
+
+    def _will_outbox_ack(
+        self,
+        agent_instance: str,
+        participant_user_id: str,
+        relation_id: str,
+        outbox_id: int,
+        outcome: str,
+        message_ids: Optional[list] = None,
+        recipient_id: Optional[str] = None,
+        reason: str = "",
+    ):
+        from engines.adapters.openbot_will_adapter import confirm_delivery, report_failure
+
+        if outcome == "delivered":
+            return confirm_delivery(
+                self.db,
+                agent_instance=agent_instance,
+                participant_user_id=participant_user_id,
+                relation_id=relation_id,
+                outbox_id=outbox_id,
+                message_ids=message_ids,
+                recipient_id=recipient_id,
+            )
+        if outcome == "failed":
+            return report_failure(
+                self.db,
+                agent_instance=agent_instance,
+                participant_user_id=participant_user_id,
+                relation_id=relation_id,
+                outbox_id=outbox_id,
+                reason=reason,
+            )
+        raise ValueError("invalid_arguments")
+
     def _capabilities(self, **_): return self.capabilities()
 
     def handle(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -935,6 +1001,8 @@ class InteriorityMCPAdapter:
                 "cycle.record_intention": "Record an explicit cycle intention for this Relation.",
                 "cycle.record_result": "Record an explicit cycle result for this Relation.",
                 "observability.query": "Read operational metrics for the authenticated Relation.",
+                "will.outbox.poll": "Claim pending WILL outbox deliveries for the authenticated instance and Relation when proactivity is enabled.",
+                "will.outbox.ack": "Acknowledge a claimed WILL outbox delivery (delivered with receipt or failed) within the authenticated Relation.",
                 "capabilities": "Return the adapter's declared capabilities and limitations.",
             }
             result = {"tools": [{"name": n, "description": descriptions[n] + ("" if n == "conversation.compose" else " Optional agent_instance, participant_user_id, and relation_id arguments must match the Bearer credential."),
