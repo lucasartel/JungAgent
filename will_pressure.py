@@ -1177,6 +1177,17 @@ ESTADO QUALITATIVO:
                 recovery_error = NULL, recovery_next_at = NULL
                 WHERE id = ? AND pressure_effect_at IS NOT NULL AND status IN ('completed', 'failed')""",
                 (datetime.utcnow().isoformat(), expression_id))
+        from engines.will_outbox import sync_expression_outcome
+
+        sync_expression_outcome(
+            self.db,
+            agent_instance=scope.get("agent_instance") or self._scope_instance(),
+            will_expression_id=expression_id,
+            success=success,
+            receipt=delivery_evidence,
+            reason=None if success else action_summary,
+            delivery_uncertain=delivery_uncertain,
+        )
         return _row_to_pressure_state(state) or {}
 
     def reconcile_pending_deliveries(self, user_id: str = ADMIN_USER_ID, *, relation_id=None,
@@ -1346,8 +1357,18 @@ ESTADO QUALITATIVO:
                 result["cooldown_transition"] = cooldown_transition
             return result
         from engines.will_delivery_receipt import bind_event
+        from engines.will_outbox import enqueue_pending
 
-        bind_event(self.db, expression["expression"]["id"], event_id)
+        expression_id = expression["expression"]["id"]
+        bind_event(self.db, expression_id, event_id)
+        outbox_item = enqueue_pending(
+            self.db,
+            agent_instance=scope.get("agent_instance") or self._scope_instance(),
+            will_expression_id=expression_id,
+            will_name=winner,
+            cycle_id=cycle_id,
+            payload=pending_delivery,
+        )
         return {
             "status": "triggered",
             "event_id": event_id,
@@ -1357,4 +1378,5 @@ ESTADO QUALITATIVO:
             "payload": expression.get("payload"),
             "pending_delivery": pending_delivery,
             "expression": expression.get("expression"),
+            "outbox_id": outbox_item["id"],
         }

@@ -71,6 +71,16 @@ _ERASE_VIA_PARENT: Dict[str, Dict[str, str]] = {
         "via": "expression_id",
     },
 }
+# Filhas sem coluna de Relation cujas linhas inteiras devem ser apagadas
+# quando o pai carimbado e expurgado (ex.: outbox de entrega com payload,
+# receipt_json e failure_reason). Vinculo pragma-aware por id do pai e
+# agent_instance quando presente em ambas as tabelas (sem exigir FK).
+_ERASE_DELETE_VIA_PARENT: Dict[str, Dict[str, str]] = {
+    "will_delivery_outbox": {
+        "parent": "will_expressions",
+        "via": "will_expression_id",
+    },
+}
 _ERASE_CHILD_FIELDS: Dict[str, list] = {
     "goal_steps": ["title", "expected_evidence", "result_summary"],
     "will_expression_receipts": ["summary", "evidence_json"],
@@ -631,6 +641,30 @@ def _relation_column(cursor: sqlite3.Cursor, table: str) -> Optional[str]:
     return None
 
 
+def _parent_delete_link(
+    cursor: sqlite3.Cursor, child: str, spec: Dict[str, str]
+):
+    """Resolve vinculo filha->pai para DELETE pragma-aware (sem exigir FK)."""
+    parent = spec["parent"]
+    via = spec["via"]
+    if not _table_exists(cursor, child) or not _table_exists(cursor, parent):
+        return None
+    child_columns = _table_columns(cursor, child)
+    if via not in child_columns:
+        return None
+    parent_columns = _table_columns(cursor, parent)
+    parent_col = spec.get("parent_col", "id")
+    if parent_col not in parent_columns:
+        return None
+    parent_relation_col = _relation_column(cursor, parent)
+    if parent_relation_col is None:
+        return None
+    match_instance = (
+        "agent_instance" in child_columns and "agent_instance" in parent_columns
+    )
+    return via, parent, parent_col, parent_relation_col, match_instance
+
+
 def _replacement_for(field: str, notnull: set) -> str:
     return "''" if field in notnull else "NULL"
 
@@ -770,6 +804,29 @@ def erase_relation(conn: sqlite3.Connection, relation_id: str) -> Dict[str, int]
         if cursor.rowcount > 0:
             counts[table] = counts.get(table, 0) + cursor.rowcount
 
+    # Filhas sem coluna de Relation cujas linhas inteiras morrem com o pai
+    # carimbado (ex.: will_delivery_outbox ligada a will_expressions).
+    for child, spec in _ERASE_DELETE_VIA_PARENT.items():
+        link = _parent_delete_link(cursor, child, spec)
+        if link is None:
+            continue
+        via_col, parent, parent_col, parent_relation_col, match_instance = link
+        instance_clause = (
+            f" AND p.agent_instance = {child}.agent_instance"
+            if match_instance
+            else ""
+        )
+        cursor.execute(
+            f"DELETE FROM {child} WHERE EXISTS ("
+            f"SELECT 1 FROM {parent} p "
+            f"WHERE p.{parent_col} = {child}.{via_col}"
+            f"{instance_clause} "
+            f"AND p.{parent_relation_col} = ?)",
+            (relation_id,),
+        )
+        if cursor.rowcount > 0:
+            counts[child] = counts.get(child, 0) + cursor.rowcount
+
     _ensure_audit_table(cursor)
     _audit_erase(conn, relation_id, counts)
     conn.commit()
@@ -883,6 +940,30 @@ def verify_relation_erase(
         rows = int(cursor.fetchone()[0])
         if rows:
             remaining[table] = {"rows": rows}
+
+    # Linhas filhas apagadas via pai: qualquer sobrevivente da Relation
+    # falha a verificacao.
+    for child, spec in _ERASE_DELETE_VIA_PARENT.items():
+        link = _parent_delete_link(cursor, child, spec)
+        if link is None:
+            continue
+        via_col, parent, parent_col, parent_relation_col, match_instance = link
+        instance_clause = (
+            f" AND p.agent_instance = {child}.agent_instance"
+            if match_instance
+            else ""
+        )
+        cursor.execute(
+            f"SELECT COUNT(*) FROM {child} WHERE EXISTS ("
+            f"SELECT 1 FROM {parent} p "
+            f"WHERE p.{parent_col} = {child}.{via_col}"
+            f"{instance_clause} "
+            f"AND p.{parent_relation_col} = ?)",
+            (relation_id,),
+        )
+        rows = int(cursor.fetchone()[0])
+        if rows:
+            remaining[child] = {"rows": rows}
     return remaining
 
 
