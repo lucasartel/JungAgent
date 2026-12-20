@@ -201,9 +201,90 @@ def test_save_phase_result_serializes_dict_artifact_summary_for_identity(tmp_pat
     assert json.loads(stored[1][1]) == {"nested": "ok", "count": 2}
 
 
-def test_identity_phase_summary_extracts_name_from_current_phase_dict():
-    source = (
-        __import__("pathlib").Path(__file__).resolve().parents[1] / "consciousness_loop.py"
-    ).read_text(encoding="utf-8")
-    assert 'current_phase.get("name")' in source
-    assert 'or "estado mental atual sintetizado"' in source
+def test_identity_phase_summary_extracts_name_from_current_phase_dict(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    db, _, _ = _seed_shared_root_db(tmp_path)
+
+    async def _consolidate(**_kwargs):
+        return {
+            "success": True,
+            "status": "no_conversations",
+            "processed_count": 0,
+            "elements_total": 0,
+            "total_conversations": 0,
+            "errors": [],
+        }
+
+    consolidation_module = types.ModuleType("agent_identity_consolidation_job")
+    consolidation_module.run_agent_identity_consolidation = _consolidate
+    monkeypatch.setitem(sys.modules, "agent_identity_consolidation_job", consolidation_module)
+
+    phase_holder = [{"current_phase": {"name": "Integracao", "tone": "sereno"}}]
+
+    class _Builder:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def build_current_mind_state(self, **_kwargs):
+            return dict(phase_holder[0])
+
+    class _MetaEngine:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def generate_cycle_reading(self, **_kwargs):
+            return {"id": 1, "internal_questions": [], "integration_note": "ok"}
+
+    class _WillEngine:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def refresh_cycle_state(self, **_kwargs):
+            return {"id": 2, "daily_text": "ok", "dominant_will": "saber"}
+
+    for mod_name, symbol, replacement in (
+        ("agent_identity_context_builder", "AgentIdentityContextBuilder", _Builder),
+        ("agent_meta_consciousness", "AgentMetaConsciousnessEngine", _MetaEngine),
+        ("will_engine", "WillEngine", _WillEngine),
+    ):
+        mod = types.ModuleType(mod_name)
+        setattr(mod, symbol, replacement)
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    manager = ConsciousnessLoopManager(
+        _InstanceDatabaseView(db, "jung_v1"), agent_instance="jung_v1"
+    )
+    manager.admin_user_id = ADMIN_USER
+    monkeypatch.setattr(manager, "_promote_from_placeholder", lambda _result: None)
+    monkeypatch.setattr(manager, "_count_rows", lambda _table: 0)
+    monkeypatch.setattr(manager, "_inject_working_memory_context", lambda _result, state: state)
+    monkeypatch.setattr(manager, "_refresh_relational_state_snapshot", lambda _result: None)
+
+    def _base_result(cycle_id):
+        return {
+            "cycle_id": cycle_id,
+            "phase": "identity",
+            "status": "running",
+            "raw_result": {},
+            "metrics": {},
+            "warnings": [],
+            "errors": [],
+            "artifacts_created": [],
+            "started_at": "2026-12-20T00:00:00+00:00",
+        }
+
+    with_name = manager._run_identity_phase(_base_result("cycle-named"))
+    mind_artifact = next(
+        a for a in with_name["artifacts_created"] if a["artifact_type"] == "current_mind_state"
+    )
+    assert mind_artifact["summary"] == "Integracao"
+
+    # Also verify fallback when current_phase dict lacks a name.
+    phase_holder[0] = {"current_phase": {"tone": "silencioso"}}
+    without_name = manager._run_identity_phase(_base_result("cycle-fallback"))
+    fallback_artifact = next(
+        a for a in without_name["artifacts_created"] if a["artifact_type"] == "current_mind_state"
+    )
+    assert fallback_artifact["summary"] == "estado mental atual sintetizado"

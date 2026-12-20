@@ -375,3 +375,15 @@ def test_tools_list_exposes_will_outbox_tools(tmp_path):
     names = {tool["name"] for tool in tools}
     assert "will.outbox.poll" in names
     assert "will.outbox.ack" in names
+
+
+def test_bound_will_database_rejects_conflicting_bound_instance(tmp_path):
+    from engines.adapters.openbot_will_adapter import _BoundWillDatabase
+
+    db = _db(tmp_path)
+    bound = _BoundWillDatabase(db, "jung_openbot")
+    with pytest.raises(ValueError, match="agent_instance_authentication_mismatch"):
+        bound.resolve_will_scope(
+            agent_instance="jung_openbot",
+            bound_instance="jung_v1",
+        )
