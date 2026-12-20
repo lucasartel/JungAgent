@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from core.db.cognitive_ownership import flag_enabled
 from core.db.db_lock import db_lock
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ def ensure_scheduler_schema(db: Any) -> None:
         )
 
 
-def scheduled_instance_ids(db: Any, *, legacy_instance: str) -> list[str]:
+def _scheduled_instance_rows(db: Any, *, legacy_instance: str) -> list[dict[str, Any]]:
     """Keep the configured legacy cycle; other instances require persisted opt-in."""
     rows = db.list_agent_instances(status="active")
     result = []
@@ -47,8 +48,16 @@ def scheduled_instance_ids(db: Any, *, legacy_instance: str) -> list[str]:
         if not instance_id:
             continue
         if instance_id == legacy_instance or bool(row.get("consciousness_loop_enabled")):
-            result.append(instance_id)
+            result.append(row)
     return result
+
+
+def scheduled_instance_ids(db: Any, *, legacy_instance: str) -> list[str]:
+    """Keep the configured legacy cycle; other instances require persisted opt-in."""
+    return [
+        str(row.get("instance_id") or "").strip()
+        for row in _scheduled_instance_rows(db, legacy_instance=legacy_instance)
+    ]
 
 
 def _claim_lease(db: Any, instance_id: str, owner: str) -> bool:
@@ -105,7 +114,13 @@ class _InstanceDatabaseView:
         return getattr(self._db, name)
 
 
-def _run_one(db: Any, instance_id: str, manager_factory: Callable) -> dict:
+def _run_one(
+    db: Any,
+    instance_id: str,
+    manager_factory: Callable,
+    *,
+    notify_admin: bool = True,
+) -> dict:
     lock = _local_lock(instance_id)
     if not lock.acquire(blocking=False):
         return {"instance_id": instance_id, "status": "skipped", "reason": "local_run_in_progress"}
@@ -131,7 +146,7 @@ def _run_one(db: Any, instance_id: str, manager_factory: Callable) -> dict:
     thread.start()
     try:
         manager = manager_factory(_InstanceDatabaseView(db, instance_id), instance_id)
-        result = manager.sync_loop("scheduled_trigger", True)
+        result = manager.sync_loop("scheduled_trigger", notify_admin)
         return {"instance_id": instance_id, "status": "completed", "result": result,
                 "lease_lost": heartbeat_lost.is_set()}
     except Exception as exc:
@@ -154,6 +169,8 @@ def sync_scheduled_instances(db: Any, *, legacy_instance: str, manager_factory: 
         manager_factory = ConsciousnessLoopManager
     ensure_scheduler_schema(db)
     outcomes = []
-    for instance_id in scheduled_instance_ids(db, legacy_instance=legacy_instance):
-        outcomes.append(_run_one(db, instance_id, manager_factory))
+    for row in _scheduled_instance_rows(db, legacy_instance=legacy_instance):
+        instance_id = str(row.get("instance_id") or "").strip()
+        notify_admin = flag_enabled(row.get("telegram_phase_notifications_enabled"), absent=True)
+        outcomes.append(_run_one(db, instance_id, manager_factory, notify_admin=notify_admin))
     return outcomes

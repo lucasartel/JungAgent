@@ -1760,6 +1760,11 @@ class ConsciousnessLoopManager:
         except (TypeError, KeyError):
             return str(row[0]).strip() if row and row[0] else None
 
+    def _telegram_phase_notifications_enabled(self) -> bool:
+        from core.db.agent_instances import telegram_phase_notifications_enabled
+
+        return telegram_phase_notifications_enabled(self.db, self.agent_instance)
+
     def _notify_admin(self, result: Dict):
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         chat_id = self._get_admin_chat_id()
@@ -3053,11 +3058,18 @@ class ConsciousnessLoopManager:
         )
 
         if notify_admin or should_alert_failure:
-            self._notify_admin(result)
-            if result["phase"] == "world" and result["status"] not in {"failed", "satisfied_by_will"}:
-                self._notify_admin_knowledge_journal(result)
-            if result["phase"] == "hobby" and result["status"] not in {"failed", "satisfied_by_will"}:
-                self._notify_admin_hobby_art(result)
+            if not self._telegram_phase_notifications_enabled():
+                logger.info(
+                    "LOOP NOTIFY skipped: instance=%s phase=%s telegram_phase_notifications_enabled=0",
+                    self.agent_instance,
+                    result["phase"],
+                )
+            else:
+                self._notify_admin(result)
+                if result["phase"] == "world" and result["status"] not in {"failed", "satisfied_by_will"}:
+                    self._notify_admin_knowledge_journal(result)
+                if result["phase"] == "hobby" and result["status"] not in {"failed", "satisfied_by_will"}:
+                    self._notify_admin_hobby_art(result)
 
         return result
 

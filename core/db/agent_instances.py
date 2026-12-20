@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from core.db.cognitive_ownership import flag_enabled
 from core.db.db_lock import db_lock
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,20 @@ def _status(value: Any) -> str:
     if value not in INSTANCE_STATUSES:
         raise ValueError("agent_instance_status_invalid")
     return value
+
+
+def telegram_phase_notifications_enabled(db: Any, instance_id: Optional[str]) -> bool:
+    """Return False only when the instance explicitly disables Telegram phase alerts."""
+    raw_id = str(instance_id or "").strip()
+    if not raw_id or not INSTANCE_ID_RE.fullmatch(raw_id):
+        return True
+    getter = getattr(db, "get_agent_instance", None)
+    if getter is None:
+        return True
+    row = getter(raw_id)
+    if not row:
+        return True
+    return flag_enabled(dict(row).get("telegram_phase_notifications_enabled"), absent=True)
 
 
 class AgentInstancesDatabaseMixin:
@@ -79,6 +94,11 @@ class AgentInstancesDatabaseMixin:
                     "ALTER TABLE agent_instances ADD COLUMN consciousness_loop_enabled "
                     "INTEGER NOT NULL DEFAULT 0"
                 )
+            if "telegram_phase_notifications_enabled" not in columns:
+                cursor.execute(
+                    "ALTER TABLE agent_instances ADD COLUMN telegram_phase_notifications_enabled "
+                    "INTEGER NOT NULL DEFAULT 1"
+                )
             if not name:
                 logger.warning(
                     "agent_instances: default seed skipped because display name is empty"
@@ -95,8 +115,9 @@ class AgentInstancesDatabaseMixin:
                 """INSERT OR IGNORE INTO agent_instances
                     (instance_id, display_name, org_id, host_kind, description,
                      status, is_default, metadata_json, created_at, updated_at,
-                     proactivity_enabled, consciousness_loop_enabled)
-                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0, 0)""",
+                     proactivity_enabled, consciousness_loop_enabled,
+                     telegram_phase_notifications_enabled)
+                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0, 0, 1)""",
                 (instance_id, name, now, now),
             )
             cursor.execute(
@@ -145,8 +166,9 @@ class AgentInstancesDatabaseMixin:
                 """INSERT OR IGNORE INTO agent_instances
                     (instance_id, display_name, org_id, host_kind, description,
                      status, is_default, metadata_json, created_at, updated_at,
-                     proactivity_enabled, consciousness_loop_enabled)
-                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0, 0)""",
+                     proactivity_enabled, consciousness_loop_enabled,
+                     telegram_phase_notifications_enabled)
+                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0, 0, 1)""",
                 (instance_id, display_name, org_id, host_kind, description,
                  metadata_json, now, now),
             )
@@ -186,7 +208,8 @@ class AgentInstancesDatabaseMixin:
             query = (
                 "SELECT i.instance_id, i.display_name, i.org_id, i.host_kind, "
                 "i.status, i.is_default, i.proactivity_enabled, "
-                "i.consciousness_loop_enabled, i.created_at, i.updated_at, "
+                "i.consciousness_loop_enabled, "
+                "i.telegram_phase_notifications_enabled, i.created_at, i.updated_at, "
                 f"{relation_count} AS relation_count, "
                 f"{credential_count} AS active_transport_credentials "
                 "FROM agent_instances i"
@@ -244,6 +267,25 @@ class AgentInstancesDatabaseMixin:
         with db_lock(self), self.conn:
             cursor = self.conn.execute(
                 "UPDATE agent_instances SET consciousness_loop_enabled=?, updated_at=? WHERE instance_id=?",
+                (int(enabled), _now(), instance_id),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("agent_instance_not_found")
+            row = self.conn.execute(
+                "SELECT * FROM agent_instances WHERE instance_id=?", (instance_id,)
+            ).fetchone()
+            return dict(row)
+
+    def update_agent_instance_telegram_phase_notifications(
+        self, instance_id: str, enabled: bool
+    ) -> Dict[str, Any]:
+        """Persist the per-instance Telegram phase notification flag."""
+        instance_id = _instance_id(instance_id)
+        if not isinstance(enabled, bool):
+            raise ValueError("agent_instance_telegram_phase_notifications_invalid")
+        with db_lock(self), self.conn:
+            cursor = self.conn.execute(
+                "UPDATE agent_instances SET telegram_phase_notifications_enabled=?, updated_at=? WHERE instance_id=?",
                 (int(enabled), _now(), instance_id),
             )
             if cursor.rowcount == 0:

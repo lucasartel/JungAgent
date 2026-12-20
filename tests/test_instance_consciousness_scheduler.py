@@ -90,3 +90,96 @@ def test_world_sources_keep_instance_caches_separate(tmp_path):
     assert alpha.history_file != beta.history_file
     assert alpha.agent_instance == "alpha"
     assert beta.agent_instance == "beta"
+
+
+def test_scheduler_respects_telegram_phase_notification_flag_with_safe_default():
+    db = _DB([
+        {
+            "instance_id": "jung_v1",
+            "status": "active",
+            "consciousness_loop_enabled": 1,
+            "telegram_phase_notifications_enabled": 0,
+        },
+        {
+            "instance_id": "jung_openbot",
+            "status": "active",
+            "consciousness_loop_enabled": 1,
+            "telegram_phase_notifications_enabled": 0,
+        },
+        {
+            "instance_id": "other_absent",
+            "status": "active",
+            "consciousness_loop_enabled": 1,
+        },
+        {
+            "instance_id": "other_enabled",
+            "status": "active",
+            "consciousness_loop_enabled": 1,
+            "telegram_phase_notifications_enabled": 1,
+        },
+    ])
+    calls = []
+
+    class Manager:
+        def __init__(self, scoped_db, instance_id):
+            self.instance_id = instance_id
+
+        def sync_loop(self, trigger_source, notify_admin):
+            calls.append((self.instance_id, trigger_source, notify_admin))
+            return {"action": "noop"}
+
+    outcomes = sync_scheduled_instances(db, legacy_instance="jung_v1", manager_factory=Manager)
+    assert [outcome["status"] for outcome in outcomes] == ["completed"] * 4
+    assert calls == [
+        ("jung_v1", "scheduled_trigger", False),
+        ("jung_openbot", "scheduled_trigger", False),
+        ("other_absent", "scheduled_trigger", True),
+        ("other_enabled", "scheduled_trigger", True),
+    ]
+
+
+def test_execute_phase_skips_telegram_notifications_when_instance_disabled(tmp_path):
+    from consciousness_loop import CONSECUTIVE_FAILURE_ALERT_THRESHOLD, ConsciousnessLoopManager
+    from tests.m2_transport_identity_support import _db
+
+    db = _db(tmp_path)
+    db.register_agent_instance(
+        instance_id="jung_openbot", display_name="Jung OpenBot", host_kind="openbot"
+    )
+    db.register_agent_instance(
+        instance_id="other_instance", display_name="Other Instance", host_kind="native"
+    )
+    db.update_agent_instance_telegram_phase_notifications("jung_openbot", False)
+
+    def _run_with_spy(instance_id, phase_key, *, notify_admin=True, fail=False):
+        manager = ConsciousnessLoopManager(db, agent_instance=instance_id)
+        calls = []
+        manager._notify_admin = lambda result: calls.append(("phase", result["phase"]))
+        manager._notify_admin_knowledge_journal = lambda result: calls.append(("knowledge", result["phase"]))
+        manager._notify_admin_hobby_art = lambda result: calls.append(("hobby", result["phase"]))
+        if fail:
+            manager._count_consecutive_phase_failures = lambda _phase: CONSECUTIVE_FAILURE_ALERT_THRESHOLD - 1
+            manager._run_identity_phase = lambda _result: (_ for _ in ()).throw(RuntimeError("synthetic failure"))
+        else:
+            def _ok(result):
+                result["status"] = "completed"
+                result["warnings"] = []
+                result["output_summary"] = "ok"
+                return result
+            manager._run_world_phase = _ok
+            manager._run_hobby_phase = _ok
+        manager.execute_phase(phase_key, "2026-12-20-cycle", notify_admin=notify_admin)
+        return calls
+
+    # Disabled instance suppresses phase, knowledge journal, hobby art, and failure alerts.
+    assert _run_with_spy("jung_openbot", "world") == []
+    assert _run_with_spy("jung_openbot", "hobby") == []
+    assert _run_with_spy("jung_openbot", "identity", notify_admin=False, fail=True) == []
+
+    # Other instance keeps current behavior unchanged (default=1).
+    assert _run_with_spy("other_instance", "world") == [("phase", "world"), ("knowledge", "world")]
+    assert _run_with_spy("other_instance", "hobby") == [("phase", "hobby"), ("hobby", "hobby")]
+    assert _run_with_spy("other_instance", "identity", notify_admin=False, fail=True) == [("phase", "identity")]
+
+    # Instance absent from agent_instances (no flag row) also keeps current behavior unchanged.
+    assert _run_with_spy("unregistered_legacy", "world") == [("phase", "world"), ("knowledge", "world")]
