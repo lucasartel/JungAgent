@@ -7,7 +7,12 @@ import math
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
-from engines.will_delivery_receipt import atomic, delivery_connection
+from engines.will_delivery_receipt import (
+    atomic,
+    delivery_confirmation_recipient_matches,
+    delivery_connection,
+    validate_delivery_confirmation_shape,
+)
 from engines.will_phase_evidence import SCOPE_FIELDS, utc_time, validate_evidence
 
 SATISFIABLE_PHASES = frozenset({"world", "hobby"})
@@ -117,11 +122,10 @@ class WillPhaseArbitration:
             return None
         confirmation = _load(receipt["evidence_json"])
         payload = _load(expression.get("prepared_payload_json"))
-        ids = confirmation.get("message_ids")
-        if (confirmation.get("transport") != "telegram" or not isinstance(ids, list) or not ids
-                or any(not isinstance(value, (str, int)) or isinstance(value, bool) or not str(value) for value in ids)
-                or confirmation.get("chat_id") is None
-                or str(confirmation["chat_id"]) != str(payload.get("platform_id"))):
+        if (not validate_delivery_confirmation_shape(confirmation)
+                or not delivery_confirmation_recipient_matches(
+                    confirmation, payload, relation_id=expression.get("relation_id")
+                )):
             return None
         proof = conn.execute("""
             SELECT * FROM will_expression_receipts
