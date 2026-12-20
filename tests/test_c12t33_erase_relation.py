@@ -140,6 +140,11 @@ def _schema_db():
     from core.db import fact_paraphrase_approvals
 
     fact_paraphrase_approvals.ensure_remediation_audit_tables(db.conn.cursor())
+    # F1.1: caixa de saida de vontade (sem coluna relation_id; expurgo via
+    # vinculo com will_expressions em _ERASE_DELETE_VIA_PARENT).
+    from engines import will_outbox
+
+    will_outbox.ensure_outbox_schema(db)
     from jung_memory_consolidation import MemoryConsolidator
 
     MemoryConsolidator._progress_table(db.conn)
@@ -367,6 +372,7 @@ def test_cobertura_completa_do_inventario_de_relation():
     ou e conteudo (redigido: marcador some) ou e audit-safe (padrao
     ``preserved_field``). Coluna sem decisao falha o teste listando-a."""
     from core.db.erase import (
+        _ERASE_DELETE_VIA_PARENT,
         _ERASE_FIELDS,
         _ERASE_CHILD_FIELDS,
         _ERASE_VIA_SCOPE_KEY,
@@ -480,6 +486,24 @@ def test_cobertura_completa_do_inventario_de_relation():
             " VALUES (?, ?, 'pending')",
             (will_ids[0], marcador),
         )
+    if "will_delivery_outbox" in _ERASE_DELETE_VIA_PARENT:
+        parent_row = cur.execute(
+            "SELECT id, agent_instance FROM will_expressions WHERE id = ?",
+            (will_ids[0],),
+        ).fetchone()
+        cur.execute(
+            "INSERT INTO will_delivery_outbox"
+            " (agent_instance, will_expression_id, will_name, cycle_id,"
+            " payload_json, status, created_at, receipt_json, failure_reason)"
+            " VALUES (?, ?, 'relacionar', 'c1', ?, 'failed', '2026-12-20', ?, ?)",
+            (
+                parent_row["agent_instance"],
+                parent_row["id"],
+                marcador,
+                marcador,
+                marcador,
+            ),
+        )
     # escopo por carimbo de chave: decisao de coluna + linha-marcador.
     scope_campos: dict = {}
     for table, spec in _ERASE_VIA_SCOPE_KEY.items():
@@ -554,6 +578,16 @@ def test_cobertura_completa_do_inventario_de_relation():
         f"conteudo privado sobreviveu via carimbo de escopo: "
         f"{sobreviventes_escopo}"
     )
+    if "will_delivery_outbox" in _ERASE_DELETE_VIA_PARENT:
+        outbox_survivors = cur.execute(
+            "SELECT COUNT(*) FROM will_delivery_outbox o "
+            "WHERE EXISTS (SELECT 1 FROM will_expressions p "
+            "WHERE p.id = o.will_expression_id "
+            "AND p.agent_instance = o.agent_instance "
+            "AND p.relation_id = ?)",
+            (alvo,),
+        ).fetchone()[0]
+        assert outbox_survivors == 0, "will_delivery_outbox sobreviveu ao expurgo"
     assert verify_relation_erase(db.conn, alvo) == {}
 
 
@@ -963,3 +997,94 @@ def test_m3_cycle_and_observability_rows_are_erased_with_relation():
     assert counts["interiority_mcp_cycles"] == 1
     assert counts["interiority_mcp_events"] == 1
     assert verify_relation_erase(db.conn, "rel-A") == {}
+
+
+def test_will_delivery_outbox_apagada_com_relation_e_isolada():
+    """PR #175 (F1.1): will_delivery_outbox nao tem relation_id proprio, mas
+    carrega payload_json, receipt_json e failure_reason ligados a
+    will_expressions. Expurgo da rel-A apaga a linha inteira e isola rel-B,
+    quarentena legada (NULL) e outra agent_instance."""
+    from core.db.erase import erase_relation, verify_relation_erase
+
+    db = _schema_db()
+    cur = db.conn
+    cur.execute(
+        "INSERT INTO will_expressions"
+        " (agent_instance, relation_id, user_id, cycle_id, will_name,"
+        " capability_key, gate_level, cost_class, idempotency_key,"
+        " intent_json, prepared_payload_json)"
+        " VALUES"
+        " ('jung_openbot', 'rel-A', 'mesmo-user', 'c1', 'relacionar', 'msg.send',"
+        "  'L1', 'low', 'idem-outbox-a', '{}', '{}'),"
+        " ('jung_openbot', 'rel-B', 'mesmo-user', 'c1', 'relacionar', 'msg.send',"
+        "  'L1', 'low', 'idem-outbox-b', '{}', '{}'),"
+        " ('jung_openbot', NULL, 'mesmo-user', 'c1', 'relacionar', 'msg.send',"
+        "  'L1', 'low', 'idem-outbox-null', '{}', '{}')"
+    )
+    expr_a = cur.execute(
+        "SELECT id FROM will_expressions WHERE idempotency_key = 'idem-outbox-a'"
+    ).fetchone()[0]
+    expr_b = cur.execute(
+        "SELECT id FROM will_expressions WHERE idempotency_key = 'idem-outbox-b'"
+    ).fetchone()[0]
+    expr_null = cur.execute(
+        "SELECT id FROM will_expressions WHERE idempotency_key = 'idem-outbox-null'"
+    ).fetchone()[0]
+    cur.execute(
+        "INSERT INTO will_delivery_outbox"
+        " (agent_instance, will_expression_id, will_name, cycle_id,"
+        " payload_json, status, created_at, receipt_json, failure_reason)"
+        " VALUES"
+        " ('jung_openbot', ?, 'relacionar', 'c1',"
+        "  '{\"platform_id\": 42, \"text\": \"privado A\"}', 'failed',"
+        "  '2026-12-20T00:00:00+00:00', '{\"chat\": \"A\"}', 'erro privado A'),"
+        " ('jung_openbot', ?, 'relacionar', 'c1',"
+        "  '{\"platform_id\": 42, \"text\": \"privado B\"}', 'delivered',"
+        "  '2026-12-20T00:00:00+00:00', '{\"chat\": \"B\"}', NULL),"
+        " ('jung_openbot', ?, 'relacionar', 'c1',"
+        "  '{\"platform_id\": 42, \"text\": \"legado NULL\"}', 'pending',"
+        "  '2026-12-20T00:00:00+00:00', NULL, NULL),"
+        " ('jung_v1', ?, 'relacionar', 'c1',"
+        "  '{\"platform_id\": 99, \"text\": \"outra instancia\"}', 'pending',"
+        "  '2026-12-20T00:00:00+00:00', NULL, NULL)",
+        (expr_a, expr_b, expr_null, expr_a),
+    )
+    db.conn.commit()
+
+    counts = erase_relation(db.conn, "rel-A")
+
+    assert counts["will_delivery_outbox"] == 1
+    assert verify_relation_erase(db.conn, "rel-A") == {}
+
+    restantes = [
+        (r["agent_instance"], r["will_expression_id"], r["payload_json"])
+        for r in cur.execute(
+            "SELECT agent_instance, will_expression_id, payload_json"
+            " FROM will_delivery_outbox ORDER BY id"
+        ).fetchall()
+    ]
+    assert restantes == [
+        ("jung_openbot", expr_b, '{"platform_id": 42, "text": "privado B"}'),
+        ("jung_openbot", expr_null, '{"platform_id": 42, "text": "legado NULL"}'),
+        ("jung_v1", expr_a, '{"platform_id": 99, "text": "outra instancia"}'),
+    ]
+
+    # Se uma linha da rel-A sobreviver manualmente, verify_relation_erase detecta.
+    cur.execute(
+        "INSERT INTO will_delivery_outbox"
+        " (agent_instance, will_expression_id, will_name, cycle_id,"
+        " payload_json, status, created_at)"
+        " VALUES ('jung_openbot', ?, 'relacionar', 'c1', '{}', 'pending',"
+        " '2026-12-20T00:00:00+00:00')",
+        (expr_a,),
+    )
+    db.conn.commit()
+    assert verify_relation_erase(db.conn, "rel-A") == {
+        "will_delivery_outbox": {"rows": 1}
+    }
+
+    # Pragma-aware: tabela ausente e pulada sem erro.
+    cur.execute("DROP TABLE will_delivery_outbox")
+    db.conn.commit()
+    assert verify_relation_erase(db.conn, "rel-A") == {}
+    erase_relation(db.conn, "rel-A")
