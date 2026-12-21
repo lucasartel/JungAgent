@@ -647,12 +647,36 @@
                 min-width: 120px;
             }
         }
+
+        /* Inwart brand direction: neutral surfaces and the original symbol's colours. */
+        :root {
+            --bg: #1e1e21;
+            --bg-elevated: #27272b;
+            --bg-card: rgba(39, 39, 43, .9);
+            --bg-card-hover: rgba(49, 47, 55, .96);
+            --border: rgba(247, 243, 241, .14);
+            --border-strong: rgba(247, 243, 241, .28);
+            --text: #ddd9d8;
+            --text-bright: #f8f5f3;
+            --text-dim: #b7b1b6;
+            --text-subtle: #a9a2aa;
+            --accent-psyche: #f53c9e;
+            --accent-lucid: #54d2d6;
+            --selection-bg: #8b2e9b;
+        }
+        body { background-image: radial-gradient(circle at 85% 8%, rgba(237, 35, 151, .10), transparent 25%), radial-gradient(circle at 8% 32%, rgba(0, 189, 199, .07), transparent 25%); }
+        .brand img { width: 48px; height: 40px; object-fit: contain; border: 0; border-radius: 0; }
+        .brand-name { font-family: system-ui, sans-serif; font-size: 18px; letter-spacing: .23em; font-weight: 650; text-transform: uppercase; gap: 0; }
+        .brand-name span { color: inherit; }
+        h1 { font-family: system-ui, sans-serif; font-weight: 600; letter-spacing: -.045em; }
+        .hero-kicker { color: #f587c0; }
+        .btn-mono { border-radius: 4px; }
     </style>
 </head>
 <body>
 <div class="container">
 <header>
-    <a class="brand" href="/" aria-label="Inwart home"><img src="/static/jungagentdarkweb.png" alt=""><div class="brand-name">in<span>wart</span></div></a>
+    <a class="brand" href="/" aria-label="Inwart home"><img src="/static/inwart-mark.png" alt=""><div class="brand-name">in<span>wart</span></div></a>
     <nav class="nav-links" aria-label="Primary navigation">
         <a href="#middleware">Middleware</a><a href="#architecture">Architecture</a><a href="#metabolism">Cycle</a><a href="#will">Will</a><a href="#research">Research</a><a href="#vision">Vision</a><a href="https://github.com/lucasartel/JungAgent">GitHub</a>
     </nav>
@@ -660,7 +684,7 @@
 <main>
     <section class="hero">
         <span class="hero-kicker">// Research &amp; development for digital interiority</span>
-        <h1>Continuity for agents. A deeper horizon for digital entities.</h1>
+        <h1>Interiority for agents. A deeper horizon for digital entities.</h1>
         <p class="hero-desc">Inwart is a long-term initiative to study and develop interiority for digital entities. Our first focus is persistent interiority middleware for AI agents: a way to preserve and elaborate questions, reflections and identity across encounters.</p>
         <p>Previously known publicly as JungAgent.</p>
         <div class="hero-cta"><a href="#middleware" class="btn-mono btn-primary">Explore the middleware &rarr;</a><a href="https://github.com/lucasartel/JungAgent" class="btn-mono btn-secondary">View the project on GitHub</a></div>
@@ -796,6 +820,7 @@
     <h2 id="vision">06 / A longer horizon</h2>
     <p>Inwart aims to become a center for the study and development of interiority for digital entities. Persistent AI agents are the starting point. Long-lived digital companions, robotic PETs, autonomous characters in games and epistemic research partners remain future possibilities, subject to research, safety, consent and evidence.</p>
     <div class="apps-grid">
+        <article class="app-card"><span class="app-tag">Starting point // AI agents</span><div class="app-title">Interiority for Existing AI Agents</div><p class="app-desc">Connect an interiority layer to an existing AI agent through its harness, so it can preserve and develop experiences, questions and reflections across interactions. Integration depends on the host and available adapters.</p></article>
         <article class="app-card"><span class="app-tag">Future direction // Companion</span><div class="app-title">Long-Lived Digital Companion</div><p class="app-desc">Explore continuity across encounters, dialogic exchange, the freedom to pause and relational safeguards.</p></article>
         <article class="app-card"><span class="app-tag">Future direction // Embodiment</span><div class="app-title">Robotic PETs &amp; Social Embodiment</div><p class="app-desc">Explore persistent preferences and situated curiosity with local motor control and physical safety remaining with the hardware partner.</p></article>
         <article class="app-card"><span class="app-tag">Future direction // Virtual worlds</span><div class="app-title">Autonomous NPCs with Memory</div><p class="app-desc">Explore characters whose situated histories, alliances and relationships evolve across sessions, with boundaries between character knowledge and game state.</p></article>
