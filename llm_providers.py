@@ -116,18 +116,38 @@ class OpenRouterProvider(LLMProvider):
         self.model = model
         logger.info(f"✅ OpenRouterProvider inicializado (modelo: {self.model})")
 
-    def get_response(self, prompt: str, temperature: float = 0.7,
-                     max_tokens: int = 2000) -> str:
+    def get_response(
+        self,
+        prompt: str,
+        temperature: float = 0.7,
+        max_tokens: int = 2000,
+        reasoning_effort: Optional[str] = None,
+    ) -> str:
         from openai import OpenAI
         client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=self.api_key)
+        request_kwargs = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if reasoning_effort is not None:
+            request_kwargs["extra_body"] = {
+                "reasoning": {"effort": reasoning_effort}
+            }
         try:
-            resp = client.chat.completions.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return resp.choices[0].message.content
+            resp = client.chat.completions.create(**request_kwargs)
+            choice = resp.choices[0]
+            content = choice.message.content
+            if not isinstance(content, str) or not content.strip():
+                logger.warning(
+                    "OpenRouter returned empty content model=%s finish_reason=%s max_tokens=%s response_id=%s",
+                    self.model,
+                    getattr(choice, "finish_reason", None) or "unknown",
+                    max_tokens,
+                    getattr(resp, "id", None),
+                )
+            return content
         except Exception as e:
             logger.error(f"❌ Erro ao chamar OpenRouter: {e}")
             raise Exception(f"Erro ao chamar OpenRouter: {e}")
@@ -151,7 +171,8 @@ class ClaudeProvider(LLMProvider):
         logger.info(f"✅ ClaudeProvider inicializado (modelo: {self.model})")
 
     def get_response(self, prompt: str, temperature: float = 0.7,
-                     max_tokens: int = 2000) -> str:
+                     max_tokens: int = 2000,
+                     reasoning_effort: Optional[str] = None) -> str:
         try:
             import anthropic
         except ImportError:
@@ -194,7 +215,8 @@ _provider_instance: Optional[LLMProvider] = None
 def get_llm_response(
     prompt: str,
     temperature: float = 0.7,
-    max_tokens: int = 2000
+    max_tokens: int = 2000,
+    reasoning_effort: Optional[str] = None,
 ) -> str:
     """
     Função auxiliar para obter resposta do LLM.
@@ -206,6 +228,8 @@ def get_llm_response(
         prompt: Prompt para o LLM
         temperature: Temperatura (0.0 = determinístico, 1.0 = criativo)
         max_tokens: Máximo de tokens na resposta
+        reasoning_effort: Esforço de raciocínio opcional para OpenRouter
+            (ex.: "low"). Quando None, mantém o payload inalterado.
 
     Returns:
         Resposta do LLM como string
@@ -220,6 +244,10 @@ def get_llm_response(
         _provider_instance = create_llm_provider()
         logger.info(f"✅ LLM Provider ativado: {_provider_instance.get_model_name()}")
 
+    if reasoning_effort is not None:
+        return _provider_instance.get_response(
+            prompt, temperature, max_tokens, reasoning_effort=reasoning_effort
+        )
     return _provider_instance.get_response(prompt, temperature, max_tokens)
 
 

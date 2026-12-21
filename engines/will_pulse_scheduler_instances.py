@@ -250,17 +250,19 @@ def _run_one(
             "event_id": pulse.get("event_id"),
             "outbox_id": pulse.get("outbox_id"),
             "expired_outbox": expired_outbox,
+            "reason": pulse.get("reason"),
             "recovery": recovery,
             "lease_lost": heartbeat_lost.is_set(),
         }
         logger.info(
-            "WILL PULSE instance=%s status=%s winner=%s event_id=%s outbox_id=%s expired=%s",
+            "WILL PULSE instance=%s status=%s winner=%s event_id=%s outbox_id=%s expired=%s reason=%s",
             outcome["instance_id"],
             outcome["status"],
             outcome["winner"],
             outcome["event_id"],
             outcome["outbox_id"],
             outcome["expired_outbox"],
+            outcome["reason"],
         )
         return outcome
     except Exception as exc:
