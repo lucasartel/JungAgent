@@ -81,6 +81,12 @@ def summarize_recent_for_pressure(
     empty = {"latest_created_at": None, "recent_count": 0}
     if not relation_id:
         return empty
+    with db_lock(db):
+        exists = db.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='interiority_experiences'"
+        ).fetchone()
+        if not exists:
+            return empty
     from engines.interiority_scope import verify_relation_claim
 
     relation = verify_relation_claim(
@@ -94,11 +100,6 @@ def summarize_recent_for_pressure(
     ref_now = _normalize_naive_utc(now.isoformat()) if isinstance(now, datetime) else datetime.utcnow()
     cutoff_seconds = max(0, int(hours)) * 3600.0
     with db_lock(db):
-        exists = db.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='interiority_experiences'"
-        ).fetchone()
-        if not exists:
-            return empty
         rows = db.conn.execute(
             """SELECT created_at
                FROM interiority_experiences
