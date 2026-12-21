@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from engines.will_scope import (
@@ -647,12 +647,37 @@ class WillPressureEngine:
 
         user = self.db.get_user(user_id) or {}
         last_seen_raw = user.get("last_seen")
-        silence_hours = 0.0
+        last_contact_at: Optional[datetime] = None
         if last_seen_raw:
             try:
-                silence_hours = max(0.0, (now - datetime.fromisoformat(str(last_seen_raw))).total_seconds() / 3600.0)
+                parsed_seen = datetime.fromisoformat(str(last_seen_raw).strip().replace("Z", "+00:00"))
+                if parsed_seen.tzinfo is not None:
+                    parsed_seen = parsed_seen.astimezone(timezone.utc).replace(tzinfo=None)
+                last_contact_at = parsed_seen
             except Exception:
-                silence_hours = 0.0
+                last_contact_at = None
+
+        interiority_recent_count = 0
+        if relation_id:
+            from engines.circadian_interiority_bridge import summarize_recent_for_pressure
+
+            interiority_activity = summarize_recent_for_pressure(
+                self.db,
+                agent_instance=scope_instance,
+                relation_id=relation_id,
+                admin_user_id=user_id,
+                hours=12,
+                now=now,
+            )
+            interiority_latest = interiority_activity.get("latest_created_at")
+            if isinstance(interiority_latest, datetime):
+                if last_contact_at is None or interiority_latest > last_contact_at:
+                    last_contact_at = interiority_latest
+            interiority_recent_count = int(interiority_activity.get("recent_count") or 0)
+
+        silence_hours = 0.0
+        if last_contact_at is not None:
+            silence_hours = max(0.0, (now - last_contact_at).total_seconds() / 3600.0)
         # A vontade de relacionar precisa sentir o silencio em blocos menores
         # para que a aproximacao proativa nao demore dias demais para emergir.
         silence_bucket = int(silence_hours // 6)
@@ -684,11 +709,14 @@ class WillPressureEngine:
                 markers["last_abrupt_conversation_id"] = latest_conversation_id
                 reasons.append("relacionar subiu porque a ultima conversa teve alta carga e fim abrupto")
 
-        recent_count = self._recent_real_conversation_count(
-            user_id,
-            hours=12,
-            relation_id=relation_id,
-            agent_instance=scope_instance,
+        recent_count = (
+            self._recent_real_conversation_count(
+                user_id,
+                hours=12,
+                relation_id=relation_id,
+                agent_instance=scope_instance,
+            )
+            + interiority_recent_count
         )
         if silence_hours <= 3.0:
             reductions["relacionar"] += 8.0
