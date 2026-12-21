@@ -260,14 +260,20 @@ def test_world_refresh_allows_verified_relation_scope_and_isolates_instances(mon
         return {"id": 1, "dominant_will": "saber", "saber_pressure": 80.0}
 
     monkeypatch.setattr(will_engine, "load_latest_will_state", fake_load_latest)
-    monkeypatch.setattr(
-        world_consciousness.world_consciousness,
-        "get_world_state",
-        lambda **kwargs: {
+    seen_world_instances = []
+
+    def fake_get_world_state(self, **kwargs):
+        seen_world_instances.append(self.agent_instance)
+        return {
             "knowledge_source_decision": "latent_sufficient",
             "knowledge_gap": {"target_area": "ciencia"},
             "work_seeds": ["seed-1"],
-        },
+        }
+
+    monkeypatch.setattr(
+        world_consciousness.WorldConsciousnessFetcher,
+        "get_world_state",
+        fake_get_world_state,
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -328,6 +334,7 @@ def test_world_refresh_allows_verified_relation_scope_and_isolates_instances(mon
                 (entry[2].get("relation_id"), entry[2].get("agent_instance"))
                 for entry in saber_calls
             ]
+            assert seen_world_instances == ["jung_v1", "jung_v2"]
             # Ensure relacionar consent gate remains intact after S1.
             full_db.register_agent_relation(
                 agent_instance="jung_v1",

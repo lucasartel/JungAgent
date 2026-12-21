@@ -203,6 +203,13 @@ class WillPressureEngine:
             or os.getenv("AGENT_INSTANCE", "jung_v1")
         )
 
+    def _world_fetcher(self, *, agent_instance: Optional[str] = None):
+        """Return a world source whose cache, history and provenance belong to the scope instance."""
+        from world_consciousness import WorldConsciousnessFetcher
+
+        target_instance = (agent_instance or "").strip() or self._scope_instance()
+        return WorldConsciousnessFetcher(agent_instance=target_instance)
+
     def _refractory_hours(self) -> float:
         return float(get_setting_value("will_refractory_hours", self.db) or REFRACTORY_HOURS)
 
@@ -943,21 +950,22 @@ ESTADO QUALITATIVO:
     ) -> Dict[str, Any]:
         from engines.will_phase_evidence import world_evidence
         from will_engine import load_latest_will_state
-        from world_consciousness import AREA_CONFIG, world_consciousness
+        from world_consciousness import AREA_CONFIG
 
+        target_instance = ((scope or {}).get("agent_instance") or "").strip() or self._scope_instance()
         will_kwargs = (
             {
                 "relation_id": scope.get("relation_id"),
-                "agent_instance": scope.get("agent_instance"),
+                "agent_instance": target_instance,
                 "scope_kind": scope.get("scope_kind"),
             }
             if scope is not None
-            else {}
+            else {"agent_instance": target_instance}
         )
         will_state = load_latest_will_state(
             self.db, user_id=user_id, cycle_id=cycle_id, **will_kwargs
         )
-        world_state = world_consciousness.get_world_state(
+        world_state = self._world_fetcher(agent_instance=target_instance).get_world_state(
             force_refresh=True,
             will_state=will_state,
             epistemic_trigger="saber_release",
@@ -1002,15 +1010,40 @@ ESTADO QUALITATIVO:
             },
         }
 
-    def _execute_expressar_release(self, user_id: str, cycle_id: str) -> Dict[str, Any]:
+    def _execute_expressar_release(
+        self,
+        user_id: str,
+        cycle_id: str,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         from hobby_art_engine import HobbyArtEngine
         from will_engine import load_latest_will_state
-        from world_consciousness import world_consciousness
 
-        will_state = load_latest_will_state(self.db, user_id=user_id, cycle_id=cycle_id)
-        world_state = world_consciousness.get_world_state(force_refresh=False, will_state=will_state)
-        art_engine = HobbyArtEngine(self.db)
-        art_result = art_engine.generate_cycle_art(user_id=user_id, cycle_id=cycle_id, world_state=world_state)
+        target_instance = ((scope or {}).get("agent_instance") or "").strip() or self._scope_instance()
+        will_kwargs = (
+            {
+                "relation_id": scope.get("relation_id"),
+                "agent_instance": target_instance,
+                "scope_kind": scope.get("scope_kind"),
+            }
+            if scope is not None
+            else {"agent_instance": target_instance}
+        )
+        will_state = load_latest_will_state(
+            self.db, user_id=user_id, cycle_id=cycle_id, **will_kwargs
+        )
+        world_state = self._world_fetcher(agent_instance=target_instance).get_world_state(
+            force_refresh=False,
+            will_state=will_state,
+        )
+        art_engine = HobbyArtEngine(self.db, agent_instance=target_instance)
+        art_result = art_engine.generate_cycle_art(
+            user_id=user_id,
+            cycle_id=cycle_id,
+            world_state=world_state,
+            scope=scope,
+        )
         success = bool(
             art_result.get("success")
             and (art_result.get("artifact_id") or art_result.get("status") == "text_only")
@@ -1110,7 +1143,7 @@ ESTADO QUALITATIVO:
     ) -> Dict[str, Any]:
         executors = {
             "saber": lambda _capability: self._execute_saber_release(user_id, cycle_id, scope=scope),
-            "expressar": lambda _capability: self._execute_expressar_release(user_id, cycle_id),
+            "expressar": lambda _capability: self._execute_expressar_release(user_id, cycle_id, scope=scope),
             "relacionar": lambda _capability: self._prepare_relational_release(
                 user_id=user_id,
                 cycle_id=cycle_id,

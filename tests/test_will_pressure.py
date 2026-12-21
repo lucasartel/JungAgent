@@ -163,7 +163,7 @@ def test_expressar_release_accepts_text_only_without_image_provider(monkeypatch)
     import world_consciousness
 
     monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(world_consciousness.world_consciousness, "get_world_state", lambda **_kwargs: {})
+    monkeypatch.setattr(world_consciousness.WorldConsciousnessFetcher, "get_world_state", lambda self, **_kwargs: {})
     monkeypatch.setattr(hobby_art_engine.HobbyArtEngine, "generate_cycle_art", lambda *_args, **_kwargs: {
         "success": True, "status": "text_only", "artifact_id": None,
         "title": "Forma textual", "summary": "Uma expressao sem imagem.",

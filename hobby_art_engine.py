@@ -43,9 +43,9 @@ DEFAULT_ART_IMAGE_MODEL = "google/gemini-3.1-flash-image-preview"
 
 
 class HobbyArtEngine:
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, agent_instance: Optional[str] = None):
         self.db = db_manager
-        self.agent_instance = getattr(db_manager, "agent_instance", None)
+        self.agent_instance = (agent_instance or "").strip() or getattr(db_manager, "agent_instance", None)
         self.conversation_model = os.getenv("CONVERSATION_MODEL", "z-ai/glm-5")
         self.art_style_name = os.getenv("HOBBY_ART_STYLE", DEFAULT_ART_STYLE_NAME).strip() or DEFAULT_ART_STYLE_NAME
         self.art_style_prompt = os.getenv("HOBBY_ART_STYLE_PROMPT", DEFAULT_ART_STYLE_PROMPT).strip() or DEFAULT_ART_STYLE_PROMPT
@@ -165,15 +165,36 @@ class HobbyArtEngine:
         )
         return [dict(row) for row in cursor.fetchall()]
 
-    def _latest_will(self, user_id: str) -> Optional[Dict[str, Any]]:
+    def _latest_will(
+        self,
+        user_id: str,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
         from will_engine import load_latest_will_state
 
-        return load_latest_will_state(self.db, user_id=user_id)
+        will_kwargs: Dict[str, Any] = {}
+        if scope is not None:
+            will_kwargs = {
+                "relation_id": scope.get("relation_id"),
+                "agent_instance": (scope.get("agent_instance") or "").strip() or self.agent_instance,
+                "scope_kind": scope.get("scope_kind"),
+            }
+        elif self.agent_instance:
+            will_kwargs = {"agent_instance": self.agent_instance}
+        return load_latest_will_state(self.db, user_id=user_id, **will_kwargs)
 
-    def _build_inspirations(self, user_id: str, cycle_id: str, world_state: Dict[str, Any]) -> Dict[str, Any]:
+    def _build_inspirations(
+        self,
+        user_id: str,
+        cycle_id: str,
+        world_state: Dict[str, Any],
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         dream = self._latest_dream(user_id)
         rumination = self._latest_rumination(user_id)
-        will_state = self._latest_will(user_id)
+        will_state = self._latest_will(user_id, scope=scope)
         conversations = self._recent_conversations(user_id)
 
         return {
@@ -684,13 +705,20 @@ Responda APENAS com JSON valido:
         self.db.conn.commit()
         return cursor.lastrowid
 
-    def generate_cycle_art(self, user_id: str, cycle_id: str, world_state: Dict[str, Any]) -> Dict[str, Any]:
+    def generate_cycle_art(
+        self,
+        user_id: str,
+        cycle_id: str,
+        world_state: Dict[str, Any],
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         # C12g: gerar artefato de hobby a partir de conversas exige Relation
         # elegivel (ou admin legado na quarentena).
         self._query_scope(user_id).require_production()
         if not IMAGE_GENERATION_ENABLED:
             logger.info("HobbyArtEngine: usando expressao textual com imagem pausada")
-            inspirations = self._build_inspirations(user_id, cycle_id, world_state)
+            inspirations = self._build_inspirations(user_id, cycle_id, world_state, scope=scope)
             try:
                 art_payload = self._compose_textual_art_payload(inspirations)
             except Exception as exc:
@@ -713,7 +741,7 @@ Responda APENAS com JSON valido:
                 "provider": "text_only",
             }
 
-        inspirations = self._build_inspirations(user_id, cycle_id, world_state)
+        inspirations = self._build_inspirations(user_id, cycle_id, world_state, scope=scope)
         try:
             art_payload = self._compose_art_payload(inspirations)
         except Exception as exc:
