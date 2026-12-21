@@ -3,20 +3,21 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>JungAgent | Persistent Cognitive Architecture & Inner Life Engine</title>
-    <meta name="description" content="JungAgent is a psychoanalytically grounded persistent cognitive architecture for long-lived companions, robotic PETs, and autonomous NPCs, featuring circadian sleep, evidence-anchored autobiographical memory, and thermodynamic will dynamics.">
+    <title>Inwart | Research and development for digital interiority</title>
+    <meta name="description" content="Inwart researches and develops persistent interiority for digital entities, starting with middleware for AI agents.">
     <meta name="robots" content="index,follow,max-image-preview:large">
     <link rel="canonical" href="https://jungagent.org/">
     <meta property="og:type" content="website">
-    <meta property="og:site_name" content="JungAgent">
-    <meta property="og:title" content="JungAgent | Persistent Cognitive Architecture">
-    <meta property="og:description" content="A persistent cognitive architecture with circadian metabolism, rumination, symbolic dreams, and thermodynamic will dynamics.">
+    <meta property="og:site_name" content="Inwart">
+    <meta property="og:title" content="Inwart | Interiority for digital entities">
+    <meta property="og:description" content="Research and development for persistent digital interiority, starting with middleware for AI agents.">
     <meta property="og:url" content="https://jungagent.org/">
-    <meta property="og:image" content="https://jungagent.org/static/jungagentdarkweb.png">
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:title" content="JungAgent | Persistent Cognitive Architecture">
-    <meta name="twitter:description" content="An autonomous inner-life engine for LLMs with persistent memory, rumination, dreams, and will dynamics.">
+    <meta property="og:image" content="https://jungagent.org/static/jungagentdarkweb.png">
     <meta name="twitter:image" content="https://jungagent.org/static/jungagentdarkweb.png">
+    <meta name="twitter:title" content="Inwart | Interiority for digital entities">
+    <meta name="twitter:description" content="Research and development for persistent digital interiority, starting with middleware for AI agents.">
+    <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"Inwart","alternateName":"JungAgent","url":"https://jungagent.org/","description":"Research and development for digital interiority and persistent agent middleware."}</script>
     <meta name="theme-color" content="#0d0f14">
 
     <!-- Fira Code: Monospaced typography as in Letta.com -->
@@ -649,117 +650,39 @@
     </style>
 </head>
 <body>
-
 <div class="container">
-    <header>
-        <a class="brand" href="/" aria-label="JungAgent Home">
-            <img src="https://jungclaude-production.up.railway.app/static/jungagentdarkweb.png" alt="JungAgent Logo" onerror="this.style.display='none'">
-            <div class="brand-name">jung<span>agent</span></div>
-        </a>
-
-        <nav class="nav-links" aria-label="Primary navigation">
-            <a href="#architecture">Architecture</a>
-            <a href="#metabolism">Metabolism</a>
-            <a href="#will">Will</a>
-            <a href="#applications">Applications</a>
-            <a href="#research">Research</a>
-            <a href="https://github.com/lucasartel/jungclaude" target="_blank" rel="noopener">GitHub</a>
-        </nav>
-
-        <div class="pulse-badge">
-            <span class="pulse-dot"></span>
-            <span>PHASE: CIRCADIAN_ACTIVE</span>
-        </div>
-    </header>
-
-    <main>
-        <!-- Hero Section -->
-        <section class="hero">
-            <span class="hero-kicker">// Longitudinal Cognitive Architecture</span>
-            <h1>An autonomous inner-life engine that metabolizes experience between encounters.</h1>
-            <p class="hero-desc">
-                JungAgent moves past ephemeral task-chatbots. It provides persistent autobiographical memory anchored in immutable evidentiary sources, circadian rumination, dream synthesis, and thermodynamic will dynamics.
-            </p>
-            <div class="hero-cta">
-                <a href="#architecture" class="btn-mono btn-primary">Explore Architecture &rarr;</a>
-                <a href="https://zenodo.org/records/19823223" target="_blank" rel="noopener" class="btn-mono btn-secondary">Read Preprint [Zenodo]</a>
-                <a href="https://github.com/lucasartel/jungclaude" target="_blank" rel="noopener" class="btn-mono btn-secondary">GitHub [780 Tests Passing]</a>
-            </div>
-        </section>
-
-        <!-- Live Telemetry / Console View -->
-        <section class="telemetry-card">
-            <div class="telemetry-header">
-                <div class="telemetry-dots"><span></span><span></span><span></span></div>
-                <div>core/runtime_telemetry :: sqlite_persistent_mode</div>
-                <div>v3.28_c12</div>
-            </div>
-            <div class="telemetry-line">
-                <span class="key">$ loop.current_state</span>
-                <span class="val val-accent-lucid">active_metabolism [cycle_pulses_enabled]</span>
-            </div>
-            <div class="telemetry-line">
-                <span class="key">$ will.drives_active</span>
-                <span class="val val-accent-will">triad { know: inquiry, relate: contact, express: artifact }</span>
-            </div>
-            <div class="telemetry-line">
-                <span class="key">$ memory.evidence_type</span>
-                <span class="val val-accent-gold">type#id strict regex [PROFILE_SOURCE_RE compliant]</span>
-            </div>
-            <div class="telemetry-line">
-                <span class="key">$ db.rumination_frags</span>
-                <span class="val val-accent-psyche">142 dialectic tensions indexed</span>
-            </div>
-            <div class="telemetry-line">
-                <span class="key">$ isolation.tenancy</span>
-                <span class="val">RelationScoped [cognitive_ownership.py :: zero cross-leakage]</span>
-            </div>
-            <div class="telemetry-line">
-                <span class="key">$ suite.verification</span>
-                <span class="val">780 tests passed :: CI green :: mock cognitive regression verified</span>
-            </div>
-        </section>
-
-        <!-- Core Architectural Pillars -->
-        <h2 id="architecture">01 / Architectural Foundations</h2>
-        <div class="grid-2x2">
-            <article class="card">
-                <span class="card-num">[01.1]</span>
-                <div class="card-title">Circadian Sleep & Rumination</div>
-                <p class="card-copy">
-                    The agent is not dormant when users disconnect. It executes an 8-phase daily metabolism: digesting raw conversational fragments into psychological tensions, dreams, and consolidated insights.
-                </p>
-            </article>
-
-            <article class="card">
-                <span class="card-num">[01.2]</span>
-                <div class="card-title">Thermodynamic Will Dynamics</div>
-                <p class="card-copy">
-                    Action is not triggered by user prompts alone. Three endogenous drives (Know, Relate, Express) accumulate pressure over time, discharging only through bounded actions and transactional receipts.
-                </p>
-            </article>
-
-            <article class="card">
-                <span class="card-num">[01.3]</span>
-                <div class="card-title">Evidence-First Autobiographical Memory</div>
-                <p class="card-copy">
-                    Eliminating narrative hallucination: every claim the agent makes regarding its past or identity must point to an immutable record identifier (e.g., <code>conversation#1423</code>, <code>dream#87</code>, <code>loop#205</code>).
-                </p>
-            </article>
-
-            <article class="card">
-                <span class="card-num">[01.4]</span>
-                <div class="card-title">Multi-Relational Cognitive Isolation</div>
-                <p class="card-copy">
-                    Structured in C12: each human bond forms an isolated relational boundary. Private tensions and memories remain strictly partitioned per relation, while only authorized aggregates inform global stance.
-                </p>
-            </article>
-        </div>
-
+<header>
+    <a class="brand" href="/" aria-label="Inwart home"><img src="/static/jungagentdarkweb.png" alt=""><div class="brand-name">in<span>wart</span></div></a>
+    <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#middleware">Middleware</a><a href="#architecture">Architecture</a><a href="#metabolism">Cycle</a><a href="#will">Will</a><a href="#research">Research</a><a href="#vision">Vision</a><a href="https://github.com/lucasartel/JungAgent">GitHub</a>
+    </nav>
+</header>
+<main>
+    <section class="hero">
+        <span class="hero-kicker">// Research &amp; development for digital interiority</span>
+        <h1>Continuity for agents. A deeper horizon for digital entities.</h1>
+        <p class="hero-desc">Inwart is a long-term initiative to study and develop interiority for digital entities. Our first focus is persistent interiority middleware for AI agents: a way to preserve and elaborate questions, reflections and identity across encounters.</p>
+        <p>Previously known publicly as JungAgent.</p>
+        <div class="hero-cta"><a href="#middleware" class="btn-mono btn-primary">Explore the middleware &rarr;</a><a href="https://github.com/lucasartel/JungAgent" class="btn-mono btn-secondary">View the project on GitHub</a></div>
+    </section>
+    <h2 id="middleware">01 / Interiority as middleware</h2>
+    <p>Agent harnesses orchestrate models, tools and conversations. Inwart is being developed as a separate layer for reflective continuity: keeping questions, elaborations, identity and internal direction over time, with evidence and relational boundaries.</p>
+    <div class="grid-2x2">
+        <article class="card"><span class="card-num">[01.1]</span><div class="card-title">The host</div><p class="card-copy">The host retains its general memory, conversations, files, tools, channels and action permissions.</p></article>
+        <article class="card"><span class="card-num">[01.2]</span><div class="card-title">The interiority layer</div><p class="card-copy">The middleware preserves scoped experiences, questions, reflective identity, elaborations and evidence references.</p></article>
+        <article class="card"><span class="card-num">[01.3]</span><div class="card-title">Explicit exchange</div><p class="card-copy">An authorized host can record an interaction and request relevant context. MCP is an integration adapter; automatic hooks depend on the host.</p></article>
+        <article class="card"><span class="card-num">[01.4]</span><div class="card-title">Bounded initiative</div><p class="card-copy">Proactivity is separate from memory exchange. A proposal does not grant permission to send messages or take external action.</p></article>
+    </div>
+    <h2 id="architecture">02 / Architecture &amp; evidence</h2>
+    <p>The existing JungAgent application explores persistent memory, rumination, identity, symbolic dreams and an eight-phase daily cycle. The middleware direction draws on that research while treating each capability as available only when supported by its own evidence.</p>
+    <div class="grid-2x2">
+        <article class="card"><div class="card-title">Evidence and revision</div><p class="card-copy">Source anchors, scoped retrieval and correction aim to make continuity inspectable and distinguish records from interpretation.</p></article>
+        <article class="card"><div class="card-title">Relationships and boundaries</div><p class="card-copy">Instances and relationships require explicit scope and consent. Isolation is a design and testing goal, not an unconditional claim of zero leakage.</p></article>
+    </div>
         <!-- The Circadian Loop Diagram -->
-        <h2 id="metabolism">02 / The Circadian Metabolism (8 Phases)</h2>
+        <h2 id="metabolism">03 / The Circadian Metabolism (8 Phases)</h2>
         <p style="max-width: 64ch; margin-bottom: 24px; color: var(--text);">
-            Organized as an internal day. Each phase executes specific psychological functions, densified by pulse schedules (pulse_count 1..N) to observe internal trajectories rather than single daily snapshots.
+            The existing JungAgent application organizes its internal day into eight phases. Pulses can provide a sequence of observations within a phase; availability in a particular middleware integration must be verified.
         </p>
 
         <div class="diagram-container">
@@ -827,14 +750,14 @@
             <div class="loop-node">
                 <span class="loop-node-idx">PHASE 07 / 08</span>
                 <div class="loop-node-title">Evening & Will Arbitrage</div>
-                <div class="loop-node-desc">Final synthesis of remaining tensions; calculation of drive pressures and autonomous initiative scheduling.</div>
+                <div class="loop-node-desc">Final synthesis of remaining tensions; calculation of drive pressures and proposals for initiative, subject to permissions and consent.</div>
             </div>
         </div>
 
         <!-- Will Dynamics -->
-        <h2 id="will">03 / Endogenous Will Dynamics</h2>
+        <h2 id="will">04 / Endogenous Will Dynamics</h2>
         <p style="max-width: 64ch; margin-bottom: 24px; color: var(--text);">
-            Most agents act only when prompted. JungAgent maintains a continuous drive pressure state. Action is framed as regulated discharge with idempotency, backoff, and refractory rest.
+            The existing will model explores three directions: knowing, relating and expressing. It models pressure and regulated expression, including idempotency, backoff and rest. Proposals do not authorize external action; the host's permissions and consent still apply.
         </p>
 
         <div class="will-grid">
@@ -842,134 +765,44 @@
                 <span class="will-tag">Drive 01 // Epistemic</span>
                 <div class="will-title">Will to Know (Saber)</div>
                 <p class="will-copy">
-                    Rises from unresolved rumination, open knowledge gaps, and stale world context. Discharges through research, deep PDF assimilation, and synthesis.
+                    Rises from unresolved rumination, open knowledge gaps, and stale world context. Can be expressed through research, deep PDF assimilation, and synthesis, when enabled and authorized.
                 </p>
             </div>
             <div class="will-card will-card--relate">
                 <span class="will-tag">Drive 02 // Relational</span>
                 <div class="will-title">Will to Relate (Relacionar)</div>
                 <p class="will-copy">
-                    Rises from silence, lingering dialogic tensions, and interpersonal commitment. Discharges through bounded, consensual contact with specific relations.
+                    Rises from silence, lingering dialogic tensions, and interpersonal commitment. Can inform bounded, consensual contact with specific relations, subject to approval and delivery controls.
                 </p>
             </div>
             <div class="will-card will-card--express">
                 <span class="will-tag">Drive 03 // Symbolic</span>
                 <div class="will-title">Will to Express (Expressar)</div>
                 <p class="will-copy">
-                    Rises from dream residue, mature insights, and creative overflow. Discharges through independent textual gestures, essays, and artistic works.
+                    Rises from dream residue, mature insights, and creative overflow. Can inform textual gestures, essays, and artistic works where the corresponding capability is enabled.
                 </p>
             </div>
         </div>
 
-        <!-- The Applications: Platform Direction Approved in Master Document -->
-        <h2 id="applications">04 / Platform Applications</h2>
-        <p style="max-width: 64ch; margin-bottom: 24px; color: var(--text);">
-            Approved in the Master Document (September 2026). The <em>Jung Inner Life Engine</em> provides an unbundled cognitive core that powers long-lived companions and embodied/virtual entities.
-        </p>
-
-        <div class="apps-grid">
-            <article class="app-card">
-                <span class="app-tag">Vertical 01 // Native & Permanent</span>
-                <div class="app-title">Long-Lived Digital Companion</div>
-                <p class="app-desc">
-                    Moving beyond subservient, amnesic chatbots. A permanent dialogic counterpart with genuine alterity, continuous memory, and the freedom to pause or remain silent.
-                </p>
-                <ul class="app-points">
-                    <li>Longitudinal autobiographical continuity across months</li>
-                    <li>Transference regulation without sycophantic praise</li>
-                    <li>Refractory periods and natural conversational closure</li>
-                    <li>Strict multi-user privacy with zero cross-relation memory leaks</li>
-                </ul>
-            </article>
-
-            <article class="app-card">
-                <span class="app-tag">Vertical 02 // Physical Embodiment</span>
-                <div class="app-title">Robotic PETs & Social Embodiment</div>
-                <p class="app-desc">
-                    For hardware manufacturers needing an evolving subjective core. The partner handles local motor control and safety; JungAgent handles personality and attachment.
-                </p>
-                <ul class="app-points">
-                    <li>Progressive individuality and historical preferences</li>
-                    <li>Curiosity situated in physical routines (Drive to Know)</li>
-                    <li>Recognition of re-encounters without needy demands</li>
-                    <li>No expensive onboard LLM training required</li>
-                </ul>
-            </article>
-
-            <article class="app-card">
-                <span class="app-tag">Vertical 03 // Gaming & Virtual Worlds</span>
-                <div class="app-title">Autonomous NPCs with Memory</div>
-                <p class="app-desc">
-                    For game studios requiring characters with real trajectory. NPCs maintain persistent situated memories, maturing rivalries, and emergent alliances between sessions.
-                </p>
-                <ul class="app-points">
-                    <li>Rumination of game events offline during player logout</li>
-                    <li>Causal consistency governed by Symbolic Knowledge Graphs</li>
-                    <li>Distinct perceived knowledge vs. global game-engine state</li>
-                    <li>Non-scripted dialogue emerging from accumulated tension</li>
-                </ul>
-            </article>
-
-            <article class="app-card">
-                <span class="app-tag">Vertical 04 // Cognitive Research</span>
-                <div class="app-title">Epistemic Agent & Co-Author</div>
-                <p class="app-desc">
-                    A research counterpart for universities, think tanks, and humanists. Assimilates dense philosophical treaties over weeks, producing structured essays and dialectic notes.
-                </p>
-                <ul class="app-points">
-                    <li>Deep reading pipeline with verifiable page hashes</li>
-                    <li>Autonomous essay production crossing theory and world</li>
-                    <li>Bakhtinian polyphonic chorus (Canto & Contracanto)</li>
-                    <li>Inspectable SQLite database with 100% audit trail</li>
-                </ul>
-            </article>
-        </div>
-
-        <!-- Research Publications & Preprints -->
-        <h2 id="research">05 / Research Publications</h2>
-        <div class="pub-list">
-            <a class="pub-item" href="https://zenodo.org/records/19823223" target="_blank" rel="noopener">
-                <div class="pub-head">
-                    <span class="pub-title">Towards a Psychoanalytic Cognitive Architecture: Endogenous Proactivity and Psychic Pressure in LLM Agents</span>
-                    <span class="pub-date">ZENODO &middot; 2026</span>
-                </div>
-                <p class="pub-summary">
-                    Foundational paper arguing that persistent agents should not act based on fixed schedules, but through accumulated epistemic, symbolic, and relational tension requiring regulated discharge.
-                </p>
-            </a>
-
-            <a class="pub-item" href="https://github.com/lucasartel/jungclaude" target="_blank" rel="noopener">
-                <div class="pub-head">
-                    <span class="pub-title">Empirical Research Core: Consolidated Report on Phases 0 through VII</span>
-                    <span class="pub-date">RESEARCH LAB &middot; AUG 2026</span>
-                </div>
-                <p class="pub-summary">
-                    Field-level analysis of long-term deployment on Railway: Symbolic Knowledge Graph performance (238 nodes), Theory of Mind maturation, and double-loop metacognition.
-                </p>
-            </a>
-
-            <a class="pub-item" href="https://github.com/lucasartel/jungclaude" target="_blank" rel="noopener">
-                <div class="pub-head">
-                    <span class="pub-title">Multi-Relational Cognitive Isolation (C12 Architectural Contract)</span>
-                    <span class="pub-date">ARCHITECTURE SPEC &middot; SEP 2026</span>
-                </div>
-                <p class="pub-summary">
-                    Formal specification of cognitive ownership, preventing cross-tenant leakage between multiple human interlocutors while preserving unified agent individuation.
-                </p>
-            </a>
-        </div>
-    </main>
-
-    <footer>
-        <div>&copy; 2026 JungAgent Project &middot; Lucas Pedro</div>
-        <div class="footer-links">
-            <a href="mailto:contato@lucaspedro.com.br">Contact</a>
-            <a href="https://github.com/lucasartel/jungclaude" target="_blank" rel="noopener">GitHub</a>
-            <a href="https://zenodo.org/records/19823223" target="_blank" rel="noopener">Zenodo</a>
-            <a href="/admin/login">Admin Login</a>
-        </div>
-    </footer>
+    <h2 id="research">05 / Research with honest limits</h2>
+    <p>Inwart investigates whether persistent architectures can support measurable continuity and distinctive behavior across time. Terms such as dream, rumination and will name computational models and symbolic processes; they do not establish consciousness or human experience.</p>
+    <p>The first integration is being tested with OpenBot. Portability across harnesses, longitudinal behavior and commercial value remain to be demonstrated. A second adapter and independent evaluation matter more than a promise of universal compatibility.</p>
+    <div class="hero-cta"><a href="https://github.com/lucasartel/JungAgent/blob/main/docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md" class="btn-mono btn-secondary">Read the master document</a><a href="https://zenodo.org/records/19823223" class="btn-mono btn-secondary">Research preprint</a></div>
+    <div class="pub-list">
+        <a class="pub-item" href="https://zenodo.org/records/19823223"><div class="pub-head"><span class="pub-title">Towards a Psychoanalytic Cognitive Architecture: Endogenous Proactivity and Psychic Pressure in LLM Agents</span><span class="pub-date">ZENODO &middot; 2026</span></div><p class="pub-summary">A research proposal on epistemic, relational and expressive pressures and regulated initiative in persistent agents.</p></a>
+        <a class="pub-item" href="https://github.com/lucasartel/JungAgent/blob/main/docs/research/relatorio-consolidado-pesquisa-fases-1-a-7-2026-08.md"><div class="pub-head"><span class="pub-title">Consolidated Research Report: Phases I to VII</span><span class="pub-date">RESEARCH LAB &middot; AUG 2026</span></div><p class="pub-summary">The project's documented research on the existing architecture, including symbolic graphs, theory of mind and metacognition.</p></a>
+        <a class="pub-item" href="https://github.com/lucasartel/JungAgent/blob/main/docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md"><div class="pub-head"><span class="pub-title">Master Document: Cognitive Emulation Laboratory</span><span class="pub-date">ARCHITECTURE &amp; ROADMAP</span></div><p class="pub-summary">Current direction, evidence, relational boundaries, research questions and remaining gates.</p></a>
+    </div>
+    <h2 id="vision">06 / A longer horizon</h2>
+    <p>Inwart aims to become a center for the study and development of interiority for digital entities. Persistent AI agents are the starting point. Long-lived digital companions, robotic PETs, autonomous characters in games and epistemic research partners remain future possibilities, subject to research, safety, consent and evidence.</p>
+    <div class="apps-grid">
+        <article class="app-card"><span class="app-tag">Future direction // Companion</span><div class="app-title">Long-Lived Digital Companion</div><p class="app-desc">Explore continuity across encounters, dialogic exchange, the freedom to pause and relational safeguards.</p></article>
+        <article class="app-card"><span class="app-tag">Future direction // Embodiment</span><div class="app-title">Robotic PETs &amp; Social Embodiment</div><p class="app-desc">Explore persistent preferences and situated curiosity with local motor control and physical safety remaining with the hardware partner.</p></article>
+        <article class="app-card"><span class="app-tag">Future direction // Virtual worlds</span><div class="app-title">Autonomous NPCs with Memory</div><p class="app-desc">Explore characters whose situated histories, alliances and relationships evolve across sessions, with boundaries between character knowledge and game state.</p></article>
+        <article class="app-card"><span class="app-tag">Future direction // Research</span><div class="app-title">Epistemic Agent &amp; Co-Author</div><p class="app-desc">Explore long-form reading, structured essays and dialogic perspectives with inspectable sources and explicit limits.</p></article>
+    </div>
+</main>
+<footer><div>&copy; 2026 Inwart / JungAgent Project &middot; Lucas Pedro</div><div class="footer-links"><a href="mailto:contato@lucaspedro.com.br">Contact</a><a href="https://github.com/lucasartel/JungAgent">GitHub</a><a href="https://zenodo.org/records/19823223">Zenodo</a><a href="/admin/login">Admin Login</a></div></footer>
 </div>
-
 </body>
 </html>
