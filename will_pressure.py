@@ -1353,6 +1353,9 @@ ESTADO QUALITATIVO:
                 "action_summary": summary,
                 "expression": expression.get("expression"),
             }
+            failure_code = expression.get("failure_code")
+            if isinstance(failure_code, str) and failure_code.strip():
+                result["reason"] = failure_code.strip()
             if event_status == "expression_reused" and cooldown_transition in ("waiting", "cooldown_elapsed"):
                 result["cooldown_transition"] = cooldown_transition
             return result

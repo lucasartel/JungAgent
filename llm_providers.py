@@ -12,6 +12,7 @@ consumidores.
 """
 
 import os
+import re
 import logging
 from typing import Optional
 from abc import ABC, abstractmethod
@@ -24,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = os.getenv("INTERNAL_MODEL", "z-ai/glm-5")
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+_CLAUDE_5_5_MODEL_RE = re.compile(
+    r"(?:^|[/:~])claude-[a-z0-9-]+-5\.5(?:$|[/:@-])",
+    re.IGNORECASE,
+)
+
+
+def _is_claude_5_5_model(model: Optional[str]) -> bool:
+    """Retorna True para slugs da família Claude 5.5 (ex.: anthropic/claude-haiku-5.5)."""
+    return bool(model and _CLAUDE_5_5_MODEL_RE.search(model))
 
 
 # ============================================================
@@ -116,18 +126,41 @@ class OpenRouterProvider(LLMProvider):
         self.model = model
         logger.info(f"✅ OpenRouterProvider inicializado (modelo: {self.model})")
 
-    def get_response(self, prompt: str, temperature: float = 0.7,
-                     max_tokens: int = 2000) -> str:
+    def get_response(
+        self,
+        prompt: str,
+        temperature: float = 0.7,
+        max_tokens: int = 2000,
+        reasoning_effort: Optional[str] = None,
+    ) -> str:
         from openai import OpenAI
         client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=self.api_key)
+        request_kwargs = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        # Claude 5.5 rejects non-default temperature (OpenRouter migration guide).
+        # Omit the parameter for claude-*-5.5 while leaving all other models untouched.
+        if temperature is not None and not _is_claude_5_5_model(self.model):
+            request_kwargs["temperature"] = temperature
+        if reasoning_effort is not None:
+            request_kwargs["extra_body"] = {
+                "reasoning": {"effort": reasoning_effort}
+            }
         try:
-            resp = client.chat.completions.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return resp.choices[0].message.content
+            resp = client.chat.completions.create(**request_kwargs)
+            choice = resp.choices[0]
+            content = choice.message.content
+            if not isinstance(content, str) or not content.strip():
+                logger.warning(
+                    "OpenRouter returned empty content model=%s finish_reason=%s max_tokens=%s response_id=%s",
+                    self.model,
+                    getattr(choice, "finish_reason", None) or "unknown",
+                    max_tokens,
+                    getattr(resp, "id", None),
+                )
+            return content
         except Exception as e:
             logger.error(f"❌ Erro ao chamar OpenRouter: {e}")
             raise Exception(f"Erro ao chamar OpenRouter: {e}")
@@ -151,7 +184,8 @@ class ClaudeProvider(LLMProvider):
         logger.info(f"✅ ClaudeProvider inicializado (modelo: {self.model})")
 
     def get_response(self, prompt: str, temperature: float = 0.7,
-                     max_tokens: int = 2000) -> str:
+                     max_tokens: int = 2000,
+                     reasoning_effort: Optional[str] = None) -> str:
         try:
             import anthropic
         except ImportError:
@@ -194,7 +228,8 @@ _provider_instance: Optional[LLMProvider] = None
 def get_llm_response(
     prompt: str,
     temperature: float = 0.7,
-    max_tokens: int = 2000
+    max_tokens: int = 2000,
+    reasoning_effort: Optional[str] = None,
 ) -> str:
     """
     Função auxiliar para obter resposta do LLM.
@@ -206,6 +241,8 @@ def get_llm_response(
         prompt: Prompt para o LLM
         temperature: Temperatura (0.0 = determinístico, 1.0 = criativo)
         max_tokens: Máximo de tokens na resposta
+        reasoning_effort: Esforço de raciocínio opcional para OpenRouter
+            (ex.: "low"). Quando None, mantém o payload inalterado.
 
     Returns:
         Resposta do LLM como string
@@ -220,6 +257,10 @@ def get_llm_response(
         _provider_instance = create_llm_provider()
         logger.info(f"✅ LLM Provider ativado: {_provider_instance.get_model_name()}")
 
+    if reasoning_effort is not None:
+        return _provider_instance.get_response(
+            prompt, temperature, max_tokens, reasoning_effort=reasoning_effort
+        )
     return _provider_instance.get_response(prompt, temperature, max_tokens)
 
 

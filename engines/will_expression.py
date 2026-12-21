@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from engines.will_scope import GLOBAL_SCOPE, scope_context
 from engines.will_delivery_receipt import atomic, delivery_connection
+
+logger = logging.getLogger(__name__)
 
 
 CAPABILITIES: Dict[str, Dict[str, str]] = {
@@ -298,6 +301,8 @@ class WillExpressionEngine:
                     (expression.get("id"),),
                 ).fetchone()
             if row is not None:
+                if isinstance(row["result_code"], str) and row["result_code"].strip():
+                    result["failure_code"] = row["result_code"].strip()
                 evidence = _load(row["evidence_json"], {})
                 if isinstance(evidence, dict):
                     from engines.will_recovery import classify_proactive_cooldown
@@ -375,18 +380,33 @@ class WillExpressionEngine:
         try:
             prepared = prepare_capability(capability_key) or {}
         except Exception as exc:
+            error_type = type(exc).__name__
+            logger.error(
+                "Will expression capability execution failed capability=%s error_type=%s",
+                capability_key,
+                error_type,
+            )
             expression = self._finish_preparation(expression["id"], "failed", f"executor_error:{exc}", "executor_error")
             if expression["status"] != "failed":
                 return self._reuse(expression)
-            return {"status": "failed", "expression": expression, "action_summary": expression.get("reason")}
+            return {
+                "status": "failed",
+                "expression": expression,
+                "action_summary": expression.get("reason"),
+                "failure_code": f"executor_error:{error_type}",
+            }
         delivery = prepared.get("pending_delivery")
         if not prepared.get("success") or not delivery:
             reason = prepared.get("action_summary") or "capability_did_not_prepare_delivery"
             result_code = "delivery_not_prepared"
+            failure_code = result_code
             if expression.get("capability_key") == "relacionar_proactive_message":
                 preparation_reason = prepared.get("preparation_reason")
                 if preparation_reason in ("scope_denied", "cooldown", "empty_message", "generation_error"):
                     result_code = "proactive_" + preparation_reason
+                    failure_code = result_code
+                elif preparation_reason == "cooldown_unverified":
+                    failure_code = "proactive_cooldown_unverified"
             expression = self._finish_preparation(
                 expression["id"],
                 "failed",
@@ -396,7 +416,13 @@ class WillExpressionEngine:
             )
             if expression["status"] != "failed":
                 return self._reuse(expression)
-            return {"status": "failed", "expression": expression, "action_summary": reason, "payload": prepared.get("payload")}
+            return {
+                "status": "failed",
+                "expression": expression,
+                "action_summary": reason,
+                "failure_code": failure_code,
+                "payload": prepared.get("payload"),
+            }
 
         phase_evidence = prepared.get("phase_evidence")
         proof = None

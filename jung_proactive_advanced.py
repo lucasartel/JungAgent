@@ -1297,7 +1297,17 @@ Responda APENAS com JSON válido:
 }}
 """
         try:
-            raw = send_to_xai(prompt=prompt, temperature=0.8, max_tokens=350)
+            # Claude 5.5 via OpenRouter enables adaptive thinking by default
+            # (can be turned off on Haiku 5.5, but not Opus/Sonnet 5.5) and
+            # counts thinking tokens inside max_tokens; keep effort low and
+            # give enough headroom so JSON output is not starved.
+            # OpenRouterProvider omits temperature for claude-*-5.5 models.
+            raw = send_to_xai(
+                prompt=prompt,
+                temperature=0.8,
+                max_tokens=2000,
+                reasoning_effort="low",
+            )
             cleaned = (raw or "").strip()
             if cleaned.startswith("```json"):
                 cleaned = cleaned[7:]
@@ -1307,10 +1317,16 @@ Responda APENAS com JSON válido:
                 cleaned = cleaned[:-3]
             cleaned = cleaned.strip()
             if not cleaned:
+                logger.warning(
+                    "Proactive relational message generation returned empty payload reason=empty_message"
+                )
                 return None, "empty_message"
             data = json.loads(cleaned)
             text = self._clean_llm_text(data.get("text") or "")
             if not text:
+                logger.warning(
+                    "Proactive relational message generation returned empty text field reason=empty_message"
+                )
                 return None, "empty_message"
             return {
                 "text": text.replace("**", "*"),
@@ -1319,7 +1335,10 @@ Responda APENAS com JSON válido:
                 "pressure_summary": current_conflict,
             }, None
         except Exception as e:
-            logger.info(f"❌ Erro ao gerar mensagem relacional guiada por pressão: {e}")
+            logger.warning(
+                "Proactive relational message generation failed reason=generation_error error_type=%s",
+                type(e).__name__,
+            )
             return None, "generation_error"
 
     def record_pressure_based_message(

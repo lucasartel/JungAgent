@@ -5,7 +5,8 @@ from typing import Dict
 from core.config import Config
 
 def send_to_xai(prompt: str, model: str = None,
-                temperature: float = 0.7, max_tokens: int = 2000) -> str:
+                temperature: float = 0.7, max_tokens: int = 2000,
+                reasoning_effort: str = None) -> str:
     """
     Envia prompt para Claude Sonnet 4.5 (único provider LLM).
 
@@ -16,17 +17,22 @@ def send_to_xai(prompt: str, model: str = None,
         model: IGNORADO (mantido para compatibilidade)
         temperature: Temperatura (0.0 = determinístico, 1.0 = criativo)
         max_tokens: Máximo de tokens na resposta
+        reasoning_effort: Esforço de raciocínio opcional para OpenRouter
+            (ex.: "low"). Quando None, não é repassado ao provider.
 
     Returns:
         Resposta do LLM como string
     """
     from llm_providers import get_llm_response
 
-    return get_llm_response(
-        prompt=prompt,
-        temperature=temperature,
-        max_tokens=max_tokens
-    )
+    kwargs = {
+        "prompt": prompt,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+    return get_llm_response(**kwargs)
 
 
 # Alias para código novo
