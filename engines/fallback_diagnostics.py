@@ -71,10 +71,11 @@ class StructuredLLMValidationError(ValueError):
 class FallbackRetryPolicy:
     """Politica declarativa de retry limitado e orcamento de tokens para R3b."""
 
-    policy_version: str = "r3b_retry_v1"
+    policy_version: str = "r3b_retry_v2"
     max_attempts: int = 2
-    retry_token_bump: int = 250
-    max_tokens_ceiling: int = 1100
+    min_attempt_max_tokens: int = 1600
+    retry_token_bump: int = 900
+    max_tokens_ceiling: int = 2500
     alert_fallback_rate_threshold: float = 0.50
 
 
@@ -254,11 +255,15 @@ def execute_with_bounded_retry(
     last_reason = REASON_PROVIDER_UNAVAILABLE
     last_detail = ""
 
+    first_attempt_tokens = max(max_tokens, policy.min_attempt_max_tokens)
     for attempt_idx in range(1, policy.max_attempts + 1):
         effective_tokens = (
-            max_tokens
+            first_attempt_tokens
             if attempt_idx == 1
-            else min(policy.max_tokens_ceiling, max_tokens + policy.retry_token_bump)
+            else max(
+                first_attempt_tokens,
+                min(policy.max_tokens_ceiling, first_attempt_tokens + policy.retry_token_bump),
+            )
         )
         effective_prompt = base_prompt
         if attempt_idx > 1:
