@@ -595,11 +595,14 @@ def test_main_will_pulse_scheduler_uses_instance_outbox_and_respects_master_flag
         return fn(*args, **kwargs)
 
     fake_mod = types.ModuleType("engines.will_pulse_scheduler_instances")
-    fake_mod.sync_scheduled_will_pulses = lambda db: (
+    fake_mod.sync_scheduled_will_pulses = lambda db, **_kwargs: (
         calls.append(db) or [{"instance_id": "jung_v1", "status": "triggered", "winner": "saber",
-                              "event_id": 1, "outbox_id": 9, "reason": None}]
+                              "event_id": 1, "outbox_id": 9, "expired_outbox": 0, "reason": None}]
     )
+    fake_proactive = types.ModuleType("jung_proactive_advanced")
+    fake_proactive.ProactiveAdvancedSystem = lambda db: object()
     monkeypatch.setitem(sys.modules, "engines.will_pulse_scheduler_instances", fake_mod)
+    monkeypatch.setitem(sys.modules, "jung_proactive_advanced", fake_proactive)
     monkeypatch.setattr(will_pressure, "PULSE_INTERVAL_HOURS", 3, raising=False)
 
     fake_db = object()

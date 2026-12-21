@@ -210,7 +210,10 @@ def _run_one(
     )
     thread.start()
     try:
+        from engines.will_outbox import expire_stale_pending
+
         scoped_db = _InstanceDatabaseView(db, instance_id)
+        expired_outbox = expire_stale_pending(scoped_db, agent_instance=instance_id)
         engine = engine_factory(scoped_db, instance_id)
         recovery = engine.reconcile_pending_deliveries(
             admin_user_id,
@@ -246,16 +249,18 @@ def _run_one(
             "winner": pulse.get("winner"),
             "event_id": pulse.get("event_id"),
             "outbox_id": pulse.get("outbox_id"),
+            "expired_outbox": expired_outbox,
             "recovery": recovery,
             "lease_lost": heartbeat_lost.is_set(),
         }
         logger.info(
-            "WILL PULSE instance=%s status=%s winner=%s event_id=%s outbox_id=%s",
+            "WILL PULSE instance=%s status=%s winner=%s event_id=%s outbox_id=%s expired=%s",
             outcome["instance_id"],
             outcome["status"],
             outcome["winner"],
             outcome["event_id"],
             outcome["outbox_id"],
+            outcome["expired_outbox"],
         )
         return outcome
     except Exception as exc:

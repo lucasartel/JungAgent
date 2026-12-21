@@ -288,6 +288,8 @@ def confirm_delivery(
     )
     if item is None:
         raise ValueError("will_outbox_item_not_found")
+    if item["status"] == "expired":
+        raise ValueError("will_outbox_invalid_transition")
     if not _expression_matches_scope(
         expression,
         agent_instance=clean_instance,
@@ -392,6 +394,8 @@ def report_failure(
     )
     if item is None:
         raise ValueError("will_outbox_item_not_found")
+    if item["status"] == "expired":
+        raise ValueError("will_outbox_invalid_transition")
     if not _expression_matches_scope(
         expression,
         agent_instance=clean_instance,
