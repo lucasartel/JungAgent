@@ -136,11 +136,14 @@ def test_openrouter_provider_reasoning_effort_opt_in_and_empty_content_log(
     assert captured_calls[0]["extra_body"] == {"reasoning": {"effort": "low"}}
     assert "reasoning_effort" not in captured_calls[0]
     assert captured_calls[0]["max_tokens"] == 2000
+    assert "temperature" not in captured_calls[0]
 
-    # Default call leaves request payload untouched.
+    # Default call leaves reasoning unset, while still omitting temperature for Claude 5.5.
     assert "extra_body" not in captured_calls[1]
     assert "reasoning_effort" not in captured_calls[1]
     assert captured_calls[1]["max_tokens"] == 350
+    assert "temperature" not in captured_calls[1]
+    assert "temperature" not in captured_calls[2]
 
     warnings = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
     assert len(warnings) == 2
@@ -152,6 +155,87 @@ def test_openrouter_provider_reasoning_effort_opt_in_and_empty_content_log(
     assert "max_tokens=350" in warnings[1]
     assert secret_prompt not in "\n".join(warnings)
     assert "test-key-not-real" not in "\n".join(warnings)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-haiku-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-haiku-5.5:nitro",
+        "anthropic/claude-haiku-5.5-20260901",
+        "claude-haiku-5.5",
+    ],
+)
+@pytest.mark.parametrize("temperature", [0.8, 0.7, 1.0])
+def test_openrouter_provider_omits_temperature_for_claude_5_5_family(
+    monkeypatch, model, temperature
+):
+    captured_calls = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return types.SimpleNamespace(
+                id="resp-ok",
+                choices=[
+                    types.SimpleNamespace(
+                        finish_reason="stop",
+                        message=types.SimpleNamespace(content="ok"),
+                    )
+                ],
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, base_url=None, api_key=None):
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-not-real")
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI))
+
+    provider = llm_providers.OpenRouterProvider(model=model)
+    assert provider.get_response("hello", temperature=temperature, max_tokens=200) == "ok"
+    assert len(captured_calls) == 1
+    assert "temperature" not in captured_calls[0]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "z-ai/glm-5",
+        "anthropic/claude-haiku-4.5",
+        "anthropic/claude-sonnet-4-5-20250929",
+        "openai/gpt-5.5",
+    ],
+)
+def test_openrouter_provider_preserves_temperature_for_other_models(monkeypatch, model):
+    captured_calls = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return types.SimpleNamespace(
+                id="resp-ok",
+                choices=[
+                    types.SimpleNamespace(
+                        finish_reason="stop",
+                        message=types.SimpleNamespace(content="ok"),
+                    )
+                ],
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, base_url=None, api_key=None):
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-not-real")
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI))
+
+    provider = llm_providers.OpenRouterProvider(model=model)
+    assert provider.get_response("hello", temperature=0.8, max_tokens=200) == "ok"
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["temperature"] == 0.8
 
 
 def test_send_to_xai_and_get_llm_response_only_forward_reasoning_effort_when_set(

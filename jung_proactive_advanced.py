@@ -1297,9 +1297,11 @@ Responda APENAS com JSON válido:
 }}
 """
         try:
-            # Claude 5.5 via OpenRouter uses mandatory adaptive thinking and
+            # Claude 5.5 via OpenRouter enables adaptive thinking by default
+            # (can be turned off on Haiku 5.5, but not Opus/Sonnet 5.5) and
             # counts thinking tokens inside max_tokens; keep effort low and
             # give enough headroom so JSON output is not starved.
+            # OpenRouterProvider omits temperature for claude-*-5.5 models.
             raw = send_to_xai(
                 prompt=prompt,
                 temperature=0.8,

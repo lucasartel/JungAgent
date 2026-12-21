@@ -12,6 +12,7 @@ consumidores.
 """
 
 import os
+import re
 import logging
 from typing import Optional
 from abc import ABC, abstractmethod
@@ -24,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = os.getenv("INTERNAL_MODEL", "z-ai/glm-5")
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+_CLAUDE_5_5_MODEL_RE = re.compile(
+    r"(?:^|[/:~])claude-[a-z0-9-]+-5\.5(?:$|[/:@-])",
+    re.IGNORECASE,
+)
+
+
+def _is_claude_5_5_model(model: Optional[str]) -> bool:
+    """Retorna True para slugs da família Claude 5.5 (ex.: anthropic/claude-haiku-5.5)."""
+    return bool(model and _CLAUDE_5_5_MODEL_RE.search(model))
 
 
 # ============================================================
@@ -128,9 +138,12 @@ class OpenRouterProvider(LLMProvider):
         request_kwargs = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": [{"role": "user", "content": prompt}],
         }
+        # Claude 5.5 rejects non-default temperature (OpenRouter migration guide).
+        # Omit the parameter for claude-*-5.5 while leaving all other models untouched.
+        if temperature is not None and not _is_claude_5_5_model(self.model):
+            request_kwargs["temperature"] = temperature
         if reasoning_effort is not None:
             request_kwargs["extra_body"] = {
                 "reasoning": {"effort": reasoning_effort}
