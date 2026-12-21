@@ -934,12 +934,29 @@ ESTADO QUALITATIVO:
         self._inject_frustration_into_rumination(state["user_id"], winner, action_summary)
         return refreshed
 
-    def _execute_saber_release(self, user_id: str, cycle_id: str) -> Dict[str, Any]:
+    def _execute_saber_release(
+        self,
+        user_id: str,
+        cycle_id: str,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         from engines.will_phase_evidence import world_evidence
         from will_engine import load_latest_will_state
         from world_consciousness import AREA_CONFIG, world_consciousness
 
-        will_state = load_latest_will_state(self.db, user_id=user_id, cycle_id=cycle_id)
+        will_kwargs = (
+            {
+                "relation_id": scope.get("relation_id"),
+                "agent_instance": scope.get("agent_instance"),
+                "scope_kind": scope.get("scope_kind"),
+            }
+            if scope is not None
+            else {}
+        )
+        will_state = load_latest_will_state(
+            self.db, user_id=user_id, cycle_id=cycle_id, **will_kwargs
+        )
         world_state = world_consciousness.get_world_state(
             force_refresh=True,
             will_state=will_state,
@@ -1092,7 +1109,7 @@ ESTADO QUALITATIVO:
         decision_reason: str,
     ) -> Dict[str, Any]:
         executors = {
-            "saber": lambda _capability: self._execute_saber_release(user_id, cycle_id),
+            "saber": lambda _capability: self._execute_saber_release(user_id, cycle_id, scope=scope),
             "expressar": lambda _capability: self._execute_expressar_release(user_id, cycle_id),
             "relacionar": lambda _capability: self._prepare_relational_release(
                 user_id=user_id,

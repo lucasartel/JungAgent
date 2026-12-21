@@ -156,10 +156,184 @@ def test_pretransport_gate_rechecks_relation_after_preparation():
     assert expression["consent_checked_at_before_delivery"] == gate["consent_checked_at_before_delivery"]
 
 
-def test_world_refresh_stays_global_only():
+def test_world_refresh_allows_verified_relation_scope_and_isolates_instances(monkeypatch):
     db = PolicyDB()
-    assert evaluate(db, capability_key="saber_world_refresh", capability=CAPABILITIES["saber_world_refresh"],
-        scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": "r"}, user_id="participant") == (False, "world_refresh_global_scope_only")
+    # Unknown scope_kind stays blocked with world_refresh_global_scope_only.
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "unknown", "relation_id": None},
+        user_id="participant",
+    ) == (False, "world_refresh_global_scope_only")
+
+    # Unregistered relation fails closed.
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": "missing"},
+        user_id="participant",
+    ) == (False, "relation_not_registered")
+
+    rel_a = db.register_agent_relation(
+        agent_instance="policy-test",
+        participant_user_id="participant",
+        status="active",
+        consent_status="granted",
+    )
+    rel_other = db.register_agent_relation(
+        agent_instance="other-instance",
+        participant_user_id="participant",
+        status="active",
+        consent_status="granted",
+    )
+
+    # Wrong instance or wrong participant fails closed.
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": rel_other},
+        user_id="participant",
+    ) == (False, "relation_not_registered")
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": rel_a},
+        user_id="stranger",
+    ) == (False, "relation_participant_mismatch")
+
+    # Inactive (paused) relation fails closed.
+    rel_inactive = db.register_agent_relation(
+        agent_instance="policy-test",
+        participant_user_id="inactive-user",
+        status="paused",
+        consent_status="granted",
+    )
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": rel_inactive},
+        user_id="inactive-user",
+    ) == (False, "relation_not_active")
+
+    # Active registered relation in the same instance is allowed; global remains allowed.
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": rel_a},
+        user_id="participant",
+    ) == (True, None)
+    assert evaluate(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "policy-test", "scope_kind": "global", "relation_id": None},
+        user_id="participant",
+    ) == (True, None)
+
+    # End-to-end saber_release per instance passes scoped will_state without leaking across instances.
+    import will_engine
+    import world_consciousness
+    from tests.m2_transport_identity_support import _db
+    from will_pressure import WillPressureEngine
+    import tempfile
+
+    seen_will_scopes = []
+
+    def fake_load_latest(db_arg, user_id, cycle_id=None, **kwargs):
+        seen_will_scopes.append((user_id, cycle_id, kwargs))
+        return {"id": 1, "dominant_will": "saber", "saber_pressure": 80.0}
+
+    monkeypatch.setattr(will_engine, "load_latest_will_state", fake_load_latest)
+    monkeypatch.setattr(
+        world_consciousness.world_consciousness,
+        "get_world_state",
+        lambda **kwargs: {
+            "knowledge_source_decision": "latent_sufficient",
+            "knowledge_gap": {"target_area": "ciencia"},
+            "work_seeds": ["seed-1"],
+        },
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        full_db = _db(Path(tmp))
+        try:
+            full_db.conn.execute(
+                "INSERT OR REPLACE INTO users (user_id, user_name, platform_id) VALUES (?, ?, ?)",
+                ("u1", "Admin 1", 101),
+            )
+            full_db.conn.execute(
+                "INSERT OR REPLACE INTO users (user_id, user_name, platform_id) VALUES (?, ?, ?)",
+                ("u2", "Admin 2", 202),
+            )
+            full_db.conn.commit()
+            for inst, uid in (("jung_v1", "u1"), ("jung_v2", "u2")):
+                full_db.register_agent_instance(instance_id=inst, display_name=inst, host_kind="native")
+                rel = full_db.register_agent_relation(
+                    agent_instance=inst,
+                    participant_user_id=uid,
+                    relation_type="operator",
+                    role="admin",
+                    status="active",
+                    consent_status="granted",
+                )
+                full_db.agent_instance = inst
+                eng = WillPressureEngine(full_db, threshold=51, agent_instance=inst)
+                st = eng._get_or_create_state(uid, "2026-12-21", relation_id=rel, agent_instance=inst)
+                eng._update_state(st["id"], saber_pressure=80.0, relacionar_pressure=0.0, expressar_pressure=0.0)
+                monkeypatch.setattr(
+                    eng,
+                    "recalculate_pressure",
+                    lambda **kwargs: dict(
+                        full_db.conn.execute(
+                            "SELECT * FROM agent_will_pressure_state WHERE id = ?",
+                            (st["id"],),
+                        ).fetchone()
+                    ),
+                )
+                pulse = eng.run_pulse(uid, relation_id=rel, agent_instance=inst)
+                assert pulse["status"] == "triggered"
+                assert pulse["winner"] == "saber"
+                assert pulse["expression"]["scope_kind"] == "relation"
+                assert pulse["expression"]["relation_id"] == rel
+                assert pulse["expression"]["agent_instance"] == inst
+
+            saber_calls = [entry for entry in seen_will_scopes if entry[2].get("scope_kind") == "relation"]
+            rel_v1 = full_db.conn.execute(
+                "SELECT relation_id FROM agent_relations WHERE agent_instance='jung_v1'"
+            ).fetchone()[0]
+            rel_v2 = full_db.conn.execute(
+                "SELECT relation_id FROM agent_relations WHERE agent_instance='jung_v2'"
+            ).fetchone()[0]
+            assert (rel_v1, "jung_v1") in [
+                (entry[2].get("relation_id"), entry[2].get("agent_instance"))
+                for entry in saber_calls
+            ]
+            assert (rel_v2, "jung_v2") in [
+                (entry[2].get("relation_id"), entry[2].get("agent_instance"))
+                for entry in saber_calls
+            ]
+            # Ensure relacionar consent gate remains intact after S1.
+            full_db.register_agent_relation(
+                agent_instance="jung_v1",
+                participant_user_id="u1",
+                status="active",
+                consent_status="revoked",
+            )
+            assert evaluate(
+                full_db,
+                capability_key="relacionar_proactive_message",
+                capability=CAPABILITIES["relacionar_proactive_message"],
+                scope={"agent_instance": "jung_v1", "scope_kind": "relation", "relation_id": rel_v1},
+                user_id="u1",
+            ) == (False, "relation_consent_required")
+        finally:
+            full_db.conn.close()
 
 
 def test_visual_capability_starts_disabled_and_budgeted(monkeypatch):
