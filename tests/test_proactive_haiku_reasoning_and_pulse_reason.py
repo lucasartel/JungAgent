@@ -1,6 +1,7 @@
 """Regression tests for Haiku 5.5 reasoning effort and WILL PULSE failure codes."""
 from __future__ import annotations
 
+import importlib.util
 import logging
 import sys
 import types
@@ -156,6 +157,16 @@ def test_openrouter_provider_reasoning_effort_opt_in_and_empty_content_log(
 def test_send_to_xai_and_get_llm_response_only_forward_reasoning_effort_when_set(
     monkeypatch,
 ):
+    # Isolate from earlier test modules (e.g. test_expressive_handlers.py) that
+    # overwrite sys.modules["llm_providers"].get_llm_response without restoring it.
+    spec = importlib.util.spec_from_file_location(
+        "_llm_providers_fresh_for_test", llm_providers.__file__
+    )
+    fresh_llm = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(fresh_llm)
+    monkeypatch.setitem(sys.modules, "llm_providers", fresh_llm)
+
     received = []
 
     class _LegacyThreeArgProvider:
@@ -166,7 +177,7 @@ def test_send_to_xai_and_get_llm_response_only_forward_reasoning_effort_when_set
         def get_model_name(self):
             return "legacy"
 
-    monkeypatch.setattr(llm_providers, "_provider_instance", _LegacyThreeArgProvider())
+    monkeypatch.setattr(fresh_llm, "_provider_instance", _LegacyThreeArgProvider())
     assert core_utils.send_to_xai(prompt="hi", temperature=0.5, max_tokens=100) == "ok"
     assert received == [("hi", 0.5, 100)]
 
@@ -180,7 +191,7 @@ def test_send_to_xai_and_get_llm_response_only_forward_reasoning_effort_when_set
         def get_model_name(self):
             return "reasoning"
 
-    monkeypatch.setattr(llm_providers, "_provider_instance", _ReasoningProvider())
+    monkeypatch.setattr(fresh_llm, "_provider_instance", _ReasoningProvider())
     assert (
         core_utils.send_to_xai(
             prompt="hi", temperature=0.8, max_tokens=2000, reasoning_effort="low"
