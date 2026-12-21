@@ -6,7 +6,7 @@ import threading
 import importlib.util
 from pathlib import Path
 
-from engines.will_capability_policy import evaluate
+from engines.will_capability_policy import evaluate, evaluate_with_evidence
 from engines.will_delivery_gate import evaluate_pretransport
 from engines.will_expression import CAPABILITIES, WillExpressionDatabaseMixin, WillExpressionEngine
 
@@ -220,21 +220,31 @@ def test_world_refresh_allows_verified_relation_scope_and_isolates_instances(mon
         user_id="inactive-user",
     ) == (False, "relation_not_active")
 
-    # Active registered relation in the same instance is allowed; global remains allowed.
-    assert evaluate(
+    # Active registered relation with granted consent is allowed and records evidence.
+    allowed_rel = evaluate_with_evidence(
         db,
         capability_key="saber_world_refresh",
         capability=CAPABILITIES["saber_world_refresh"],
         scope={"agent_instance": "policy-test", "scope_kind": "relation", "relation_id": rel_a},
         user_id="participant",
-    ) == (True, None)
-    assert evaluate(
+    )
+    assert allowed_rel["allowed"] is True
+    assert allowed_rel["reason"] is None
+    assert allowed_rel["consent_status_at_gate"] == "granted"
+    assert allowed_rel["consent_checked_at"] is not None
+
+    # Global scope stays unchanged (no relation consent check required).
+    allowed_global = evaluate_with_evidence(
         db,
         capability_key="saber_world_refresh",
         capability=CAPABILITIES["saber_world_refresh"],
         scope={"agent_instance": "policy-test", "scope_kind": "global", "relation_id": None},
         user_id="participant",
-    ) == (True, None)
+    )
+    assert allowed_global["allowed"] is True
+    assert allowed_global["reason"] is None
+    assert allowed_global["consent_status_at_gate"] is None
+    assert allowed_global["consent_checked_at"] is None
 
     # End-to-end saber_release per instance passes scoped will_state without leaking across instances.
     import will_engine
@@ -351,3 +361,128 @@ def test_visual_capability_starts_disabled_and_budgeted(monkeypatch):
          'admin_communicate', 'paid_image_generation', 'already-counted', 'prepared', date('now'))""")
     db.conn.commit()
     assert evaluate(db, capability_key="expressar_visual_artifact", capability=visual, scope=scope, user_id="admin") == (False, "paid_capability_daily_limit_reached")
+
+
+def test_world_refresh_requires_granted_consent_per_instance():
+    db = PolicyDB()
+    rel_v1 = db.register_agent_relation(
+        agent_instance="jung_v1",
+        participant_user_id="u1",
+        status="active",
+        consent_status="granted",
+    )
+    rel_v2 = db.register_agent_relation(
+        agent_instance="jung_v2",
+        participant_user_id="u2",
+        status="active",
+        consent_status="pending",
+    )
+
+    # jung_v1 granted passes; jung_v2 pending is denied with consent snapshot.
+    v1_granted = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "jung_v1", "scope_kind": "relation", "relation_id": rel_v1},
+        user_id="u1",
+    )
+    assert v1_granted["allowed"] is True
+    assert v1_granted["reason"] is None
+    assert v1_granted["consent_status_at_gate"] == "granted"
+    assert v1_granted["consent_checked_at"] is not None
+
+    v2_pending = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "jung_v2", "scope_kind": "relation", "relation_id": rel_v2},
+        user_id="u2",
+    )
+    assert v2_pending["allowed"] is False
+    assert v2_pending["reason"] == "relation_consent_required"
+    assert v2_pending["consent_status_at_gate"] == "pending"
+    assert v2_pending["consent_checked_at"] is not None
+
+    # Granting jung_v2 does not leak when jung_v1 is revoked.
+    db.register_agent_relation(
+        agent_instance="jung_v2",
+        participant_user_id="u2",
+        status="active",
+        consent_status="granted",
+    )
+    db.register_agent_relation(
+        agent_instance="jung_v1",
+        participant_user_id="u1",
+        status="active",
+        consent_status="revoked",
+    )
+
+    v1_revoked = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "jung_v1", "scope_kind": "relation", "relation_id": rel_v1},
+        user_id="u1",
+    )
+    assert v1_revoked["allowed"] is False
+    assert v1_revoked["reason"] == "relation_consent_required"
+    assert v1_revoked["consent_status_at_gate"] == "revoked"
+    assert v1_revoked["consent_checked_at"] is not None
+
+    v2_granted = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "jung_v2", "scope_kind": "relation", "relation_id": rel_v2},
+        user_id="u2",
+    )
+    assert v2_granted["allowed"] is True
+    assert v2_granted["reason"] is None
+    assert v2_granted["consent_status_at_gate"] == "granted"
+    assert v2_granted["consent_checked_at"] is not None
+
+    # Engine prepare persists blocked decision and consent snapshot before preparing.
+    engine = WillExpressionEngine(db)
+    blocked = engine.prepare(
+        user_id="u1",
+        cycle_id="2026-12-21",
+        will_name="saber",
+        scope={"agent_instance": "jung_v1", "scope_kind": "relation", "relation_id": rel_v1},
+        proactive_system=object(),
+        prepare_capability=lambda _: (_ for _ in ()).throw(AssertionError("must not prepare")),
+    )
+    assert blocked["status"] == "blocked"
+    assert blocked["will_decision"]["reason"] == "relation_consent_required"
+    assert blocked["will_decision"]["consent_status_at_gate"] == "revoked"
+    assert blocked["will_decision"]["consent_checked_at"] is not None
+
+    # Revoking jung_v2 also blocks; global scope stays unaffected.
+    db.register_agent_relation(
+        agent_instance="jung_v2",
+        participant_user_id="u2",
+        status="active",
+        consent_status="revoked",
+    )
+    v2_revoked = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "jung_v2", "scope_kind": "relation", "relation_id": rel_v2},
+        user_id="u2",
+    )
+    assert v2_revoked["allowed"] is False
+    assert v2_revoked["reason"] == "relation_consent_required"
+    assert v2_revoked["consent_status_at_gate"] == "revoked"
+    assert v2_revoked["consent_checked_at"] is not None
+
+    global_ok = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability=CAPABILITIES["saber_world_refresh"],
+        scope={"agent_instance": "jung_v1", "scope_kind": "global", "relation_id": None},
+        user_id="u1",
+    )
+    assert global_ok["allowed"] is True
+    assert global_ok["reason"] is None
+    assert global_ok["consent_status_at_gate"] is None
+    assert global_ok["consent_checked_at"] is None

@@ -422,3 +422,45 @@ def test_f14_saber_policy_requires_verified_relation_scope(tmp_path):
     )
     assert verified["allowed"] is True
     assert verified["reason"] is None
+    assert verified["consent_status_at_gate"] == "granted"
+    assert verified["consent_checked_at"] is not None
+
+    db.register_agent_relation(
+        agent_instance="jung_openbot",
+        participant_user_id="lucas-openbot",
+        relation_type="operator",
+        role="admin",
+        status="active",
+        consent_status="pending",
+    )
+    pending = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability={},
+        scope={"scope_kind": "relation", "agent_instance": "jung_openbot", "relation_id": rel_id},
+        user_id="lucas-openbot",
+    )
+    assert pending["allowed"] is False
+    assert pending["reason"] == "relation_consent_required"
+    assert pending["consent_status_at_gate"] == "pending"
+    assert pending["consent_checked_at"] is not None
+
+    db.register_agent_relation(
+        agent_instance="jung_openbot",
+        participant_user_id="lucas-openbot",
+        relation_type="operator",
+        role="admin",
+        status="active",
+        consent_status="revoked",
+    )
+    revoked = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability={},
+        scope={"scope_kind": "relation", "agent_instance": "jung_openbot", "relation_id": rel_id},
+        user_id="lucas-openbot",
+    )
+    assert revoked["allowed"] is False
+    assert revoked["reason"] == "relation_consent_required"
+    assert revoked["consent_status_at_gate"] == "revoked"
+    assert revoked["consent_checked_at"] is not None
