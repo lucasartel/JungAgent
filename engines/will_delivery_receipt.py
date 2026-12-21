@@ -40,7 +40,10 @@ def delivery_confirmation_recipient_matches(evidence, payload, *, relation_id=No
     """Confirm the receipt recipient matches the prepared target (fail-closed)."""
     transport = evidence.get("transport")
     if transport == "telegram":
-        return str(evidence.get("chat_id")) == str(payload.get("platform_id"))
+        expected = payload.get("platform_id")
+        if expected is None or not str(expected).strip():
+            return False
+        return str(evidence.get("chat_id")) == str(expected)
     if transport == "openbot":
         recipient = evidence.get("chat_id")
         if recipient is None:

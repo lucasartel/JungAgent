@@ -229,16 +229,17 @@ class WillPressureEngine:
         user = self.db.get_user(user_id) or {}
         platform_id = user.get("platform_id")
         cleaned_text = (text or "").strip()
-        if not platform_id or not cleaned_text:
+        if not cleaned_text:
             return None
         if caption_limit:
             cleaned_text = self._truncate(cleaned_text, caption_limit)
         payload: Dict[str, Any] = {
-            "platform_id": platform_id,
             "cycle_id": cycle_id,
             "text": cleaned_text,
             "delivery_type": delivery_type,
         }
+        if platform_id is not None and str(platform_id).strip():
+            payload["platform_id"] = platform_id
         if topic:
             payload["topic"] = topic
         if image_url:
