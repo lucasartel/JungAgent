@@ -2029,7 +2029,7 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
-            response = claude.get_response(prompt, temperature=0.3, max_tokens=300)
+            response = claude.get_response(prompt, temperature=0.3, max_tokens=1200)
 
             result = self._parse_json_response(response)
             if not result:

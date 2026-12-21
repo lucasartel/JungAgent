@@ -36,6 +36,50 @@ def _is_claude_5_5_model(model: Optional[str]) -> bool:
     return bool(model and _CLAUDE_5_5_MODEL_RE.search(model))
 
 
+def _usage_get(obj, key: str):
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _extract_usage_metrics(resp) -> dict:
+    """Extrai contagem de tokens (incluindo reasoning_tokens) sem ler conteúdo."""
+    usage = getattr(resp, "usage", None)
+    details = _usage_get(usage, "completion_tokens_details")
+    return {
+        "prompt_tokens": _usage_get(usage, "prompt_tokens"),
+        "completion_tokens": _usage_get(usage, "completion_tokens"),
+        "total_tokens": _usage_get(usage, "total_tokens"),
+        "reasoning_tokens": _usage_get(details, "reasoning_tokens"),
+    }
+
+
+def _log_openrouter_response_anomaly(model: str, resp, choice, content, max_tokens: int) -> None:
+    """Registra apenas metadados seguros quando a resposta vem vazia ou truncada."""
+    finish_reason = getattr(choice, "finish_reason", None) or "unknown"
+    is_empty = not isinstance(content, str) or not content.strip()
+    is_truncated = finish_reason == "length"
+    if not is_empty and not is_truncated:
+        return
+    usage = _extract_usage_metrics(resp)
+    label = "empty content" if is_empty else "truncated response"
+    logger.warning(
+        "OpenRouter returned %s model=%s finish_reason=%s max_tokens=%s "
+        "prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s total_tokens=%s response_id=%s",
+        label,
+        model,
+        finish_reason,
+        max_tokens,
+        usage["prompt_tokens"],
+        usage["completion_tokens"],
+        usage["reasoning_tokens"],
+        usage["total_tokens"],
+        getattr(resp, "id", None),
+    )
+
+
 # ============================================================
 # ANTHROPIC COMPAT WRAPPER
 # Imita a interface anthropic.Anthropic().messages.create()
@@ -64,13 +108,19 @@ class _AnthropicFakeMessages:
         msgs = list(messages or [])
         if system:
             msgs = [{"role": "system", "content": system}] + msgs
-        resp = self._client.chat.completions.create(
-            model=self._model,          # sempre z-ai/glm-5 (ignora `model` passado)
-            max_tokens=max_tokens,
-            temperature=temperature,
-            messages=msgs,
-        )
-        return _AnthropicFakeResponse(resp.choices[0].message.content)
+        request_kwargs = {
+            "model": self._model,       # sempre usa o modelo configurado em INTERNAL_MODEL
+            "max_tokens": max_tokens,
+            "messages": msgs,
+        }
+        # Claude 5.5 rejects non-default temperature (OpenRouter migration guide).
+        if temperature is not None and not _is_claude_5_5_model(self._model):
+            request_kwargs["temperature"] = temperature
+        resp = self._client.chat.completions.create(**request_kwargs)
+        choice = resp.choices[0]
+        content = choice.message.content
+        _log_openrouter_response_anomaly(self._model, resp, choice, content, max_tokens)
+        return _AnthropicFakeResponse(content)
 
 
 class AnthropicCompatWrapper:
@@ -152,14 +202,7 @@ class OpenRouterProvider(LLMProvider):
             resp = client.chat.completions.create(**request_kwargs)
             choice = resp.choices[0]
             content = choice.message.content
-            if not isinstance(content, str) or not content.strip():
-                logger.warning(
-                    "OpenRouter returned empty content model=%s finish_reason=%s max_tokens=%s response_id=%s",
-                    self.model,
-                    getattr(choice, "finish_reason", None) or "unknown",
-                    max_tokens,
-                    getattr(resp, "id", None),
-                )
+            _log_openrouter_response_anomaly(self.model, resp, choice, content, max_tokens)
             return content
         except Exception as e:
             logger.error(f"❌ Erro ao chamar OpenRouter: {e}")

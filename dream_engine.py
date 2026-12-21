@@ -149,13 +149,24 @@ class DreamEngine:
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key or OpenAI is None:
             return ""
+        from llm_providers import _is_claude_5_5_model, _log_openrouter_response_anomaly
+
         client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=api_key)
-        response = client.chat.completions.create(
-            model=self.text_fallback_model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        request_kwargs = {
+            "model": self.text_fallback_model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if temperature is not None and not _is_claude_5_5_model(self.text_fallback_model):
+            request_kwargs["temperature"] = temperature
+        response = client.chat.completions.create(**request_kwargs)
+        choices = getattr(response, "choices", None)
+        if choices:
+            first_choice = choices[0]
+            content = getattr(getattr(first_choice, "message", None), "content", None)
+            _log_openrouter_response_anomaly(
+                self.text_fallback_model, response, first_choice, content, max_tokens
+            )
         return self._extract_response_text(response)
 
     def _generate_llm_text(self, prompt: str, *, max_tokens: int, temperature: float, purpose: str) -> str:
@@ -468,7 +479,7 @@ Responda APENAS com um objeto JSON valido:
         try:
             result_text = self._generate_llm_text(
                 prompt,
-                max_tokens=800,
+                max_tokens=2000,
                 temperature=0.8,
                 purpose="geracao_do_sonho",
             )
@@ -609,7 +620,7 @@ Responda APENAS com 1 ou 2 frases curtas (max 320 caracteres no total).
         try:
             response_text = self._generate_llm_text(
                 prompt,
-                max_tokens=220,
+                max_tokens=1200,
                 temperature=0.25,
                 purpose="extracao_de_residuo_onirico",
             )
