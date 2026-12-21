@@ -390,16 +390,35 @@ def test_f14_scheduler_expires_stale_pending_and_has_no_daily_limit(tmp_path):
     ).fetchone()[0] == "expired"
 
 
-def test_f14_saber_policy_remains_unchanged_for_relation_scope(tmp_path):
+def test_f14_saber_policy_requires_verified_relation_scope(tmp_path):
     from engines.will_capability_policy import evaluate_with_evidence
 
     db = _db(tmp_path)
-    decision = evaluate_with_evidence(
+    unregistered = evaluate_with_evidence(
         db,
         capability_key="saber_world_refresh",
         capability={},
         scope={"scope_kind": "relation", "agent_instance": "jung_openbot", "relation_id": "rel-1"},
         user_id="lucas-openbot",
     )
-    assert decision["allowed"] is False
-    assert decision["reason"] == "world_refresh_global_scope_only"
+    assert unregistered["allowed"] is False
+    assert unregistered["reason"] == "relation_not_registered"
+
+    db.register_agent_instance(instance_id="jung_openbot", display_name="jung_openbot", host_kind="native")
+    rel_id = db.register_agent_relation(
+        agent_instance="jung_openbot",
+        participant_user_id="lucas-openbot",
+        relation_type="operator",
+        role="admin",
+        status="active",
+        consent_status="granted",
+    )
+    verified = evaluate_with_evidence(
+        db,
+        capability_key="saber_world_refresh",
+        capability={},
+        scope={"scope_kind": "relation", "agent_instance": "jung_openbot", "relation_id": rel_id},
+        user_id="lucas-openbot",
+    )
+    assert verified["allowed"] is True
+    assert verified["reason"] is None
