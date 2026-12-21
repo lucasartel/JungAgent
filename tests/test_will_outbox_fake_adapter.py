@@ -500,3 +500,138 @@ def test_outbox_schema_migration_adds_missing_columns_idempotently():
         assert count == 1
     finally:
         env.db.conn.close()
+
+
+def test_saber_and_expressar_reach_outbox_without_platform_id(monkeypatch):
+    import hobby_art_engine
+    import instance_config
+    import will_engine
+    import world_consciousness
+    from engines.will_delivery_receipt import delivery_confirmation_recipient_matches
+
+    monkeypatch.setattr(instance_config, "IMAGE_GENERATION_ENABLED", True)
+
+    monkeypatch.setattr(will_engine, "load_latest_will_state", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        world_consciousness.world_consciousness,
+        "get_world_state",
+        lambda **kwargs: {
+            "knowledge_source_decision": "external_refresh",
+            "knowledge_gap": {"target_area": "ai"},
+            "work_seeds": ["semente-saber"],
+        },
+    )
+    monkeypatch.setattr(
+        hobby_art_engine.HobbyArtEngine,
+        "generate_cycle_art",
+        lambda *args, **kwargs: {
+            "success": True,
+            "status": "text_only",
+            "artifact_id": None,
+            "title": "Forma sem platform_id",
+            "summary": "Expressao entregue pela outbox.",
+            "image_url": None,
+            "provider": "text_only",
+        },
+    )
+    monkeypatch.setenv("WILL_PAID_CAPABILITIES_ENABLED", "1")
+    monkeypatch.setenv("WILL_VISUAL_DAILY_LIMIT", "5")
+
+    # 1. _build_admin_delivery: omits absent platform_id, preserves legacy platform_id, rejects blank text.
+    env_unit = _make_delivery_env("jung_openbot")
+    try:
+        env_unit.db.get_user = lambda uid: {"user_id": uid, "user_name": "Admin Only"}
+        assert env_unit.pressure._build_admin_delivery(
+            USER, CYCLE, "   ", delivery_type="saber_world_text"
+        ) is None
+        neutral = env_unit.pressure._build_admin_delivery(
+            USER, CYCLE, "mensagem neutra", delivery_type="saber_world_text", topic="saber"
+        )
+        assert neutral is not None
+        assert neutral["text"] == "mensagem neutra"
+        assert "platform_id" not in neutral
+
+        # Legacy receipt fails closed without platform_id; openbot receipt matches relation_id.
+        assert delivery_confirmation_recipient_matches(
+            {"transport": "telegram", "chat_id": "None", "message_ids": [1]},
+            neutral,
+            relation_id="rel-1",
+        ) is False
+        assert delivery_confirmation_recipient_matches(
+            {"transport": "openbot", "recipient_id": "rel-1", "message_ids": [1]},
+            neutral,
+            relation_id="rel-1",
+        ) is True
+
+        env_unit.db.get_user = lambda uid: {
+            "user_id": uid,
+            "user_name": "Legacy Admin",
+            "platform_id": 123456,
+        }
+        legacy = env_unit.pressure._build_admin_delivery(
+            USER, CYCLE, "mensagem legado", delivery_type="saber_world_text"
+        )
+        assert legacy is not None
+        assert legacy["platform_id"] == 123456
+    finally:
+        env_unit.db.conn.close()
+
+    # 2. saber -> pending_delivery -> outbox -> FakeAdapter (global scope, no platform_id).
+    env_saber = _make_delivery_env("jung_openbot")
+    try:
+        env_saber.db.get_user = lambda uid: {"user_id": uid, "user_name": "Admin Only"}
+        env_saber.pressure._update_state(
+            env_saber.state_id, saber_pressure=80, relacionar_pressure=0, expressar_pressure=0
+        )
+        monkeypatch.setattr(
+            env_saber.pressure,
+            "recalculate_pressure",
+            lambda **kwargs: dict(
+                env_saber.db.conn.execute(
+                    "SELECT * FROM agent_will_pressure_state WHERE id = ?",
+                    (env_saber.state_id,),
+                ).fetchone()
+            ),
+        )
+        pulse_saber = env_saber.pressure.run_pulse(USER, agent_instance="jung_openbot")
+        assert pulse_saber["status"] == "triggered"
+        assert pulse_saber["winner"] == "saber"
+        assert "platform_id" not in pulse_saber["pending_delivery"]
+        adapter = FakeAdapter()
+        adapter.poll_and_deliver(env_saber.db, "jung_openbot")
+        assert len(adapter.received) == 1
+        assert adapter.received[0]["will_name"] == "saber"
+        assert "platform_id" not in adapter.received[0]["payload"]
+        assert "Area de interesse neste transbordo" in adapter.received[0]["payload"]["text"]
+    finally:
+        env_saber.db.conn.close()
+
+    # 3. expressar -> pending_delivery -> outbox -> FakeAdapter (no platform_id).
+    env_exp = _make_delivery_env("jung_openbot")
+    try:
+        env_exp.db.get_user = lambda uid: {"user_id": uid, "user_name": "Admin Only"}
+        env_exp.pressure._update_state(
+            env_exp.state_id, saber_pressure=0, relacionar_pressure=0, expressar_pressure=80
+        )
+        monkeypatch.setattr(
+            env_exp.pressure,
+            "recalculate_pressure",
+            lambda **kwargs: dict(
+                env_exp.db.conn.execute(
+                    "SELECT * FROM agent_will_pressure_state WHERE id = ?",
+                    (env_exp.state_id,),
+                ).fetchone()
+            ),
+        )
+        pulse_exp = env_exp.pressure.run_pulse(USER, agent_instance="jung_openbot")
+        assert pulse_exp["status"] == "triggered"
+        assert pulse_exp["winner"] == "expressar"
+        assert "platform_id" not in pulse_exp["pending_delivery"]
+        adapter = FakeAdapter()
+        adapter.poll_and_deliver(env_exp.db, "jung_openbot")
+        assert len(adapter.received) == 1
+        assert adapter.received[0]["will_name"] == "expressar"
+        assert "platform_id" not in adapter.received[0]["payload"]
+        assert "Forma sem platform_id" in adapter.received[0]["payload"]["text"]
+    finally:
+        env_exp.db.conn.close()
