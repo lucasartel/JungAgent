@@ -32,7 +32,20 @@ def evaluate_with_evidence(db, *, capability_key, capability, scope, user_id):
         }
 
     if capability_key == "saber_world_refresh" and scope_kind != "global":
-        return result(False, "world_refresh_global_scope_only")
+        if scope_kind != "relation":
+            return result(False, "world_refresh_global_scope_only")
+        consent_checked_at = datetime.utcnow().isoformat()
+        reader = getattr(db, "get_agent_relation", None)
+        relation = reader(relation_id) if callable(reader) and relation_id else None
+        if not relation or relation.get("agent_instance") != scope.get("agent_instance"):
+            return result(False, "relation_not_registered")
+        if relation.get("participant_user_id") != user_id:
+            return result(False, "relation_participant_mismatch")
+        consent_status = relation.get("consent_status")
+        if relation.get("status") != "active":
+            return result(False, "relation_not_active")
+        if consent_status != "granted":
+            return result(False, "relation_consent_required")
     if capability_key == "relacionar_proactive_message" and scope_kind == "relation":
         consent_checked_at = datetime.utcnow().isoformat()
         reader = getattr(db, "get_agent_relation", None)

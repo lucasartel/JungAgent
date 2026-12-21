@@ -655,7 +655,14 @@ class WorldConsciousnessFetcher:
             from instance_config import ADMIN_USER_ID
             from will_engine import load_latest_will_state_from_sqlite
 
-            return load_latest_will_state_from_sqlite(ADMIN_USER_ID) or {}
+            return (
+                load_latest_will_state_from_sqlite(
+                    ADMIN_USER_ID,
+                    db_path=self._resolve_sqlite_path(),
+                    agent_instance=self.agent_instance,
+                )
+                or {}
+            )
         except Exception as exc:
             logger.debug("World Consciousness: sem estado de vontade local: %s", exc)
             return {}
