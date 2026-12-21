@@ -15,6 +15,7 @@ VALID_WILL_NAMES = {"saber", "relacionar", "expressar"}
 TERMINAL_STATUSES = {"delivered", "failed", "expired"}
 DEFAULT_PENDING_TTL_HOURS = 24
 EXPIRED_REASON = "pending_ttl_expired"
+CLAIMED_EXPIRED_REASON = "claimed_ttl_expired"
 OUTBOX_COLUMNS = (
     "id",
     "agent_instance",
@@ -52,7 +53,7 @@ def _parse_utc(value: Any) -> Optional[datetime]:
 
 
 def resolve_pending_ttl_hours(db: Any, *, ttl_hours: Optional[float] = None) -> float:
-    """Resolve the configurable TTL for unclaimed pending outbox deliveries."""
+    """Resolve the configurable TTL for stale pending or claimed outbox deliveries."""
     if ttl_hours is not None:
         if isinstance(ttl_hours, bool) or not isinstance(ttl_hours, (int, float)):
             raise ValueError("will_outbox_ttl_invalid")
@@ -81,30 +82,40 @@ def _expire_stale_on_conn(
 ) -> List[tuple[int, str]]:
     if agent_instance is not None:
         rows = conn.execute(
-            """SELECT id, agent_instance, created_at FROM will_delivery_outbox
-               WHERE agent_instance = ? AND status = 'pending'
+            """SELECT id, agent_instance, status, created_at, claimed_at
+               FROM will_delivery_outbox
+               WHERE agent_instance = ? AND status IN ('pending', 'claimed')
                ORDER BY id ASC""",
             (agent_instance,),
         ).fetchall()
     else:
         rows = conn.execute(
-            """SELECT id, agent_instance, created_at FROM will_delivery_outbox
-               WHERE status = 'pending'
+            """SELECT id, agent_instance, status, created_at, claimed_at
+               FROM will_delivery_outbox
+               WHERE status IN ('pending', 'claimed')
                ORDER BY id ASC"""
         ).fetchall()
     expired: List[tuple[int, str]] = []
     for row in rows:
-        created_at = _parse_utc(row[2])
-        if created_at is None or created_at > cutoff:
+        outbox_id, row_instance, row_status, raw_created_at, raw_claimed_at = row
+        if row_status == "pending":
+            reference_ts = _parse_utc(raw_created_at)
+            reason = EXPIRED_REASON
+        elif row_status == "claimed":
+            reference_ts = _parse_utc(raw_claimed_at)
+            reason = CLAIMED_EXPIRED_REASON
+        else:
+            continue
+        if reference_ts is None or reference_ts > cutoff:
             continue
         cursor = conn.execute(
             """UPDATE will_delivery_outbox
                SET status = 'expired', failure_reason = ?
-               WHERE id = ? AND status = 'pending'""",
-            (EXPIRED_REASON, row[0]),
+               WHERE id = ? AND status = ?""",
+            (reason, outbox_id, row_status),
         )
         if cursor.rowcount == 1:
-            expired.append((row[0], str(row[1])))
+            expired.append((outbox_id, str(row_instance)))
     return expired
 
 
@@ -115,7 +126,7 @@ def expire_stale_pending(
     ttl_hours: Optional[float] = None,
     now: Optional[datetime] = None,
 ) -> int:
-    """Mark stale pending rows as expired without deleting rows or payloads."""
+    """Mark stale pending and claimed rows as expired without deleting rows or payloads."""
     clean_instance = (
         _clean_text(agent_instance, "agent_instance")
         if agent_instance is not None
