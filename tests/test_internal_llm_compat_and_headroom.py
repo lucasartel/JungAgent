@@ -259,9 +259,9 @@ def test_execute_with_bounded_retry_applies_reasoning_headroom_floor():
 
     assert data is None
     assert diag["fallback_reason"] == REASON_TRUNCATED_RESPONSE
-    assert seen_tokens == [1600, 2500]
-    assert diag["attempts"][0]["max_tokens"] == 1600
-    assert diag["attempts"][1]["max_tokens"] == 2500
+    assert seen_tokens == [2400, 4200]
+    assert diag["attempts"][0]["max_tokens"] == 2400
+    assert diag["attempts"][1]["max_tokens"] == 4200
 
     # Higher explicit max_tokens must not be shrunk on retry.
     seen_high = []
@@ -285,7 +285,7 @@ def test_execute_with_bounded_retry_applies_reasoning_headroom_floor():
         policy=policy,
     )
     assert data2 == {"dominant_form": "ok"}
-    assert seen_high == [3000, 3000]
+    assert seen_high == [3000, 4800]
     assert diag2["recovered_on_retry"] is True
 
 
@@ -308,7 +308,7 @@ def test_dream_engine_uses_expanded_max_tokens_and_safe_fallback_kwargs(monkeypa
 
     engine._generate_llm_text = fake_generate
     engine._extract_dream_insight(1, "u1", "Um sonho simbolico.", "tema")
-    assert seen_calls == [("extracao_de_residuo_onirico", 1200)]
+    assert seen_calls == [("extracao_de_residuo_onirico", 2400)]
 
     # Verify dream generation call budget (stops right after empty payload).
     seen_calls.clear()
@@ -319,7 +319,7 @@ def test_dream_engine_uses_expanded_max_tokens_and_safe_fallback_kwargs(monkeypa
     engine._select_dream_motif = lambda: "espelho"
     engine._build_regulatory_dream_prompt = lambda **kw: "prompt"
     assert engine.generate_dream("u1", relation_id="rel-1") is False
-    assert seen_calls == [("geracao_do_sonho", 2000)]
+    assert seen_calls == [("geracao_do_sonho", 4500)]
 
     # Fallback OpenRouter call omits temperature for Claude 5.5 and logs usage anomaly safely.
     secret_prompt = "PRIVATE_FALLBACK_DREAM_PROMPT"
@@ -392,4 +392,4 @@ def test_rumination_novelty_validation_uses_expanded_max_tokens(monkeypatch):
     )
 
     assert engine._validate_novelty("Novo insight simbolico.", "u1", relation_id="rel-1") is True
-    assert seen == [(0.3, 1200)]
+    assert seen == [(0.3, 3600)]

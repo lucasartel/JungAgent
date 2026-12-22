@@ -410,7 +410,22 @@ Profile:
 Eventos:
 {chr(10).join(event_lines)}
 """.strip()
-        response = get_llm_response(prompt, temperature=0.15, max_tokens=1200)
+        from llm_providers import callable_accepts_reasoning_effort, expanded_retry_max_tokens
+
+        def _invoke(budget: int) -> str:
+            kwargs: Dict[str, Any] = {"temperature": 0.15, "max_tokens": budget}
+            if callable_accepts_reasoning_effort(get_llm_response):
+                kwargs["reasoning_effort"] = "low"
+            return get_llm_response(prompt, **kwargs)
+
+        response = _invoke(3600)
+        if not isinstance(response, str) or not response.strip():
+            retry_budget = expanded_retry_max_tokens(3600, ceiling=6000)
+            logger.warning(
+                "[NARRATIVE DEVELOPMENT] Empty LLM response (max_tokens=3600); retrying with max_tokens=%s",
+                retry_budget,
+            )
+            response = _invoke(retry_budget)
         return _extract_json_object(response)
 
     def _fallback_review(self, previous_phase: int, evidence: Dict[str, Any]) -> Dict[str, Any]:
