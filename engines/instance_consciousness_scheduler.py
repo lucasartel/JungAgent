@@ -123,6 +123,23 @@ class _InstanceDatabaseView:
 
         return _resolve_will_scope(self, **kwargs)
 
+    def _bind_agent_instance(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Bind cognitive DB writers to this view's instance without overriding conflicts."""
+        supplied = kwargs.get("agent_instance")
+        if supplied and str(supplied).strip() != self.agent_instance:
+            raise ValueError("agent_instance_authentication_mismatch")
+        kwargs["agent_instance"] = self.agent_instance
+        return kwargs
+
+    def save_dream(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.save_dream(*args, **self._bind_agent_instance(kwargs))
+
+    def add_knowledge_gap(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.add_knowledge_gap(*args, **self._bind_agent_instance(kwargs))
+
+    def upsert_epistemic_knowledge_gap(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.upsert_epistemic_knowledge_gap(*args, **self._bind_agent_instance(kwargs))
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._db, name)
 

@@ -473,7 +473,13 @@ Responda APENAS com um objeto JSON valido:
         try:
             from will_engine import load_latest_will_state
 
-            state = load_latest_will_state(self.db, user_id=user_id)
+            instance = self._instance_id()
+            state = load_latest_will_state(
+                self.db,
+                user_id=user_id,
+                agent_instance=instance,
+                bound_instance=instance,
+            )
             if not state:
                 return "Nenhum residuo de vontade consolidado."
             residue = (
@@ -550,6 +556,7 @@ Responda APENAS com um objeto JSON valido:
                 compensated_attitude=compensated_attitude,
                 dream_mood=dream_mood,
                 relation_id=resolved_relation,
+                agent_instance=self._instance_id(),
                 source_refs=source_refs,
                 provenance={"material_count": len(source_refs), "generator": "dream_engine"},
             )
