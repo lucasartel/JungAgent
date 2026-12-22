@@ -11,6 +11,7 @@ internas (extração de fatos, flush, consolidação) sem alterar os módulos
 consumidores.
 """
 
+import inspect
 import os
 import re
 import logging
@@ -29,6 +30,29 @@ _CLAUDE_5_5_MODEL_RE = re.compile(
     r"(?:^|[/:~])claude-[a-z0-9-]+-5\.5(?:$|[/:@-])",
     re.IGNORECASE,
 )
+
+
+def expanded_retry_max_tokens(
+    max_tokens: int,
+    *,
+    ceiling: int = 8000,
+    min_bump: int = 1500,
+) -> int:
+    """Calcula orcamento ampliado para retry unico sem nunca reduzir o valor inicial."""
+    base = max(1, int(max_tokens))
+    return max(base, min(ceiling, max(base * 2, base + min_bump)))
+
+
+def callable_accepts_reasoning_effort(fn) -> bool:
+    """Retorna True se o callable aceita o kwarg reasoning_effort ou **kwargs."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "reasoning_effort" or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
 
 
 def _is_claude_5_5_model(model: Optional[str]) -> bool:
@@ -104,7 +128,7 @@ class _AnthropicFakeMessages:
         self._model = model
 
     def create(self, model=None, max_tokens=2000, temperature=0.7,
-               messages=None, system=None, **kwargs):
+               messages=None, system=None, reasoning_effort: Optional[str] = None, **kwargs):
         msgs = list(messages or [])
         if system:
             msgs = [{"role": "system", "content": system}] + msgs
@@ -116,6 +140,10 @@ class _AnthropicFakeMessages:
         # Claude 5.5 rejects non-default temperature (OpenRouter migration guide).
         if temperature is not None and not _is_claude_5_5_model(self._model):
             request_kwargs["temperature"] = temperature
+        if reasoning_effort is not None:
+            request_kwargs["extra_body"] = {
+                "reasoning": {"effort": reasoning_effort}
+            }
         resp = self._client.chat.completions.create(**request_kwargs)
         choice = resp.choices[0]
         content = choice.message.content

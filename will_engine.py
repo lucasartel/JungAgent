@@ -1289,10 +1289,11 @@ Material do ciclo:
             component=f"will_engine:{source_phase}",
             base_prompt=prompt,
             temperature=0.45,
-            max_tokens=700,
+            max_tokens=2400,
             llm_Point=get_llm_response,
             validator=_validate_will_json,
             input_sufficient=input_sufficient,
+            reasoning_effort="low",
         )
         self._last_llm_diagnostics = diag
         if not data:

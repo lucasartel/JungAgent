@@ -134,31 +134,52 @@ class DreamEngine:
             return str(text).strip()
         return str(content).strip()
 
-    def _call_internal_llm(self, prompt: str, *, max_tokens: int, temperature: float) -> str:
+    def _call_internal_llm(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+        reasoning_effort: Optional[str] = "low",
+    ) -> str:
         if not self.llm:
             return ""
-        response = self.llm.messages.create(
-            model=self.model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        from llm_providers import callable_accepts_reasoning_effort
+
+        create_kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if reasoning_effort is not None and callable_accepts_reasoning_effort(self.llm.messages.create):
+            create_kwargs["reasoning_effort"] = reasoning_effort
+        response = self.llm.messages.create(**create_kwargs)
         return self._extract_response_text(response)
 
-    def _call_openrouter_text_fallback(self, prompt: str, *, max_tokens: int, temperature: float) -> str:
+    def _call_openrouter_text_fallback(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+        reasoning_effort: Optional[str] = "low",
+    ) -> str:
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key or OpenAI is None:
             return ""
         from llm_providers import _is_claude_5_5_model, _log_openrouter_response_anomaly
 
         client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=api_key)
-        request_kwargs = {
+        request_kwargs: Dict[str, Any] = {
             "model": self.text_fallback_model,
             "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": prompt}],
         }
         if temperature is not None and not _is_claude_5_5_model(self.text_fallback_model):
             request_kwargs["temperature"] = temperature
+        if reasoning_effort is not None:
+            request_kwargs["extra_body"] = {"reasoning": {"effort": reasoning_effort}}
         response = client.chat.completions.create(**request_kwargs)
         choices = getattr(response, "choices", None)
         if choices:
@@ -170,6 +191,8 @@ class DreamEngine:
         return self._extract_response_text(response)
 
     def _generate_llm_text(self, prompt: str, *, max_tokens: int, temperature: float, purpose: str) -> str:
+        from llm_providers import expanded_retry_max_tokens
+
         try:
             text = self._call_internal_llm(prompt, max_tokens=max_tokens, temperature=temperature)
         except Exception as exc:
@@ -178,6 +201,24 @@ class DreamEngine:
 
         if text:
             return text
+
+        retry_budget = expanded_retry_max_tokens(max_tokens, ceiling=8000)
+        if retry_budget > max_tokens and self.llm:
+            logger.warning(
+                "Dream Engine recebeu payload vazio em %s com modelo %s (max_tokens=%s); "
+                "tentando retry com max_tokens=%s",
+                purpose,
+                self.model,
+                max_tokens,
+                retry_budget,
+            )
+            try:
+                text = self._call_internal_llm(prompt, max_tokens=retry_budget, temperature=temperature)
+            except Exception as exc:
+                logger.warning("Dream Engine retry interno falhou para %s: %s", purpose, exc)
+                text = ""
+            if text:
+                return text
 
         logger.warning(
             "Dream Engine recebeu payload vazio em %s com modelo %s; tentando fallback %s",
@@ -188,7 +229,7 @@ class DreamEngine:
         try:
             return self._call_openrouter_text_fallback(
                 prompt,
-                max_tokens=max_tokens,
+                max_tokens=retry_budget,
                 temperature=temperature,
             )
         except Exception as exc:
@@ -479,7 +520,7 @@ Responda APENAS com um objeto JSON valido:
         try:
             result_text = self._generate_llm_text(
                 prompt,
-                max_tokens=2000,
+                max_tokens=4500,
                 temperature=0.8,
                 purpose="geracao_do_sonho",
             )
@@ -620,7 +661,7 @@ Responda APENAS com 1 ou 2 frases curtas (max 320 caracteres no total).
         try:
             response_text = self._generate_llm_text(
                 prompt,
-                max_tokens=1200,
+                max_tokens=2400,
                 temperature=0.25,
                 purpose="extracao_de_residuo_onirico",
             )

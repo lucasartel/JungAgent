@@ -436,10 +436,11 @@ Responda APENAS com JSON valido:
                 component="meta_consciousness:identity",
                 base_prompt=prompt,
                 temperature=0.35,
-                max_tokens=550,
+                max_tokens=1800,
                 llm_Point=get_llm_response,
                 validator=_validate_meta_json,
                 input_sufficient=input_sufficient,
+                reasoning_effort="low",
             )
             if not data:
                 raise StructuredLLMValidationError(

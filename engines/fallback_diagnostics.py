@@ -71,11 +71,11 @@ class StructuredLLMValidationError(ValueError):
 class FallbackRetryPolicy:
     """Politica declarativa de retry limitado e orcamento de tokens para R3b."""
 
-    policy_version: str = "r3b_retry_v2"
+    policy_version: str = "r3b_retry_v3"
     max_attempts: int = 2
-    min_attempt_max_tokens: int = 1600
-    retry_token_bump: int = 900
-    max_tokens_ceiling: int = 2500
+    min_attempt_max_tokens: int = 2400
+    retry_token_bump: int = 1800
+    max_tokens_ceiling: int = 4800
     alert_fallback_rate_threshold: float = 0.50
 
 
@@ -230,6 +230,7 @@ def execute_with_bounded_retry(
     validator: Callable[[str], Dict[str, Any]],
     input_sufficient: bool = True,
     policy: FallbackRetryPolicy = DEFAULT_RETRY_POLICY,
+    reasoning_effort: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Executa chamada estruturada ao LLM com retry limitado e diagnostico por tentativa."""
     provider_meta = resolve_active_provider_metadata()
@@ -272,11 +273,20 @@ def execute_with_bounded_retry(
                 + "\n\nATENCAO DE RETRY: Responda estritamente com um unico objeto JSON completo e fechado com '}', sem texto fora do JSON."
             )
 
+        call_kwargs: Dict[str, Any] = {
+            "temperature": temperature,
+            "max_tokens": effective_tokens,
+        }
+        if reasoning_effort is not None:
+            from llm_providers import callable_accepts_reasoning_effort
+
+            if callable_accepts_reasoning_effort(llm_Point):
+                call_kwargs["reasoning_effort"] = reasoning_effort
+
         try:
             raw = llm_Point(
                 effective_prompt,
-                temperature=temperature,
-                max_tokens=effective_tokens,
+                **call_kwargs,
             )
             validated = validator(raw)
             attempts_log.append(
@@ -302,6 +312,7 @@ def execute_with_bounded_retry(
                 "validation_detail": "ok",
                 "recovered_on_retry": attempt_idx > 1,
                 "retry_trigger_reason": last_reason if attempt_idx > 1 else None,
+                "reasoning_effort": reasoning_effort,
                 "policy_version": policy.policy_version,
             }
             return validated, diag

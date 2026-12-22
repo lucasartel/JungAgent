@@ -32,6 +32,35 @@ logger = logging.getLogger(__name__)
 # CLASSE PRINCIPAL: RUMINATION ENGINE
 # ============================================================
 
+def _call_rumination_llm(
+    provider,
+    prompt: str,
+    *,
+    temperature: float,
+    max_tokens: int,
+    reasoning_effort: Optional[str] = "low",
+) -> str:
+    """Chama LLM de ruminacao com reasoning baixo e 1 retry se vier payload vazio."""
+    from llm_providers import callable_accepts_reasoning_effort, expanded_retry_max_tokens
+
+    def _invoke(budget: int) -> str:
+        kwargs = {"temperature": temperature, "max_tokens": budget}
+        if reasoning_effort is not None and callable_accepts_reasoning_effort(provider.get_response):
+            kwargs["reasoning_effort"] = reasoning_effort
+        return provider.get_response(prompt, **kwargs)
+
+    response = _invoke(max_tokens)
+    if isinstance(response, str) and response.strip():
+        return response
+    retry_budget = expanded_retry_max_tokens(max_tokens, ceiling=6000)
+    logger.warning(
+        "Rumination recebeu resposta vazia (max_tokens=%s); tentando novamente com max_tokens=%s",
+        max_tokens,
+        retry_budget,
+    )
+    return _invoke(retry_budget)
+
+
 class RuminationEngine:
     """
     Motor de ruminação cognitiva.
@@ -384,7 +413,7 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
-            response = claude.get_response(prompt, temperature=0.3, max_tokens=1000)
+            response = _call_rumination_llm(claude, prompt, temperature=0.3, max_tokens=3000)
 
             # Parse JSON
             result = self._parse_json_response(response)
@@ -542,7 +571,7 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
-            response = claude.get_response(prompt, temperature=0.4, max_tokens=1500)
+            response = _call_rumination_llm(claude, prompt, temperature=0.4, max_tokens=4500)
 
             # Parse JSON
             result = self._parse_json_response(response)
@@ -1915,7 +1944,7 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
-            response = claude.get_response(prompt, temperature=0.7, max_tokens=800)
+            response = _call_rumination_llm(claude, prompt, temperature=0.7, max_tokens=2400)
 
             # Parse JSON
             result = self._parse_json_response(response)
@@ -2029,7 +2058,7 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
-            response = claude.get_response(prompt, temperature=0.3, max_tokens=1200)
+            response = _call_rumination_llm(claude, prompt, temperature=0.3, max_tokens=3600)
 
             result = self._parse_json_response(response)
             if not result:
