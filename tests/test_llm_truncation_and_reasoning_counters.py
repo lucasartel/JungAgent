@@ -1,21 +1,60 @@
 """Offline tests for Passo 3: per-module truncation/empty counters and reasoning_effort wiring."""
 from __future__ import annotations
 
+import importlib
 import logging
 import sys
 import types
 
-for _name, _client in (("openai", "OpenAI"), ("anthropic", "Anthropic")):
-    if not hasattr(sys.modules.get(_name), _client):
-        _stub = types.ModuleType(_name)
-        setattr(_stub, _client, object)
-        sys.modules[_name] = _stub
+import pytest
 
-import agent_diary
-import agent_identity_extractor
-import llm_providers
-import will_pressure
-import world_consciousness
+
+_STUB_SPECS = (("openai", "OpenAI"), ("anthropic", "Anthropic"))
+_STUB_MARKER = "_jungagent_test_stub"
+
+
+def _import_modules_with_isolated_sdk_stubs():
+    """Import modules that reference SDK classes without leaking global sys.modules stubs."""
+    saved: dict[str, object] = {}
+    try:
+        for name, client in _STUB_SPECS:
+            existing = sys.modules.get(name)
+            if existing is None:
+                try:
+                    existing = importlib.import_module(name)
+                except ImportError:
+                    existing = None
+            if not hasattr(existing, client):
+                saved[name] = sys.modules.get(name)
+                stub = types.ModuleType(name)
+                setattr(stub, client, object)
+                setattr(stub, _STUB_MARKER, True)
+                sys.modules[name] = stub
+
+        import agent_diary
+        import agent_identity_extractor
+        import llm_providers
+        import will_pressure
+        import world_consciousness
+
+        return types.SimpleNamespace(
+            agent_diary=agent_diary,
+            agent_identity_extractor=agent_identity_extractor,
+            llm_providers=llm_providers,
+            will_pressure=will_pressure,
+            world_consciousness=world_consciousness,
+        )
+    finally:
+        for name, orig in saved.items():
+            if orig is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = orig
+
+
+@pytest.fixture(scope="module")
+def target_modules():
+    return _import_modules_with_isolated_sdk_stubs()
 
 
 def _make_resp(content, *, finish_reason="stop", resp_id="resp-test", usage=None):
@@ -31,9 +70,17 @@ def _make_resp(content, *, finish_reason="stop", resp_id="resp-test", usage=None
     )
 
 
+def test_sdk_stubs_are_not_leaked_globally(target_modules):
+    assert target_modules.llm_providers is not None
+    for name, _client in _STUB_SPECS:
+        mod = sys.modules.get(name)
+        assert not getattr(mod, _STUB_MARKER, False), f"{name} stub leaked into sys.modules"
+
+
 def test_anomaly_counters_track_empty_and_truncated_by_module_without_content(
-    monkeypatch, caplog
+    target_modules, caplog
 ):
+    llm_providers = target_modules.llm_providers
     llm_providers.reset_llm_anomaly_counts()
     secret_prompt = "SECRET_PROMPT_DO_NOT_LOG_123"
     secret_text = "SECRET_RESPONSE_DO_NOT_LOG_456"
@@ -112,21 +159,29 @@ def test_anomaly_counters_track_empty_and_truncated_by_module_without_content(
     assert secret_text not in warnings
 
 
-def test_priority_modules_send_low_reasoning_effort_and_safe_headroom(monkeypatch):
+def test_priority_modules_send_low_reasoning_effort_and_safe_headroom(
+    target_modules, monkeypatch
+):
+    agent_diary = target_modules.agent_diary
+    llm_providers = target_modules.llm_providers
+    will_pressure = target_modules.will_pressure
+    world_consciousness = target_modules.world_consciousness
+
     captured = []
 
     def fake_get_llm_response(prompt, temperature=0.7, max_tokens=2000, reasoning_effort=None):
         captured.append(
             {
                 "max_tokens": max_tokens,
-                "temperature": temperature,
                 "reasoning_effort": reasoning_effort,
             }
         )
-        return '{"zeitgeist":"ok","mean_of_truth":"ok","admin_summary":"ok","prompt_summary":"ok","winning_will":"saber","reason":"ok"}'
+        return '{"zeitgeist": "ok", "winning_will": "saber", "reason": "ok"}'
 
-    # world_consciousness._llm_enrich_lucidity (hourly ~:47 caller)
     monkeypatch.setattr(llm_providers, "get_llm_response", fake_get_llm_response)
+
+    # world_consciousness._llm_enrich_lucidity (hourly tick)
+    monkeypatch.setattr(world_consciousness, "get_llm_response", fake_get_llm_response)
     fetcher = object.__new__(world_consciousness.WorldConsciousnessFetcher)
     enriched = fetcher._llm_enrich_lucidity(
         {
@@ -186,7 +241,79 @@ def test_priority_modules_send_low_reasoning_effort_and_safe_headroom(monkeypatc
     assert captured[-1]["max_tokens"] >= 2400
 
 
-def test_agent_identity_extractor_forwards_reasoning_effort_when_supported():
+def test_world_consciousness_secondary_calls_keep_reasoning_headroom(
+    target_modules, monkeypatch
+):
+    world_consciousness = target_modules.world_consciousness
+    captured = []
+    responses = iter(
+        [
+            '{"gap_label": "Lacuna teste", "gap_question": "O que mudou?", "source_origin": "world", "knowledge_kind": "factual", "psychic_motive": "acompanhar ciclo", "target_area": "tecnologia", "target_scope": "mundo", "focus_terms": ["ia"], "source_reason": "relevante"}',
+            '{"knowledge_source_decision": "latent_sufficient", "latent_probe_summary": "base clara", "knowledge_findings": "achado curto", "knowledge_seed": "semente curta", "query_terms": ["ia"]}',
+            '"Hoje percebi melhor o contorno da pergunta."',
+            '{"knowledge_findings": "sintese curta", "knowledge_seed": "semente web", "firecrawl_findings": "resumo web"}',
+        ]
+    )
+
+    def fake_get_llm_response(prompt, temperature=0.7, max_tokens=2000, reasoning_effort=None):
+        captured.append(
+            {
+                "max_tokens": max_tokens,
+                "reasoning_effort": reasoning_effort,
+            }
+        )
+        return next(responses)
+
+    monkeypatch.setattr(world_consciousness, "get_llm_response", fake_get_llm_response)
+    fetcher = object.__new__(world_consciousness.WorldConsciousnessFetcher)
+
+    will_state = {"dominant_will": "saber", "saber_pressure": 80.0}
+    gap = fetcher._formulate_knowledge_gap(will_state=will_state, cached_data={})
+    assert gap["gap_label"] == "Lacuna teste"
+    assert gap["target_area"] == "tecnologia"
+    assert captured[-1]["reasoning_effort"] == "low"
+    assert captured[-1]["max_tokens"] >= 1600
+
+    probe = fetcher._probe_knowledge_source(
+        knowledge_gap=gap, will_state=will_state, cached_data={}
+    )
+    assert probe["knowledge_source_decision"] == "latent_sufficient"
+    assert probe["knowledge_findings"] == "achado curto"
+    assert captured[-1]["reasoning_effort"] == "low"
+    assert captured[-1]["max_tokens"] >= 1600
+
+    journal = fetcher._build_knowledge_journal_entry(
+        knowledge_decision="latent_sufficient",
+        knowledge_gap=gap,
+        knowledge_probe=probe,
+        knowledge_summary="resumo",
+    )
+    assert journal == "Hoje percebi melhor o contorno da pergunta."
+    assert captured[-1]["reasoning_effort"] == "low"
+    assert captured[-1]["max_tokens"] >= 1600
+
+    summary = fetcher._summarize_firecrawl_research(
+        knowledge_gap=gap,
+        firecrawl_result={
+            "documents": [
+                {
+                    "url": "https://example.com/a",
+                    "title": "Artigo A",
+                    "description": "Resumo",
+                    "markdown_excerpt": "Conteudo de teste.",
+                }
+            ]
+        },
+        knowledge_probe=probe,
+    )
+    assert summary["knowledge_findings"] == "sintese curta"
+    assert summary["firecrawl_findings"] == "resumo web"
+    assert captured[-1]["reasoning_effort"] == "low"
+    assert captured[-1]["max_tokens"] >= 1800
+
+
+def test_agent_identity_extractor_forwards_reasoning_effort_when_supported(target_modules):
+    agent_identity_extractor = target_modules.agent_identity_extractor
     captured = []
 
     class _CompatMessages:
@@ -217,7 +344,8 @@ def test_agent_identity_extractor_forwards_reasoning_effort_when_supported():
     assert captured == [{"max_tokens": 4096, "reasoning_effort": "low"}]
 
 
-def test_agent_identity_extractor_skips_reasoning_effort_for_legacy_clients():
+def test_agent_identity_extractor_skips_reasoning_effort_for_legacy_clients(target_modules):
+    agent_identity_extractor = target_modules.agent_identity_extractor
     captured = []
 
     class _LegacyMessages:
