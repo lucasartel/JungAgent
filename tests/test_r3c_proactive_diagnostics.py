@@ -345,6 +345,12 @@ def test_will_pulse_with_paid_images_off(
     monkeypatch, scoped_db, will, consent, availability, status, reason,
 ):
     db = scoped_db
+    if will == "expressar":
+        import engines.will_expression as will_expression_mod
+
+        monkeypatch.setitem(
+            will_expression_mod.CAPABILITY_BY_WILL, "expressar", "expressar_visual_artifact"
+        )
     monkeypatch.setenv("WILL_PAID_CAPABILITIES_ENABLED", "false")
     monkeypatch.setattr("instance_config.IMAGE_GENERATION_ENABLED", False)
     monkeypatch.setattr("will_engine.load_latest_will_state", lambda *args, **kwargs: {})
