@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sqlite3
 import sys
 import types
@@ -47,8 +48,17 @@ if not hasattr(_fastapi, "status"):
 HTTPException = _fastapi.HTTPException
 
 _responses = sys.modules.setdefault("fastapi.responses", types.ModuleType("fastapi.responses"))
+
+
+class _StubJSONResponse:
+    def __init__(self, content, status_code: int = 200):
+        self.content = content
+        self.status_code = status_code
+        self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
+
+
 if not hasattr(_responses, "JSONResponse"):
-    _responses.JSONResponse = lambda content, status_code=200: SimpleNamespace(content=content, status_code=status_code)
+    _responses.JSONResponse = _StubJSONResponse
 if not hasattr(_responses, "HTMLResponse"):
     _responses.HTMLResponse = object
 
