@@ -230,3 +230,73 @@ def test_drain_detection_backlog_logs_safe_outcome_on_llm_error(caplog, monkeypa
     assert "eligible=2" in warnings
     assert "SECRET_FRAG_A" not in warnings
     assert "SECRET_FRAG_B" not in warnings
+
+
+def test_drain_detection_backlog_selects_valid_fragments_after_twelve_overlaid(
+    caplog, monkeypatch
+):
+    engine = _make_rumination_engine()
+    user_id = engine.admin_user_id
+    conn = engine.db.conn
+    overlaid = "ab cd ef gh ij kl mn op"
+    monkeypatch.setattr("jung_rumination.has_overlaid_words", lambda text: text == overlaid)
+    monkeypatch.setattr(
+        engine, "promote_pending_knowledge_tensions", lambda *args, **kwargs: 0
+    )
+    monkeypatch.setattr(
+        engine, "promote_pending_knowledge_questions", lambda *args, **kwargs: 0
+    )
+
+    # Insert 2 valid fragments first (older, lower id) and 12 overlaid knowledge
+    # fragments afterwards (newer, higher id) so overlaid rows occupy positions 1..12
+    # under the ORDER BY clause.
+    conn.executemany(
+        """
+        INSERT INTO rumination_fragments (
+            user_id, agent_instance, fragment_type, content, processed, detection_attempts, created_at
+        ) VALUES (?, 'jung_v1', 'knowledge_fragment', ?, 0, 0, ?)
+        """,
+        [
+            (user_id, "VALID_FRAGMENT_ONE", "2026-12-22 10:00:00"),
+            (user_id, "VALID_FRAGMENT_TWO", "2026-12-22 10:01:00"),
+            *[
+                (user_id, overlaid, f"2026-12-23 10:{i:02d}:00")
+                for i in range(12)
+            ],
+        ],
+    )
+    conn.commit()
+
+    import llm_providers
+
+    seen_prompts = []
+
+    class _NoTensionProvider:
+        def get_response(self, prompt, *args, **kwargs):
+            seen_prompts.append(prompt)
+            return '{"tensions": []}'
+
+    monkeypatch.setattr(
+        llm_providers, "create_llm_provider", lambda *_a, **_kw: _NoTensionProvider()
+    )
+
+    with caplog.at_level(logging.WARNING, logger="jung_rumination"):
+        stats = engine.drain_detection_backlog(user_id, max_batches=1)
+
+    assert stats["batches_processed"] == 1
+    assert len(seen_prompts) == 1
+    assert "VALID_FRAGMENT_ONE" in seen_prompts[0]
+    assert "VALID_FRAGMENT_TWO" in seen_prompts[0]
+    assert overlaid not in seen_prompts[0]
+    warnings = "\n".join(
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    )
+    assert "Rumination backlog made no progress" not in warnings
+
+    rows = conn.execute(
+        "SELECT content, processed, detection_attempts FROM rumination_fragments ORDER BY id ASC"
+    ).fetchall()
+    valid_rows = [(r["processed"], r["detection_attempts"]) for r in rows[:2]]
+    overlaid_rows = [(r["processed"], r["detection_attempts"]) for r in rows[2:]]
+    assert valid_rows == [(0, 1), (0, 1)]
+    assert overlaid_rows == [(0, 0)] * 12

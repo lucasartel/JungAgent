@@ -529,20 +529,29 @@ class RuminationEngine:
                 created_at DESC,
                 id DESC,
                 COALESCE(detection_attempts, 0) ASC
-            LIMIT 12
         """, (user_id, *relation_params, MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION))
 
-        raw_recent = cursor.fetchall()
-        recent_fragments = [
-            fragment for fragment in raw_recent
-            if fragment[1] not in {"knowledge_assimilation", "knowledge_fragment", "knowledge_question"}
-            or not has_overlaid_words(fragment[2])
-        ]
+        raw_seen = 0
+        recent_fragments = []
+        while len(recent_fragments) < 12:
+            batch = cursor.fetchmany(64)
+            if not batch:
+                break
+            for fragment in batch:
+                raw_seen += 1
+                if (
+                    fragment[1] in {"knowledge_assimilation", "knowledge_fragment", "knowledge_question"}
+                    and has_overlaid_words(fragment[2])
+                ):
+                    continue
+                recent_fragments.append(fragment)
+                if len(recent_fragments) >= 12:
+                    break
 
         if len(recent_fragments) < 2:
             self._last_detection_outcome = (
                 "overlaid_filtered"
-                if len(raw_recent) >= 2 and len(recent_fragments) < len(raw_recent)
+                if raw_seen >= 2 and len(recent_fragments) < raw_seen
                 else "insufficient_eligible"
             )
             logger.info("   ℹ️  Poucos fragmentos para detectar tensões")
