@@ -263,7 +263,10 @@ def test_stats_isolate_relation_and_agent_instance(rumination_db):
         raise AssertionError("cross-instance Relation must fail closed")
 
 
-def test_legacy_admin_scope_does_not_absorb_relation_rows(rumination_db):
+def test_legacy_admin_scope_does_not_absorb_relation_rows(rumination_db, monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "instance-a")
     _enable_relation_registry(
         rumination_db,
         {

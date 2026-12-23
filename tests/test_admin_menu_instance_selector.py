@@ -916,3 +916,260 @@ def test_action_templates_and_guards_prevent_cross_instance_writes(tmp_path, mon
     assert seen_cl["instance"] == "jung_openbot"
     assert isinstance(seen_cl["db"], _InstanceDatabaseView)
     assert seen_cl["db"].agent_instance == "jung_openbot"
+
+
+def _seed_admin_for_rumination_delivery(db, admin_user_id: str) -> None:
+    from datetime import timedelta
+
+    db.mem0 = None
+    stale_seen = (datetime.now() - timedelta(hours=72)).isoformat()
+    db.conn.execute(
+        """
+        INSERT OR REPLACE INTO users (user_id, user_name, platform_id, last_seen)
+        VALUES (?, 'Admin', 'tg-admin-1', ?)
+        """,
+        (admin_user_id, stale_seen),
+    )
+    db.conn.commit()
+
+
+def _seed_rumination_triple(db, admin_user_id: str, *, include_v2_insight: bool = True):
+    from datetime import timedelta
+
+    old_ts = (datetime.now() - timedelta(days=2)).isoformat()
+    db.conn.executemany(
+        """
+        INSERT INTO rumination_fragments (
+            user_id, agent_instance, relation_id, fragment_type, content, processed
+        ) VALUES (?, ?, NULL, 'thought', ?, 0)
+        """,
+        [
+            (admin_user_id, None, "frag-legacy"),
+            (admin_user_id, "jung_v1", "frag-v1"),
+            (admin_user_id, "jung_openbot", "frag-v2"),
+        ],
+    )
+    tension_ids = {}
+    for key, inst in (("legacy", None), ("v1", "jung_v1"), ("v2", "jung_openbot")):
+        cur = db.conn.execute(
+            """
+            INSERT INTO rumination_tensions (
+                user_id, agent_instance, relation_id, tension_type,
+                pole_a_content, pole_a_fragment_ids,
+                pole_b_content, pole_b_fragment_ids,
+                tension_description, intensity, maturity_score,
+                evidence_count, first_detected_at, status
+            ) VALUES (?, ?, NULL, 'value_behavior', 'autonomia', '[]',
+                      'pertencimento', '[]', ?, 0.6, 0.2, 2, ?, 'open')
+            """,
+            (admin_user_id, inst, f"tension-{key}", old_ts),
+        )
+        tension_ids[key] = cur.lastrowid
+
+    insight_ids = {}
+    insight_specs = []
+    if include_v2_insight:
+        insight_specs.append(("v2", "jung_openbot", "insight-v2"))
+    insight_specs.extend([
+        ("v1", "jung_v1", "insight-v1"),
+        ("legacy", None, "insight-legacy"),
+    ])
+    for key, inst, msg in insight_specs:
+        cur = db.conn.execute(
+            """
+            INSERT INTO rumination_insights (
+                user_id, agent_instance, relation_id, full_message,
+                depth_score, status, crystallized_at
+            ) VALUES (?, ?, NULL, ?, 0.9, 'ready', ?)
+            """,
+            (admin_user_id, inst, msg, old_ts),
+        )
+        insight_ids[key] = cur.lastrowid
+
+    db.conn.commit()
+    return tension_ids, insight_ids
+
+
+def test_manual_digest_real_engine_isolates_legacy_null_and_instances(tmp_path, monkeypatch):
+    import instance_config
+    import admin_web.instance_selector as sel
+    from admin_web.routes import research_lab_rumination
+    from core.config import Config
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(sel, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(Config, "TELEGRAM_BOT_TOKEN", "fake-token", raising=False)
+    monkeypatch.setattr(RuminationEngine, "_send_telegram_text_chunks", lambda self, tok, tid, msg: True)
+
+    db = _setup_two_instances(tmp_path)
+    _seed_admin_for_rumination_delivery(db, ADMIN_USER_ID)
+    tension_ids, insight_ids = _seed_rumination_triple(db, ADMIN_USER_ID, include_v2_insight=False)
+    monkeypatch.setattr(research_lab_rumination, "get_db", lambda: db)
+    master = {"role": "master"}
+
+    # Non-default instance without its own insight must NOT read, digest, or deliver legacy NULL or default rows.
+    resp_v2 = asyncio.run(
+        research_lab_rumination.run_manual_digest(
+            _req("/admin/api/jung-lab/digest", instance="jung_openbot"),
+            admin=master,
+        )
+    )
+    payload_v2 = json.loads(resp_v2.body)
+    assert resp_v2.status_code == 200
+    assert payload_v2["agent_instance"] == "jung_openbot"
+    assert payload_v2["digest_stats"]["tensions_processed"] == 1
+    assert payload_v2["delivered_insight_id"] is None
+    assert payload_v2["current_stats"]["fragments_total"] == 1
+    assert payload_v2["current_stats"]["tensions_total"] == 1
+    assert payload_v2["current_stats"]["insights_total"] == 0
+
+    def _tension_status(tid):
+        return db.conn.execute("SELECT status FROM rumination_tensions WHERE id = ?", (tid,)).fetchone()[0]
+
+    def _insight_status(iid):
+        return db.conn.execute("SELECT status FROM rumination_insights WHERE id = ?", (iid,)).fetchone()[0]
+
+    assert _tension_status(tension_ids["v2"]) == "maturing"
+    assert _tension_status(tension_ids["v1"]) == "open"
+    assert _tension_status(tension_ids["legacy"]) == "open"
+    assert _insight_status(insight_ids["v1"]) == "ready"
+    assert _insight_status(insight_ids["legacy"]) == "ready"
+
+    # Once non-default instance has its own insight, manual digest delivers ONLY its own insight.
+    from datetime import timedelta
+
+    old_ts = (datetime.now() - timedelta(days=2)).isoformat()
+    v2_ins_id = db.conn.execute(
+        """
+        INSERT INTO rumination_insights (
+            user_id, agent_instance, relation_id, full_message,
+            depth_score, status, crystallized_at
+        ) VALUES (?, 'jung_openbot', NULL, 'insight-v2-only', 0.9, 'ready', ?)
+        """,
+        (ADMIN_USER_ID, old_ts),
+    ).lastrowid
+    db.conn.commit()
+
+    resp_v2_deliv = asyncio.run(
+        research_lab_rumination.run_manual_digest(
+            _req("/admin/api/jung-lab/digest", instance="jung_openbot"),
+            admin=master,
+        )
+    )
+    payload_v2_deliv = json.loads(resp_v2_deliv.body)
+    assert payload_v2_deliv["delivered_insight_id"] == v2_ins_id
+    assert payload_v2_deliv["current_stats"]["insights_total"] == 1
+    assert payload_v2_deliv["current_stats"]["insights_delivered"] == 1
+    assert _insight_status(v2_ins_id) == "delivered"
+    assert _insight_status(insight_ids["v1"]) == "ready"
+    assert _insight_status(insight_ids["legacy"]) == "ready"
+
+    # Default instance still processes and reads its own rows + legacy NULL, never jung_openbot.
+    resp_v1 = asyncio.run(
+        research_lab_rumination.run_manual_digest(
+            _req("/admin/api/jung-lab/digest", instance="jung_v1"),
+            admin=master,
+        )
+    )
+    payload_v1 = json.loads(resp_v1.body)
+    assert resp_v1.status_code == 200
+    assert payload_v1["agent_instance"] == "jung_v1"
+    assert payload_v1["digest_stats"]["tensions_processed"] == 2
+    assert payload_v1["delivered_insight_id"] in {insight_ids["v1"], insight_ids["legacy"]}
+    assert payload_v1["current_stats"]["fragments_total"] == 2
+    assert payload_v1["current_stats"]["tensions_total"] == 2
+    assert payload_v1["current_stats"]["insights_total"] == 2
+    assert payload_v1["current_stats"]["insights_delivered"] == 1
+    assert _tension_status(tension_ids["v1"]) == "maturing"
+    assert _tension_status(tension_ids["legacy"]) == "maturing"
+
+
+def test_consciousness_loop_rumination_phase_isolates_legacy_null_and_instances(tmp_path, monkeypatch):
+    import instance_config
+    from consciousness_loop import ConsciousnessLoopManager
+    from core.config import Config
+    from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(Config, "TELEGRAM_BOT_TOKEN", "fake-token", raising=False)
+    monkeypatch.setattr(RuminationEngine, "_send_telegram_text_chunks", lambda self, tok, tid, msg: True)
+    monkeypatch.setattr(RuminationEngine, "detect_tensions", lambda self, *a, **kw: [])
+    monkeypatch.setattr(
+        ConsciousnessLoopManager,
+        "_world_fetcher",
+        lambda self: SimpleNamespace(get_world_state=lambda force_refresh=False: {}),
+    )
+
+    db = _setup_two_instances(tmp_path)
+    _seed_admin_for_rumination_delivery(db, ADMIN_USER_ID)
+    tension_ids, insight_ids = _seed_rumination_triple(db, ADMIN_USER_ID, include_v2_insight=True)
+
+    def _empty_result(cycle_id="2026-12-23"):
+        return {
+            "cycle_id": cycle_id,
+            "phase": "rumination_extro",
+            "status": "success",
+            "warnings": [],
+            "errors": [],
+            "metrics": {},
+            "raw_result": {},
+            "artifacts_created": [],
+            "output_summary": "",
+        }
+
+    def _tension_status(tid):
+        return db.conn.execute("SELECT status FROM rumination_tensions WHERE id = ?", (tid,)).fetchone()[0]
+
+    def _insight_status(iid):
+        return db.conn.execute("SELECT status FROM rumination_insights WHERE id = ?", (iid,)).fetchone()[0]
+
+    mgr_v2 = ConsciousnessLoopManager(_InstanceDatabaseView(db, "jung_openbot"), agent_instance="jung_openbot")
+    mgr_v1 = ConsciousnessLoopManager(_InstanceDatabaseView(db, "jung_v1"), agent_instance="jung_v1")
+
+    # _rumination_ownership_scope excludes legacy NULL for non-default instances.
+    _, _, sql_v2, params_v2 = mgr_v2._rumination_ownership_scope(db.conn.cursor(), "rumination_insights")
+    assert "IS NULL" not in sql_v2.split("relation_id IS NULL")[-1]
+    assert "agent_instance = ?" in sql_v2
+    assert params_v2 == ["jung_openbot"]
+
+    # _record_latest_rumination_insights must ignore newer legacy NULL and v1 insights for jung_openbot.
+    rec_v2 = _empty_result()
+    mgr_v2._record_latest_rumination_insights(rec_v2, 3)
+    assert [a["artifact_id"] for a in rec_v2["artifacts_created"]] == [str(insight_ids["v2"])]
+
+    # Default instance still includes legacy NULL + v1, never jung_openbot.
+    rec_v1 = _empty_result()
+    mgr_v1._record_latest_rumination_insights(rec_v1, 3)
+    v1_artifact_ids = {a["artifact_id"] for a in rec_v1["artifacts_created"]}
+    assert v1_artifact_ids == {str(insight_ids["v1"]), str(insight_ids["legacy"])}
+
+    # Full _run_rumination_phase execution for non-default instance stays strictly isolated.
+    result_v2 = _empty_result()
+    mgr_v2._run_rumination_phase(result_v2, "extro")
+    assert result_v2["metrics"]["fragments_total"] == 1
+    assert result_v2["metrics"]["tensions_total"] == 1
+    assert result_v2["metrics"]["tensions_processed"] == 1
+    assert result_v2["metrics"]["insights_total"] == 1
+    assert result_v2["metrics"]["delivered_insight_id"] == insight_ids["v2"]
+    assert _tension_status(tension_ids["v2"]) == "maturing"
+    assert _tension_status(tension_ids["v1"]) == "open"
+    assert _tension_status(tension_ids["legacy"]) == "open"
+    assert _insight_status(insight_ids["v2"]) == "delivered"
+    assert _insight_status(insight_ids["v1"]) == "ready"
+    assert _insight_status(insight_ids["legacy"]) == "ready"
+
+    # Full _run_rumination_phase execution for default instance sees v1 + legacy NULL, never jung_openbot.
+    result_v1 = _empty_result()
+    mgr_v1._run_rumination_phase(result_v1, "extro")
+    assert result_v1["metrics"]["fragments_total"] == 2
+    assert result_v1["metrics"]["tensions_total"] == 2
+    assert result_v1["metrics"]["tensions_processed"] == 2
+    assert result_v1["metrics"]["insights_total"] == 2
+    assert result_v1["metrics"]["delivered_insight_id"] in {insight_ids["v1"], insight_ids["legacy"]}
+    assert _tension_status(tension_ids["v1"]) == "maturing"
+    assert _tension_status(tension_ids["legacy"]) == "maturing"
+
+    # Missing agent_instance column fails closed for non-default instances.
+    db.conn.execute("CREATE TABLE legacy_no_instance (id INTEGER PRIMARY KEY, user_id TEXT)")
+    _, _, sql_missing, _ = mgr_v2._rumination_ownership_scope(db.conn.cursor(), "legacy_no_instance")
+    assert "1 = 0" in sql_missing
