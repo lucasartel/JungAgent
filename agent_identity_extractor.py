@@ -133,12 +133,17 @@ class AgentIdentityExtractor:
         extraction_prompt = self._build_extraction_prompt(user_input, agent_response)
 
         try:
-            response = self.llm.messages.create(
-                model="claude-sonnet-4-5-20250929",
-                max_tokens=4096,
-                temperature=0.3,
-                messages=[{"role": "user", "content": extraction_prompt}]
-            )
+            from llm_providers import callable_accepts_reasoning_effort
+
+            create_kwargs = {
+                "model": "claude-sonnet-4-5-20250929",
+                "max_tokens": 4096,
+                "temperature": 0.3,
+                "messages": [{"role": "user", "content": extraction_prompt}],
+            }
+            if callable_accepts_reasoning_effort(self.llm.messages.create):
+                create_kwargs["reasoning_effort"] = "low"
+            response = self.llm.messages.create(**create_kwargs)
 
             # Extrair JSON do conteúdo da resposta
             content = response.content[0].text

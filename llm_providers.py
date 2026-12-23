@@ -15,10 +15,15 @@ import inspect
 import os
 import re
 import logging
+import threading
 from typing import Optional
 from abc import ABC, abstractmethod
 
 logger = logging.getLogger(__name__)
+
+_ANOMALY_COUNTS_LOCK = threading.Lock()
+_ANOMALY_COUNTS: dict[str, dict[str, int]] = {}
+_INTERNAL_CALLER_MODULES = frozenset({"llm_providers", "engines.fallback_diagnostics"})
 
 # ============================================================
 # CONFIGURAÇÃO
@@ -80,27 +85,87 @@ def _extract_usage_metrics(resp) -> dict:
     }
 
 
-def _log_openrouter_response_anomaly(model: str, resp, choice, content, max_tokens: int) -> None:
+def _infer_caller_module() -> str:
+    """Resolve o modulo chamador fora de llm_providers sem inspecionar payloads."""
+    frame = inspect.currentframe()
+    try:
+        current = frame.f_back if frame is not None else None
+        while current is not None:
+            mod_name = str(current.f_globals.get("__name__") or "").strip()
+            if mod_name and mod_name not in _INTERNAL_CALLER_MODULES:
+                return mod_name
+            current = current.f_back
+        return "unknown"
+    finally:
+        del frame
+
+
+def _record_llm_anomaly(module: str, *, is_empty: bool, is_truncated: bool) -> dict[str, int]:
+    """Incrementa contadores por modulo em memoria (thread-safe, sem texto)."""
+    key = (module or "unknown").strip() or "unknown"
+    with _ANOMALY_COUNTS_LOCK:
+        bucket = _ANOMALY_COUNTS.setdefault(
+            key, {"empty": 0, "truncated": 0, "total": 0}
+        )
+        if is_empty:
+            bucket["empty"] += 1
+        if is_truncated:
+            bucket["truncated"] += 1
+        bucket["total"] += 1
+        return dict(bucket)
+
+
+def get_llm_anomaly_counts() -> dict[str, dict[str, int]]:
+    """Retorna snapshot dos contadores de respostas vazias e truncadas por modulo."""
+    with _ANOMALY_COUNTS_LOCK:
+        return {mod: dict(counts) for mod, counts in _ANOMALY_COUNTS.items()}
+
+
+def reset_llm_anomaly_counts() -> None:
+    """Limpa contadores em memoria (util para testes)."""
+    with _ANOMALY_COUNTS_LOCK:
+        _ANOMALY_COUNTS.clear()
+
+
+def _log_openrouter_response_anomaly(
+    model: str,
+    resp,
+    choice,
+    content,
+    max_tokens: int,
+    *,
+    module: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+) -> None:
     """Registra apenas metadados seguros quando a resposta vem vazia ou truncada."""
     finish_reason = getattr(choice, "finish_reason", None) or "unknown"
     is_empty = not isinstance(content, str) or not content.strip()
     is_truncated = finish_reason == "length"
     if not is_empty and not is_truncated:
         return
+    resolved_module = (module or "").strip() or _infer_caller_module()
+    counts = _record_llm_anomaly(
+        resolved_module, is_empty=is_empty, is_truncated=is_truncated
+    )
     usage = _extract_usage_metrics(resp)
     label = "empty content" if is_empty else "truncated response"
     logger.warning(
-        "OpenRouter returned %s model=%s finish_reason=%s max_tokens=%s "
-        "prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s total_tokens=%s response_id=%s",
+        "OpenRouter returned %s module=%s model=%s finish_reason=%s max_tokens=%s "
+        "reasoning_effort=%s prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s "
+        "total_tokens=%s response_id=%s module_empty_count=%s module_truncated_count=%s",
         label,
+        resolved_module,
         model,
         finish_reason,
         max_tokens,
+        reasoning_effort if reasoning_effort is not None else "unset",
         usage["prompt_tokens"],
         usage["completion_tokens"],
         usage["reasoning_tokens"],
         usage["total_tokens"],
         getattr(resp, "id", None),
+        counts["empty"],
+        counts["truncated"],
     )
 
 
@@ -147,7 +212,15 @@ class _AnthropicFakeMessages:
         resp = self._client.chat.completions.create(**request_kwargs)
         choice = resp.choices[0]
         content = choice.message.content
-        _log_openrouter_response_anomaly(self._model, resp, choice, content, max_tokens)
+        _log_openrouter_response_anomaly(
+            self._model,
+            resp,
+            choice,
+            content,
+            max_tokens,
+            module=_infer_caller_module(),
+            reasoning_effort=reasoning_effort,
+        )
         return _AnthropicFakeResponse(content)
 
 
@@ -230,7 +303,15 @@ class OpenRouterProvider(LLMProvider):
             resp = client.chat.completions.create(**request_kwargs)
             choice = resp.choices[0]
             content = choice.message.content
-            _log_openrouter_response_anomaly(self.model, resp, choice, content, max_tokens)
+            _log_openrouter_response_anomaly(
+                self.model,
+                resp,
+                choice,
+                content,
+                max_tokens,
+                module=_infer_caller_module(),
+                reasoning_effort=reasoning_effort,
+            )
             return content
         except Exception as e:
             logger.error(f"❌ Erro ao chamar OpenRouter: {e}")

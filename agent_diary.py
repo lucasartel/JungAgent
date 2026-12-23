@@ -726,7 +726,11 @@ Evidencias:
 {chr(10).join(evidence_lines)}
 """.strip()
 
-        response = get_llm_response(prompt, temperature=0.2, max_tokens=1800)
+        # Keep headroom above OpenRouter's 1024-token Anthropic reasoning floor
+        # so weekly markdown profiles are not truncated before closing.
+        response = get_llm_response(
+            prompt, temperature=0.2, max_tokens=2400, reasoning_effort="low"
+        )
         return self._strip_code_fence(response)
 
     def _render_fallback_profile(self, evidence: Dict[str, Any]) -> str:

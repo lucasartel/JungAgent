@@ -1037,7 +1037,8 @@ Contexto:
 {json.dumps(payload, ensure_ascii=False)}
 """
         try:
-            raw = get_llm_response(prompt, temperature=0.25, max_tokens=300)
+            # Reasoning and output share max_tokens on OpenRouter; keep headroom above Anthropic's 1024-token floor.
+            raw = get_llm_response(prompt, temperature=0.25, max_tokens=1600, reasoning_effort="low")
             parsed = self._extract_json_object(raw) or {}
             target_area = parsed.get("target_area")
             target_scope = parsed.get("target_scope")
@@ -1118,7 +1119,8 @@ Contexto:
 }, ensure_ascii=False)}
 """
         try:
-            raw = get_llm_response(prompt, temperature=0.2, max_tokens=320)
+            # Reasoning and output share max_tokens on OpenRouter; keep headroom above Anthropic's 1024-token floor.
+            raw = get_llm_response(prompt, temperature=0.2, max_tokens=1600, reasoning_effort="low")
             parsed = self._extract_json_object(raw) or {}
         except Exception as exc:
             logger.debug("World Consciousness: fallback na sondagem epistemica: %s", exc)
@@ -1846,7 +1848,8 @@ Contexto:
 {json.dumps(payload, ensure_ascii=False)}
 """
         try:
-            raw = get_llm_response(prompt, temperature=0.25, max_tokens=160)
+            # Reasoning and output share max_tokens on OpenRouter; keep headroom above Anthropic's 1024-token floor.
+            raw = get_llm_response(prompt, temperature=0.25, max_tokens=1600, reasoning_effort="low")
             entry = " ".join(self._stringify_text_value(raw).strip().strip('"').split())
         except Exception as exc:
             logger.debug("World Consciousness: fallback no journal de saber: %s", exc)
@@ -2163,7 +2166,8 @@ Contexto:
 }, ensure_ascii=False)}
 """
         try:
-            raw = get_llm_response(prompt, temperature=0.25, max_tokens=420)
+            # Reasoning and output share max_tokens on OpenRouter; keep headroom above Anthropic's 1024-token floor.
+            raw = get_llm_response(prompt, temperature=0.25, max_tokens=1800, reasoning_effort="low")
             parsed = self._extract_json_object(raw) or {}
         except Exception as exc:
             logger.warning("World Consciousness: falha ao sintetizar Firecrawl: %s", exc)
@@ -2269,7 +2273,11 @@ Estado estruturado:
 }, ensure_ascii=False)}
 """
         try:
-            raw = get_llm_response(prompt, temperature=0.35, max_tokens=700)
+            # OpenRouter applies a 1024-token floor to Anthropic reasoning budgets;
+            # 700 tokens starved the JSON output on the hourly scheduler tick.
+            raw = get_llm_response(
+                prompt, temperature=0.35, max_tokens=2000, reasoning_effort="low"
+            )
             parsed = self._extract_json_object(raw)
             return parsed or {}
         except Exception as exc:
