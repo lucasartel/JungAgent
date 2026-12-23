@@ -42,12 +42,16 @@ if not hasattr(_fastapi, "APIRouter"):
 HTTPException = _fastapi.HTTPException
 
 _responses = sys.modules.setdefault("fastapi.responses", types.ModuleType("fastapi.responses"))
+
+
+class _StubJSONResponse:
+    def __init__(self, content, status_code: int = 200):
+        self.content = content
+        self.status_code = status_code
+        self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
+
+
 if not hasattr(_responses, "JSONResponse"):
-    class _StubJSONResponse:
-        def __init__(self, content, status_code: int = 200):
-            self.content = content
-            self.status_code = status_code
-            self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
     _responses.JSONResponse = _StubJSONResponse
 if not hasattr(_responses, "HTMLResponse"):
     _responses.HTMLResponse = object
@@ -816,6 +820,20 @@ def test_action_templates_and_guards_prevent_cross_instance_writes(tmp_path, mon
 
     # Global-only guard in research_lab_routes rejects non-default instances.
     import importlib.util
+    resp_mod = sys.modules.get("fastapi.responses")
+    if resp_mod is None:
+        resp_mod = types.ModuleType("fastapi.responses")
+        monkeypatch.setitem(sys.modules, "fastapi.responses", resp_mod)
+    if not hasattr(resp_mod, "JSONResponse"):
+        monkeypatch.setattr(resp_mod, "JSONResponse", _StubJSONResponse, raising=False)
+    if not hasattr(resp_mod, "HTMLResponse"):
+        monkeypatch.setattr(resp_mod, "HTMLResponse", object, raising=False)
+    for mod_name in (
+        "admin_web.routes.research_lab_debug",
+        "admin_web.routes.research_lab_exports",
+    ):
+        if mod_name not in sys.modules:
+            monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     routes_path = Path(__file__).resolve().parents[1] / "admin_web" / "routes" / "research_lab_routes.py"
     spec = importlib.util.spec_from_file_location("research_lab_routes_guard_test", routes_path)
     routes_mod = importlib.util.module_from_spec(spec)
