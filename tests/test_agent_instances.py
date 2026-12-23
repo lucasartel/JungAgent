@@ -200,6 +200,77 @@ def test_telegram_phase_notifications_defaults_off_and_migrates(tmp_path):
     assert telegram_phase_notifications_enabled(db, "jung_openbot") is False
 
 
+def test_telegram_phase_notifications_resets_legacy_default_one_once(tmp_path):
+    from core.db.agent_instances import telegram_phase_notifications_enabled
+
+    db = _db(tmp_path)
+    # Simulate a pre-upgrade DB whose column was created with the old DEFAULT 1
+    # and without the one-time opt-in migration marker.
+    db.conn.execute("DROP TABLE IF EXISTS agent_instance_schema_migrations")
+    db.conn.execute("DROP TABLE agent_instances")
+    db.conn.execute(
+        """CREATE TABLE agent_instances (
+            instance_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            org_id TEXT,
+            host_kind TEXT NOT NULL DEFAULT 'native',
+            description TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            proactivity_enabled INTEGER NOT NULL DEFAULT 0,
+            consciousness_loop_enabled INTEGER NOT NULL DEFAULT 0,
+            telegram_phase_notifications_enabled INTEGER NOT NULL DEFAULT 1
+        )"""
+    )
+    now = "2026-12-01T00:00:00+00:00"
+    db.conn.execute(
+        """INSERT INTO agent_instances
+            (instance_id, display_name, status, is_default, created_at, updated_at)
+            VALUES ('jung_v1', 'Jung v1', 'active', 1, ?, ?)""",
+        (now, now),
+    )
+    db.conn.execute(
+        """INSERT INTO agent_instances
+            (instance_id, display_name, status, is_default, created_at, updated_at,
+             telegram_phase_notifications_enabled)
+            VALUES ('jung_openbot', 'Jung OpenBot', 'active', 0, ?, ?, 0)""",
+        (now, now),
+    )
+    db.conn.execute(
+        """INSERT INTO agent_instances
+            (instance_id, display_name, status, is_default, created_at, updated_at,
+             telegram_phase_notifications_enabled)
+            VALUES ('legacy_prev_on', 'Legacy Prev On', 'active', 0, ?, ?, 1)""",
+        (now, now),
+    )
+    db.conn.commit()
+
+    # First upgrade resets all inherited/indistinguishable 1 values to 0 (fail-closed).
+    db._init_agent_instances_schema()
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    assert db.get_agent_instance("jung_openbot")["telegram_phase_notifications_enabled"] == 0
+    assert db.get_agent_instance("legacy_prev_on")["telegram_phase_notifications_enabled"] == 0
+    assert telegram_phase_notifications_enabled(db, "jung_v1") is False
+    assert telegram_phase_notifications_enabled(db, "jung_openbot") is False
+    assert telegram_phase_notifications_enabled(db, "legacy_prev_on") is False
+    marker = db.conn.execute(
+        "SELECT 1 FROM agent_instance_schema_migrations "
+        "WHERE migration_id = 'telegram_phase_notifications_opt_in_v1'"
+    ).fetchone()
+    assert marker is not None
+
+    # Explicit opt-in AFTER the migration persists across subsequent schema inits.
+    db.update_agent_instance_telegram_phase_notifications("legacy_prev_on", True)
+    db._init_agent_instances_schema()
+    assert db.get_agent_instance("legacy_prev_on")["telegram_phase_notifications_enabled"] == 1
+    assert telegram_phase_notifications_enabled(db, "legacy_prev_on") is True
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    assert db.get_agent_instance("jung_openbot")["telegram_phase_notifications_enabled"] == 0
+
+
 def test_core_context_and_engines_accept_explicit_instance_without_db_global(tmp_path):
     db = _db(tmp_path)
     from agent_identity_context_builder import AgentIdentityContextBuilder

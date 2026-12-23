@@ -192,3 +192,18 @@ def test_execute_phase_skips_telegram_notifications_by_default_and_after_migrati
     db._init_agent_instances_schema()
     assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
     assert _run_with_spy("jung_v1", "world") == []
+
+    # After migrating a legacy table that already had the column with DEFAULT 1,
+    # inherited/pre-upgrade 1s are reset to 0 once; post-migration opt-in persists.
+    db.conn.execute("DELETE FROM agent_instance_schema_migrations")
+    db.conn.execute(
+        "UPDATE agent_instances SET telegram_phase_notifications_enabled = 1 WHERE instance_id = 'jung_v1'"
+    )
+    db.conn.commit()
+    db._init_agent_instances_schema()
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    assert _run_with_spy("jung_v1", "world") == []
+    db.update_agent_instance_telegram_phase_notifications("explicit_on", True)
+    db._init_agent_instances_schema()
+    assert db.get_agent_instance("explicit_on")["telegram_phase_notifications_enabled"] == 1
+    assert _run_with_spy("explicit_on", "world") == [("phase", "world"), ("knowledge", "world")]

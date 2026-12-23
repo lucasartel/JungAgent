@@ -83,6 +83,12 @@ class AgentInstancesDatabaseMixin:
                 "CREATE INDEX IF NOT EXISTS idx_agent_instances_org "
                 "ON agent_instances(org_id, status)"
             )
+            cursor.execute(
+                """CREATE TABLE IF NOT EXISTS agent_instance_schema_migrations (
+                    migration_id TEXT PRIMARY KEY,
+                    applied_at DATETIME NOT NULL
+                )"""
+            )
             columns = {row[1] for row in cursor.execute("PRAGMA table_info(agent_instances)")}
             if "proactivity_enabled" not in columns:
                 cursor.execute(
@@ -94,10 +100,38 @@ class AgentInstancesDatabaseMixin:
                     "ALTER TABLE agent_instances ADD COLUMN consciousness_loop_enabled "
                     "INTEGER NOT NULL DEFAULT 0"
                 )
-            if "telegram_phase_notifications_enabled" not in columns:
+            had_telegram_col = "telegram_phase_notifications_enabled" in columns
+            if not had_telegram_col:
                 cursor.execute(
                     "ALTER TABLE agent_instances ADD COLUMN telegram_phase_notifications_enabled "
                     "INTEGER NOT NULL DEFAULT 0"
+                )
+            migration_id = "telegram_phase_notifications_opt_in_v1"
+            migration_done = (
+                cursor.execute(
+                    "SELECT 1 FROM agent_instance_schema_migrations WHERE migration_id = ?",
+                    (migration_id,),
+                ).fetchone()
+                is not None
+            )
+            if not migration_done:
+                if had_telegram_col:
+                    reset_cursor = cursor.execute(
+                        "UPDATE agent_instances "
+                        "SET telegram_phase_notifications_enabled = 0, updated_at = ? "
+                        "WHERE telegram_phase_notifications_enabled != 0",
+                        (now,),
+                    )
+                    if reset_cursor.rowcount:
+                        logger.info(
+                            "agent_instances: reset telegram_phase_notifications_enabled=0 on %d "
+                            "existing instance(s) for opt-in migration",
+                            reset_cursor.rowcount,
+                        )
+                cursor.execute(
+                    "INSERT INTO agent_instance_schema_migrations (migration_id, applied_at) "
+                    "VALUES (?, ?)",
+                    (migration_id, now),
                 )
             if not name:
                 logger.warning(
