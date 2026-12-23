@@ -32,6 +32,9 @@ PRESSURE_THRESHOLD = 51.0
 PULSE_INTERVAL_HOURS = 3
 REFRACTORY_HOURS = 6
 PRESSURE_ORDER = ("saber", "relacionar", "expressar")
+_SABER_DELIVERY_MAX_CHARS = 900
+_SABER_PRIVATE_SOURCE_ORIGINS = frozenset({"conversation", "rumination", "dream"})
+_SABER_PRIVATE_KNOWLEDGE_KINDS = frozenset({"relacional", "autobiografico"})
 RELATIONAL_NO_MESSAGE_SUMMARIES = {
     "scope_denied": "A proatividade relacional foi recusada pelo escopo da relacao.",
     "cooldown": "A proatividade relacional esta no intervalo minimo entre contatos.",
@@ -60,6 +63,21 @@ def _parse_json_field(raw_value: Optional[str], fallback: Any) -> Any:
         return json.loads(raw_value)
     except Exception:
         return fallback
+
+
+def _normalize_saber_sentence(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+    if cleaned[-1] not in ".!?":
+        cleaned += "."
+    return cleaned
+
+
+def _saber_text_key(text: str) -> str:
+    return " ".join(text.lower().strip(" .!?,;:").split())
 
 
 def _clamp_pressure(value: Any) -> float:
@@ -974,6 +992,101 @@ ESTADO QUALITATIVO:
         self._inject_frustration_into_rumination(state["user_id"], winner, action_summary)
         return refreshed
 
+    def _saber_epistemic_fields_allowed(self, world_state: Dict[str, Any]) -> bool:
+        provenance = world_state.get("provenance")
+        if isinstance(provenance, dict) and (
+            provenance.get("private_derived") or provenance.get("raw_relational_text_used")
+        ):
+            return False
+        for source in (world_state.get("knowledge_gap"), world_state.get("epistemic_object")):
+            if not isinstance(source, dict):
+                continue
+            origin = str(source.get("source_origin") or "").strip().lower()
+            kind = str(source.get("knowledge_kind") or "").strip().lower()
+            if origin in _SABER_PRIVATE_SOURCE_ORIGINS or kind in _SABER_PRIVATE_KNOWLEDGE_KINDS:
+                return False
+        return True
+
+    def _build_saber_delivery_text(
+        self,
+        *,
+        world_state: Dict[str, Any],
+        area_label: str,
+        target_area: Optional[str],
+        decision_line: str,
+        top_seed: Optional[str],
+        max_chars: int = _SABER_DELIVERY_MAX_CHARS,
+    ) -> str:
+        header = _normalize_saber_sentence(
+            f"Area de interesse neste transbordo: {area_label}"
+        )
+        sentences: List[str] = [header]
+        seen_keys: List[str] = [_saber_text_key(header)]
+
+        def _is_duplicate(candidate: str) -> bool:
+            key = _saber_text_key(candidate)
+            if not key:
+                return True
+            return any(
+                key == existing or key in existing or existing in key
+                for existing in seen_keys
+            )
+
+        def _try_append(raw_text: Any, *, prefix: str = "") -> bool:
+            if len(sentences) >= 4:
+                return False
+            cleaned = _normalize_saber_sentence(raw_text)
+            if not cleaned:
+                return False
+            body = _normalize_saber_sentence(f"{prefix}{cleaned}") if prefix else cleaned
+            if _is_duplicate(cleaned) or _is_duplicate(body):
+                return False
+            joined = " ".join((*sentences, body))
+            if len(joined) > max_chars:
+                if len(sentences) >= 3:
+                    return False
+                remaining = max_chars - len(" ".join(sentences)) - 1
+                if remaining < 40:
+                    return False
+                body = self._truncate(body, remaining)
+            sentences.append(body)
+            seen_keys.append(_saber_text_key(cleaned))
+            if prefix:
+                seen_keys.append(_saber_text_key(body))
+            return True
+
+        _try_append(decision_line)
+
+        epistemic_allowed = self._saber_epistemic_fields_allowed(world_state)
+        area_panels = world_state.get("area_panels")
+        panel = area_panels.get(target_area) if isinstance(area_panels, dict) and target_area else None
+        panel = panel if isinstance(panel, dict) else {}
+
+        if epistemic_allowed:
+            _try_append(world_state.get("knowledge_journal_entry"))
+            _try_append(world_state.get("knowledge_findings"))
+            if len(sentences) < 3:
+                _try_append(panel.get("dominant_reading"))
+            if len(sentences) < 3:
+                _try_append(world_state.get("will_bias_summary"))
+            if len(sentences) < 4 and top_seed:
+                _try_append(top_seed, prefix="Semente principal: ")
+        else:
+            # Skip epistemic findings/journal/work_seeds when derived from private sources.
+            _try_append(panel.get("dominant_reading"))
+            if len(sentences) < 4:
+                seed_candidates = panel.get("seed_candidates")
+                panel_seeds = seed_candidates.get("work") if isinstance(seed_candidates, dict) else None
+                if isinstance(panel_seeds, list) and panel_seeds:
+                    _try_append(panel_seeds[0], prefix="Semente principal: ")
+            if len(sentences) < 3:
+                _try_append(world_state.get("will_bias_summary"))
+
+        result = " ".join(sentences)
+        if len(result) > max_chars:
+            return self._truncate(result, max_chars)
+        return result
+
     def _execute_saber_release(
         self,
         user_id: str,
@@ -1014,13 +1127,20 @@ ESTADO QUALITATIVO:
             decision_line = "O saber apareceu mais como reintegracao do que ja vinha sendo metabolizado."
         else:
             decision_line = "A elaboracao do saber precisou de atualizacao externa do mundo."
-        admin_text = f"Area de interesse neste transbordo: {area_label}."
+        admin_text = self._build_saber_delivery_text(
+            world_state=world_state,
+            area_label=area_label,
+            target_area=target_area,
+            decision_line=decision_line,
+            top_seed=top_seed[0] if top_seed else None,
+        )
         pending_delivery = self._build_admin_delivery(
             user_id=user_id,
             cycle_id=cycle_id,
             text=admin_text,
             delivery_type="saber_world_text",
             topic="aprofundamento do saber",
+            caption_limit=_SABER_DELIVERY_MAX_CHARS,
         )
         return {
             "success": bool(pending_delivery),
