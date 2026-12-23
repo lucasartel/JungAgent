@@ -1035,29 +1035,68 @@ ESTADO QUALITATIVO:
                 return False
         return True
 
+    def _saber_field_is_proven_public(
+        self,
+        container: Any,
+        field_name: str,
+    ) -> bool:
+        # Fail-closed: never inherit public proof from knowledge_gap,
+        # epistemic_object, or top-level/panel provenance alone. Every
+        # outbound field requires its own producer-written field_provenance
+        # marker proving zero private, relational, will, or cached non-public
+        # inputs.
+        if not isinstance(container, dict):
+            return False
+        field_map = container.get("field_provenance")
+        if not isinstance(field_map, dict):
+            return False
+        meta = field_map.get(field_name)
+        if not isinstance(meta, dict):
+            return False
+        origin = str(meta.get("source_origin") or "").strip().lower()
+        kind = str(meta.get("knowledge_kind") or "").strip().lower()
+        return (
+            meta.get("producer") in _SABER_PUBLIC_PRODUCERS
+            and origin in _SABER_PUBLIC_SOURCE_ORIGINS
+            and kind in _SABER_PUBLIC_KNOWLEDGE_KINDS
+            and meta.get("private_derived") is False
+            and meta.get("raw_relational_text_used") is False
+            and meta.get("will_state_used") is False
+            and meta.get("cached_private_used") is False
+            and not meta.get("legacy_world_file")
+        )
+
     def _saber_seed_has_epistemic_provenance(
         self,
         world_state: Dict[str, Any],
         seed: Any,
     ) -> bool:
-        # Fail-closed: top_seed comes from work_seeds/hobby_seeds, which may
-        # include panel or other entries unrelated to knowledge_gap. Only allow
-        # it under epistemic_allowed when it matches a field actually produced
-        # by the proven-public knowledge probe or epistemic object.
+        # Fail-closed: top_seed comes from work_seeds/hobby_seeds, which mix
+        # knowledge_seed, epistemic_object, and area_panels seed_candidates
+        # (including will bias and history). Require both per-field proof on
+        # top_seed AND an exact match against a source field that carries its
+        # own proven-public field_provenance marker.
+        if not self._saber_field_is_proven_public(world_state, "top_seed"):
+            return False
         candidate_key = _saber_text_key(_normalize_saber_sentence(seed))
         if not candidate_key:
             return False
-        proven_sources: List[Any] = [world_state.get("knowledge_seed")]
+        proven_keys = set()
+        candidate_sources = [
+            (world_state, "knowledge_seed"),
+        ]
         epistemic_object = world_state.get("epistemic_object")
         if isinstance(epistemic_object, dict):
-            proven_sources.append(epistemic_object.get("conceptual_shape"))
-            proven_sources.append(epistemic_object.get("found_fact"))
-        proven_keys = {
-            _saber_text_key(_normalize_saber_sentence(value))
-            for value in proven_sources
-            if isinstance(value, str)
-        }
-        proven_keys.discard("")
+            candidate_sources.append((epistemic_object, "conceptual_shape"))
+            candidate_sources.append((epistemic_object, "found_fact"))
+        for container, field_name in candidate_sources:
+            if not self._saber_field_is_proven_public(container, field_name):
+                continue
+            value = container.get(field_name)
+            if isinstance(value, str):
+                key = _saber_text_key(_normalize_saber_sentence(value))
+                if key:
+                    proven_keys.add(key)
         return candidate_key in proven_keys
 
     def _saber_panel_is_proven_public(
@@ -1142,11 +1181,16 @@ ESTADO QUALITATIVO:
         panel_allowed = self._saber_panel_is_proven_public(world_state, panel) if isinstance(panel, dict) else False
 
         # Never include will_bias_summary in outbound saber text (internal will state,
-        # not proven public world knowledge). If nothing has explicit public provenance,
-        # return strictly header + generic decision_line.
+        # not proven public world knowledge). Every remaining field requires its own
+        # producer-written field_provenance marker; never inherit proof from
+        # knowledge_gap, epistemic_object, or top-level/panel provenance alone.
+        # If nothing has explicit per-field public provenance, return strictly
+        # header + generic decision_line.
         if epistemic_allowed:
-            _try_append(world_state.get("knowledge_journal_entry"))
-            _try_append(world_state.get("knowledge_findings"))
+            if self._saber_field_is_proven_public(world_state, "knowledge_journal_entry"):
+                _try_append(world_state.get("knowledge_journal_entry"))
+            if self._saber_field_is_proven_public(world_state, "knowledge_findings"):
+                _try_append(world_state.get("knowledge_findings"))
             if (
                 len(sentences) < 4
                 and top_seed
@@ -1155,8 +1199,12 @@ ESTADO QUALITATIVO:
                 _try_append(top_seed, prefix="Semente principal: ")
 
         if panel_allowed and len(sentences) < 4:
-            _try_append(panel.get("dominant_reading"))
-            if len(sentences) < 4:
+            if self._saber_field_is_proven_public(panel, "dominant_reading"):
+                _try_append(panel.get("dominant_reading"))
+            if (
+                len(sentences) < 4
+                and self._saber_field_is_proven_public(panel, "seed_candidates")
+            ):
                 seed_candidates = panel.get("seed_candidates")
                 panel_seeds = seed_candidates.get("work") if isinstance(seed_candidates, dict) else None
                 if isinstance(panel_seeds, list) and panel_seeds:
