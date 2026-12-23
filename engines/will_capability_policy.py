@@ -46,7 +46,10 @@ def evaluate_with_evidence(db, *, capability_key, capability, scope, user_id):
             return result(False, "relation_not_active")
         if consent_status != "granted":
             return result(False, "relation_consent_required")
-    if capability_key == "relacionar_proactive_message" and scope_kind == "relation":
+    if (
+        capability_key in ("relacionar_proactive_message", "expressar_text_artifact")
+        and scope_kind == "relation"
+    ):
         consent_checked_at = datetime.utcnow().isoformat()
         reader = getattr(db, "get_agent_relation", None)
         relation = reader(relation_id) if callable(reader) and relation_id else None

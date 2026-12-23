@@ -712,11 +712,12 @@ Responda APENAS com JSON valido:
         world_state: Dict[str, Any],
         *,
         scope: Optional[Dict[str, Optional[str]]] = None,
+        text_only: bool = False,
     ) -> Dict[str, Any]:
         # C12g: gerar artefato de hobby a partir de conversas exige Relation
         # elegivel (ou admin legado na quarentena).
         self._query_scope(user_id).require_production()
-        if not IMAGE_GENERATION_ENABLED:
+        if text_only or not IMAGE_GENERATION_ENABLED:
             logger.info("HobbyArtEngine: usando expressao textual com imagem pausada")
             inspirations = self._build_inspirations(user_id, cycle_id, world_state, scope=scope)
             try:

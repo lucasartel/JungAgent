@@ -1049,6 +1049,7 @@ ESTADO QUALITATIVO:
         cycle_id: str,
         *,
         scope: Optional[Dict[str, Optional[str]]] = None,
+        text_only: bool = False,
     ) -> Dict[str, Any]:
         from hobby_art_engine import HobbyArtEngine
         from will_engine import load_latest_will_state
@@ -1076,6 +1077,7 @@ ESTADO QUALITATIVO:
             cycle_id=cycle_id,
             world_state=world_state,
             scope=scope,
+            text_only=text_only,
         )
         success = bool(
             art_result.get("success")
@@ -1176,7 +1178,12 @@ ESTADO QUALITATIVO:
     ) -> Dict[str, Any]:
         executors = {
             "saber": lambda _capability: self._execute_saber_release(user_id, cycle_id, scope=scope),
-            "expressar": lambda _capability: self._execute_expressar_release(user_id, cycle_id, scope=scope),
+            "expressar": lambda capability: self._execute_expressar_release(
+                user_id,
+                cycle_id,
+                scope=scope,
+                text_only=(capability == "expressar_text_artifact"),
+            ),
             "relacionar": lambda _capability: self._prepare_relational_release(
                 user_id=user_id,
                 cycle_id=cycle_id,

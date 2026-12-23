@@ -37,7 +37,10 @@ def evaluate_pretransport(db: Any, *, expression_id: int, expected: Dict[str, An
             return result(False, "will_delivery_recipient_mismatch")
         if expression["scope_kind"] != "relation":
             return result(True, None)
-        if expression["capability_key"] != "relacionar_proactive_message":
+        if expression["capability_key"] not in (
+            "relacionar_proactive_message",
+            "expressar_text_artifact",
+        ):
             return result(False, "relational_capability_not_authorized")
         if expression.get("consent_status_at_gate") != "granted":
             return result(False, "relation_consent_at_prepare_missing")

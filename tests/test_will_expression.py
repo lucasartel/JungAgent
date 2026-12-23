@@ -92,7 +92,12 @@ def test_blocked_capability_does_not_prepare_or_discharge() -> None:
     assert "proactive_executor_unavailable" in ledger[0][0]
 
 
-def test_blocked_free_text_reason_is_normalized_and_replay_repairs_ledger() -> None:
+def test_blocked_free_text_reason_is_normalized_and_replay_repairs_ledger(monkeypatch) -> None:
+    import engines.will_expression as will_expression_mod
+
+    monkeypatch.setitem(
+        will_expression_mod.CAPABILITY_BY_WILL, "expressar", "expressar_visual_artifact"
+    )
     engine = _engine()
     result = engine.prepare(
         user_id="user-a", cycle_id="2026-09-04", will_name="expressar",

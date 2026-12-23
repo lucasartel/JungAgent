@@ -23,6 +23,11 @@ CAPABILITIES: Dict[str, Dict[str, str]] = {
         "gate_level": "admin_communicate",
         "cost_class": "paid_image_generation",
     },
+    "expressar_text_artifact": {
+        "will_name": "expressar",
+        "gate_level": "admin_communicate",
+        "cost_class": "text_expression",
+    },
     "relacionar_proactive_message": {
         "will_name": "relacionar",
         "gate_level": "admin_communicate",
@@ -30,6 +35,7 @@ CAPABILITIES: Dict[str, Dict[str, str]] = {
     },
 }
 CAPABILITY_BY_WILL = {item["will_name"]: key for key, item in CAPABILITIES.items()}
+CAPABILITY_BY_WILL["expressar"] = "expressar_text_artifact"
 ALLOWED_BLOCKED_FAILURE_CODES = frozenset({
     "world_refresh_global_scope_only",
     "relation_not_registered",
