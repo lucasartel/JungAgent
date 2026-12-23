@@ -118,7 +118,10 @@ def test_blocked_free_text_reason_is_normalized_and_replay_repairs_ledger(monkey
         prepare_capability=lambda _capability: pytest.fail("replay must not prepare"),
     )
     assert repeated["reused"] is True
-    assert repeated["action_summary"] == "private free text must stay outside ledger"
+    assert repeated["action_summary"] == "capability_blocked"
+    assert repeated["expression"]["reason"] == "capability_blocked"
+    assert repeated["failure_code"] == "capability_blocked"
+    assert "private free text" not in str(repeated)
     assert repeated["will_decision"]["reason"] == "capability_blocked"
     row = engine.db.conn.execute(
         "SELECT envelope_json FROM agent_will_decisions WHERE source_id = ?", (expression_id,),

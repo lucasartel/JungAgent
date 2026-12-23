@@ -324,3 +324,256 @@ def test_expressar_text_artifact_isolates_two_instances_and_rechecks_consent_pre
     )
     assert denied_visual["allowed"] is False
     assert denied_visual["reason"] == "relational_capability_not_authorized"
+
+
+def _ensure_hobby_source_tables(db) -> None:
+    db.conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            agent_instance TEXT,
+            relation_id TEXT,
+            user_input TEXT,
+            ai_response TEXT,
+            timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS agent_dreams (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            agent_instance TEXT,
+            origin_relation_id TEXT,
+            symbolic_theme TEXT,
+            extracted_insight TEXT,
+            dream_content TEXT,
+            image_url TEXT
+        );
+        CREATE TABLE IF NOT EXISTS rumination_insights (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            agent_instance TEXT,
+            relation_id TEXT,
+            symbol_content TEXT,
+            question_content TEXT,
+            full_message TEXT
+        );
+        """
+    )
+    db.conn.commit()
+
+
+def test_build_inspirations_real_flow_isolates_instances_and_relations_for_same_user(
+    tmp_path, monkeypatch
+):
+    import hobby_art_engine as hae
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "IMAGE_GENERATION_ENABLED", False)
+    monkeypatch.setattr(hae, "IMAGE_GENERATION_ENABLED", False)
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_openbot")
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", "admin-shared")
+
+    db = _db(tmp_path)
+    _ensure_hobby_source_tables(db)
+    db.conn.execute(
+        "INSERT OR REPLACE INTO users (user_id, user_name, platform, platform_id) VALUES (?, ?, 'openbot', ?)",
+        ("admin-shared", "Admin", "chat-shared"),
+    )
+    # Seed legacy-admin (relation_id IS NULL) rows across v1, NULL, and v2, plus relation rows for the SAME user.
+    db.conn.executemany(
+        "INSERT INTO conversations (user_id, user_name, agent_instance, relation_id, user_input, ai_response, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("admin-shared", "Admin", "jung_v1", None, "CONV_V1_GLOBAL", "RESP_V1_GLOBAL", "2026-12-23 10:00:00"),
+            ("admin-shared", "Admin", None, None, "CONV_NULL_LEGACY", "RESP_NULL_LEGACY", "2026-12-23 10:01:00"),
+            ("admin-shared", "Admin", "jung_openbot", None, "CONV_V2_GLOBAL", "RESP_V2_GLOBAL", "2026-12-23 10:02:00"),
+            ("admin-shared", "Admin", "jung_v1", "rel-v1", "CONV_V1_REL", "RESP_V1_REL", "2026-12-23 10:03:00"),
+            ("admin-shared", "Admin", "jung_openbot", "rel-v2", "CONV_V2_REL", "RESP_V2_REL", "2026-12-23 10:04:00"),
+        ],
+    )
+    db.conn.executemany(
+        "INSERT INTO agent_dreams (user_id, agent_instance, origin_relation_id, symbolic_theme, extracted_insight, dream_content) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("admin-shared", None, None, "DREAM_NULL_LEGACY", "RES_NULL", "body"),
+            ("admin-shared", "jung_v1", None, "DREAM_V1_GLOBAL", "RES_V1", "body"),
+            ("admin-shared", "jung_openbot", None, "DREAM_V2_GLOBAL", "RES_V2", "body"),
+            ("admin-shared", "jung_v1", "rel-v1", "DREAM_V1_REL", "RES_V1_REL", "body"),
+            ("admin-shared", "jung_openbot", "rel-v2", "DREAM_V2_REL", "RES_V2_REL", "body"),
+        ],
+    )
+    db.conn.executemany(
+        "INSERT INTO rumination_insights (user_id, agent_instance, relation_id, symbol_content, question_content, full_message) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("admin-shared", None, None, "RUM_NULL_LEGACY", "q", "m"),
+            ("admin-shared", "jung_v1", None, "RUM_V1_GLOBAL", "q", "m"),
+            ("admin-shared", "jung_openbot", None, "RUM_V2_GLOBAL", "q", "m"),
+            ("admin-shared", "jung_v1", "rel-v1", "RUM_V1_REL", "q", "m"),
+            ("admin-shared", "jung_openbot", "rel-v2", "RUM_V2_REL", "q", "m"),
+        ],
+    )
+    db.conn.commit()
+
+    captured = {}
+
+    def _capture_compose(self, inspirations):
+        captured[self.agent_instance] = inspirations
+        return {
+            "title": f"Titulo {self.agent_instance}",
+            "summary": f"Sonho={inspirations['dream']['theme']} Conv={inspirations['conversations']}",
+        }
+
+    monkeypatch.setattr(HobbyArtEngine, "_compose_textual_art_payload", _capture_compose)
+    monkeypatch.setattr(
+        HobbyArtEngine,
+        "_generate_image_with_openrouter",
+        lambda *_a, **_k: pytest.fail("must not call image generator"),
+    )
+
+    # Do NOT mock _build_inspirations — run real SQLite queries for legacy admin on both instances.
+    v2_result = HobbyArtEngine(db, agent_instance="jung_openbot").generate_cycle_art(
+        "admin-shared",
+        CYCLE,
+        {"atmosphere": "serena"},
+        scope={"agent_instance": "jung_openbot", "scope_kind": "global", "relation_id": None},
+        text_only=True,
+    )
+    assert v2_result["success"] is True
+    v2_insp = repr(captured["jung_openbot"])
+    assert "CONV_V2_GLOBAL" in v2_insp
+    assert "DREAM_V2_GLOBAL" in v2_insp
+    assert "RUM_V2_GLOBAL" in v2_insp
+    for forbidden in (
+        "CONV_V1_GLOBAL",
+        "CONV_NULL_LEGACY",
+        "CONV_V1_REL",
+        "CONV_V2_REL",
+        "DREAM_V1_GLOBAL",
+        "DREAM_NULL_LEGACY",
+        "DREAM_V1_REL",
+        "DREAM_V2_REL",
+        "RUM_V1_GLOBAL",
+        "RUM_NULL_LEGACY",
+        "RUM_V1_REL",
+        "RUM_V2_REL",
+    ):
+        assert forbidden not in v2_insp, f"v2 leaked {forbidden}"
+        assert forbidden not in v2_result["summary"], f"v2 summary leaked {forbidden}"
+
+    v1_result = HobbyArtEngine(db, agent_instance="jung_v1").generate_cycle_art(
+        "admin-shared",
+        CYCLE,
+        {"atmosphere": "serena"},
+        scope={"agent_instance": "jung_v1", "scope_kind": "global", "relation_id": None},
+        text_only=True,
+    )
+    assert v1_result["success"] is True
+    v1_insp = repr(captured["jung_v1"])
+    assert "CONV_V1_GLOBAL" in v1_insp
+    assert "DREAM_V1_GLOBAL" in v1_insp
+    assert "RUM_V1_GLOBAL" in v1_insp
+    for forbidden in (
+        "CONV_V2_GLOBAL",
+        "CONV_V2_REL",
+        "CONV_V1_REL",
+        "DREAM_V2_GLOBAL",
+        "DREAM_V2_REL",
+        "DREAM_V1_REL",
+        "RUM_V2_GLOBAL",
+        "RUM_V2_REL",
+        "RUM_V1_REL",
+    ):
+        assert forbidden not in v1_insp, f"v1 leaked {forbidden}"
+        assert forbidden not in v1_result["summary"], f"v1 summary leaked {forbidden}"
+
+
+def test_generate_cycle_art_text_only_redacts_exception_text_and_logs(tmp_path, monkeypatch, caplog):
+    import logging
+
+    import hobby_art_engine as hae
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "IMAGE_GENERATION_ENABLED", False)
+    monkeypatch.setattr(hae, "IMAGE_GENERATION_ENABLED", False)
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", "admin-shared")
+
+    db = _db(tmp_path)
+    _ensure_hobby_source_tables(db)
+    secret = "segredo_privado_do_usuario_XYZ"
+
+    def _boom(self, _inspirations):
+        raise RuntimeError(f"falha interna contendo {secret}")
+
+    monkeypatch.setattr(HobbyArtEngine, "_compose_textual_art_payload", _boom)
+
+    with caplog.at_level(logging.WARNING):
+        result = HobbyArtEngine(db, agent_instance="jung_openbot").generate_cycle_art(
+            "admin-shared",
+            CYCLE,
+            {"atmosphere": "serena"},
+            scope={"agent_instance": "jung_openbot", "scope_kind": "global", "relation_id": None},
+            text_only=True,
+        )
+
+    assert result["success"] is False
+    assert result["status"] == "text_payload_failed"
+    assert result["reason"] == "text_payload_failed"
+    assert secret not in str(result)
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret not in logs
+    assert "error_type=RuntimeError" in logs
+
+
+def test_blocked_result_pulse_and_event_sanitize_private_reason(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    rel_v1 = _seed_instance_with_expressar(db, "jung_v1", "lucas-v1", platform_id="chat-v1")
+    _stub_recalculate(monkeypatch)
+    secret_reason = "segredo_privado_motivo_legado"
+
+    engine = WillExpressionEngine(db)
+    created, _ = engine._create(
+        {"agent_instance": "jung_v1", "scope_kind": "relation", "relation_id": rel_v1},
+        "lucas-v1",
+        CYCLE,
+        "expressar",
+        "expressar_text_artifact",
+        f"jung_v1:relation:{rel_v1}:lucas-v1:{CYCLE}:expressar:expressar_text_artifact",
+        {"will_name": "expressar"},
+    )
+    engine._finish_preparation(created["id"], "blocked", secret_reason, secret_reason)
+
+    direct = engine.prepare(
+        user_id="lucas-v1",
+        cycle_id=CYCLE,
+        will_name="expressar",
+        scope={"agent_instance": "jung_v1", "scope_kind": "relation", "relation_id": rel_v1},
+        prepare_capability=lambda _cap: pytest.fail("replay must not prepare"),
+    )
+    assert direct["status"] == "blocked"
+    assert direct["action_summary"] == "capability_blocked"
+    assert direct["expression"]["reason"] == "capability_blocked"
+    assert direct["failure_code"] == "capability_blocked"
+    assert direct["will_decision"]["reason"] == "capability_blocked"
+    assert secret_reason not in str(direct)
+
+    from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+    pulse_result = WillPressureEngine(_InstanceDatabaseView(db, "jung_v1"), agent_instance="jung_v1").run_pulse(
+        "lucas-v1",
+        "will_pulse_scheduler",
+        object(),
+        relation_id=rel_v1,
+        agent_instance="jung_v1",
+        scope_kind="relation",
+    )
+    assert pulse_result["status"] == "blocked"
+    assert pulse_result["reason"] == "capability_blocked"
+    assert pulse_result["action_summary"] == "capability_blocked"
+    assert pulse_result["expression"]["reason"] == "capability_blocked"
+    assert secret_reason not in str(pulse_result)
+
+    event_row = db.conn.execute(
+        "SELECT status, action_summary FROM agent_will_pulse_events WHERE id = ?",
+        (pulse_result["event_id"],),
+    ).fetchone()
+    assert tuple(event_row) == ("blocked", "capability_blocked")
+    assert secret_reason not in str(tuple(event_row))
