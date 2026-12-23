@@ -843,10 +843,11 @@ def test_action_templates_and_guards_prevent_cross_instance_writes(tmp_path, mon
     master = {"role": "master"}
     routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform"), master)
     routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform", instance="jung_v1"), master)
-    with pytest.raises(HTTPException) as exc:
+    routes_http_exc = (HTTPException, routes_mod.HTTPException)
+    with pytest.raises(routes_http_exc) as exc:
         routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform", instance="jung_openbot"), master)
     assert exc.value.status_code == 400
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(routes_http_exc) as exc:
         routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform", instance="invalid_id"), master)
     assert exc.value.status_code == 404
 
