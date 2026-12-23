@@ -675,3 +675,182 @@ def test_will_expressions_template_and_route_are_read_only():
     assert '@router.post("/will-expressions"' not in routes_src
     assert '@router.delete("/will-expressions"' not in routes_src
     assert '@router.patch("/will-expressions"' not in routes_src
+
+
+def test_will_screens_isolate_other_user_rows_with_and_without_relation_on_same_instance(monkeypatch):
+    """Two users on the same instance (with and without Relation): only ADMIN_USER_ID rows appear."""
+    db = _setup(monkeypatch)
+    try:
+        _seed_relation(db, "rel-admin-v1", "jung_v1", ADMIN_USER_ID)
+        _seed_relation(db, "rel-other-v1", "jung_v1", "other-user")
+
+        # agent_will_states: admin (NULL + rel), other-user (NULL + own rel + spoofed admin rel)
+        db.conn.executemany(
+            """
+            INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, relation_id, created_at, updated_at)
+            VALUES (?, ?, 'will', 'generated', ?, ?, ?, ?)
+            """,
+            [
+                (ADMIN_USER_ID, "admin-null", "jung_v1", None, "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                (ADMIN_USER_ID, "admin-rel", "jung_v1", "rel-admin-v1", "2026-12-23 10:00:00", "2026-12-23 10:00:00"),
+                ("other-user", "other-null", "jung_v1", None, "2026-12-23 11:00:00", "2026-12-23 11:00:00"),
+                ("other-user", "other-rel", "jung_v1", "rel-other-v1", "2026-12-23 12:00:00", "2026-12-23 12:00:00"),
+                ("other-user", "other-spoofed-rel", "jung_v1", "rel-admin-v1", "2026-12-23 13:00:00", "2026-12-23 13:00:00"),
+                # Also on an instance without any admin relation (no_relation scope).
+                (ADMIN_USER_ID, "norel-admin-null", "jung_norel", None, "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                ("other-user", "norel-other-null", "jung_norel", None, "2026-12-23 11:00:00", "2026-12-23 11:00:00"),
+            ],
+        )
+        # agent_will_pressure_state: newest row belongs to other-user with relation_id IS NULL!
+        db.conn.executemany(
+            """
+            INSERT INTO agent_will_pressure_state (user_id, cycle_id, saber_pressure, dominant_pressure, agent_instance, relation_id, created_at, updated_at)
+            VALUES (?, ?, ?, 'saber', ?, ?, ?, ?)
+            """,
+            [
+                (ADMIN_USER_ID, "admin-pressure-null", 15, "jung_v1", None, "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                (ADMIN_USER_ID, "admin-pressure-rel", 60, "jung_v1", "rel-admin-v1", "2026-12-23 10:00:00", "2026-12-23 10:00:00"),
+                ("other-user", "other-pressure-null", 99, "jung_v1", None, "2026-12-23 14:00:00", "2026-12-23 14:00:00"),
+                ("other-user", "other-pressure-rel", 98, "jung_v1", "rel-other-v1", "2026-12-23 15:00:00", "2026-12-23 15:00:00"),
+                (ADMIN_USER_ID, "norel-admin-pressure", 22, "jung_norel", None, "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                ("other-user", "norel-other-pressure", 97, "jung_norel", None, "2026-12-23 15:00:00", "2026-12-23 15:00:00"),
+            ],
+        )
+        # agent_will_pulse_events
+        db.conn.executemany(
+            """
+            INSERT INTO agent_will_pulse_events (user_id, cycle_id, winning_will, status, agent_instance, relation_id, created_at, updated_at)
+            VALUES (?, ?, 'saber', 'completed', ?, ?, ?, ?)
+            """,
+            [
+                (ADMIN_USER_ID, "admin-pulse-null", "jung_v1", None, "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                (ADMIN_USER_ID, "admin-pulse-rel", "jung_v1", "rel-admin-v1", "2026-12-23 10:00:00", "2026-12-23 10:00:00"),
+                ("other-user", "other-pulse-null", "jung_v1", None, "2026-12-23 14:00:00", "2026-12-23 14:00:00"),
+                ("other-user", "other-pulse-rel", "jung_v1", "rel-other-v1", "2026-12-23 15:00:00", "2026-12-23 15:00:00"),
+                ("other-user", "other-pulse-spoofed", "jung_v1", "rel-admin-v1", "2026-12-23 16:00:00", "2026-12-23 16:00:00"),
+                (ADMIN_USER_ID, "norel-admin-pulse", "jung_norel", None, "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                ("other-user", "norel-other-pulse", "jung_norel", None, "2026-12-23 15:00:00", "2026-12-23 15:00:00"),
+            ],
+        )
+        # will_expressions + will_delivery_outbox
+        db.conn.executemany(
+            """
+            INSERT INTO will_expressions (
+                id, agent_instance, relation_id, scope_kind, user_id, cycle_id,
+                will_name, capability_key, gate_level, cost_class, idempotency_key,
+                status, reason, intent_json, prepared_payload_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'saber', 'saber_world_refresh', 'admin_communicate', 'world_refresh', ?, 'delivered', NULL, '{}', '{}', ?, ?)
+            """,
+            [
+                (1, "jung_v1", None, "global", ADMIN_USER_ID, "expr-admin-null", "k-a-null", "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                (2, "jung_v1", "rel-admin-v1", "relation", ADMIN_USER_ID, "expr-admin-rel", "k-a-rel", "2026-12-23 10:00:00", "2026-12-23 10:00:00"),
+                (3, "jung_v1", None, "global", "other-user", "expr-other-null", "k-o-null", "2026-12-23 11:00:00", "2026-12-23 11:00:00"),
+                (4, "jung_v1", "rel-other-v1", "relation", "other-user", "expr-other-rel", "k-o-rel", "2026-12-23 12:00:00", "2026-12-23 12:00:00"),
+                (5, "jung_v1", "rel-admin-v1", "relation", "other-user", "expr-other-spoofed", "k-o-spoof", "2026-12-23 13:00:00", "2026-12-23 13:00:00"),
+                (6, "jung_norel", None, "global", ADMIN_USER_ID, "expr-norel-admin", "k-na", "2026-12-23 09:00:00", "2026-12-23 09:00:00"),
+                (7, "jung_norel", None, "global", "other-user", "expr-norel-other", "k-no", "2026-12-23 11:00:00", "2026-12-23 11:00:00"),
+            ],
+        )
+        db.conn.executemany(
+            """
+            INSERT INTO will_delivery_outbox (
+                id, agent_instance, will_expression_id, will_name, cycle_id,
+                payload_json, status, claimed_by, created_at, delivered_at, receipt_json, failure_reason
+            ) VALUES (?, ?, ?, 'saber', ?, ?, 'delivered', 'openbot-worker', ?, ?, '{"transport":"openbot"}', NULL)
+            """,
+            [
+                (10, "jung_v1", 1, "expr-admin-null", json.dumps({"text": "ADMIN_NULL_TEXT"}), "2026-12-23 09:01:00", "2026-12-23 09:02:00"),
+                (11, "jung_v1", 2, "expr-admin-rel", json.dumps({"text": "ADMIN_REL_TEXT"}), "2026-12-23 10:01:00", "2026-12-23 10:02:00"),
+                (12, "jung_v1", 3, "expr-other-null", json.dumps({"text": "OTHER_NULL_SECRET"}), "2026-12-23 11:01:00", "2026-12-23 11:02:00"),
+                (13, "jung_v1", 4, "expr-other-rel", json.dumps({"text": "OTHER_REL_SECRET"}), "2026-12-23 12:01:00", "2026-12-23 12:02:00"),
+                (14, "jung_v1", 5, "expr-other-spoofed", json.dumps({"text": "OTHER_SPOOFED_SECRET"}), "2026-12-23 13:01:00", "2026-12-23 13:02:00"),
+                (15, "jung_norel", 6, "expr-norel-admin", json.dumps({"text": "NOREL_ADMIN_TEXT"}), "2026-12-23 09:01:00", "2026-12-23 09:02:00"),
+                (16, "jung_norel", 7, "expr-norel-other", json.dumps({"text": "NOREL_OTHER_SECRET"}), "2026-12-23 11:01:00", "2026-12-23 11:02:00"),
+            ],
+        )
+        db.conn.commit()
+        master = {"role": "master"}
+
+        # /admin/research on jung_v1 (with admin relation)
+        will_v1 = asyncio.run(
+            research_lab_dashboards.research_dashboard(
+                _FakeRequest("/admin/research", {"agent_instance": "jung_v1"}),
+                admin=master,
+            )
+        )
+        assert {s["cycle_id"] for s in will_v1["will_states"]} == {"admin-null", "admin-rel"}
+        assert will_v1["will_stats"]["total_states"] == 2
+        assert will_v1["will_stats"]["distinct_cycles"] == 2
+        assert will_v1["latest_pressure"]["cycle_id"] == "admin-pressure-rel"
+        assert {p["cycle_id"] for p in will_v1["pulse_events"]} == {"admin-pulse-null", "admin-pulse-rel"}
+        assert will_v1["pressure_stats"]["total_pulse_events"] == 2
+        assert will_v1["pressure_stats"]["completed_actions"] == 2
+
+        # /admin/research on jung_norel (no_relation scope: relation_id IS NULL only)
+        will_norel = asyncio.run(
+            research_lab_dashboards.research_dashboard(
+                _FakeRequest("/admin/research", {"agent_instance": "jung_norel"}),
+                admin=master,
+            )
+        )
+        assert {s["cycle_id"] for s in will_norel["will_states"]} == {"norel-admin-null"}
+        assert will_norel["will_stats"]["total_states"] == 1
+        assert will_norel["latest_pressure"]["cycle_id"] == "norel-admin-pressure"
+        assert {p["cycle_id"] for p in will_norel["pulse_events"]} == {"norel-admin-pulse"}
+        assert will_norel["pressure_stats"]["total_pulse_events"] == 1
+
+        # /admin/will-expressions on jung_v1
+        expr_v1 = asyncio.run(
+            research_lab_dashboards.will_expressions_dashboard(
+                _FakeRequest("/admin/will-expressions", {"agent_instance": "jung_v1"}),
+                admin=master,
+            )
+        )
+        assert [e["id"] for e in expr_v1["expressions"]] == [2, 1]
+        assert expr_v1["expression_scope_counts"] == {"relation": 1, "no_relation": 1}
+        assert [o["id"] for o in expr_v1["outbox_items"]] == [11, 10]
+        assert {o["payload_text"] for o in expr_v1["outbox_items"]} == {"ADMIN_NULL_TEXT", "ADMIN_REL_TEXT"}
+        assert expr_v1["outbox_scope_counts"] == {"relation": 1, "no_relation": 1}
+        dumped_v1 = json.dumps(expr_v1["outbox_items"])
+        for secret in ("OTHER_NULL_SECRET", "OTHER_REL_SECRET", "OTHER_SPOOFED_SECRET"):
+            assert secret not in dumped_v1
+
+        # /admin/will-expressions on jung_norel
+        expr_norel = asyncio.run(
+            research_lab_dashboards.will_expressions_dashboard(
+                _FakeRequest("/admin/will-expressions", {"agent_instance": "jung_norel"}),
+                admin=master,
+            )
+        )
+        assert [e["id"] for e in expr_norel["expressions"]] == [6]
+        assert [o["id"] for o in expr_norel["outbox_items"]] == [15]
+        assert expr_norel["outbox_items"][0]["payload_text"] == "NOREL_ADMIN_TEXT"
+        assert "NOREL_OTHER_SECRET" not in json.dumps(expr_norel["outbox_items"])
+    finally:
+        db.conn.close()
+
+
+def test_admin_user_clause_and_empty_admin_id_fail_closed(monkeypatch):
+    # Missing user_id column fails closed.
+    assert research_lab_dashboards._admin_user_clause({"id", "agent_instance"}) == (" AND 1 = 0", ())
+    assert research_lab_dashboards._admin_user_clause({"id", "user_id"}, prefix="e.") == (
+        " AND e.user_id = ?",
+        (ADMIN_USER_ID,),
+    )
+
+    # Empty ADMIN_USER_ID fails closed with 403 in both handlers and 1 = 0 in clause helper.
+    db = _setup(monkeypatch)
+    try:
+        monkeypatch.setattr(instance_config, "ADMIN_USER_ID", "   ")
+        assert research_lab_dashboards._admin_user_clause({"id", "user_id"}) == (" AND 1 = 0", ())
+        for handler_name, path in (
+            ("research_dashboard", "/admin/research"),
+            ("will_expressions_dashboard", "/admin/will-expressions"),
+        ):
+            handler = getattr(research_lab_dashboards, handler_name)
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(handler(_FakeRequest(path, {"agent_instance": "jung_v1"}), admin={"role": "master"}))
+            assert exc.value.status_code == 403
+            assert exc.value.detail == "consent_gate_unavailable_for_relation_scope"
+    finally:
+        db.conn.close()

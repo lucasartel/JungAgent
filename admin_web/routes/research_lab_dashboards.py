@@ -146,10 +146,16 @@ def _resolve_admin_will_scope(db, instance: str):
     from instance_config import ADMIN_USER_ID
     from core.db.relation_scope import resolve_personal_export_scope
 
+    admin_user_id = str(ADMIN_USER_ID or "").strip()
+    if not admin_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="consent_gate_unavailable_for_relation_scope",
+        )
     try:
         return resolve_personal_export_scope(
             db,
-            ADMIN_USER_ID,
+            admin_user_id,
             agent_instance=instance,
         )
     except ValueError as exc:
@@ -159,6 +165,16 @@ def _resolve_admin_will_scope(db, instance: str):
             status_code=403,
             detail="consent_gate_unavailable_for_relation_scope",
         ) from exc
+
+
+def _admin_user_clause(cols, *, prefix: str = "") -> tuple[str, tuple[str, ...]]:
+    """Fail-closed owner filter restricting Will/outbox reads to ADMIN_USER_ID."""
+    from instance_config import ADMIN_USER_ID
+
+    admin_user_id = str(ADMIN_USER_ID or "").strip()
+    if not admin_user_id or "user_id" not in cols:
+        return " AND 1 = 0", ()
+    return f" AND {prefix}user_id = ?", (admin_user_id,)
 
 
 def _tag_will_scope(row: Dict) -> Dict:
@@ -237,6 +253,7 @@ async def research_dashboard(
     will_scope = _resolve_admin_will_scope(db, instance)
 
     will_cols = _table_columns(cursor, "agent_will_states")
+    will_user_sql, will_user_params = _admin_user_clause(will_cols)
     will_clause, will_clause_params = personal_scope_clause(
         cursor,
         table="agent_will_states",
@@ -246,10 +263,11 @@ async def research_dashboard(
     will_strict, will_strict_params = strict_instance_clause(
         cursor, "agent_will_states", instance
     )
-    will_clause += will_strict
-    will_clause_params = (*will_clause_params, *will_strict_params)
+    will_clause = will_user_sql + will_clause + will_strict
+    will_clause_params = (*will_user_params, *will_clause_params, *will_strict_params)
 
     pressure_cols = _table_columns(cursor, "agent_will_pressure_state")
+    pressure_user_sql, pressure_user_params = _admin_user_clause(pressure_cols)
     pressure_clause, pressure_clause_params = personal_scope_clause(
         cursor,
         table="agent_will_pressure_state",
@@ -259,10 +277,15 @@ async def research_dashboard(
     pressure_strict, pressure_strict_params = strict_instance_clause(
         cursor, "agent_will_pressure_state", instance
     )
-    pressure_clause += pressure_strict
-    pressure_clause_params = (*pressure_clause_params, *pressure_strict_params)
+    pressure_clause = pressure_user_sql + pressure_clause + pressure_strict
+    pressure_clause_params = (
+        *pressure_user_params,
+        *pressure_clause_params,
+        *pressure_strict_params,
+    )
 
     pulse_cols = _table_columns(cursor, "agent_will_pulse_events")
+    pulse_user_sql, pulse_user_params = _admin_user_clause(pulse_cols)
     pulse_clause, pulse_clause_params = personal_scope_clause(
         cursor,
         table="agent_will_pulse_events",
@@ -272,8 +295,8 @@ async def research_dashboard(
     pulse_strict, pulse_strict_params = strict_instance_clause(
         cursor, "agent_will_pulse_events", instance
     )
-    pulse_clause += pulse_strict
-    pulse_clause_params = (*pulse_clause_params, *pulse_strict_params)
+    pulse_clause = pulse_user_sql + pulse_clause + pulse_strict
+    pulse_clause_params = (*pulse_user_params, *pulse_clause_params, *pulse_strict_params)
 
     cursor.execute(
         f"""
@@ -571,6 +594,7 @@ async def will_expressions_dashboard(
 
     expressions = []
     if expr_cols:
+        expr_user_sql, expr_user_params = _admin_user_clause(expr_cols)
         expr_scope_sql, expr_scope_params = personal_scope_clause(
             cursor,
             table="will_expressions",
@@ -593,11 +617,11 @@ async def will_expressions_dashboard(
                 datetime(created_at, 'localtime') as created_at,
                 datetime(updated_at, 'localtime') as updated_at
             FROM will_expressions
-            WHERE 1 = 1{expr_scope_sql}{expr_strict_sql}
+            WHERE 1 = 1{expr_user_sql}{expr_scope_sql}{expr_strict_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,
-            (*expr_scope_params, *expr_strict_params, _WILL_EXPRESSIONS_LIMIT),
+            (*expr_user_params, *expr_scope_params, *expr_strict_params, _WILL_EXPRESSIONS_LIMIT),
         )
         for row in cursor.fetchall():
             item = dict(row)
@@ -610,9 +634,11 @@ async def will_expressions_dashboard(
             expressions.append(_tag_will_scope(item))
 
     outbox_items = []
-    # Outbox não possui relation_id próprio: exige INNER JOIN fail-closed com
-    # will_expressions da mesma instância e sob o mesmo escopo de Relation.
+    # Outbox não possui user_id nem relation_id próprios: exige INNER JOIN
+    # fail-closed com will_expressions da mesma instância, do mesmo admin
+    # (e.user_id = ADMIN_USER_ID) e sob o mesmo escopo de Relation.
     if outbox_cols and {"id", "agent_instance"}.issubset(expr_cols):
+        out_expr_user_sql, out_expr_user_params = _admin_user_clause(expr_cols, prefix="e.")
         out_expr_sql, out_expr_params = personal_scope_clause(
             cursor,
             table="will_expressions",
@@ -645,12 +671,13 @@ async def will_expressions_dashboard(
             INNER JOIN will_expressions e
                 ON e.id = o.will_expression_id
                AND e.agent_instance = o.agent_instance
-            WHERE o.agent_instance = ?{out_expr_sql}{out_expr_strict}{out_strict}
+            WHERE o.agent_instance = ?{out_expr_user_sql}{out_expr_sql}{out_expr_strict}{out_strict}
             ORDER BY o.created_at DESC, o.id DESC
             LIMIT ?
             """,
             (
                 instance,
+                *out_expr_user_params,
                 *out_expr_params,
                 *out_expr_strict_params,
                 *out_strict_params,

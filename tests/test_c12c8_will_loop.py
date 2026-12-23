@@ -224,6 +224,7 @@ def _research_dashboard(conn):
     tree = ast.parse(source)
     helper_names = {
         "_resolve_admin_will_scope",
+        "_admin_user_clause",
         "_tag_will_scope",
         "_will_scope_counts",
         "research_dashboard",
@@ -349,6 +350,7 @@ def test_t2_20_research_dashboard_counts_stay_in_legacy_quarantine(monkeypatch):
     import instance_config
 
     monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", ADMIN_USER)
     conn = _dashboard_fixture()
     dashboard = _research_dashboard(conn)
     response = asyncio.run(dashboard(request=SimpleNamespace(), admin=None))
