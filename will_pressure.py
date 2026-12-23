@@ -844,7 +844,11 @@ ESTADO QUALITATIVO:
 }, ensure_ascii=False)}
 """
         try:
-            raw = get_llm_response(prompt, temperature=0.2, max_tokens=180)
+            # OpenRouter applies a 1024-token floor to Anthropic reasoning budgets;
+            # 180 tokens guaranteed empty/truncated arbitration payloads.
+            raw = get_llm_response(
+                prompt, temperature=0.2, max_tokens=1600, reasoning_effort="low"
+            )
             cleaned = (raw or "").strip()
             if cleaned.startswith("```json"):
                 cleaned = cleaned[7:]
