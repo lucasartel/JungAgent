@@ -207,3 +207,52 @@ def test_execute_phase_skips_telegram_notifications_by_default_and_after_migrati
     db._init_agent_instances_schema()
     assert db.get_agent_instance("explicit_on")["telegram_phase_notifications_enabled"] == 1
     assert _run_with_spy("explicit_on", "world") == [("phase", "world"), ("knowledge", "world")]
+
+
+def test_consecutive_failures_with_channel_disabled_send_nothing_and_call_no_llm(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+    from unittest.mock import patch
+
+    from consciousness_loop import CONSECUTIVE_FAILURE_ALERT_THRESHOLD, ConsciousnessLoopManager
+    from tests.m2_transport_identity_support import _db
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    db = _db(tmp_path)
+    db.register_agent_instance(
+        instance_id="jung_v1", display_name="Jung v1", host_kind="native"
+    )
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    db.conn.execute(
+        "INSERT OR REPLACE INTO users (user_id, user_name, platform_id) VALUES (?, ?, ?)",
+        ("admin", "Admin", "12345"),
+    )
+    db.conn.commit()
+
+    http_calls = []
+    llm_calls = []
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.post = lambda *a, **kw: http_calls.append(("post", a, kw))
+    fake_httpx.get = lambda *a, **kw: http_calls.append(("get", a, kw))
+
+    fake_llm_mod = types.ModuleType("llm_providers")
+    fake_llm_mod.create_llm_provider = lambda *a, **kw: llm_calls.append((a, kw))
+
+    manager = ConsciousnessLoopManager(db, agent_instance="jung_v1")
+    manager.admin_user_id = "admin"
+    manager._count_consecutive_phase_failures = (
+        lambda _phase: CONSECUTIVE_FAILURE_ALERT_THRESHOLD - 1
+    )
+    manager._run_identity_phase = lambda _result: (_ for _ in ()).throw(
+        RuntimeError("synthetic failure")
+    )
+
+    with patch.dict(sys.modules, {"httpx": fake_httpx, "llm_providers": fake_llm_mod}):
+        result = manager.execute_phase("identity", "2026-12-23-cycle", notify_admin=False)
+
+    assert result["status"] == "failed"
+    assert http_calls == []
+    assert llm_calls == []
