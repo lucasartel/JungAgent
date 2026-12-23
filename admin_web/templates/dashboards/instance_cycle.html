@@ -12,18 +12,43 @@
     "partial_success": "Parcial", "failed": "Falhou", "skipped": "Ignorada",
     "satisfied_by_will": "Atendida pela vontade", "placeholder": "Execução provisória"
 } %}
+{% set summary = cycle.summary or {} %}
 <section class="page-shell-v2" lang="pt-BR">
     <header class="page-header-v2"><div>
         <a href="{{ '/admin/instances' if is_master_admin else '/admin/org/dashboard' }}">Voltar às instâncias</a>
         <h1 class="page-title-v2">Ciclo circadiano de {{ cycle.display_name }}</h1>
         <p class="page-subtitle-v2">{{ cycle.instance_id }} · {{ status_labels.get(cycle.instance_status, "Estado desconhecido") }}</p>
     </div></header>
+    {% include "partials/instance_selector.html" %}
 
     {% if not cycle.loop_status %}
     <div class="notice-v2">Ainda não há estado do ciclo registrado para esta instância.</div>
     {% elif cycle.overdue %}
     <div class="notice-v2" role="status">A janela da última fase registrada venceu. A transição ainda não aparece no registro.</div>
     {% endif %}
+
+    <section class="metric-grid-v2 metric-grid-v2--quad">
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Último sonho</span>
+            <strong class="cell-primary-v2">{{ summary.last_dream_at or "Sem registro" }}</strong>
+            <p class="metric-note-v2">Total: {{ summary.dreams_total or 0 }}</p>
+        </article>
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Fragmentos</span>
+            <strong class="metric-value-v2">{{ summary.fragments_total or 0 }}</strong>
+            <p class="metric-note-v2">Não processados: {{ summary.fragments_unprocessed or 0 }}</p>
+        </article>
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Tensões</span>
+            <strong class="metric-value-v2">{{ summary.tensions_total or 0 }}</strong>
+            <p class="metric-note-v2">Abertas {{ summary.tensions_open or 0 }} · Amadurecendo {{ summary.tensions_maturing or 0 }} · Prontas {{ summary.tensions_ready or 0 }}</p>
+        </article>
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Insights</span>
+            <strong class="metric-value-v2">{{ summary.insights_total or 0 }}</strong>
+            <p class="metric-note-v2">Prontos {{ summary.insights_ready or 0 }} · Último: {{ summary.last_insight_at or "—" }}</p>
+        </article>
+    </section>
 
     {% if cycle.loop_status %}
     <section class="panel-v2">
@@ -42,15 +67,16 @@
     {% endif %}
 
     <section class="panel-v2">
-        <div class="panel-header-v2"><h2 class="panel-title-v2">Último resultado de cada fase</h2></div>
+        <div class="panel-header-v2"><h2 class="panel-title-v2">Último resultado e última falha de cada fase</h2></div>
         <div class="table-shell-v2">
             <table class="data-table-v2">
-                <thead><tr><th scope="col">Fase</th><th scope="col">Resultado</th><th scope="col">Ciclo</th><th scope="col">Horário</th></tr></thead>
+                <thead><tr><th scope="col">Fase</th><th scope="col">Resultado</th><th scope="col">Ciclo</th><th scope="col">Horário</th><th scope="col">Última falha</th></tr></thead>
                 <tbody>
                 {% for phase in cycle.phases %}
                     <tr><th scope="row">{{ phase_labels[phase.phase] }}</th>
                     <td>{{ status_labels.get(phase.status, "Resultado desconhecido" if phase.status else "Sem registro") }}</td>
-                    <td>{{ phase.cycle_id or "—" }}</td><td>{{ phase.recorded_at or "—" }}</td></tr>
+                    <td>{{ phase.cycle_id or "—" }}</td><td>{{ phase.recorded_at or "—" }}</td>
+                    <td>{% if phase.last_failed_at %}{{ phase.last_failed_at }}{% if phase.last_failed_cycle_id %} · {{ phase.last_failed_cycle_id }}{% endif %}{% if phase.last_failure_category %} · {{ phase.last_failure_category }}{% endif %}{% else %}—{% endif %}</td></tr>
                 {% endfor %}
                 </tbody>
             </table>

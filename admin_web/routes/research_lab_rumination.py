@@ -19,10 +19,18 @@ async def jung_lab_dashboard(
     """Dashboard do Sistema de Ruminação Cognitiva (Admin only)"""
     from instance_config import ADMIN_USER_ID
     from jung_rumination import RuminationEngine
+    from admin_web.instance_selector import (
+        effective_instance,
+        instance_nav_context,
+        resolve_selected_instance,
+        strict_instance_clause,
+    )
     import os
 
     db = get_db()
-    rumination = RuminationEngine(db, agent_instance=request.query_params.get("agent_instance"))
+    selected = resolve_selected_instance(db, request, admin)
+    instance = effective_instance(selected, db)
+    rumination = RuminationEngine(db, agent_instance=instance)
 
     # Buscar estatísticas gerais
     stats = rumination.get_stats(ADMIN_USER_ID)
@@ -52,13 +60,22 @@ async def jung_lab_dashboard(
         cursor, table="rumination_fragments", relation_id=dash_scope.relation_id,
         agent_instance=rumination._agent_instance(),
     )
+    frag_strict, frag_strict_params = strict_instance_clause(
+        cursor, "rumination_fragments", rumination._agent_instance()
+    )
     tens_sql, tens_params = personal_scope_clause(
         cursor, table="rumination_tensions", relation_id=dash_scope.relation_id,
         agent_instance=rumination._agent_instance(),
     )
+    tens_strict, tens_strict_params = strict_instance_clause(
+        cursor, "rumination_tensions", rumination._agent_instance()
+    )
     insi_sql, insi_params = personal_scope_clause(
         cursor, table="rumination_insights", relation_id=dash_scope.relation_id,
         agent_instance=rumination._agent_instance(),
+    )
+    insi_strict, insi_strict_params = strict_instance_clause(
+        cursor, "rumination_insights", rumination._agent_instance()
     )
     frag_rel = _col_or_null(_table_columns(cursor, "rumination_fragments"), "relation_id")
     tens_rel = _col_or_null(_table_columns(cursor, "rumination_tensions"), "relation_id")
@@ -70,10 +87,10 @@ async def jung_lab_dashboard(
         SELECT id, fragment_type, content, source_quote, emotional_weight,
                datetime(created_at, 'localtime') as created_at, {frag_rel}
         FROM rumination_fragments
-        WHERE user_id = ?{frag_sql}
+        WHERE user_id = ?{frag_sql}{frag_strict}
         ORDER BY created_at DESC
         LIMIT 10
-    """, (ADMIN_USER_ID, *frag_params))
+    """, (ADMIN_USER_ID, *frag_params, *frag_strict_params))
     fragments = _tag_scope([dict(row) for row in cursor.fetchall()])
 
     # Buscar tensões ativas
@@ -83,10 +100,10 @@ async def jung_lab_dashboard(
                datetime(first_detected_at, 'localtime') as created_at,
                datetime(last_revisited_at, 'localtime') as last_revisit, {tens_rel}
         FROM rumination_tensions
-        WHERE user_id = ? AND status != 'archived'{tens_sql}
+        WHERE user_id = ? AND status != 'archived'{tens_sql}{tens_strict}
         ORDER BY maturity_score DESC, first_detected_at DESC
         LIMIT 10
-    """, (ADMIN_USER_ID, *tens_params))
+    """, (ADMIN_USER_ID, *tens_params, *tens_strict_params))
     tensions = _tag_scope([dict(row) for row in cursor.fetchall()])
 
     # Buscar insights (ready e delivered)
@@ -95,10 +112,10 @@ async def jung_lab_dashboard(
                datetime(crystallized_at, 'localtime') as created_at,
                datetime(delivered_at, 'localtime') as delivered_at, {insi_rel}
         FROM rumination_insights
-        WHERE user_id = ?{insi_sql}
+        WHERE user_id = ?{insi_sql}{insi_strict}
         ORDER BY crystallized_at DESC
         LIMIT 10
-    """, (ADMIN_USER_ID, *insi_params))
+    """, (ADMIN_USER_ID, *insi_params, *insi_strict_params))
     insights = _tag_scope([dict(row) for row in cursor.fetchall()])
 
     scope_summary = {
@@ -118,6 +135,7 @@ async def jung_lab_dashboard(
             logger.warning(f"Erro ao ler rumination_scheduler.pid: {e}")
             scheduler_running = False
 
+    nav = instance_nav_context(db, request, admin, explicit=selected or "")
     return templates.TemplateResponse(
         "jung_lab.html",
         {
@@ -132,6 +150,8 @@ async def jung_lab_dashboard(
             "scheduler_running": scheduler_running,
             "scheduler_pid": scheduler_pid,
             "active_nav": "rumination",
+            "agent_instance": rumination._agent_instance(),
+            **nav,
         }
     )
 

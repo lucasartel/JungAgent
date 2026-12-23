@@ -97,10 +97,10 @@ async def jung_mind_page(request: Request, admin: Dict = Depends(require_master)
 
 
 @router.get("/api/jung-mind-data")
-async def jung_mind_data(admin: Dict = Depends(require_master)):
-    return await research_lab_mind.jung_mind_data(admin)
+async def jung_mind_data(request: Request, admin: Dict = Depends(require_master)):
+    return await research_lab_mind.jung_mind_data(admin, request=request)
 
 
 @router.get("/api/symbolic-graph-data")
-async def symbolic_graph_data(admin: Dict = Depends(require_master)):
-    return await research_lab_mind.symbolic_graph_data(admin)
+async def symbolic_graph_data(request: Request, admin: Dict = Depends(require_master)):
+    return await research_lab_mind.symbolic_graph_data(admin, request=request)

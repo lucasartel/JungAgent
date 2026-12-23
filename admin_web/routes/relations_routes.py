@@ -243,13 +243,16 @@ def _relation_rows(db, relations: List[Dict]) -> List[Dict]:
 def _context(request: Request, admin: Dict, db, message: Optional[str] = None,
              agent_instance: Optional[str] = None) -> Dict:
     agent_instance = _select_instance(db, admin, agent_instance)
+    available = _available_instances(db, admin)
     relations = db.list_agent_relations(
         agent_instance=agent_instance, org_id=_org_scope(admin), limit=500
     )
     rows = _relation_rows(db, relations)
     return {
         "request": request, "admin": admin, "active_nav": "relations",
-        "agent_instance": agent_instance, "instances": _available_instances(db, admin), "relations": rows,
+        "agent_instance": agent_instance, "instances": available,
+        "selected_agent_instance": agent_instance, "selectable_instances": available,
+        "relations": rows,
         "organizations": _organizations(db, admin),
         "participant_options": _participant_options(db, admin),
         "total_relations": len(rows),
@@ -274,9 +277,11 @@ async def reconciliation_dashboard(request: Request, admin: Dict = Depends(requi
 
     db = get_db()
     agent_instance = _select_instance(db, admin, request.query_params.get("agent_instance"))
+    available = _available_instances(db, admin)
     return templates.TemplateResponse("reconciliation.html", {
         "request": request, "admin": admin, "active_nav": "relations",
-        "agent_instance": agent_instance, "instances": _available_instances(db, admin),
+        "agent_instance": agent_instance, "instances": available,
+        "selected_agent_instance": agent_instance, "selectable_instances": available,
         "candidates": ReconciliationReview(db, agent_instance).candidates(),
         "message": request.query_params.get("success"),
     })

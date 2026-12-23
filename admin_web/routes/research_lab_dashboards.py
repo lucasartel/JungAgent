@@ -24,10 +24,18 @@ async def memory_metrics_dashboard(
     admin: Dict = None
 ):
     """Dashboard de Métricas de Qualidade de Memória (Admin only)"""
+    from admin_web.instance_selector import (
+        effective_instance,
+        instance_nav_context,
+        resolve_selected_instance,
+    )
+
     db = get_db()
+    selected = resolve_selected_instance(db, request, admin)
+    instance = effective_instance(selected, db)
 
     if format == "json":
-        return JSONResponse(_build_memory_metrics_payload(db, admin))
+        return JSONResponse(_build_memory_metrics_payload(db, admin, agent_instance=instance))
 
     if format == "facts":
         if not user_id:
@@ -43,12 +51,15 @@ async def memory_metrics_dashboard(
         verify_user_access(admin, user_id)
         return JSONResponse(_fetch_user_memory_detail(db, user_id))
 
-    initial_data = _build_memory_metrics_payload(db, admin)
+    initial_data = _build_memory_metrics_payload(db, admin, agent_instance=instance)
+    nav = instance_nav_context(db, request, admin, explicit=selected or "")
     return templates.TemplateResponse("memory_metrics.html", {
         "request": request,
         "unsafe_admin_endpoints_enabled": UNSAFE_ADMIN_ENDPOINTS_ENABLED,
         "initial_data_json": json.dumps(initial_data, ensure_ascii=False),
         "active_nav": "memory",
+        "agent_instance": instance,
+        **nav,
     })
 
 
@@ -61,9 +72,18 @@ async def dreams_dashboard(
     admin: Dict = None
 ):
     """Dashboard dos Sonhos do Agente (Admin only)"""
+    from admin_web.instance_selector import (
+        effective_instance,
+        instance_nav_context,
+        resolve_selected_instance,
+        strict_instance_clause,
+    )
+
     db = get_db()
+    selected = resolve_selected_instance(db, request, admin)
+    instance = effective_instance(selected, db)
     cursor = db.conn.cursor()
-    
+
     # Buscar sonhos globais do banco (C12c: material derivado de Relations
     # privadas nao entra em dashboards de pesquisa).
     from core.db.relation_scope import legacy_quarantine_clause
@@ -72,6 +92,10 @@ async def dreams_dashboard(
         cursor,
         table="agent_dreams",
         relation_column="origin_relation_id",
+        agent_instance=instance,
+    )
+    strict_clause, strict_params = strict_instance_clause(
+        cursor, "agent_dreams", instance
     )
     cursor.execute(f"""
         SELECT id, user_id, dream_content, symbolic_theme,
@@ -81,16 +105,19 @@ async def dreams_dashboard(
                datetime(created_at, 'localtime') as created_at,
                datetime(delivered_at, 'localtime') as delivered_at
         FROM agent_dreams
-        WHERE 1 = 1{dream_clause}
+        WHERE 1 = 1{dream_clause}{strict_clause}
         ORDER BY created_at DESC
         LIMIT 100
-    """, dream_clause_params)
+    """, (*dream_clause_params, *strict_params))
     dreams = [dict(row) for row in cursor.fetchall()]
-    
+    nav = instance_nav_context(db, request, admin, explicit=selected or "")
+
     return templates.TemplateResponse("dashboards/dreams.html", {
         "request": request,
         "dreams": dreams,
         "active_nav": "dreams",
+        "agent_instance": instance,
+        **nav,
     })
 
 # ============================================================
@@ -102,7 +129,16 @@ async def research_dashboard(
     admin: Dict = None
 ):
     """Dashboard do módulo Will e arquivo histórico do Scholar."""
+    from admin_web.instance_selector import (
+        effective_instance,
+        instance_nav_context,
+        resolve_selected_instance,
+        strict_instance_clause,
+    )
+
     db = get_db()
+    selected = resolve_selected_instance(db, request, admin)
+    instance = effective_instance(selected, db)
     cursor = db.conn.cursor()
 
     # Escopo de leitura (C12c8/T2-20): somente residuos sem Relation da
@@ -111,14 +147,31 @@ async def research_dashboard(
     from core.db.relation_scope import legacy_quarantine_clause
 
     will_clause, will_clause_params = legacy_quarantine_clause(
-        cursor, table="agent_will_states"
+        cursor, table="agent_will_states", agent_instance=instance
     )
+    will_strict, will_strict_params = strict_instance_clause(
+        cursor, "agent_will_states", instance
+    )
+    will_clause += will_strict
+    will_clause_params = (*will_clause_params, *will_strict_params)
+
     pressure_clause, pressure_clause_params = legacy_quarantine_clause(
-        cursor, table="agent_will_pressure_state"
+        cursor, table="agent_will_pressure_state", agent_instance=instance
     )
+    pressure_strict, pressure_strict_params = strict_instance_clause(
+        cursor, "agent_will_pressure_state", instance
+    )
+    pressure_clause += pressure_strict
+    pressure_clause_params = (*pressure_clause_params, *pressure_strict_params)
+
     pulse_clause, pulse_clause_params = legacy_quarantine_clause(
-        cursor, table="agent_will_pulse_events"
+        cursor, table="agent_will_pulse_events", agent_instance=instance
     )
+    pulse_strict, pulse_strict_params = strict_instance_clause(
+        cursor, "agent_will_pulse_events", instance
+    )
+    pulse_clause += pulse_strict
+    pulse_clause_params = (*pulse_clause_params, *pulse_strict_params)
 
     cursor.execute(
         f"""
@@ -292,14 +345,24 @@ async def research_dashboard(
         trigger_reason_expr = "trigger_reason" if "trigger_reason" in research_columns else "NULL AS trigger_reason"
         research_lens_expr = "research_lens" if "research_lens" in research_columns else "NULL AS research_lens"
 
+        ext_clause, ext_params = legacy_quarantine_clause(
+            cursor,
+            table="external_research",
+            relation_column="origin_relation_id",
+            agent_instance=instance,
+        )
+        ext_strict, ext_strict_params = strict_instance_clause(
+            cursor, "external_research", instance
+        )
         cursor.execute(f"""
             SELECT id, user_id, topic, {source_url_expr}, {raw_excerpt_expr}, synthesized_insight,
                    {trigger_reason_expr}, {research_lens_expr}, {status_expr},
                    datetime(created_at, 'localtime') as created_at
             FROM external_research
+            WHERE 1 = 1{ext_clause}{ext_strict}
             ORDER BY created_at DESC
             LIMIT 12
-        """)
+        """, (*ext_params, *ext_strict_params))
         archived_researches = [dict(row) for row in cursor.fetchall()]
 
         for research in archived_researches:
@@ -318,24 +381,37 @@ async def research_dashboard(
         "failed_runs": 0,
     }
     if has_scholar_runs:
-        cursor.execute("""
+        scholar_clause, scholar_params = legacy_quarantine_clause(
+            cursor,
+            table="scholar_runs",
+            relation_column="origin_relation_id",
+            agent_instance=instance,
+        )
+        scholar_strict, scholar_strict_params = strict_instance_clause(
+            cursor, "scholar_runs", instance
+        )
+        scholar_where = f"WHERE 1 = 1{scholar_clause}{scholar_strict}"
+        scholar_all_params = (*scholar_params, *scholar_strict_params)
+        cursor.execute(f"""
             SELECT id, trigger_source, status, topic, result_summary, error_message,
                    article_chars, research_id,
                    datetime(started_at, 'localtime') as started_at,
                    datetime(finished_at, 'localtime') as finished_at
             FROM scholar_runs
+            {scholar_where}
             ORDER BY started_at DESC
             LIMIT 12
-        """)
+        """, scholar_all_params)
         scholar_archive_runs = [dict(row) for row in cursor.fetchall()]
 
-        cursor.execute("SELECT COUNT(*) FROM scholar_runs")
+        cursor.execute(f"SELECT COUNT(*) FROM scholar_runs {scholar_where}", scholar_all_params)
         archive_stats["total_runs"] = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM scholar_runs WHERE status = 'completed'")
+        cursor.execute(f"SELECT COUNT(*) FROM scholar_runs {scholar_where} AND status = 'completed'", scholar_all_params)
         archive_stats["completed_runs"] = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM scholar_runs WHERE status IN ('topic_error', 'research_error', 'no_llm', 'empty_article')")
+        cursor.execute(f"SELECT COUNT(*) FROM scholar_runs {scholar_where} AND status IN ('topic_error', 'research_error', 'no_llm', 'empty_article')", scholar_all_params)
         archive_stats["failed_runs"] = cursor.fetchone()[0]
 
+    nav = instance_nav_context(db, request, admin, explicit=selected or "")
     return templates.TemplateResponse("dashboards/research.html", {
         "request": request,
         "latest_will": latest_will,
@@ -348,6 +424,8 @@ async def research_dashboard(
         "scholar_archive_runs": scholar_archive_runs,
         "archive_stats": archive_stats,
         "active_nav": "will",
+        "agent_instance": instance,
+        **nav,
     })
 
 # ============================================================

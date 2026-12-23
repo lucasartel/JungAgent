@@ -862,6 +862,97 @@ tr:hover {
     border-color: rgba(56, 189, 248, 0.22);
 }
 
+.admin-subnav-bar-v2 {
+    border-top: 1px solid rgba(148, 163, 184, 0.12);
+    background: rgba(6, 11, 20, 0.88);
+}
+
+.admin-subnav-inner-v2 {
+    width: min(1200px, calc(100% - 24px));
+    margin: 0 auto;
+    min-height: 40px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    overflow-x: auto;
+    padding: 4px 0;
+}
+
+.admin-subnav-instance-v2 {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(168, 85, 247, 0.34);
+    background: rgba(168, 85, 247, 0.12);
+    color: #e9d5ff;
+    text-decoration: none;
+    font-size: 0.68rem;
+    font-family: var(--mono-font);
+    white-space: nowrap;
+}
+
+.admin-subnav-instance-v2:hover,
+.admin-subnav-instance-v2.is-active {
+    color: #ffffff;
+    border-color: rgba(192, 132, 252, 0.6);
+    background: rgba(168, 85, 247, 0.22);
+}
+
+.admin-subnav-links-v2 {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+}
+
+.admin-subnav-link-v2 {
+    padding: 4px 8px;
+    border-radius: 6px;
+    color: var(--shell-muted);
+    text-decoration: none;
+    font-size: 0.64rem;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    font-family: var(--mono-font);
+    border: 1px solid transparent;
+    white-space: nowrap;
+    transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.admin-subnav-link-v2:hover,
+.admin-subnav-link-v2.is-active {
+    color: #f8fafc;
+    background: rgba(168, 85, 247, 0.12);
+    border-color: rgba(168, 85, 247, 0.28);
+}
+
+.instance-selector-bar-v2 {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--shell-border);
+    background: rgba(15, 23, 42, 0.56);
+}
+
+.instance-selector-label-v2 {
+    color: var(--shell-muted);
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-family: var(--mono-font);
+}
+
+.instance-selector-select-v2 {
+    min-width: 240px;
+}
+
 .admin-topbar-meta-v2 {
     display: flex;
     justify-content: flex-end;

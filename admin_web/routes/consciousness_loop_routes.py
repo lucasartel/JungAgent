@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Dict
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
@@ -48,15 +48,20 @@ def get_loop_manager(agent_instance=None):
 @router.get("/state")
 async def get_loop_state(request: Request, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager(request.query_params.get("agent_instance"))
+        from admin_web.instance_selector import resolve_selected_instance
+        selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+        manager = get_loop_manager(selected)
         from consciousness_loop import MAX_PHASE_PULSE_COUNT
 
         return {
             "success": True,
+            "agent_instance": manager.agent_instance,
             "state": manager.get_state(),
             "phase_config": manager.get_phase_config(),
             "max_phase_pulse_count": MAX_PHASE_PULSE_COUNT,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter estado do loop: {e}")
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -65,11 +70,16 @@ async def get_loop_state(request: Request, admin: Dict = Depends(require_master)
 @router.get("/events")
 async def get_loop_events(request: Request, limit: int = 30, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager(request.query_params.get("agent_instance"))
+        from admin_web.instance_selector import resolve_selected_instance
+        selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+        manager = get_loop_manager(selected)
         return {
             "success": True,
+            "agent_instance": manager.agent_instance,
             "events": manager.get_recent_events(limit=limit),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter eventos do loop: {e}")
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -78,11 +88,16 @@ async def get_loop_events(request: Request, limit: int = 30, admin: Dict = Depen
 @router.get("/results")
 async def get_loop_results(request: Request, limit: int = 20, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager(request.query_params.get("agent_instance"))
+        from admin_web.instance_selector import resolve_selected_instance
+        selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+        manager = get_loop_manager(selected)
         return {
             "success": True,
+            "agent_instance": manager.agent_instance,
             "results": manager.get_recent_phase_results(limit=limit),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter resultados do loop: {e}")
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -128,10 +143,13 @@ async def update_phase_pulse_count(request: Request, admin: Dict = Depends(requi
 
 @router.get("/dashboard", response_class=HTMLResponse)
 async def consciousness_loop_dashboard(request: Request, admin: Dict = Depends(require_master)):
+    from admin_web.instance_selector import instance_nav_context
+    nav = instance_nav_context(get_hybrid_db(), request, admin)
     return templates.TemplateResponse(
         "dashboards/consciousness_loop.html",
         {
             "request": request,
             "active_nav": "loop",
+            **nav,
         },
     )

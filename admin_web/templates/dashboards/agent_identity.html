@@ -15,6 +15,7 @@
             <a class="button-v2 button-v2--ghost" href="/admin/agent-identity/export/download">Download snapshot</a>
         </div>
     </header>
+    {% include "partials/instance_selector.html" %}
 
 
     <section class="dashboard-grid-v2" id="identityStats"></section>
@@ -181,16 +182,19 @@ function renderTemporalIdentity(temporalIdentity) {
     ` : '<div class="empty-row-v2">No temporal identity reading yet.</div>';
 }
 
+const SELECTED_INSTANCE = {{ (selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None)|tojson }};
+const INSTANCE_QS = SELECTED_INSTANCE ? `?agent_instance=${encodeURIComponent(SELECTED_INSTANCE)}` : "";
+
 async function loadIdentity() {
     const [statsRes, stateRes, metaRes, contextRes, beliefsRes, contradictionsRes, narrativeRes, relationalRes] = await Promise.all([
-        fetch("/admin/agent-identity/stats"),
-        fetch("/admin/agent-identity/current-state"),
-        fetch("/admin/agent-identity/meta-consciousness"),
-        fetch("/admin/agent-identity/context"),
-        fetch("/admin/agent-identity/nuclear"),
-        fetch("/admin/agent-identity/contradictions"),
-        fetch("/admin/agent-identity/narrative"),
-        fetch("/admin/agent-identity/relational")
+        fetch(`/admin/agent-identity/stats${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/current-state${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/meta-consciousness${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/context${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/nuclear${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/contradictions${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/narrative${INSTANCE_QS}`),
+        fetch(`/admin/agent-identity/relational${INSTANCE_QS}`)
     ]);
 
     const statsData = await statsRes.json();

@@ -12,12 +12,15 @@ async def jung_mind_page(request, admin=None):
     Visualização hierárquica: Jung (centro) → Fragmentos → Tensões → Insights
     Com sinapses (conexões laterais) entre elementos com símbolos/temas comuns
     """
+    from admin_web.instance_selector import instance_nav_context
+    nav = instance_nav_context(get_db(), request, admin)
     return templates.TemplateResponse("jung_mind.html", {
         "request": request,
-        "active_nav": "rumination",
+        "active_nav": "maps",
+        **nav,
     })
 
-async def jung_mind_data(admin=None):
+async def jung_mind_data(admin=None, request=None):
     """
     API que retorna dados do jung-lab formatados para Vis.js Network
 
@@ -45,7 +48,14 @@ async def jung_mind_data(admin=None):
             logger.error("❌ Não foi possível importar ADMIN_USER_ID de rumination_config")
             raise HTTPException(500, "ADMIN_USER_ID não configurado para esta rota")
 
+        from admin_web.instance_selector import (
+            effective_instance,
+            resolve_selected_instance,
+            strict_instance_clause,
+        )
         db = get_db()
+        selected = resolve_selected_instance(db, request, admin)
+        instance = effective_instance(selected, db)
         conn = db.conn
         cursor = conn.cursor()
 
@@ -106,27 +116,41 @@ async def jung_mind_data(admin=None):
         )
 
         try:
-            mind_scope = resolve_personal_export_scope(db, ADMIN_USER_ID)
+            mind_scope = resolve_personal_export_scope(
+                db, ADMIN_USER_ID, agent_instance=instance
+            )
         except ValueError as exc:
             raise HTTPException(403, str(exc))
         frag_sql, frag_params = personal_scope_clause(
-            cursor, table="rumination_fragments", relation_id=mind_scope.relation_id
+            cursor, table="rumination_fragments", relation_id=mind_scope.relation_id,
+            agent_instance=instance,
+        )
+        frag_strict, frag_strict_params = strict_instance_clause(
+            cursor, "rumination_fragments", instance
         )
         tens_sql, tens_params = personal_scope_clause(
-            cursor, table="rumination_tensions", relation_id=mind_scope.relation_id
+            cursor, table="rumination_tensions", relation_id=mind_scope.relation_id,
+            agent_instance=instance,
+        )
+        tens_strict, tens_strict_params = strict_instance_clause(
+            cursor, "rumination_tensions", instance
         )
         insi_sql, insi_params = personal_scope_clause(
-            cursor, table="rumination_insights", relation_id=mind_scope.relation_id
+            cursor, table="rumination_insights", relation_id=mind_scope.relation_id,
+            agent_instance=instance,
+        )
+        insi_strict, insi_strict_params = strict_instance_clause(
+            cursor, "rumination_insights", instance
         )
 
         # ===== FRAGMENTOS =====
         cursor.execute(f"""
             SELECT id, fragment_type, content, emotional_weight, created_at, context
             FROM rumination_fragments
-            WHERE user_id = ?{frag_sql}
+            WHERE user_id = ?{frag_sql}{frag_strict}
             ORDER BY created_at DESC
             LIMIT 200
-        """, (ADMIN_USER_ID, *frag_params))
+        """, (ADMIN_USER_ID, *frag_params, *frag_strict_params))
 
         fragments = cursor.fetchall()
         logger.info(f"📊 Fragmentos encontrados: {len(fragments)}")
@@ -188,10 +212,10 @@ async def jung_mind_data(admin=None):
                    intensity, maturity_score, status, first_detected_at, last_evidence_at,
                    pole_a_fragment_ids, pole_b_fragment_ids
             FROM rumination_tensions
-            WHERE user_id = ?{tens_sql}
+            WHERE user_id = ?{tens_sql}{tens_strict}
             ORDER BY maturity_score DESC, first_detected_at DESC
             LIMIT 100
-        """, (ADMIN_USER_ID, *tens_params))
+        """, (ADMIN_USER_ID, *tens_params, *tens_strict_params))
 
         tensions = cursor.fetchall()
         logger.info(f"📊 Tensões encontradas: {len(tensions)}")
@@ -258,10 +282,10 @@ async def jung_mind_data(admin=None):
             SELECT id, source_tension_id, symbol_content, question_content,
                    full_message, depth_score, status, crystallized_at
             FROM rumination_insights
-            WHERE user_id = ?{insi_sql}
+            WHERE user_id = ?{insi_sql}{insi_strict}
             ORDER BY crystallized_at DESC
             LIMIT 50
-        """, (ADMIN_USER_ID, *insi_params))
+        """, (ADMIN_USER_ID, *insi_params, *insi_strict_params))
 
         insights = cursor.fetchall()
         logger.info(f"📊 Insights encontrados: {len(insights)}")
@@ -348,28 +372,34 @@ async def jung_mind_data(admin=None):
         return internal_error_response(f"Erro ao carregar dados do mapa: {str(e)}")
 
 
-async def symbolic_graph_data(admin=None):
+async def symbolic_graph_data(admin=None, request=None):
     """API que retorna os dados do Grafo Simbólico (Fase V) formatados para Vis.js."""
     try:
         from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
         db = get_db()
+        selected = None
+        if request is not None:
+            from admin_web.instance_selector import resolve_selected_instance
+            selected = resolve_selected_instance(db, request, admin)
+        instance = selected or AGENT_INSTANCE
+        include_legacy = instance == AGENT_INSTANCE
 
-        # Se o grafo estiver vazio, faz uma extração automática de evidências iniciais
-        if hasattr(db, "get_symbolic_graph_stats"):
-            stats = db.get_symbolic_graph_stats(agent_instance=AGENT_INSTANCE)
+        # Se o grafo estiver vazio na instancia padrao, faz uma extracao inicial
+        if include_legacy and hasattr(db, "get_symbolic_graph_stats"):
+            stats = db.get_symbolic_graph_stats(agent_instance=instance)
             if stats.get("total_triples", 0) == 0:
                 try:
                     from engines.symbolic_graph import SymbolicGraphExtractor
-                    extractor = SymbolicGraphExtractor(db, agent_instance=AGENT_INSTANCE)
+                    extractor = SymbolicGraphExtractor(db, agent_instance=instance)
                     extractor.extract_all_and_persist(user_id=ADMIN_USER_ID, limit_per_source=50)
                 except Exception as ex_ext:
                     logger.warning("Falha na auto-extração inicial do Grafo Simbólico: %s", ex_ext)
 
         triples = []
         if hasattr(db, "list_symbolic_triples"):
-            # Master-only cockpit may inspect legacy rows; other readers stay scoped.
+            # Master-only cockpit may inspect legacy rows only on the default instance.
             triples = db.list_symbolic_triples(
-                agent_instance=AGENT_INSTANCE, limit=150, include_legacy=True
+                agent_instance=instance, limit=150, include_legacy=include_legacy
             )
 
         nodes_map = {}
@@ -444,6 +474,8 @@ async def symbolic_graph_data(admin=None):
                 "total_triples": len(vis_edges),
             }
         })
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"❌ Erro ao gerar dados do Grafo Simbólico: {e}", exc_info=True)
         return internal_error_response(f"Erro ao carregar Grafo Simbólico: {str(e)}")

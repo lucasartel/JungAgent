@@ -17,6 +17,7 @@
             {% endif %}
         </div>
     </header>
+    {% include "partials/instance_selector.html" %}
 
 
     <div id="alertBox"></div>
@@ -182,7 +183,9 @@ function renderUsers() {
 
 async function reloadMetrics() {
     try {
-        const response = await fetch('/admin/memory-metrics?format=json');
+        const selectedInstance = {{ (selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None)|tojson }};
+        const suffix = selectedInstance ? `&agent_instance=${encodeURIComponent(selectedInstance)}` : '';
+        const response = await fetch(`/admin/memory-metrics?format=json${suffix}`);
         dashboardData = await response.json();
         renderAll();
         showAlert('Data refreshed successfully.');

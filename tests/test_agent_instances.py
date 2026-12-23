@@ -441,6 +441,7 @@ def test_loop_instance_b_routes_and_phase_execution_are_isolated(tmp_path, monke
     from consciousness_loop import ConsciousnessLoopManager
 
     db = _db(tmp_path)
+    db.register_agent_instance(instance_id="instance-b", display_name="Instance B")
     db.conn.executemany(
         """INSERT INTO consciousness_loop_events
            (cycle_id, agent_instance, phase, status, created_at)
@@ -521,6 +522,11 @@ def test_loop_instance_b_routes_and_phase_execution_are_isolated(tmp_path, monke
 
     fastapi = types.ModuleType("fastapi")
     fastapi.Request = object
+    fastapi.HTTPException = type("StubHTTPException", (Exception,), {
+        "__init__": lambda self, status_code=500, detail=None: (
+            setattr(self, "status_code", status_code) or setattr(self, "detail", detail)
+        ),
+    })
     fastapi.Depends = lambda value=None: value
     fastapi.APIRouter = type("Router", (), {
         "__init__": lambda self, *args, **kwargs: None,
@@ -596,6 +602,7 @@ def test_jung_lab_dashboard_excludes_other_instance_rumination(tmp_path, monkeyp
 
     from instance_config import ADMIN_USER_ID
     db = _db(tmp_path)
+    db.register_agent_instance(instance_id="instance-b", display_name="Instance B")
     from jung_rumination import RuminationEngine
     RuminationEngine(db, agent_instance="instance-b")
     db.conn.executemany(
@@ -622,6 +629,11 @@ def test_agent_identity_routes_use_requested_instance_at_runtime(tmp_path, monke
 
     fastapi = types.ModuleType("fastapi")
     fastapi.Request = object
+    fastapi.HTTPException = type("StubHTTPException", (Exception,), {
+        "__init__": lambda self, status_code=500, detail=None: (
+            setattr(self, "status_code", status_code) or setattr(self, "detail", detail)
+        ),
+    })
     fastapi.Depends = lambda value=None: value
     fastapi.APIRouter = type("Router", (), {
         "__init__": lambda self, *args, **kwargs: None,
@@ -650,6 +662,7 @@ def test_agent_identity_routes_use_requested_instance_at_runtime(tmp_path, monke
     spec.loader.exec_module(module)
 
     db = _db(tmp_path)
+    db.register_agent_instance(instance_id="instance-b", display_name="Instance B")
     for column, declaration in (
         ("narrative_phase_key", "TEXT"),
         ("narrative_phase_name", "TEXT"),
@@ -735,8 +748,11 @@ def test_agent_profile_rebuild_is_scoped_to_instance(tmp_path, monkeypatch):
 def test_instances_navigation_does_not_activate_legacy_link():
     template = Path(__file__).resolve().parents[1] / "admin_web" / "templates" / "base_v2.html"
     source = template.read_text(encoding="utf-8")
-    assert "path.startswith('/admin/instance/')" in source
-    assert "path.startswith('/admin/instance') %}" not in source
+    assert "path.startswith('/admin/instances')" in source
+    assert ">Legacy<" not in source
+    assert "/admin/art/dashboard" not in source
+    assert "/admin/work/dashboard" not in source
+    assert "/admin/world-consciousness/dashboard" not in source
 
 
 def test_agent_instance_aggregates_only_scoped_relation_and_live_credential_counts(tmp_path):

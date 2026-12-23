@@ -247,10 +247,10 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
     }
 
 
-def _build_memory_metrics_payload(db, admin=None) -> Dict[str, object]:
+def _build_memory_metrics_payload(db, admin=None, *, agent_instance: Optional[str] = None) -> Dict[str, object]:
     cursor = db.conn.cursor()
     from instance_config import AGENT_INSTANCE
-    instance = str(AGENT_INSTANCE)
+    instance = str(agent_instance or "").strip() or str(AGENT_INSTANCE)
 
     def scoped(alias: str, table: str):
         columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}

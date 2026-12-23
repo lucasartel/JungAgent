@@ -7,7 +7,7 @@ Autor: Sistema de Identidade Nuclear
 Data: 2026-01-12
 """
 
-from fastapi import APIRouter, Request, Depends
+from fastapi import APIRouter, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from typing import Dict
@@ -25,10 +25,14 @@ router = APIRouter(prefix="/admin/agent-identity", tags=["Agent Identity"])
 _hybrid_db = None
 
 
-def _agent_instance(request, db):
+def _agent_instance(request, db, admin=None):
     from instance_config import AGENT_INSTANCE
     requested = str(request.query_params.get("agent_instance") or "").strip()
-    instance = requested or (getattr(db, "agent_instance", None) or "").strip() or AGENT_INSTANCE
+    if requested:
+        from admin_web.instance_selector import resolve_selected_instance
+        resolve_selected_instance(db, request, admin, explicit=requested)
+        return requested
+    instance = (getattr(db, "agent_instance", None) or "").strip() or AGENT_INSTANCE
     if not instance:
         raise ValueError("agent_instance_required")
     return instance
@@ -78,6 +82,8 @@ async def get_agent_identity_stats(
             "stats": stats
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         from core.db.aggregate_reasons import stable_failure_reason
         reason = stable_failure_reason(e, "cockpit_identity_aggregate_query_failed")
@@ -127,6 +133,8 @@ async def get_agent_identity_context(
             "context": context
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter contexto de identidade: {e}")
         return {
@@ -188,6 +196,8 @@ async def get_current_mind_state(
             "current_state": current_state,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter estado mental atual: {e}")
         return {
@@ -309,6 +319,8 @@ async def get_meta_consciousness_status(
             },
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter status da metaconsciência: {e}")
         return {
@@ -375,6 +387,8 @@ async def get_nuclear_beliefs(
             "count": len(beliefs)
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter crenças nucleares: {e}")
         return {
@@ -441,6 +455,8 @@ async def get_active_contradictions(
             "count": len(contradictions)
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter contradições: {e}")
         return {
@@ -509,6 +525,8 @@ async def get_narrative_chapters(
             "count": len(chapters)
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter capítulos narrativos: {e}")
         return {
@@ -569,6 +587,8 @@ async def get_relational_identities(
             "count": len(identities)
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao obter identidades relacionais: {e}")
         return {
@@ -766,11 +786,15 @@ async def agent_identity_dashboard(
 
     logger.info(f"🎨 Dashboard de identidade acessado por master admin: {admin['email']}")
 
+    from admin_web.instance_selector import instance_nav_context
+    nav = instance_nav_context(get_hybrid_db(), request, admin)
+
     return templates.TemplateResponse(
         "dashboards/agent_identity.html",
         {
             "request": request,
             "active_nav": "identity",
+            **nav,
         },
     )
 
