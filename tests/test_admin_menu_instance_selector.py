@@ -1001,6 +1001,7 @@ def test_manual_digest_real_engine_isolates_legacy_null_and_instances(tmp_path, 
     monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
     monkeypatch.setattr(sel, "AGENT_INSTANCE", "jung_v1")
     monkeypatch.setattr(Config, "TELEGRAM_BOT_TOKEN", "fake-token", raising=False)
+    monkeypatch.setenv("TELEGRAM_NON_REPLY_ENABLED", "true")
     monkeypatch.setattr(RuminationEngine, "_send_telegram_text_chunks", lambda self, tok, tid, msg: True)
 
     db = _setup_two_instances(tmp_path)
@@ -1094,6 +1095,7 @@ def test_consciousness_loop_rumination_phase_isolates_legacy_null_and_instances(
 
     monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
     monkeypatch.setattr(Config, "TELEGRAM_BOT_TOKEN", "fake-token", raising=False)
+    monkeypatch.setenv("TELEGRAM_NON_REPLY_ENABLED", "true")
     monkeypatch.setattr(RuminationEngine, "_send_telegram_text_chunks", lambda self, tok, tid, msg: True)
     monkeypatch.setattr(RuminationEngine, "detect_tensions", lambda self, *a, **kw: [])
     monkeypatch.setattr(
