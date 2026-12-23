@@ -577,3 +577,234 @@ def test_blocked_result_pulse_and_event_sanitize_private_reason(tmp_path, monkey
     ).fetchone()
     assert tuple(event_row) == ("blocked", "capability_blocked")
     assert secret_reason not in str(tuple(event_row))
+
+
+def test_real_inspirations_and_textual_payload_isolate_other_instance_and_relation_including_will(
+    tmp_path, monkeypatch
+):
+    import hobby_art_engine as hae
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "IMAGE_GENERATION_ENABLED", False)
+    monkeypatch.setattr(hae, "IMAGE_GENERATION_ENABLED", False)
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_openbot")
+
+    db = _db(tmp_path)
+    _ensure_hobby_source_tables(db)
+    db.register_agent_instance(instance_id="jung_v1", display_name="jung_v1", host_kind="native")
+    db.register_agent_instance(instance_id="jung_openbot", display_name="jung_openbot", host_kind="openbot")
+    db.conn.execute(
+        "INSERT OR REPLACE INTO users (user_id, user_name, platform, platform_id) VALUES (?, ?, 'openbot', ?)",
+        ("user-v2", "User V2", "chat-v2"),
+    )
+    rel_v2_target = db.register_agent_relation(
+        agent_instance="jung_openbot",
+        participant_user_id="user-v2",
+        relation_type="operator",
+        role="admin",
+        status="active",
+        consent_status="granted",
+    )
+    rel_v2_other = "rel-v2-other"
+    rel_v1_other = "rel-v1-other"
+
+    # Foreign rows use newer timestamps/ids so any missing filter leaks them over target rows.
+    db.conn.executemany(
+        """INSERT INTO conversations
+           (user_id, user_name, agent_instance, relation_id, user_input, ai_response, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        [
+            ("user-v2", "User V2", "jung_openbot", rel_v2_target, "CONV_V2_TARGET", "RESP_V2_TARGET", "2026-12-23 08:00:00"),
+            ("user-v2", "User V2", "jung_openbot", rel_v2_other, "CONV_V2_OTHER_REL", "RESP_V2_OTHER_REL", "2026-12-23 09:00:00"),
+            ("user-v2", "User V2", "jung_openbot", None, "CONV_V2_GLOBAL_NULL", "RESP_V2_GLOBAL_NULL", "2026-12-23 09:01:00"),
+            ("user-v2", "User V2", "jung_v1", rel_v1_other, "CONV_V1_OTHER_REL", "RESP_V1_OTHER_REL", "2026-12-23 09:02:00"),
+            ("user-v2", "User V2", "jung_v1", None, "CONV_V1_GLOBAL_NULL", "RESP_V1_GLOBAL_NULL", "2026-12-23 09:03:00"),
+            ("user-v2", "User V2", None, None, "CONV_LEGACY_NULL_INST", "RESP_LEGACY_NULL_INST", "2026-12-23 09:04:00"),
+        ],
+    )
+    db.conn.executemany(
+        """INSERT INTO agent_dreams
+           (user_id, agent_instance, origin_relation_id, symbolic_theme, extracted_insight, dream_content)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        [
+            ("user-v2", "jung_openbot", rel_v2_target, "DREAM_V2_TARGET", "RES_V2_TARGET", "body"),
+            ("user-v2", "jung_openbot", rel_v2_other, "DREAM_V2_OTHER_REL", "RES_V2_OTHER_REL", "body"),
+            ("user-v2", "jung_openbot", None, "DREAM_V2_GLOBAL_NULL", "RES_V2_GLOBAL_NULL", "body"),
+            ("user-v2", "jung_v1", rel_v1_other, "DREAM_V1_OTHER_REL", "RES_V1_OTHER_REL", "body"),
+            ("user-v2", "jung_v1", None, "DREAM_V1_GLOBAL_NULL", "RES_V1_GLOBAL_NULL", "body"),
+            ("user-v2", None, None, "DREAM_LEGACY_NULL_INST", "RES_LEGACY_NULL_INST", "body"),
+        ],
+    )
+    db.conn.executemany(
+        """INSERT INTO rumination_insights
+           (user_id, agent_instance, relation_id, symbol_content, question_content, full_message)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        [
+            ("user-v2", "jung_openbot", rel_v2_target, "RUM_V2_TARGET", "q", "RUM_MSG_V2_TARGET"),
+            ("user-v2", "jung_openbot", rel_v2_other, "RUM_V2_OTHER_REL", "q", "RUM_MSG_V2_OTHER_REL"),
+            ("user-v2", "jung_openbot", None, "RUM_V2_GLOBAL_NULL", "q", "RUM_MSG_V2_GLOBAL_NULL"),
+            ("user-v2", "jung_v1", rel_v1_other, "RUM_V1_OTHER_REL", "q", "RUM_MSG_V1_OTHER_REL"),
+            ("user-v2", "jung_v1", None, "RUM_V1_GLOBAL_NULL", "q", "RUM_MSG_V1_GLOBAL_NULL"),
+            ("user-v2", None, None, "RUM_LEGACY_NULL_INST", "q", "RUM_MSG_LEGACY_NULL_INST"),
+        ],
+    )
+    db.conn.executemany(
+        """INSERT INTO agent_will_states
+           (user_id, cycle_id, phase, agent_instance, relation_id, scope_kind, dominant_will, will_conflict, daily_text, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            ("user-v2", CYCLE, "world", "jung_openbot", rel_v2_target, "relation", "expressar", "WILL_CONFLICT_V2_TARGET", "WILL_TEXT_V2_TARGET", "2026-12-23 08:00:00"),
+            ("user-v2", CYCLE, "world", "jung_openbot", rel_v2_other, "relation", "expressar", "WILL_CONFLICT_V2_OTHER_REL", "WILL_TEXT_V2_OTHER_REL", "2026-12-23 09:00:00"),
+            ("user-v2", CYCLE, "world", "jung_openbot", None, "global", "expressar", "WILL_CONFLICT_V2_GLOBAL_NULL", "WILL_TEXT_V2_GLOBAL_NULL", "2026-12-23 09:01:00"),
+            ("user-v2", CYCLE, "world", "jung_v1", rel_v1_other, "relation", "expressar", "WILL_CONFLICT_V1_OTHER_REL", "WILL_TEXT_V1_OTHER_REL", "2026-12-23 09:02:00"),
+            ("user-v2", CYCLE, "world", "jung_v1", None, "global", "expressar", "WILL_CONFLICT_V1_GLOBAL_NULL", "WILL_TEXT_V1_GLOBAL_NULL", "2026-12-23 09:03:00"),
+            ("user-v2", CYCLE, "world", None, None, "global", "expressar", "WILL_CONFLICT_LEGACY_NULL_INST", "WILL_TEXT_LEGACY_NULL_INST", "2026-12-23 09:04:00"),
+        ],
+    )
+    db.conn.commit()
+
+    prompts: list[str] = []
+
+    def _fake_llm(prompt, **_kwargs):
+        prompts.append(prompt)
+        return '{"title": "Gesto V2", "summary": "Sinal breve e isolado."}'
+
+    # Do NOT monkeypatch _build_inspirations or _compose_textual_art_payload; simulate only the LLM call.
+    monkeypatch.setattr(hae, "get_llm_response", _fake_llm)
+    monkeypatch.setattr(
+        HobbyArtEngine,
+        "_generate_image_with_openrouter",
+        lambda *_a, **_k: pytest.fail("must not call openrouter image generator"),
+    )
+    monkeypatch.setattr(
+        HobbyArtEngine,
+        "_generate_image_with_minimax",
+        lambda *_a, **_k: pytest.fail("must not call minimax image generator"),
+    )
+
+    from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+    result = HobbyArtEngine(
+        _InstanceDatabaseView(db, "jung_openbot"), agent_instance="jung_openbot"
+    ).generate_cycle_art(
+        "user-v2",
+        CYCLE,
+        {"atmosphere": "serena"},
+        scope={"agent_instance": "jung_openbot", "scope_kind": "relation", "relation_id": rel_v2_target},
+        text_only=True,
+    )
+
+    assert result["success"] is True
+    assert result["status"] == "text_only"
+    assert len(prompts) == 1
+    llm_prompt = prompts[0]
+
+    for expected in (
+        "CONV_V2_TARGET",
+        "DREAM_V2_TARGET",
+        "RUM_V2_TARGET",
+        "WILL_CONFLICT_V2_TARGET",
+        "WILL_TEXT_V2_TARGET",
+    ):
+        assert expected in llm_prompt, f"missing expected marker {expected}"
+
+    combined = f"{llm_prompt}\n{result['title']}\n{result['summary']}\n{result['inspirations']}"
+    for forbidden in (
+        "CONV_V2_OTHER_REL",
+        "CONV_V2_GLOBAL_NULL",
+        "CONV_V1_OTHER_REL",
+        "CONV_V1_GLOBAL_NULL",
+        "CONV_LEGACY_NULL_INST",
+        "DREAM_V2_OTHER_REL",
+        "DREAM_V2_GLOBAL_NULL",
+        "DREAM_V1_OTHER_REL",
+        "DREAM_V1_GLOBAL_NULL",
+        "DREAM_LEGACY_NULL_INST",
+        "RUM_V2_OTHER_REL",
+        "RUM_V2_GLOBAL_NULL",
+        "RUM_V1_OTHER_REL",
+        "RUM_V1_GLOBAL_NULL",
+        "RUM_LEGACY_NULL_INST",
+        "WILL_CONFLICT_V2_OTHER_REL",
+        "WILL_CONFLICT_V2_GLOBAL_NULL",
+        "WILL_CONFLICT_V1_OTHER_REL",
+        "WILL_CONFLICT_V1_GLOBAL_NULL",
+        "WILL_CONFLICT_LEGACY_NULL_INST",
+        "WILL_TEXT_V2_OTHER_REL",
+        "WILL_TEXT_V2_GLOBAL_NULL",
+        "WILL_TEXT_V1_OTHER_REL",
+        "WILL_TEXT_V1_GLOBAL_NULL",
+        "WILL_TEXT_LEGACY_NULL_INST",
+    ):
+        assert forbidden not in combined, f"leaked forbidden marker {forbidden}"
+
+
+def test_jung_openbot_proactivity_off_creates_no_outbox_and_calls_no_transport(tmp_path, monkeypatch):
+    from engines.adapters.openbot_will_adapter import poll_outbox
+    from engines.will_outbox import ensure_outbox_schema
+
+    db = _db(tmp_path)
+    ensure_outbox_schema(db)
+    expr_engine = WillExpressionEngine(db)
+    rel_v2 = _seed_instance_with_expressar(
+        db, "jung_openbot", "lucas-v2", platform_id="chat-v2", proactivity=False
+    )
+    _stub_recalculate(monkeypatch)
+    _stub_text_art_only(monkeypatch, marker="off")
+    transport_calls: list[str] = []
+
+    def _forbid_transport(_db, instance_id):
+        transport_calls.append(instance_id)
+        raise AssertionError(f"transport must not be called when proactivity is OFF ({instance_id})")
+
+    # Scheduled pulse skips jung_openbot completely when proactivity_enabled=0.
+    outcomes = sync_scheduled_will_pulses(
+        db,
+        master_enabled_fn=lambda: True,
+        proactive_system_factory=_forbid_transport,
+    )
+    assert outcomes == []
+    assert transport_calls == []
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM will_delivery_outbox WHERE agent_instance = 'jung_openbot'"
+    ).fetchone()[0] == 0
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM will_expressions WHERE agent_instance = 'jung_openbot'"
+    ).fetchone()[0] == 0
+
+    # Even direct prepare of expressar_text_artifact does not enqueue outbox or call transport.
+    scope = {"agent_instance": "jung_openbot", "scope_kind": "relation", "relation_id": rel_v2}
+    prepared = expr_engine.prepare(
+        user_id="lucas-v2",
+        cycle_id=CYCLE,
+        will_name="expressar",
+        scope=scope,
+        prepare_capability=lambda cap: {
+            "status": "prepared",
+            "payload": {"title": "Gesto OFF", "summary": "Sem transporte."},
+            "artifact_ref": None,
+            "summary": "Gesto OFF",
+            "capability_key": cap["capability_key"],
+        },
+    )
+    assert prepared["expression"]["capability_key"] == "expressar_text_artifact"
+    assert transport_calls == []
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM will_delivery_outbox WHERE agent_instance = 'jung_openbot'"
+    ).fetchone()[0] == 0
+
+    # Outbox poll adapter also refuses delivery while proactivity is OFF.
+    polled = poll_outbox(
+        db,
+        agent_instance="jung_openbot",
+        participant_user_id="lucas-v2",
+        relation_id=rel_v2,
+    )
+    assert polled == {
+        "status": "disabled",
+        "reason": "proactivity_disabled",
+        "agent_instance": "jung_openbot",
+        "items": [],
+        "count": 0,
+    }
