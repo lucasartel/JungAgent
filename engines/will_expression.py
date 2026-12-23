@@ -341,13 +341,18 @@ class WillExpressionEngine:
         return {
             "status": "blocked", "success": False, "expression": persisted,
             "action_summary": persisted.get("reason"), "reused": reused,
+            "failure_code": envelope["reason"],
             "will_decision": recorded,
         }
 
     def prepare(self, *, user_id: str, cycle_id: str, will_name: str, scope: Optional[Dict[str, Optional[str]]] = None, intent: Optional[Dict[str, Any]] = None, proactive_system: Any = None, prepare_capability: Callable[[str], Dict[str, Any]]) -> Dict[str, Any]:
         capability_key = CAPABILITY_BY_WILL.get(will_name)
         if not capability_key:
-            return {"status": "blocked", "action_summary": f"Vontade sem capacidade registrada: {will_name}."}
+            return {
+                "status": "blocked",
+                "action_summary": f"Vontade sem capacidade registrada: {will_name}.",
+                "failure_code": "capability_not_registered",
+            }
         resolved_scope = scope or scope_context(self.db)
         key = self._key(resolved_scope, user_id, cycle_id, will_name, capability_key)
         expression = self._fetch_key(key)

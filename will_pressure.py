@@ -1370,7 +1370,13 @@ ESTADO QUALITATIVO:
                 status="refractory_blocked",
                 scope=scope,
             )
-            return {"status": "refractory_blocked", "event_id": event_id, "pressure_state": pressure_state, "winner": winner}
+            return {
+                "status": "refractory_blocked",
+                "event_id": event_id,
+                "pressure_state": pressure_state,
+                "winner": winner,
+                "reason": "refractory_active",
+            }
 
         expression = self._prepare_expression_release(
             winner=winner,
