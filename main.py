@@ -22,7 +22,11 @@ from dotenv import load_dotenv
 from admin_web.auth.middleware import require_master
 from admin_web.template_compat import patch_jinja2_template_response
 from instance_settings import get_setting_value
-from security_config import proactive_messages_enabled, unsafe_admin_endpoints_enabled
+from security_config import (
+    allow_telegram_non_reply,
+    proactive_messages_enabled,
+    unsafe_admin_endpoints_enabled,
+)
 
 # Desabilitar telemetria do ChromaDB
 os.environ["ANONYMIZED_TELEMETRY"] = "False"
@@ -130,6 +134,8 @@ def _describe_will_delivery(delivery: Dict, winner: str | None = None) -> str:
 
 
 async def _send_will_delivery_via_telegram(bot, delivery: Dict, evidence: Optional[Dict] = None) -> Dict:
+    if not allow_telegram_non_reply("will_delivery_telegram", logger):
+        raise RuntimeError("telegram_non_reply_disabled")
     chat_id = int(delivery["platform_id"])
     text = (delivery.get("text") or "").strip()
     image_url = delivery.get("image_url")

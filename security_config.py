@@ -1,7 +1,8 @@
+import logging
 import os
+from typing import Optional
 
-from instance_config import PROACTIVE_ENABLED
-
+logger = logging.getLogger(__name__)
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
 FALSE_VALUES = {"0", "false", "no", "off"}
@@ -21,7 +22,30 @@ def unsafe_admin_endpoints_enabled() -> bool:
 
 
 def proactive_messages_enabled() -> bool:
+    from instance_config import PROACTIVE_ENABLED
+
     return PROACTIVE_ENABLED
+
+
+def telegram_non_reply_enabled() -> bool:
+    """Fail-closed master switch for platform-initiated Telegram outbound sends.
+
+    Direct replies to user-initiated Telegram messages are unaffected.
+    Defaults to False; requires explicit opt-in via TELEGRAM_NON_REPLY_ENABLED.
+    """
+    return env_flag("TELEGRAM_NON_REPLY_ENABLED", default=False)
+
+
+def allow_telegram_non_reply(path: str, log: Optional[logging.Logger] = None) -> bool:
+    """Check the Telegram non-reply switch and log one content-free line when blocking."""
+    if telegram_non_reply_enabled():
+        return True
+    target_logger = log or logger
+    target_logger.info(
+        "TELEGRAM OUTBOUND blocked: path=%s reason=telegram_non_reply_disabled",
+        path,
+    )
+    return False
 
 
 def should_use_secure_cookie(request) -> bool:

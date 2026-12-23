@@ -578,6 +578,11 @@ Regras:
             return str(row[0]).strip() if row and row[0] else None
 
     def notify_admin_new_tickets(self, ticket_ids: List[int]) -> bool:
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("work_new_tickets", logger):
+            return False
+
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         chat_id = self._get_admin_chat_id()
         if not token or not chat_id or not ticket_ids:
