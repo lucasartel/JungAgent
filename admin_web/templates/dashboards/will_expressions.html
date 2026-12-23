@@ -1,0 +1,124 @@
+{% extends "base_v2.html" %}
+
+{% block title %}Will Expressions - JungAgent Admin{% endblock %}
+
+{% block content %}
+<section class="page-shell-v2">
+    <header class="page-header-v2">
+        <div>
+            <p class="page-kicker-v2">Loop · Read-only</p>
+            <h1 class="page-title-v2">Will Expressions &amp; Outbox</h1>
+            <p class="page-subtitle-v2">Últimas {{ limit }} expressões do Will e entregas da caixa de saída (somente leitura, sem ações de escrita).</p>
+        </div>
+    </header>
+    {% include "partials/instance_selector.html" %}
+    <div class="meta-line-v2">
+        {% if admin_relation_resolved %}
+        <span>Escopo visível: <strong>relação do admin + sem relação</strong> (instância <code>{{ agent_instance }}</code>)</span>
+        · <span>Expressões: {{ expression_scope_counts.relation }} relação do admin · {{ expression_scope_counts.no_relation }} sem relação</span>
+        · <span>Outbox: {{ outbox_scope_counts.relation }} relação do admin · {{ outbox_scope_counts.no_relation }} sem relação</span>
+        {% else %}
+        <span>Escopo visível: <strong>apenas sem relação</strong> (nenhuma relação do admin resolvida para <code>{{ agent_instance }}</code>)</span>
+        {% endif %}
+    </div>
+
+    <section class="metric-grid-v2 metric-grid-v2--quad">
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Expressions</span>
+            <strong class="metric-value-v2">{{ expressions|length }}</strong>
+            <p class="metric-note-v2">Registros recentes (limite {{ limit }}).</p>
+        </article>
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Blocked</span>
+            <strong class="metric-value-v2">{{ expressions|selectattr('status', 'equalto', 'blocked')|list|length }}</strong>
+            <p class="metric-note-v2">Exibe apenas motivo seguro da allowlist.</p>
+        </article>
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Outbox items</span>
+            <strong class="metric-value-v2">{{ outbox_items|length }}</strong>
+            <p class="metric-note-v2">Vinculados às expressões visíveis.</p>
+        </article>
+        <article class="metric-card-v2">
+            <span class="metric-label-v2">Delivered</span>
+            <strong class="metric-value-v2">{{ outbox_items|selectattr('status', 'equalto', 'delivered')|list|length }}</strong>
+            <p class="metric-note-v2">Confirmados pelo canal de saída.</p>
+        </article>
+    </section>
+
+    <section class="panel-v2">
+        <div class="panel-header-v2">
+            <div>
+                <h2 class="panel-title-v2">Will expressions</h2>
+                <p class="panel-subtitle-v2">ID, data, vontade, capacidade, status, motivo seguro de bloqueio e escopo.</p>
+            </div>
+        </div>
+        <div class="panel-body-v2 stack-v2">
+            {% for expr in expressions %}
+            <article class="data-card-v2">
+                <div class="table-controls-v2">
+                    <div>
+                        <strong>#{{ expr.id }} · {{ expr.will_name or '-' }} · {{ expr.status|upper }}</strong>
+                        <div class="meta-line-v2">{{ expr.created_at or '-' }} · Ciclo {{ expr.cycle_id or '-' }} · Capacidade: {{ expr.capability_key or '-' }}</div>
+                    </div>
+                    <div class="tag-list-v2">
+                        <span class="tag-v2">{{ expr.scope_label }}</span>
+                        <span class="table-badge-v2">{{ expr.status|upper }}</span>
+                    </div>
+                </div>
+                {% if expr.safe_reason %}
+                <div class="tag-list-v2">
+                    <span class="tag-v2">Motivo (allowlist): {{ expr.safe_reason }}</span>
+                </div>
+                {% endif %}
+            </article>
+            {% else %}
+            <div class="empty-state-v2">
+                <div class="empty-state-icon-v2">No expressions</div>
+                <p class="empty-state-title-v2">Nenhuma expressão do Will visível para esta instância e escopo.</p>
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+
+    <section class="panel-v2">
+        <div class="panel-header-v2">
+            <div>
+                <h2 class="panel-title-v2">Delivery outbox</h2>
+                <p class="panel-subtitle-v2">ID, data, estado, canal, escopo e texto enviado (payload.text), mais recente primeiro.</p>
+            </div>
+        </div>
+        <div class="panel-body-v2 stack-v2">
+            {% for item in outbox_items %}
+            <article class="data-card-v2">
+                <div class="table-controls-v2">
+                    <div>
+                        <strong>Outbox #{{ item.id }} · {{ item.will_name or '-' }} · {{ item.status|upper }}</strong>
+                        <div class="meta-line-v2">
+                            {{ item.created_at or '-' }}
+                            · Canal: {{ item.channel or '-' }}
+                            · Expressão #{{ item.will_expression_id }}
+                            {% if item.delivered_at %}· Entregue em {{ item.delivered_at }}{% endif %}
+                        </div>
+                    </div>
+                    <div class="tag-list-v2">
+                        <span class="tag-v2">{{ item.scope_label }}</span>
+                        <span class="table-badge-v2">{{ item.status|upper }}</span>
+                    </div>
+                </div>
+                {% if item.failure_code %}
+                <div class="tag-list-v2">
+                    <span class="tag-v2">Falha: {{ item.failure_code }}</span>
+                </div>
+                {% endif %}
+                <div class="mono-block-v2">{{ item.payload_text or '(sem texto no payload)' }}</div>
+            </article>
+            {% else %}
+            <div class="empty-state-v2">
+                <div class="empty-state-icon-v2">No outbox items</div>
+                <p class="empty-state-title-v2">Nenhum item de caixa de saída visível para esta instância e escopo.</p>
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+</section>
+{% endblock %}

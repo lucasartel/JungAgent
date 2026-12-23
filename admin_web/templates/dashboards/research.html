@@ -12,6 +12,15 @@
         </div>
     </header>
     {% include "partials/instance_selector.html" %}
+    <div class="meta-line-v2">
+        {% if admin_relation_resolved %}
+        <span>Escopo visível: <strong>relação do admin + sem relação</strong> (instância <code>{{ agent_instance }}</code>)</span>
+        · <span>Estados: {{ will_scope_counts.relation }} relação do admin · {{ will_scope_counts.no_relation }} sem relação</span>
+        · <span>Pulsos: {{ pulse_scope_counts.relation }} relação do admin · {{ pulse_scope_counts.no_relation }} sem relação</span>
+        {% else %}
+        <span>Escopo visível: <strong>apenas sem relação</strong> (nenhuma relação do admin resolvida para <code>{{ agent_instance }}</code>)</span>
+        {% endif %}
+    </div>
 
 
     <section class="metric-grid-v2 metric-grid-v2--quad">
@@ -44,7 +53,10 @@
                 <h2 class="panel-title-v2">Current daily text</h2>
                 <p class="panel-subtitle-v2">Synthesis of the current state of the three wills in cycle {{ latest_will.cycle_id }}.</p>
             </div>
-            <span class="table-badge-v2">{{ latest_will.status|upper }}</span>
+            <div class="tag-list-v2">
+                <span class="tag-v2">{{ latest_will.scope_label }}</span>
+                <span class="table-badge-v2">{{ latest_will.status|upper }}</span>
+            </div>
         </div>
         <div class="panel-body-v2 stack-v2">
             <article class="data-card-v2">
@@ -85,7 +97,10 @@
                 <h2 class="panel-title-v2">Current psychic pressure</h2>
                 <p class="panel-subtitle-v2">Energetic-operational layer that now governs pulses, catharsis, and endogenous proactivity.</p>
             </div>
-            <span class="table-badge-v2">{{ latest_pressure.dominant_pressure or 'equilibrio' }}</span>
+            <div class="tag-list-v2">
+                <span class="tag-v2">{{ latest_pressure.scope_label }}</span>
+                <span class="table-badge-v2">{{ latest_pressure.dominant_pressure or 'equilibrio' }}</span>
+            </div>
         </div>
         <div class="panel-body-v2 stack-v2">
             <section class="metric-grid-v2 metric-grid-v2--quad">
@@ -107,7 +122,9 @@
                 <article class="metric-card-v2">
                     <span class="metric-label-v2">Next pulse</span>
                     <strong class="metric-value-v2">{{ pressure_stats.next_pulse_at or '-' }}</strong>
-                    <p class="metric-note-v2">Current threshold: {{ pressure_stats.threshold }} · last update {{ latest_pressure.updated_at }}.</p>
+                    <p class="metric-note-v2">
+                        Current threshold: {{ pressure_stats.threshold }} · last update {{ latest_pressure.updated_at }}{% if pressure_stats.next_pulse_overdue %} · estimado (+3h do último pulso visível, atrasado){% elif pressure_stats.next_pulse_at %} · estimado (+3h do último pulso visível){% endif %}.
+                    </p>
                 </article>
             </section>
             <article class="data-card-v2">
@@ -143,9 +160,12 @@
                 <div class="table-controls-v2">
                     <div>
                         <strong>Cycle {{ state.cycle_id }} · {{ state.phase|upper }}</strong>
-                        <div class="meta-line-v2">{{ state.trigger_source }} · {{ state.created_at }}</div>
+                        <div class="meta-line-v2">{{ state.trigger_source }} · {{ state.created_at }} · {{ state.scope_label }}</div>
                     </div>
-                    <span class="table-badge-v2">{{ state.status|upper }}</span>
+                    <div class="tag-list-v2">
+                        <span class="tag-v2">{{ state.scope_label }}</span>
+                        <span class="table-badge-v2">{{ state.status|upper }}</span>
+                    </div>
                 </div>
                 <div class="tag-list-v2">
                     <span class="tag-v2">Dominant: {{ state.dominant_will or '-' }}</span>
@@ -210,9 +230,12 @@
                 <div class="table-controls-v2">
                     <div>
                         <strong>#{{ event.id }} · {{ event.status|upper }}</strong>
-                        <div class="meta-line-v2">{{ event.created_at }} · {{ event.trigger_source }}</div>
+                        <div class="meta-line-v2">{{ event.created_at }} · {{ event.trigger_source }} · {{ event.scope_label }}</div>
                     </div>
-                    <span class="table-badge-v2">{{ event.winning_will or 'sem vencedora' }}</span>
+                    <div class="tag-list-v2">
+                        <span class="tag-v2">{{ event.scope_label }}</span>
+                        <span class="table-badge-v2">{{ event.winning_will or 'sem vencedora' }}</span>
+                    </div>
                 </div>
                 <div class="tag-list-v2">
                     <span class="tag-v2">Saber: {{ '%.0f'|format(event.saber_pressure or 0) }}</span>

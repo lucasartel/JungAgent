@@ -1,10 +1,11 @@
 """Dashboard handlers for legacy research lab routes."""
 import json
 import re
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from admin_web.routes.research_lab_context import (
@@ -124,6 +125,109 @@ async def dreams_dashboard(
 # WILL ENGINE - TRÍADE DE VONTADES (Admin Dashboard)
 # ============================================================
 
+_WILL_SCOPE_LABELS = {
+    "relation": "relação do admin",
+    "no_relation": "sem relação",
+}
+_WILL_EXPRESSIONS_LIMIT = 50
+
+
+def _resolve_admin_will_scope(db, instance: str):
+    """Resolve verified admin Relation for the validated instance (fail-closed).
+
+    Never accepts a relation_id from request query parameters and never falls
+    back to the no-relation scope on verification/database errors:
+    - Eligible admin Relation -> scope with relation_id set (status="relation").
+    - Confirmed absence of registration (agent_relations queried without error
+      and no matching row) -> relation_id=None (status="no_relation").
+    - Revoked/paused/consent_required/ineligible OR unverifiable (SQLite error,
+      missing agent_relations table, missing reader, empty instance) -> HTTP 403.
+    """
+    from instance_config import ADMIN_USER_ID
+    from core.db.relation_scope import resolve_personal_export_scope
+
+    admin_user_id = str(ADMIN_USER_ID or "").strip()
+    if not admin_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="consent_gate_unavailable_for_relation_scope",
+        )
+    try:
+        return resolve_personal_export_scope(
+            db,
+            admin_user_id,
+            agent_instance=instance,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="consent_gate_unavailable_for_relation_scope",
+        ) from exc
+
+
+def _admin_user_clause(cols, *, prefix: str = "") -> tuple[str, tuple[str, ...]]:
+    """Fail-closed owner filter restricting Will/outbox reads to ADMIN_USER_ID."""
+    from instance_config import ADMIN_USER_ID
+
+    admin_user_id = str(ADMIN_USER_ID or "").strip()
+    if not admin_user_id or "user_id" not in cols:
+        return " AND 1 = 0", ()
+    return f" AND {prefix}user_id = ?", (admin_user_id,)
+
+
+def _tag_will_scope(row: Dict) -> Dict:
+    scope_key = "relation" if row.get("relation_id") else "no_relation"
+    row["scope"] = scope_key
+    row["scope_label"] = _WILL_SCOPE_LABELS[scope_key]
+    return row
+
+
+def _will_scope_counts(rows) -> Dict[str, int]:
+    counts = {"relation": 0, "no_relation": 0}
+    for row in rows:
+        key = row.get("scope") or ("relation" if row.get("relation_id") else "no_relation")
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _extract_outbox_text(raw_payload) -> str:
+    if not raw_payload:
+        return ""
+    try:
+        payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    text = payload.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _extract_outbox_channel(raw_receipt, claimed_by: Optional[str]) -> str:
+    receipt = {}
+    if raw_receipt:
+        try:
+            parsed = json.loads(raw_receipt) if isinstance(raw_receipt, str) else raw_receipt
+            if isinstance(parsed, dict):
+                receipt = parsed
+        except (TypeError, ValueError, json.JSONDecodeError):
+            receipt = {}
+    for candidate in (receipt.get("transport"), receipt.get("via"), claimed_by):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return "-"
+
+
+def _safe_outbox_failure_code(value) -> Optional[str]:
+    if not value:
+        return None
+    from engines.will_decision_store import structured_reason
+
+    return structured_reason(value, fallback="delivery_failed")
+
+
 async def research_dashboard(
     request: Request,
     admin: Dict = None
@@ -135,43 +239,64 @@ async def research_dashboard(
         resolve_selected_instance,
         strict_instance_clause,
     )
+    from core.db.legacy_exports import _col_or_null, _table_columns
+    from core.db.relation_scope import legacy_quarantine_clause, personal_scope_clause
 
     db = get_db()
     selected = resolve_selected_instance(db, request, admin)
     instance = effective_instance(selected, db)
     cursor = db.conn.cursor()
 
-    # Escopo de leitura (C12c8/T2-20): somente residuos sem Relation da
-    # instancia canonica — material derivado de Relations privadas nao entra
-    # no dashboard de pesquisa (mesmo criterio do dreams_dashboard acima).
-    from core.db.relation_scope import legacy_quarantine_clause
+    # Will: inclui linhas sem Relation e a Relation verificada do admin para
+    # a instancia validada (nunca aceita relation_id da URL). Outras Relations
+    # e outras instancias permanecem estritamente excluidas.
+    will_scope = _resolve_admin_will_scope(db, instance)
 
-    will_clause, will_clause_params = legacy_quarantine_clause(
-        cursor, table="agent_will_states", agent_instance=instance
+    will_cols = _table_columns(cursor, "agent_will_states")
+    will_user_sql, will_user_params = _admin_user_clause(will_cols)
+    will_clause, will_clause_params = personal_scope_clause(
+        cursor,
+        table="agent_will_states",
+        relation_id=will_scope.relation_id,
+        agent_instance=instance,
     )
     will_strict, will_strict_params = strict_instance_clause(
         cursor, "agent_will_states", instance
     )
-    will_clause += will_strict
-    will_clause_params = (*will_clause_params, *will_strict_params)
+    will_clause = will_user_sql + will_clause + will_strict
+    will_clause_params = (*will_user_params, *will_clause_params, *will_strict_params)
 
-    pressure_clause, pressure_clause_params = legacy_quarantine_clause(
-        cursor, table="agent_will_pressure_state", agent_instance=instance
+    pressure_cols = _table_columns(cursor, "agent_will_pressure_state")
+    pressure_user_sql, pressure_user_params = _admin_user_clause(pressure_cols)
+    pressure_clause, pressure_clause_params = personal_scope_clause(
+        cursor,
+        table="agent_will_pressure_state",
+        relation_id=will_scope.relation_id,
+        agent_instance=instance,
     )
     pressure_strict, pressure_strict_params = strict_instance_clause(
         cursor, "agent_will_pressure_state", instance
     )
-    pressure_clause += pressure_strict
-    pressure_clause_params = (*pressure_clause_params, *pressure_strict_params)
+    pressure_clause = pressure_user_sql + pressure_clause + pressure_strict
+    pressure_clause_params = (
+        *pressure_user_params,
+        *pressure_clause_params,
+        *pressure_strict_params,
+    )
 
-    pulse_clause, pulse_clause_params = legacy_quarantine_clause(
-        cursor, table="agent_will_pulse_events", agent_instance=instance
+    pulse_cols = _table_columns(cursor, "agent_will_pulse_events")
+    pulse_user_sql, pulse_user_params = _admin_user_clause(pulse_cols)
+    pulse_clause, pulse_clause_params = personal_scope_clause(
+        cursor,
+        table="agent_will_pulse_events",
+        relation_id=will_scope.relation_id,
+        agent_instance=instance,
     )
     pulse_strict, pulse_strict_params = strict_instance_clause(
         cursor, "agent_will_pulse_events", instance
     )
-    pulse_clause += pulse_strict
-    pulse_clause_params = (*pulse_clause_params, *pulse_strict_params)
+    pulse_clause = pulse_user_sql + pulse_clause + pulse_strict
+    pulse_clause_params = (*pulse_user_params, *pulse_clause_params, *pulse_strict_params)
 
     cursor.execute(
         f"""
@@ -191,6 +316,7 @@ async def research_dashboard(
             attention_bias_note,
             daily_text,
             source_summary_json,
+            {_col_or_null(will_cols, "relation_id")},
             datetime(created_at, 'localtime') as created_at,
             datetime(updated_at, 'localtime') as updated_at
         FROM agent_will_states
@@ -200,7 +326,7 @@ async def research_dashboard(
         """,
         will_clause_params,
     )
-    will_states = [dict(row) for row in cursor.fetchall()]
+    will_states = [_tag_will_scope(dict(row)) for row in cursor.fetchall()]
 
     for state in will_states:
         raw_source_summary = state.get("source_summary_json")
@@ -248,6 +374,7 @@ async def research_dashboard(
         "refractory_blocks": 0,
         "threshold": 51,
         "next_pulse_at": None,
+        "next_pulse_overdue": False,
     }
     pulse_events = []
 
@@ -269,6 +396,7 @@ async def research_dashboard(
                 last_action_status,
                 last_action_summary,
                 source_markers_json,
+                {_col_or_null(pressure_cols, "relation_id")},
                 datetime(updated_at, 'localtime') as updated_at,
                 datetime(created_at, 'localtime') as created_at
             FROM agent_will_pressure_state
@@ -277,7 +405,7 @@ async def research_dashboard(
             LIMIT 1
         """, pressure_clause_params)
         pressure_row = cursor.fetchone()
-        latest_pressure = dict(pressure_row) if pressure_row else None
+        latest_pressure = _tag_will_scope(dict(pressure_row)) if pressure_row else None
         if latest_pressure:
             raw_markers = latest_pressure.get("source_markers_json")
             try:
@@ -298,6 +426,7 @@ async def research_dashboard(
                 action_attempted,
                 action_summary,
                 status,
+                {_col_or_null(pulse_cols, "relation_id")},
                 datetime(created_at, 'localtime') as created_at,
                 datetime(updated_at, 'localtime') as updated_at
             FROM agent_will_pulse_events
@@ -305,7 +434,7 @@ async def research_dashboard(
             ORDER BY created_at DESC, id DESC
             LIMIT 16
         """, pulse_clause_params)
-        pulse_events = [dict(row) for row in cursor.fetchall()]
+        pulse_events = [_tag_will_scope(dict(row)) for row in cursor.fetchall()]
 
         cursor.execute(
             f"SELECT COUNT(*) FROM agent_will_pulse_events WHERE 1 = 1{pulse_clause}",
@@ -332,8 +461,10 @@ async def research_dashboard(
             try:
                 next_pulse_dt = datetime.fromisoformat(pulse_events[0]["created_at"]) + timedelta(hours=3)
                 pressure_stats["next_pulse_at"] = next_pulse_dt.strftime("%Y-%m-%d %H:%M:%S")
+                pressure_stats["next_pulse_overdue"] = next_pulse_dt < datetime.now()
             except Exception:
                 pressure_stats["next_pulse_at"] = None
+                pressure_stats["next_pulse_overdue"] = False
 
     cursor.execute("PRAGMA table_info(external_research)")
     research_columns = {row[1] for row in cursor.fetchall()}
@@ -424,6 +555,157 @@ async def research_dashboard(
         "scholar_archive_runs": scholar_archive_runs,
         "archive_stats": archive_stats,
         "active_nav": "will",
+        "agent_instance": instance,
+        "admin_relation_resolved": bool(will_scope.relation_id),
+        "will_scope_counts": _will_scope_counts(will_states),
+        "pulse_scope_counts": _will_scope_counts(pulse_events),
+        **nav,
+    })
+
+
+# ============================================================
+# WILL EXPRESSIONS & OUTBOX (Read-Only Admin Dashboard)
+# ============================================================
+
+async def will_expressions_dashboard(
+    request: Request,
+    admin: Dict = None,
+):
+    """Visão somente leitura das últimas expressões do Will e da outbox."""
+    from admin_web.instance_selector import (
+        effective_instance,
+        instance_nav_context,
+        resolve_selected_instance,
+        strict_instance_clause,
+    )
+    from core.db.legacy_exports import _col_or_null, _table_columns
+    from core.db.relation_scope import personal_scope_clause
+    from engines.will_expression import safe_blocked_reason
+
+    db = get_db()
+    selected = resolve_selected_instance(db, request, admin)
+    instance = effective_instance(selected, db)
+    cursor = db.conn.cursor()
+
+    will_scope = _resolve_admin_will_scope(db, instance)
+
+    expr_cols = _table_columns(cursor, "will_expressions")
+    outbox_cols = _table_columns(cursor, "will_delivery_outbox")
+
+    expressions = []
+    if expr_cols:
+        expr_user_sql, expr_user_params = _admin_user_clause(expr_cols)
+        expr_scope_sql, expr_scope_params = personal_scope_clause(
+            cursor,
+            table="will_expressions",
+            relation_id=will_scope.relation_id,
+            agent_instance=instance,
+        )
+        expr_strict_sql, expr_strict_params = strict_instance_clause(
+            cursor, "will_expressions", instance
+        )
+        cursor.execute(
+            f"""
+            SELECT
+                id,
+                cycle_id,
+                will_name,
+                capability_key,
+                status,
+                reason,
+                {_col_or_null(expr_cols, "relation_id")},
+                datetime(created_at, 'localtime') as created_at,
+                datetime(updated_at, 'localtime') as updated_at
+            FROM will_expressions
+            WHERE 1 = 1{expr_user_sql}{expr_scope_sql}{expr_strict_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (*expr_user_params, *expr_scope_params, *expr_strict_params, _WILL_EXPRESSIONS_LIMIT),
+        )
+        for row in cursor.fetchall():
+            item = dict(row)
+            raw_reason = item.pop("reason", None)
+            item["safe_reason"] = (
+                safe_blocked_reason(raw_reason)
+                if item.get("status") == "blocked"
+                else None
+            )
+            expressions.append(_tag_will_scope(item))
+
+    outbox_items = []
+    # Outbox não possui user_id nem relation_id próprios: exige INNER JOIN
+    # fail-closed com will_expressions da mesma instância, do mesmo admin
+    # (e.user_id = ADMIN_USER_ID) e sob o mesmo escopo de Relation.
+    if outbox_cols and {"id", "agent_instance"}.issubset(expr_cols):
+        out_expr_user_sql, out_expr_user_params = _admin_user_clause(expr_cols, prefix="e.")
+        out_expr_sql, out_expr_params = personal_scope_clause(
+            cursor,
+            table="will_expressions",
+            relation_id=will_scope.relation_id,
+            agent_instance=instance,
+            prefix="e.",
+        )
+        out_expr_strict, out_expr_strict_params = strict_instance_clause(
+            cursor, "will_expressions", instance, prefix="e."
+        )
+        out_strict, out_strict_params = strict_instance_clause(
+            cursor, "will_delivery_outbox", instance, prefix="o."
+        )
+        cursor.execute(
+            f"""
+            SELECT
+                o.id,
+                o.will_expression_id,
+                o.will_name,
+                o.cycle_id,
+                o.status,
+                o.claimed_by,
+                o.payload_json,
+                o.receipt_json,
+                o.failure_reason,
+                {_col_or_null(expr_cols, "relation_id").replace("relation_id", "e.relation_id") if "relation_id" in expr_cols else "NULL AS relation_id"},
+                datetime(o.created_at, 'localtime') as created_at,
+                datetime(o.delivered_at, 'localtime') as delivered_at
+            FROM will_delivery_outbox o
+            INNER JOIN will_expressions e
+                ON e.id = o.will_expression_id
+               AND e.agent_instance = o.agent_instance
+            WHERE o.agent_instance = ?{out_expr_user_sql}{out_expr_sql}{out_expr_strict}{out_strict}
+            ORDER BY o.created_at DESC, o.id DESC
+            LIMIT ?
+            """,
+            (
+                instance,
+                *out_expr_user_params,
+                *out_expr_params,
+                *out_expr_strict_params,
+                *out_strict_params,
+                _WILL_EXPRESSIONS_LIMIT,
+            ),
+        )
+        for row in cursor.fetchall():
+            item = dict(row)
+            raw_payload = item.pop("payload_json", None)
+            raw_receipt = item.pop("receipt_json", None)
+            claimed_by = item.pop("claimed_by", None)
+            raw_failure = item.pop("failure_reason", None)
+            # Nunca loga o texto enviado; extrai apenas payload.text.
+            item["payload_text"] = _extract_outbox_text(raw_payload)
+            item["channel"] = _extract_outbox_channel(raw_receipt, claimed_by)
+            item["failure_code"] = _safe_outbox_failure_code(raw_failure)
+            outbox_items.append(_tag_will_scope(item))
+
+    nav = instance_nav_context(db, request, admin, explicit=selected or "")
+    return templates.TemplateResponse("dashboards/will_expressions.html", {
+        "request": request,
+        "expressions": expressions,
+        "outbox_items": outbox_items,
+        "limit": _WILL_EXPRESSIONS_LIMIT,
+        "admin_relation_resolved": bool(will_scope.relation_id),
+        "expression_scope_counts": _will_scope_counts(expressions),
+        "outbox_scope_counts": _will_scope_counts(outbox_items),
+        "active_nav": "will_expressions",
         "agent_instance": instance,
         **nav,
     })

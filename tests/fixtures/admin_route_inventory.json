@@ -803,10 +803,19 @@
   {
     "module": "admin_web/routes/research_lab_routes.py",
     "method": "GET",
+    "path": "/will-expressions",
+    "full_path": "/admin/will-expressions",
+    "endpoint": "will_expressions_dashboard",
+    "line": 54,
+    "migration_bucket": "research_lab_routes"
+  },
+  {
+    "module": "admin_web/routes/research_lab_routes.py",
+    "method": "GET",
     "path": "/jung-lab",
     "full_path": "/admin/jung-lab",
     "endpoint": "jung_lab_dashboard",
-    "line": 54,
+    "line": 59,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -815,7 +824,7 @@
     "path": "/api/jung-lab/digest",
     "full_path": "/admin/api/jung-lab/digest",
     "endpoint": "run_manual_digest",
-    "line": 59,
+    "line": 64,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -824,7 +833,7 @@
     "path": "/api/jung-lab/scheduler/{action}",
     "full_path": "/admin/api/jung-lab/scheduler/{action}",
     "endpoint": "control_scheduler",
-    "line": 64,
+    "line": 69,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -833,7 +842,7 @@
     "path": "/api/jung-lab/diagnose",
     "full_path": "/admin/api/jung-lab/diagnose",
     "endpoint": "diagnose_rumination",
-    "line": 70,
+    "line": 75,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -842,7 +851,7 @@
     "path": "/api/jung-lab/fix-platform",
     "full_path": "/admin/api/jung-lab/fix-platform",
     "endpoint": "fix_platform_issue",
-    "line": 77,
+    "line": 82,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -851,7 +860,7 @@
     "path": "/api/jung-lab/debug-full",
     "full_path": "/admin/api/jung-lab/debug-full",
     "endpoint": "debug_rumination_full",
-    "line": 83,
+    "line": 88,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -860,7 +869,7 @@
     "path": "/api/jung-lab/why-no-insights",
     "full_path": "/admin/api/jung-lab/why-no-insights",
     "endpoint": "why_no_insights",
-    "line": 89,
+    "line": 94,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -869,7 +878,7 @@
     "path": "/api/jung-lab/export-fragments",
     "full_path": "/admin/api/jung-lab/export-fragments",
     "endpoint": "export_fragments",
-    "line": 94,
+    "line": 99,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -878,7 +887,7 @@
     "path": "/api/jung-lab/export-tensions",
     "full_path": "/admin/api/jung-lab/export-tensions",
     "endpoint": "export_tensions",
-    "line": 99,
+    "line": 104,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -887,7 +896,7 @@
     "path": "/api/jung-lab/export-insights",
     "full_path": "/admin/api/jung-lab/export-insights",
     "endpoint": "export_insights",
-    "line": 104,
+    "line": 109,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -896,7 +905,7 @@
     "path": "/jung-mind",
     "full_path": "/admin/jung-mind",
     "endpoint": "jung_mind_page",
-    "line": 109,
+    "line": 114,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -905,7 +914,7 @@
     "path": "/api/jung-mind-data",
     "full_path": "/admin/api/jung-mind-data",
     "endpoint": "jung_mind_data",
-    "line": 114,
+    "line": 119,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -914,7 +923,7 @@
     "path": "/api/symbolic-graph-data",
     "full_path": "/admin/api/symbolic-graph-data",
     "endpoint": "symbolic_graph_data",
-    "line": 119,
+    "line": 124,
     "migration_bucket": "research_lab_routes"
   },
   {
