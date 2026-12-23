@@ -53,6 +53,14 @@ ALLOWED_BLOCKED_FAILURE_CODES = frozenset({
 })
 
 
+def safe_blocked_reason(value: Any, *, fallback: str = "capability_blocked") -> str:
+    """Return an allowlisted structured reason code for blocked WILL expressions."""
+    from engines.will_decision_store import structured_reason
+
+    candidate = structured_reason(value, fallback=fallback)
+    return candidate if candidate in ALLOWED_BLOCKED_FAILURE_CODES else fallback
+
+
 def _dump(value: Any) -> str:
     return json.dumps(value or {}, ensure_ascii=False, default=str)
 
@@ -339,7 +347,7 @@ class WillExpressionEngine:
 
     def _blocked_result(self, expression: Dict[str, Any], *, reused: bool = False) -> Dict[str, Any]:
         from engines.will_decision import decision_envelope
-        from engines.will_decision_store import store_decision, structured_reason
+        from engines.will_decision_store import store_decision
 
         with delivery_connection(self.db) as conn, atomic(conn):
             persisted = _row(conn.execute(
@@ -347,8 +355,7 @@ class WillExpressionEngine:
             ).fetchone())
             if not persisted or persisted["status"] != "blocked":
                 raise ValueError("will_decision_blocked_source_missing")
-            raw_reason = structured_reason(persisted.get("reason"), fallback="capability_blocked")
-            safe_reason = raw_reason if raw_reason in ALLOWED_BLOCKED_FAILURE_CODES else "capability_blocked"
+            safe_reason = safe_blocked_reason(persisted.get("reason"))
             envelope = decision_envelope(
                 outcome="deferred", will_name=persisted.get("will_name"),
                 scope=persisted,
@@ -361,9 +368,11 @@ class WillExpressionEngine:
                 conn, source_kind="expression", source_id=persisted["id"], envelope=envelope,
             )
 
+        safe_expression = dict(persisted)
+        safe_expression["reason"] = safe_reason
         return {
-            "status": "blocked", "success": False, "expression": persisted,
-            "action_summary": persisted.get("reason"), "reused": reused,
+            "status": "blocked", "success": False, "expression": safe_expression,
+            "action_summary": safe_reason, "reused": reused,
             "failure_code": envelope["reason"],
             "will_decision": recorded,
         }

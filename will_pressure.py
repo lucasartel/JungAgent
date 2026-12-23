@@ -1400,6 +1400,23 @@ ESTADO QUALITATIVO:
             event_status = "expression_reused"
         else:
             event_status = "failed"
+        if event_status == "blocked":
+            from engines.will_expression import safe_blocked_reason
+
+            raw_failure = expression.get("failure_code")
+            safe_code = (
+                "capability_not_registered"
+                if raw_failure == "capability_not_registered"
+                else safe_blocked_reason(raw_failure or expression.get("action_summary"))
+            )
+            expression = expression.copy()
+            expression["failure_code"] = safe_code
+            expression["action_summary"] = safe_code
+            expr_row = expression.get("expression")
+            if isinstance(expr_row, dict):
+                safe_expr = dict(expr_row)
+                safe_expr["reason"] = safe_code
+                expression["expression"] = safe_expr
         if winner == "relacionar" and event_status == "expression_reused" and expression_status == "failed":
             expression = expression.copy()
             prior_summary = expression.get("action_summary")
