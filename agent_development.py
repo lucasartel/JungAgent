@@ -503,35 +503,54 @@ Eventos:
 
     def _get_or_create_state(self) -> Dict[str, Any]:
         from core.db.agent_development import _adopt_legacy_state
+        from core.db.db_lock import db_lock
 
-        instance, relation, clause, params, has_columns = self._scope()
-        select_sql = "SELECT * FROM agent_development WHERE user_id = ?" + clause
-        cursor = self.conn.cursor()
-        cursor.execute(select_sql, (self.user_id, *params))
-        row = cursor.fetchone()
-        if row:
-            return self._row_to_dict(cursor, row)
-        # C12b r2: linha legada (relation/instance NULL) é adotada pelo
-        # escopo atual — histórico preservado em vez de linha zerada nova.
-        if has_columns and _adopt_legacy_state(
-            self.db, self.user_id, instance, relation
-        ):
+        with db_lock(self.db):
+            instance, relation, clause, params, has_columns = self._scope()
+            select_sql = "SELECT * FROM agent_development WHERE user_id = ?" + clause
+            cursor = self.conn.cursor()
+            cursor.execute(select_sql, (self.user_id, *params))
+            row = cursor.fetchone()
+            if row:
+                return self._row_to_dict(cursor, row)
+            # C12b r2: linha legada (relation/instance NULL) é adotada pelo
+            # escopo atual — histórico preservado em vez de linha zerada nova.
+            if has_columns and _adopt_legacy_state(
+                self.db, self.user_id, instance, relation
+            ):
+                cursor.execute(select_sql, (self.user_id, *params))
+                return self._row_to_dict(cursor, cursor.fetchone())
+            try:
+                if has_columns:
+                    cursor.execute(
+                        "INSERT INTO agent_development"
+                        " (user_id, relation_id, agent_instance) VALUES (?, ?, ?)",
+                        (self.user_id, relation, instance),
+                    )
+                else:
+                    cursor.execute(
+                        "INSERT INTO agent_development (user_id) VALUES (?)",
+                        (self.user_id,),
+                    )
+                self.conn.commit()
+            except sqlite3.IntegrityError:
+                # Corrida entre escritores no mesmo escopo: relê a linha criada.
+                # Se não houver linha no escopo, o índice idx_agent_dev_user
+                # provavelmente ainda é o legado (user_id) — não mascara o erro.
+                cursor.execute(select_sql, (self.user_id, *params))
+                existing = cursor.fetchone()
+                if existing:
+                    return self._row_to_dict(cursor, existing)
+                logger.warning(
+                    "[NARRATIVE DEVELOPMENT] IntegrityError em agent_development "
+                    "sem linha no escopo atual (instance=%s has_relation=%s) — "
+                    "verifique se idx_agent_dev_user ja foi re-escopado",
+                    instance,
+                    bool(relation),
+                )
+                raise
             cursor.execute(select_sql, (self.user_id, *params))
             return self._row_to_dict(cursor, cursor.fetchone())
-        if has_columns:
-            cursor.execute(
-                "INSERT INTO agent_development"
-                " (user_id, relation_id, agent_instance) VALUES (?, ?, ?)",
-                (self.user_id, relation, instance),
-            )
-        else:
-            cursor.execute(
-                "INSERT INTO agent_development (user_id) VALUES (?)",
-                (self.user_id,),
-            )
-        self.conn.commit()
-        cursor.execute(select_sql, (self.user_id, *params))
-        return self._row_to_dict(cursor, cursor.fetchone())
 
     def _row_to_dict(self, cursor, row) -> Dict[str, Any]:
         if not row:

@@ -78,6 +78,7 @@ class RuminationEngine:
 
         # Criar tabelas se não existirem
         self._create_tables()
+        self._last_detection_outcome = "unset"
 
         logger.info(f"🧠 RuminationEngine inicializado para admin: {self.admin_user_id}")
 
@@ -528,16 +529,31 @@ class RuminationEngine:
                 created_at DESC,
                 id DESC,
                 COALESCE(detection_attempts, 0) ASC
-            LIMIT 12
         """, (user_id, *relation_params, MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION))
 
-        recent_fragments = [
-            fragment for fragment in cursor.fetchall()
-            if fragment[1] not in {"knowledge_assimilation", "knowledge_fragment", "knowledge_question"}
-            or not has_overlaid_words(fragment[2])
-        ]
+        raw_seen = 0
+        recent_fragments = []
+        while len(recent_fragments) < 12:
+            batch = cursor.fetchmany(64)
+            if not batch:
+                break
+            for fragment in batch:
+                raw_seen += 1
+                if (
+                    fragment[1] in {"knowledge_assimilation", "knowledge_fragment", "knowledge_question"}
+                    and has_overlaid_words(fragment[2])
+                ):
+                    continue
+                recent_fragments.append(fragment)
+                if len(recent_fragments) >= 12:
+                    break
 
         if len(recent_fragments) < 2:
+            self._last_detection_outcome = (
+                "overlaid_filtered"
+                if raw_seen >= 2 and len(recent_fragments) < raw_seen
+                else "insufficient_eligible"
+            )
             logger.info("   ℹ️  Poucos fragmentos para detectar tensões")
             return []
 
@@ -584,6 +600,7 @@ class RuminationEngine:
                 frag_ids = [f[0] for f in recent_fragments]
                 self._register_detection_attempts(cursor, frag_ids)
                 self.db.conn.commit()
+                self._last_detection_outcome = "no_tensions"
                 return []
 
             # Salvar tensões
@@ -625,6 +642,7 @@ class RuminationEngine:
                 frag_ids = [f[0] for f in recent_fragments]
                 self._register_detection_attempts(cursor, frag_ids)
                 self.db.conn.commit()
+                self._last_detection_outcome = "no_valid_tensions"
                 return []
 
             used_fragment_ids = self._extract_used_fragment_ids(saved_tensions)
@@ -655,9 +673,11 @@ class RuminationEngine:
                 affected_tension_ids=tension_ids
             )
 
+            self._last_detection_outcome = "ok"
             return tension_ids
 
         except Exception as e:
+            self._last_detection_outcome = f"error:{type(e).__name__}"
             logger.error(f"❌ Erro na detecção: {e}")
             return []
 
@@ -989,10 +1009,10 @@ class RuminationEngine:
             "rumination_fragments", user_id, relation_id
         )
 
-        def pending_state() -> Tuple[int, int]:
+        def pending_state() -> Tuple[int, int, int, int]:
             cursor.execute(
                 f"""
-                SELECT COUNT(*), COALESCE(SUM(detection_attempts), 0)
+                SELECT fragment_type, content, COALESCE(detection_attempts, 0)
                 FROM rumination_fragments
                 WHERE user_id = ?{relation_clause}
                   AND processed = 0
@@ -1000,8 +1020,17 @@ class RuminationEngine:
                 """,
                 (user_id, *relation_params, MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION),
             )
-            row = cursor.fetchone()
-            return int(row[0]), int(row[1])
+            rows = cursor.fetchall()
+            total_pending = len(rows)
+            total_attempts = sum(int(row[2] or 0) for row in rows)
+            skipped_overlaid = sum(
+                1
+                for row in rows
+                if row[0] in {"knowledge_assimilation", "knowledge_fragment", "knowledge_question"}
+                and has_overlaid_words(row[1])
+            )
+            eligible_pending = total_pending - skipped_overlaid
+            return total_pending, total_attempts, eligible_pending, skipped_overlaid
 
         promoted_knowledge_tensions = self.promote_pending_knowledge_tensions(
             user_id,
@@ -1015,20 +1044,37 @@ class RuminationEngine:
         )
         batches_processed = 0
         tensions_created = promoted_knowledge_tensions
-        previous_pending, previous_attempts = pending_state()
-        while previous_pending >= 2 and batches_processed < max(0, int(max_batches)):
+        previous_pending, previous_attempts, eligible_pending, skipped_overlaid = pending_state()
+        if skipped_overlaid and eligible_pending < 2:
+            logger.info(
+                "Rumination backlog skipped %s overlaid knowledge fragment(s) for %s "
+                "(pending=%s eligible=%s)",
+                skipped_overlaid,
+                user_id,
+                previous_pending,
+                eligible_pending,
+            )
+        while eligible_pending >= 2 and batches_processed < max(0, int(max_batches)):
+            self._last_detection_outcome = "unset"
             created = self.detect_tensions(user_id, relation_id=relation_id)
             batches_processed += 1
             tensions_created += len(created)
-            current_pending, current_attempts = pending_state()
+            current_pending, current_attempts, eligible_pending, skipped_overlaid = pending_state()
             if (
                 current_pending >= previous_pending
                 and current_attempts <= previous_attempts
             ):
                 logger.warning(
-                    "Rumination backlog made no progress for %s after batch %s",
+                    "Rumination backlog made no progress for %s after batch %s "
+                    "(pending=%s eligible=%s overlaid_skipped=%s attempts=%s->%s last_outcome=%s)",
                     user_id,
                     batches_processed,
+                    current_pending,
+                    eligible_pending,
+                    skipped_overlaid,
+                    previous_attempts,
+                    current_attempts,
+                    self._last_detection_outcome,
                 )
                 previous_pending = current_pending
                 break
