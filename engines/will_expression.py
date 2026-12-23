@@ -30,6 +30,27 @@ CAPABILITIES: Dict[str, Dict[str, str]] = {
     },
 }
 CAPABILITY_BY_WILL = {item["will_name"]: key for key, item in CAPABILITIES.items()}
+ALLOWED_BLOCKED_FAILURE_CODES = frozenset({
+    "world_refresh_global_scope_only",
+    "relation_not_registered",
+    "relation_participant_mismatch",
+    "relation_not_active",
+    "relation_consent_required",
+    "paid_capability_not_enabled",
+    "paid_capability_budget_zero",
+    "paid_capability_daily_limit_reached",
+    "availability_paused",
+    "availability_window_not_open",
+    "availability_window_closed",
+    "availability_refractory",
+    "availability_turn_budget_exhausted",
+    "availability_depth_budget_exhausted",
+    "availability_relational_reserve_depleted",
+    "image_generation_disabled",
+    "proactive_executor_unavailable",
+    "capability_unavailable",
+    "capability_blocked",
+})
 
 
 def _dump(value: Any) -> str:
@@ -326,10 +347,12 @@ class WillExpressionEngine:
             ).fetchone())
             if not persisted or persisted["status"] != "blocked":
                 raise ValueError("will_decision_blocked_source_missing")
+            raw_reason = structured_reason(persisted.get("reason"), fallback="capability_blocked")
+            safe_reason = raw_reason if raw_reason in ALLOWED_BLOCKED_FAILURE_CODES else "capability_blocked"
             envelope = decision_envelope(
                 outcome="deferred", will_name=persisted.get("will_name"),
                 scope=persisted,
-                reason=structured_reason(persisted.get("reason"), fallback="capability_blocked"),
+                reason=safe_reason,
                 cost_class=persisted.get("cost_class"),
                 consent_status_at_gate=persisted.get("consent_status_at_gate"),
                 consent_checked_at=persisted.get("consent_checked_at"),

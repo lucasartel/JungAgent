@@ -10,7 +10,9 @@ import pytest
 
 from core.db.action_proposals import ActionProposalDatabaseMixin
 from engines.action_proposer import ActionProposer
-from engines.will_expression import WillExpressionEngine
+import json
+from engines.will_decision_store import CODE as DECISION_CODE_RE
+from engines.will_expression import ALLOWED_BLOCKED_FAILURE_CODES, WillExpressionEngine
 from engines.will_pulse_scheduler_instances import sync_scheduled_will_pulses
 from tests.m2_transport_identity_support import _db
 from will_pressure import WillPressureEngine
@@ -170,6 +172,89 @@ def test_replayed_blocked_free_text_reason_falls_back_to_safe_code(tmp_path, mon
     log_text = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "reason=capability_blocked" in log_text
     assert secret_text not in log_text
+
+
+def test_replayed_blocked_code_like_secret_falls_back_to_safe_code(tmp_path, monkeypatch, caplog):
+    db = _db(tmp_path)
+    _seed_expressar_high_pressure(db)
+    _stub_recalculate(monkeypatch)
+    monkeypatch.setenv("WILL_PAID_CAPABILITIES_ENABLED", "false")
+
+    first = sync_scheduled_will_pulses(
+        db,
+        master_enabled_fn=lambda: True,
+        proactive_system_factory=lambda _db, _inst: object(),
+    )
+    assert first[0]["status"] == "blocked"
+    assert first[0]["reason"] == "paid_capability_not_enabled"
+
+    secret_code = "segredo_privado"
+    assert DECISION_CODE_RE.fullmatch(secret_code) is not None
+    db.conn.execute("DELETE FROM agent_will_decisions")
+    db.conn.execute("UPDATE will_expressions SET reason = ?", (secret_code,))
+    db.conn.commit()
+
+    with caplog.at_level(logging.INFO):
+        replayed = sync_scheduled_will_pulses(
+            db,
+            master_enabled_fn=lambda: True,
+            proactive_system_factory=lambda _db, _inst: object(),
+        )
+
+    assert replayed[0]["status"] == "blocked"
+    assert replayed[0]["reason"] == "capability_blocked"
+    assert secret_code not in str(replayed[0])
+    log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "reason=capability_blocked" in log_text
+    assert secret_code not in log_text
+
+    row = db.conn.execute("SELECT envelope_json FROM agent_will_decisions").fetchone()
+    assert row is not None
+    assert json.loads(row[0])["reason"] == "capability_blocked"
+    assert secret_code not in row[0]
+
+    direct = WillExpressionEngine(db).prepare(
+        user_id="lucas-v1",
+        cycle_id=CYCLE,
+        will_name="expressar",
+        scope={
+            "agent_instance": "jung_v1",
+            "scope_kind": "relation",
+            "relation_id": db.conn.execute("SELECT relation_id FROM will_expressions LIMIT 1").fetchone()[0],
+        },
+        prepare_capability=lambda _cap: pytest.fail("replay must not prepare"),
+    )
+    assert direct["status"] == "blocked"
+    assert direct["failure_code"] == "capability_blocked"
+    assert direct["will_decision"]["reason"] == "capability_blocked"
+    assert secret_code != direct["failure_code"]
+    assert secret_code != direct["will_decision"]["reason"]
+
+
+@pytest.mark.parametrize("allowed_code", sorted(ALLOWED_BLOCKED_FAILURE_CODES))
+def test_blocked_result_preserves_allowlisted_failure_codes(tmp_path, allowed_code):
+    db = _db(tmp_path)
+    relation_id = _seed_expressar_high_pressure(db)
+    today_iso = datetime.now(timezone.utc).date().isoformat() + "T01:00:00"
+    cur = db.conn.execute(
+        """INSERT INTO will_expressions (
+            agent_instance, relation_id, scope_kind, user_id, cycle_id,
+            will_name, capability_key, gate_level, cost_class,
+            idempotency_key, status, reason, created_at, updated_at
+        ) VALUES (
+            'jung_v1', ?, 'relation', 'lucas-v1', ?,
+            'expressar', 'expressar_visual_artifact', 'admin_communicate',
+            'paid_image_generation', ?, 'blocked', ?, ?, ?
+        )""",
+        (relation_id, CYCLE, f"allowlist-{allowed_code}", allowed_code, today_iso, today_iso),
+    )
+    db.conn.commit()
+    expression_id = cur.lastrowid
+
+    result = WillExpressionEngine(db)._blocked_result({"id": expression_id}, reused=True)
+    assert result["status"] == "blocked"
+    assert result["failure_code"] == allowed_code
+    assert result["will_decision"]["reason"] == allowed_code
 
 
 def test_unknown_will_capability_returns_structured_failure_code(tmp_path):
