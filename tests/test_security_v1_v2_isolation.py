@@ -383,3 +383,129 @@ def test_world_consciousness_ignores_legacy_files_when_process_is_jung_openbot(t
     assert v1._can_import_legacy_world_files() is True
     assert v1._load_cache().get("atmosphere") == "LEGADO_V1_CACHE_MARKER"
     assert len(v1._load_recent_history()) == 1
+
+
+def test_instance_id_env_does_not_transfer_legacy_null_ownership():
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    env.pop("AGENT_INSTANCE", None)
+    env["INSTANCE_ID"] = "jung_openbot"
+    script = (
+        "import sqlite3, instance_config; "
+        "from core.db.relation_scope import legacy_quarantine_clause, personal_scope_clause; "
+        "assert instance_config.AGENT_INSTANCE == 'jung_openbot'; "
+        "assert instance_config.DEFAULT_AGENT_INSTANCE == 'jung_v1'; "
+        "conn = sqlite3.connect(':memory:'); cur = conn.cursor(); "
+        "cur.execute('CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, agent_instance TEXT, origin_relation_id TEXT, symbolic_theme TEXT)'); "
+        "cur.executemany('INSERT INTO agent_dreams (agent_instance, origin_relation_id, symbolic_theme) VALUES (?, ?, ?)', ["
+        "(None, None, 'LEGACY_NULL'), ('jung_openbot', None, 'V2_GLOBAL'), ('jung_v1', None, 'V1_GLOBAL')]); "
+        "cur.execute('CREATE TABLE legacy_no_inst (id INTEGER PRIMARY KEY, origin_relation_id TEXT)'); "
+        "q_v2, p_v2 = legacy_quarantine_clause(cur, table='agent_dreams', relation_column='origin_relation_id', agent_instance='jung_openbot'); "
+        "assert [r[0] for r in cur.execute(f'SELECT symbolic_theme FROM agent_dreams WHERE 1=1{q_v2}', p_v2)] == ['V2_GLOBAL']; "
+        "q_v1, p_v1 = legacy_quarantine_clause(cur, table='agent_dreams', relation_column='origin_relation_id', agent_instance='jung_v1'); "
+        "assert [r[0] for r in cur.execute(f'SELECT symbolic_theme FROM agent_dreams WHERE 1=1{q_v1} ORDER BY id', p_v1)] == ['LEGACY_NULL', 'V1_GLOBAL']; "
+        "ps_v2, psp_v2 = personal_scope_clause(cur, table='agent_dreams', relation_column='origin_relation_id', relation_id=None, agent_instance='jung_openbot'); "
+        "assert [r[0] for r in cur.execute(f'SELECT symbolic_theme FROM agent_dreams WHERE 1=1{ps_v2}', psp_v2)] == ['V2_GLOBAL']; "
+        "m_v2, mp_v2 = legacy_quarantine_clause(cur, table='legacy_no_inst', relation_column='origin_relation_id', agent_instance='jung_openbot'); "
+        "assert '1 = 0' in m_v2 and mp_v2 == []; "
+        "print('OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=repo_root,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.parametrize("blank_instance", ["   ", "\t\n", ""])
+def test_blank_or_empty_instance_fails_closed_with_and_without_column(blank_instance):
+    db = _LoopStubDB("jung_v1")
+    _seed_dreams(db, "admin-1")
+    cursor = db.conn.cursor()
+    cursor.execute("CREATE TABLE legacy_no_inst_blank (id INTEGER PRIMARY KEY, origin_relation_id TEXT)")
+    cursor.execute("INSERT INTO legacy_no_inst_blank (origin_relation_id) VALUES (NULL)")
+    db.conn.commit()
+
+    lq_sql, lq_params = legacy_quarantine_clause(
+        cursor, table="agent_dreams", relation_column="origin_relation_id", agent_instance=blank_instance
+    )
+    assert "1 = 0" in lq_sql and lq_params == []
+    assert cursor.execute(
+        f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{lq_sql}",
+        ("admin-1", *lq_params),
+    ).fetchall() == []
+
+    ps_sql, ps_params = personal_scope_clause(
+        cursor,
+        table="agent_dreams",
+        relation_column="origin_relation_id",
+        relation_id="rel-v2",
+        agent_instance=blank_instance,
+    )
+    assert "1 = 0" in ps_sql
+    assert cursor.execute(
+        f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{ps_sql}",
+        ("admin-1", *ps_params),
+    ).fetchall() == []
+
+    # Tables without agent_instance column also fail closed for blank/empty instance.
+    lq_missing, lq_missing_params = legacy_quarantine_clause(
+        cursor, table="legacy_no_inst_blank", relation_column="origin_relation_id", agent_instance=blank_instance
+    )
+    assert "1 = 0" in lq_missing and lq_missing_params == []
+    assert cursor.execute(
+        f"SELECT id FROM legacy_no_inst_blank WHERE 1 = 1{lq_missing}", lq_missing_params
+    ).fetchall() == []
+
+    ps_missing, ps_missing_params = personal_scope_clause(
+        cursor,
+        table="legacy_no_inst_blank",
+        relation_column="origin_relation_id",
+        relation_id=None,
+        agent_instance=blank_instance,
+    )
+    assert "1 = 0" in ps_missing and ps_missing_params == []
+
+
+def test_omitted_instance_uses_resolve_instance_and_fails_closed_when_env_is_blank(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    db = _LoopStubDB("jung_v1")
+    _seed_dreams(db, "admin-1")
+    cursor = db.conn.cursor()
+
+    # Omitted instance with AGENT_INSTANCE unset falls back to jung_v1 via resolve_instance.
+    monkeypatch.delenv("AGENT_INSTANCE", raising=False)
+    sql_default, params_default = legacy_quarantine_clause(
+        cursor, table="agent_dreams", relation_column="origin_relation_id"
+    )
+    assert params_default == ["jung_v1"]
+    assert [
+        r[0]
+        for r in cursor.execute(
+            f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{sql_default} ORDER BY id",
+            ("admin-1", *params_default),
+        ).fetchall()
+    ] == ["LEGADO_NULL_V1"]
+
+    # Omitted instance with blank AGENT_INSTANCE env resolves empty and fails closed.
+    monkeypatch.setenv("AGENT_INSTANCE", "   ")
+    sql_blank, params_blank = legacy_quarantine_clause(
+        cursor, table="agent_dreams", relation_column="origin_relation_id"
+    )
+    assert "1 = 0" in sql_blank and params_blank == []
+    assert cursor.execute(
+        f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{sql_blank}",
+        ("admin-1", *params_blank),
+    ).fetchall() == []

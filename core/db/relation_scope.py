@@ -266,12 +266,15 @@ def _append_instance_clause(
     agent_instance: Optional[str],
     prefix: str,
 ) -> None:
-    try:
-        from engines.will_scope import resolve_instance
+    if agent_instance is not None:
+        instance = str(agent_instance).strip()
+    else:
+        try:
+            from engines.will_scope import resolve_instance
 
-        instance = resolve_instance(agent_instance)
-    except ImportError:
-        instance = (agent_instance or "").strip()
+            instance = resolve_instance(None)
+        except ImportError:
+            instance = ""
     is_default = _is_default_instance(instance)
     if "agent_instance" in cols:
         if instance:
@@ -280,7 +283,9 @@ def _append_instance_clause(
             else:
                 parts.append(f"{prefix}agent_instance = ?")
             params.append(instance)
-    elif instance and not is_default:
+        else:
+            parts.append("1 = 0")
+    elif not is_default:
         parts.append("1 = 0")
 
 
