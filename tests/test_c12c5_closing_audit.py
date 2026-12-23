@@ -162,8 +162,10 @@ def test_blog_living_state_quarantines_classified_content():
     assert "ALIEN RELEASE" not in dumped
 
 
-def test_blog_entries_quarantine_dreams_and_filter_hobby_owner():
+def test_blog_entries_quarantine_dreams_and_filter_hobby_owner(monkeypatch):
     from blog_feed import _load_blogdojung_entries
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
 
     conn = _conn()
     inst = instance_config.AGENT_INSTANCE

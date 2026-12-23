@@ -125,7 +125,10 @@ def test_private_text_cannot_pose_as_global_influence():
     ))
 
 
-def test_work_reading_details_stay_in_admin_relation():
+def test_work_reading_details_stay_in_admin_relation(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     db = _DB()
     db.conn.executescript(
         """
@@ -182,7 +185,10 @@ def test_work_reading_details_stay_in_admin_relation():
     ) == ("", ())
 
 
-def test_fallback_reading_reports_pages_without_claiming_understanding():
+def test_fallback_reading_reports_pages_without_claiming_understanding(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     db = _DB()
     db.conn.executescript(
         """

@@ -165,9 +165,11 @@ def test_world_cache_and_history_are_isolated_by_agent_instance(tmp_path):
     assert {item["agent_instance"] for item in world_b.get_history()} == {"agent-b"}
 
 
-def test_only_configured_instance_can_import_legacy_world_cache(tmp_path):
-    from instance_config import AGENT_INSTANCE
+def test_only_configured_instance_can_import_legacy_world_cache(tmp_path, monkeypatch):
+    import instance_config
+    from instance_config import DEFAULT_AGENT_INSTANCE
 
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_openbot")
     legacy_path = tmp_path / "world_state_cache.json"
     legacy_path.write_text(
         json.dumps(
@@ -181,15 +183,17 @@ def test_only_configured_instance_can_import_legacy_world_cache(tmp_path):
         encoding="utf-8",
     )
 
-    configured = WorldConsciousnessFetcher(str(tmp_path), agent_instance=AGENT_INSTANCE)
+    default_inst = WorldConsciousnessFetcher(str(tmp_path), agent_instance=DEFAULT_AGENT_INSTANCE)
+    configured_non_default = WorldConsciousnessFetcher(str(tmp_path), agent_instance="jung_openbot")
     foreign = WorldConsciousnessFetcher(str(tmp_path), agent_instance="another-agent")
 
-    imported = configured._load_cache()
-    assert imported["agent_instance"] == AGENT_INSTANCE
+    imported = default_inst._load_cache()
+    assert imported["agent_instance"] == DEFAULT_AGENT_INSTANCE
     assert imported["ownership_class"] == "legacy_unscoped"
     assert imported["provenance"]["legacy_world_file"] is True
-    refresh_seed = configured._cache_refresh_seed(imported)
+    refresh_seed = default_inst._cache_refresh_seed(imported)
     assert refresh_seed == {"raw_area_digest": {"ciencia": []}}
+    assert configured_non_default._load_cache() == {}
     assert foreign._load_cache() == {}
 
 

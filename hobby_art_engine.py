@@ -60,7 +60,12 @@ class HobbyArtEngine:
             or DEFAULT_ART_IMAGE_MODEL
         ).strip()
 
-    def _query_scope(self, user_id: str) -> Any:
+    def _query_scope(
+        self,
+        user_id: str,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Any:
         """Resolve o escopo de Relation fail-closed para SQL bruto (C12g).
 
         Recusas canonicas (Relation inelegivel, gate de consentimento
@@ -68,9 +73,68 @@ class HobbyArtEngine:
         """
         from core.db.relation_scope import resolve_relation_query_scope
 
+        target_instance = ((scope or {}).get("agent_instance") or "").strip() or self.agent_instance
+        relation_id = (scope or {}).get("relation_id") if scope is not None else None
         return resolve_relation_query_scope(
-            self.db, user_id, agent_instance=self.agent_instance
+            self.db,
+            user_id,
+            relation_id=relation_id,
+            agent_instance=target_instance,
+            bound_instance=target_instance,
         )
+
+    def _source_scope_clause(
+        self,
+        cursor: Any,
+        table: str,
+        user_id: str,
+        *,
+        relation_column: str = "relation_id",
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> tuple[str, List[Any]]:
+        """Escopo de Relation + instancia para leitores SQL brutos de inspiracao."""
+        import instance_config
+        from engines.will_scope import resolve_instance
+
+        query_scope = self._query_scope(user_id, scope=scope)
+        if getattr(query_scope, "denied", None):
+            return " AND 1 = 0", []
+
+        cursor.execute(f"PRAGMA table_info({table})")
+        cols = {row[1] for row in cursor.fetchall()}
+
+        parts: List[str] = []
+        params: List[Any] = []
+        if scope is not None and (scope.get("scope_kind") or "").strip().lower() == "global":
+            if relation_column in cols:
+                parts.append(f"{relation_column} IS NULL")
+        else:
+            rel_clause, rel_params = query_scope.sql(cols, relation_column=relation_column)
+            if rel_clause:
+                parts.append(rel_clause.removeprefix(" AND "))
+                params.extend(rel_params)
+
+        target_instance = resolve_instance(
+            ((scope or {}).get("agent_instance") or "").strip() or self.agent_instance
+        )
+        default_instance = str(
+            getattr(instance_config, "DEFAULT_AGENT_INSTANCE", "") or ""
+        ).strip()
+        is_default = bool(
+            target_instance and default_instance and target_instance == default_instance
+        )
+        if "agent_instance" in cols:
+            if not target_instance:
+                return " AND 1 = 0", []
+            if is_default:
+                parts.append("(agent_instance = ? OR agent_instance IS NULL)")
+            else:
+                parts.append("agent_instance = ?")
+            params.append(target_instance)
+        elif not is_default:
+            return " AND 1 = 0", []
+
+        return (" AND " + " AND ".join(parts)) if parts else "", params
 
     def _truncate(self, text: str, limit: int = 220) -> str:
         cleaned = " ".join((text or "").strip().split())
@@ -102,10 +166,17 @@ class HobbyArtEngine:
                 return {}
         return {}
 
-    def _recent_conversations(self, user_id: str, limit: int = 4) -> List[str]:
-        scope = self._query_scope(user_id)
-        clause, clause_params = scope.sql(CONVERSATIONS_SCOPE_COLUMNS)
+    def _recent_conversations(
+        self,
+        user_id: str,
+        limit: int = 4,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> List[str]:
         cursor = self.db.conn.cursor()
+        clause, clause_params = self._source_scope_clause(
+            cursor, "conversations", user_id, scope=scope
+        )
         cursor.execute(
             f"""
             SELECT user_input, ai_response
@@ -126,12 +197,20 @@ class HobbyArtEngine:
                 lines.append(f"Jung: {ai_response}")
         return lines
 
-    def _latest_dream(self, user_id: str) -> Optional[Dict[str, Any]]:
-        scope = self._query_scope(user_id)
-        clause, clause_params = scope.sql(
-            DREAMS_SCOPE_COLUMNS, relation_column="origin_relation_id"
-        )
+    def _latest_dream(
+        self,
+        user_id: str,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
+        clause, clause_params = self._source_scope_clause(
+            cursor,
+            "agent_dreams",
+            user_id,
+            relation_column="origin_relation_id",
+            scope=scope,
+        )
         cursor.execute(
             f"""
             SELECT id, symbolic_theme, extracted_insight, dream_content, image_url
@@ -145,10 +224,17 @@ class HobbyArtEngine:
         row = cursor.fetchone()
         return dict(row) if row else None
 
-    def _latest_rumination(self, user_id: str, limit: int = 2) -> List[Dict[str, Any]]:
-        scope = self._query_scope(user_id)
-        clause, clause_params = scope.sql(RUMINATION_INSIGHTS_SCOPE_COLUMNS)
+    def _latest_rumination(
+        self,
+        user_id: str,
+        limit: int = 2,
+        *,
+        scope: Optional[Dict[str, Optional[str]]] = None,
+    ) -> List[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
+        clause, clause_params = self._source_scope_clause(
+            cursor, "rumination_insights", user_id, scope=scope
+        )
         cursor.execute(
             f"""
             SELECT
@@ -192,10 +278,10 @@ class HobbyArtEngine:
         *,
         scope: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
-        dream = self._latest_dream(user_id)
-        rumination = self._latest_rumination(user_id)
+        dream = self._latest_dream(user_id, scope=scope)
+        rumination = self._latest_rumination(user_id, scope=scope)
         will_state = self._latest_will(user_id, scope=scope)
-        conversations = self._recent_conversations(user_id)
+        conversations = self._recent_conversations(user_id, scope=scope)
 
         return {
             "cycle_id": cycle_id,
@@ -712,21 +798,25 @@ Responda APENAS com JSON valido:
         world_state: Dict[str, Any],
         *,
         scope: Optional[Dict[str, Optional[str]]] = None,
+        text_only: bool = False,
     ) -> Dict[str, Any]:
         # C12g: gerar artefato de hobby a partir de conversas exige Relation
         # elegivel (ou admin legado na quarentena).
-        self._query_scope(user_id).require_production()
-        if not IMAGE_GENERATION_ENABLED:
+        self._query_scope(user_id, scope=scope).require_production()
+        if text_only or not IMAGE_GENERATION_ENABLED:
             logger.info("HobbyArtEngine: usando expressao textual com imagem pausada")
             inspirations = self._build_inspirations(user_id, cycle_id, world_state, scope=scope)
             try:
                 art_payload = self._compose_textual_art_payload(inspirations)
             except Exception as exc:
-                logger.warning("HobbyArtEngine nao conseguiu compor expressao textual: %s", exc)
+                logger.warning(
+                    "HobbyArtEngine nao conseguiu compor expressao textual: error_type=%s",
+                    type(exc).__name__,
+                )
                 return {
                     "success": False,
                     "status": "text_payload_failed",
-                    "reason": str(exc) or "Hobby/Art nao conseguiu compor a expressao textual.",
+                    "reason": "text_payload_failed",
                     "inspirations": inspirations,
                 }
             return {

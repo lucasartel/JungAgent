@@ -244,6 +244,51 @@ def resolve_personal_export_scope(
     return PersonalExportScope(relation_id=str(resolved), status="relation")
 
 
+def _is_default_instance(instance: str) -> bool:
+    if not instance:
+        return False
+    try:
+        import instance_config
+
+        default_instance = str(
+            getattr(instance_config, "DEFAULT_AGENT_INSTANCE", "") or ""
+        ).strip()
+    except ImportError:
+        return False
+    return bool(default_instance and instance == default_instance)
+
+
+def _append_instance_clause(
+    cols: set[str],
+    parts: list[str],
+    params: list[Any],
+    *,
+    agent_instance: Optional[str],
+    prefix: str,
+) -> None:
+    if agent_instance is not None:
+        instance = str(agent_instance).strip()
+    else:
+        try:
+            from engines.will_scope import resolve_instance
+
+            instance = resolve_instance(None)
+        except ImportError:
+            instance = ""
+    is_default = _is_default_instance(instance)
+    if "agent_instance" in cols:
+        if instance:
+            if is_default:
+                parts.append(f"({prefix}agent_instance = ? OR {prefix}agent_instance IS NULL)")
+            else:
+                parts.append(f"{prefix}agent_instance = ?")
+            params.append(instance)
+        else:
+            parts.append("1 = 0")
+    elif not is_default:
+        parts.append("1 = 0")
+
+
 def legacy_quarantine_clause(
     cursor: Any,
     *,
@@ -258,9 +303,9 @@ def legacy_quarantine_clause(
 
     Content stamped with an origin Relation never enters legacy-global
     streams (identity consolidation, blog feed, dashboards, Will inputs).
-    Column presence is checked so pre-migration databases keep working, and
-    the instance value falls back to the canonical chain so the tenancy
-    filter cannot silently vanish (PR-B lesson).
+    Legacy rows with ``agent_instance IS NULL`` remain visible only to the
+    default instance; non-default instances apply a strict equality filter and
+    fail closed (``1 = 0``) when the table lacks ``agent_instance``.
     """
     cursor.execute(f"PRAGMA table_info({table})")
     cols = {row[1] for row in cursor.fetchall()}
@@ -268,16 +313,10 @@ def legacy_quarantine_clause(
     params: list[Any] = []
     if relation_column in cols:
         parts.append(f"{prefix}{relation_column} IS NULL")
-    if include_instance and "agent_instance" in cols:
-        try:
-            from engines.will_scope import resolve_instance
-
-            instance = resolve_instance(agent_instance)
-        except ImportError:
-            instance = (agent_instance or "").strip()
-        if instance:
-            parts.append(f"({prefix}agent_instance = ? OR {prefix}agent_instance IS NULL)")
-            params.append(instance)
+    if include_instance:
+        _append_instance_clause(
+            cols, parts, params, agent_instance=agent_instance, prefix=prefix
+        )
     return (" AND " + " AND ".join(parts)) if parts else "", params
 
 
@@ -316,16 +355,10 @@ def personal_scope_clause(
             params.append(str(relation_id))
         else:
             parts.append(f"{prefix}{relation_column} IS NULL")
-    if include_instance and "agent_instance" in cols:
-        try:
-            from engines.will_scope import resolve_instance
-
-            instance = resolve_instance(agent_instance)
-        except ImportError:
-            instance = (agent_instance or "").strip()
-        if instance:
-            parts.append(f"({prefix}agent_instance = ? OR {prefix}agent_instance IS NULL)")
-            params.append(instance)
+    if include_instance:
+        _append_instance_clause(
+            cols, parts, params, agent_instance=agent_instance, prefix=prefix
+        )
     return (" AND " + " AND ".join(parts)) if parts else "", params
 
 

@@ -114,7 +114,10 @@ def _relation_bound_conn():
     return conn
 
 
-def test_research_exports_personal_visibility_labels_scope():
+def test_research_exports_personal_visibility_labels_scope(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     from core.db.legacy_exports import (
         fetch_research_fragments,
         fetch_research_insights,
@@ -139,7 +142,10 @@ def test_research_exports_personal_visibility_labels_scope():
         assert scope_counts(rows) == {"no_relation": 1, "relation": 1}
 
 
-def test_diagnostic_sees_relation_bound_production_base():
+def test_diagnostic_sees_relation_bound_production_base(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     from core.db.legacy_exports import (
         count_out_of_personal_scope,
         fetch_research_tension_diagnostics,
@@ -590,8 +596,11 @@ def test_unesco_export_routes_are_org_gated():
     assert "org_id: Optional[str] = Query(None)" in source, "query param p/ master"
 
 
-def test_fetches_handle_pre_relation_schema():
+def test_fetches_handle_pre_relation_schema(monkeypatch):
     """Bancos anteriores às colunas relation_id/source_kind continuam legíveis."""
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     from core.db.legacy_exports import (
         fetch_research_fragments,
         fetch_research_insights,

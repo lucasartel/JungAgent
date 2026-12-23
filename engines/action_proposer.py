@@ -77,11 +77,16 @@ def _safe_load_relational(db, *, agent_instance: str, user_id: str) -> Optional[
         return None
 
 
-def _safe_load_will(db, *, user_id: str) -> Optional[Dict[str, Any]]:
+def _safe_load_will(
+    db, *, user_id: str, agent_instance: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     try:
         from will_engine import load_latest_will_state
 
-        return load_latest_will_state(db, user_id=user_id)
+        kwargs: Dict[str, Any] = {"user_id": user_id}
+        if agent_instance:
+            kwargs["agent_instance"] = agent_instance
+        return load_latest_will_state(db, **kwargs)
     except Exception as exc:
         logger.debug("action_proposer: will_state unavailable: %s", exc)
         return None
@@ -320,7 +325,9 @@ class ActionProposer:
                 "catalog_version": CATALOG_VERSION,
             }
 
-        will_state = _safe_load_will(self.db, user_id=user_id)
+        will_state = _safe_load_will(
+            self.db, user_id=user_id, agent_instance=self.agent_instance
+        )
         relational_state = _safe_load_relational(
             self.db, agent_instance=self.agent_instance, user_id=user_id
         )
