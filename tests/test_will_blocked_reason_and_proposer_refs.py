@@ -178,9 +178,61 @@ def test_replayed_blocked_free_text_reason_falls_back_to_safe_code(tmp_path, mon
 
     assert replayed[0]["status"] == "blocked"
     assert replayed[0]["reason"] == "capability_blocked"
+    assert secret_text not in str(replayed[0])
     log_text = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "reason=capability_blocked" in log_text
     assert secret_text not in log_text
+
+    event_row = db.conn.execute(
+        "SELECT status, action_summary FROM agent_will_pulse_events WHERE id = ?",
+        (replayed[0]["event_id"],),
+    ).fetchone()
+    assert event_row is not None
+    assert event_row[0] == "blocked"
+    assert event_row[1] == "capability_blocked"
+    assert secret_text not in str(tuple(event_row))
+
+    rel_id = db.conn.execute("SELECT relation_id FROM will_expressions LIMIT 1").fetchone()[0]
+    direct = WillExpressionEngine(db).prepare(
+        user_id="lucas-v1",
+        cycle_id=CYCLE,
+        will_name="expressar",
+        scope={
+            "agent_instance": "jung_v1",
+            "scope_kind": "relation",
+            "relation_id": rel_id,
+        },
+        prepare_capability=lambda _cap: pytest.fail("replay must not prepare"),
+    )
+    assert direct["status"] == "blocked"
+    assert direct["action_summary"] == "capability_blocked"
+    assert direct["expression"]["reason"] == "capability_blocked"
+    assert direct["failure_code"] == "capability_blocked"
+    assert direct["will_decision"]["reason"] == "capability_blocked"
+    assert secret_text not in str(direct)
+
+    pulse_result = WillPressureEngine(db, agent_instance="jung_v1").run_pulse(
+        "lucas-v1",
+        "will_pulse_scheduler",
+        object(),
+        relation_id=rel_id,
+        agent_instance="jung_v1",
+        scope_kind="relation",
+    )
+    assert pulse_result["status"] == "blocked"
+    assert pulse_result["reason"] == "capability_blocked"
+    assert pulse_result["action_summary"] == "capability_blocked"
+    assert pulse_result["expression"]["reason"] == "capability_blocked"
+    assert secret_text not in str(pulse_result)
+
+    pulse_event = db.conn.execute(
+        "SELECT status, action_summary FROM agent_will_pulse_events WHERE id = ?",
+        (pulse_result["event_id"],),
+    ).fetchone()
+    assert pulse_event is not None
+    assert pulse_event[0] == "blocked"
+    assert pulse_event[1] == "capability_blocked"
+    assert secret_text not in str(tuple(pulse_event))
 
 
 def test_replayed_blocked_code_like_secret_falls_back_to_safe_code(tmp_path, monkeypatch, caplog):
@@ -239,10 +291,36 @@ def test_replayed_blocked_code_like_secret_falls_back_to_safe_code(tmp_path, mon
         prepare_capability=lambda _cap: pytest.fail("replay must not prepare"),
     )
     assert direct["status"] == "blocked"
+    assert direct["action_summary"] == "capability_blocked"
+    assert direct["expression"]["reason"] == "capability_blocked"
     assert direct["failure_code"] == "capability_blocked"
     assert direct["will_decision"]["reason"] == "capability_blocked"
-    assert secret_code != direct["failure_code"]
-    assert secret_code != direct["will_decision"]["reason"]
+    assert secret_code not in str(direct)
+
+    rel_id = db.conn.execute("SELECT relation_id FROM will_expressions LIMIT 1").fetchone()[0]
+    pulse_result = WillPressureEngine(db, agent_instance="jung_v1").run_pulse(
+        "lucas-v1",
+        "will_pulse_scheduler",
+        object(),
+        relation_id=rel_id,
+        agent_instance="jung_v1",
+        scope_kind="relation",
+    )
+    assert pulse_result["status"] == "blocked"
+    assert pulse_result["reason"] == "capability_blocked"
+    assert pulse_result["action_summary"] == "capability_blocked"
+    assert pulse_result["expression"]["reason"] == "capability_blocked"
+    assert secret_code not in str(pulse_result)
+
+    for eid in (replayed[0]["event_id"], pulse_result["event_id"]):
+        event_row = db.conn.execute(
+            "SELECT status, action_summary FROM agent_will_pulse_events WHERE id = ?",
+            (eid,),
+        ).fetchone()
+        assert event_row is not None
+        assert event_row[0] == "blocked"
+        assert event_row[1] == "capability_blocked"
+        assert secret_code not in str(tuple(event_row))
 
 
 @pytest.mark.parametrize("allowed_code", sorted(ALLOWED_BLOCKED_FAILURE_CODES))
@@ -267,6 +345,8 @@ def test_blocked_result_preserves_allowlisted_failure_codes(tmp_path, allowed_co
 
     result = WillExpressionEngine(db)._blocked_result({"id": expression_id}, reused=True)
     assert result["status"] == "blocked"
+    assert result["action_summary"] == allowed_code
+    assert result["expression"]["reason"] == allowed_code
     assert result["failure_code"] == allowed_code
     assert result["will_decision"]["reason"] == allowed_code
 
@@ -387,3 +467,42 @@ def test_action_proposer_persists_when_at_least_one_source_ref_exists():
     rows = db.list_action_proposals(agent_instance="jung_openbot")
     assert len(rows) == 1
     assert rows[0]["source_refs"] == ["conversation#42"]
+
+
+def test_run_pulse_sanitizes_raw_blocked_expression_result(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    relation_id = _seed_expressar_high_pressure(db)
+    _stub_recalculate(monkeypatch)
+    secret_code = "segredo_privado"
+    monkeypatch.setattr(
+        WillPressureEngine,
+        "_prepare_expression_release",
+        lambda self, **_kwargs: {
+            "status": "blocked",
+            "success": False,
+            "action_summary": secret_code,
+            "failure_code": secret_code,
+            "expression": {"id": 999, "status": "blocked", "reason": secret_code},
+            "reused": True,
+        },
+    )
+
+    pulse_result = WillPressureEngine(db, agent_instance="jung_v1").run_pulse(
+        "lucas-v1",
+        "will_pulse_scheduler",
+        object(),
+        relation_id=relation_id,
+        agent_instance="jung_v1",
+        scope_kind="relation",
+    )
+    assert pulse_result["status"] == "blocked"
+    assert pulse_result["reason"] == "capability_blocked"
+    assert pulse_result["action_summary"] == "capability_blocked"
+    assert pulse_result["expression"]["reason"] == "capability_blocked"
+    assert secret_code not in str(pulse_result)
+
+    event_row = db.conn.execute(
+        "SELECT status, action_summary FROM agent_will_pulse_events WHERE id = ?",
+        (pulse_result["event_id"],),
+    ).fetchone()
+    assert tuple(event_row) == ("blocked", "capability_blocked")
