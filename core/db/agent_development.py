@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from typing import Dict, List, Optional
 
 from instance_config import AGENT_INSTANCE
@@ -79,19 +80,34 @@ def ensure_agent_state(
                 manager, user_id, instance, resolved
             ):
                 return
-            if has_columns:
+            try:
+                if has_columns:
+                    cursor.execute(
+                        "INSERT INTO agent_development"
+                        " (user_id, phase, relation_id, agent_instance)"
+                        " VALUES (?, 0, ?, ?)",
+                        (user_id, resolved, instance),
+                    )
+                else:
+                    cursor.execute(
+                        "INSERT INTO agent_development (user_id, phase) VALUES (?, 0)",
+                        (user_id,),
+                    )
+                manager.conn.commit()
+            except sqlite3.IntegrityError:
                 cursor.execute(
-                    "INSERT INTO agent_development"
-                    " (user_id, phase, relation_id, agent_instance)"
-                    " VALUES (?, 0, ?, ?)",
-                    (user_id, resolved, instance),
+                    "SELECT id FROM agent_development WHERE user_id = ?" + clause,
+                    (user_id, *params),
                 )
-            else:
-                cursor.execute(
-                    "INSERT INTO agent_development (user_id, phase) VALUES (?, 0)",
-                    (user_id,),
+                if cursor.fetchone():
+                    return
+                logger.warning(
+                    "IntegrityError ao inicializar agent_development sem linha no escopo "
+                    "(instance=%s has_relation=%s) — verifique idx_agent_dev_user",
+                    instance,
+                    bool(resolved),
                 )
-            manager.conn.commit()
+                raise
             logger.info(
                 "Agent state inicializado para user_id=%s (relacao=%s)",
                 user_id,
