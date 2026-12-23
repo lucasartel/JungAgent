@@ -72,9 +72,16 @@ async def instance_cycle_dashboard(
     )
     if cycle is None:
         raise HTTPException(404, "Instância não encontrada")
+    from admin_web.instance_selector import instance_nav_context
+    nav = instance_nav_context(db, request, admin, explicit=cycle["instance_id"])
     return templates.TemplateResponse(
         "dashboards/instance_cycle.html",
-        {"request": request, "cycle": cycle},
+        {
+            "request": request,
+            "cycle": cycle,
+            "instance_selector_mode": "cycle",
+            **nav,
+        },
         headers={"Cache-Control": "private, no-store"},
     )
 

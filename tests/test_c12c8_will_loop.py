@@ -340,12 +340,14 @@ def _loop_manager(conn) -> ConsciousnessLoopManager:
     return manager
 
 
-def test_t2_30_fragment_check_uses_writer_ownership_scope():
+def test_t2_30_fragment_check_uses_writer_ownership_scope(monkeypatch):
     """T2-30: idempotencia espelha o escritor — so a propria Relation conta."""
+    import instance_config
     from engines.loop_failure_post_commit_integration import (
         _existing_failure_fragment,
     )
 
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", TEST_INSTANCE)
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(

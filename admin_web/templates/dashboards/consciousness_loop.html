@@ -15,6 +15,7 @@
             <button class="button-v2 button-v2--ghost" onclick="executeCurrent()">Run current phase</button>
         </div>
     </header>
+    {% include "partials/instance_selector.html" %}
 
 
     <section class="dashboard-grid-v2" id="stateGrid"></section>
@@ -75,11 +76,14 @@
 
 {% block scripts %}
 <script>
+const SELECTED_INSTANCE = {{ (selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None)|tojson }};
+const INSTANCE_QS = SELECTED_INSTANCE ? `?agent_instance=${encodeURIComponent(SELECTED_INSTANCE)}` : "";
+
 async function loadDashboard() {
     const [stateRes, eventsRes, resultsRes] = await Promise.all([
-        fetch("/admin/consciousness-loop/state"),
-        fetch("/admin/consciousness-loop/events"),
-        fetch("/admin/consciousness-loop/results")
+        fetch(`/admin/consciousness-loop/state${INSTANCE_QS}`),
+        fetch(`/admin/consciousness-loop/events${INSTANCE_QS}`),
+        fetch(`/admin/consciousness-loop/results${INSTANCE_QS}`)
     ]);
     const stateData = await stateRes.json();
     const eventsData = await eventsRes.json();
@@ -209,12 +213,12 @@ function escapeHtml(value) {
 }
 
 async function syncLoop() {
-    await fetch("/admin/consciousness-loop/sync", { method: "POST" });
+    await fetch(`/admin/consciousness-loop/sync${INSTANCE_QS}`, { method: "POST" });
     await loadDashboard();
 }
 
 async function executeCurrent() {
-    await fetch("/admin/consciousness-loop/execute-current", { method: "POST" });
+    await fetch(`/admin/consciousness-loop/execute-current${INSTANCE_QS}`, { method: "POST" });
     await loadDashboard();
 }
 
@@ -223,7 +227,7 @@ async function savePulseCount(phase) {
     const input = document.querySelector(`[data-phase-pulse-input="${cssEscape(phase)}"]`);
     if (!input) return;
     status.textContent = "saving";
-    const response = await fetch("/admin/consciousness-loop/phase-config/pulse-count", {
+    const response = await fetch(`/admin/consciousness-loop/phase-config/pulse-count${INSTANCE_QS}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phase, pulse_count: Number(input.value || 1) })

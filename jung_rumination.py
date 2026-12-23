@@ -288,6 +288,13 @@ class RuminationEngine:
             )
         return str(relation_id) if relation_id else None
 
+    def _is_default_instance(self) -> bool:
+        import instance_config
+
+        instance = self._agent_instance()
+        default_instance = str(getattr(instance_config, "AGENT_INSTANCE", "") or "").strip()
+        return bool(instance and default_instance and instance == default_instance)
+
     def _relation_scope(self, table: str, user_id: str, relation_id: Optional[str] = None):
         resolved = self._resolve_relation_id(user_id, relation_id)
         try:
@@ -307,12 +314,23 @@ class RuminationEngine:
             clauses.append("1 = 0")
 
         instance = self._agent_instance()
-        if resolver_available and instance and "agent_instance" in columns:
-            if resolved:
+        is_default = self._is_default_instance()
+        if "agent_instance" not in columns:
+            if instance and not is_default:
+                clauses.append("1 = 0")
+        elif instance:
+            if resolver_available:
+                if resolved:
+                    clauses.append("agent_instance = ?")
+                    params.append(instance)
+                elif str(user_id) == str(self.admin_user_id):
+                    if is_default:
+                        clauses.append("(agent_instance = ? OR agent_instance IS NULL)")
+                    else:
+                        clauses.append("agent_instance = ?")
+                    params.append(instance)
+            elif not is_default:
                 clauses.append("agent_instance = ?")
-                params.append(instance)
-            elif str(user_id) == str(self.admin_user_id):
-                clauses.append("(agent_instance = ? OR agent_instance IS NULL)")
                 params.append(instance)
 
         suffix = "".join(f" AND {clause}" for clause in clauses)

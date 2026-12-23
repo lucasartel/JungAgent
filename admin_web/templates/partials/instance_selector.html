@@ -1,0 +1,23 @@
+{% if selectable_instances is defined and selectable_instances %}
+{% set _current_inst = selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else (agent_instance if agent_instance is defined else '') %}
+<form method="GET" action="{{ request.url.path }}" class="instance-selector-bar-v2" aria-label="Seletor de instancia">
+    <label class="instance-selector-label-v2" for="admin-instance-select">Instância</label>
+    {% if instance_selector_mode is defined and instance_selector_mode == 'cycle' %}
+    <select id="admin-instance-select" class="input-v2 instance-selector-select-v2" onchange="if (this.value) { window.location.href = '/admin/instances/' + encodeURIComponent(this.value) + '/cycle'; }">
+        {% for inst in selectable_instances %}
+        <option value="{{ inst.instance_id }}"{% if inst.instance_id == _current_inst %} selected{% endif %}>{{ inst.display_name }} · {{ inst.instance_id }}</option>
+        {% endfor %}
+    </select>
+    {% else %}
+    <select id="admin-instance-select" name="agent_instance" class="input-v2 instance-selector-select-v2" onchange="this.form.submit()">
+        {% if not _current_inst %}
+        <option value="" selected>Selecionar instância...</option>
+        {% endif %}
+        {% for inst in selectable_instances %}
+        <option value="{{ inst.instance_id }}"{% if inst.instance_id == _current_inst %} selected{% endif %}>{{ inst.display_name }} · {{ inst.instance_id }}</option>
+        {% endfor %}
+    </select>
+    <noscript><button type="submit" class="button-v2 button-v2--small button-v2--ghost">Abrir</button></noscript>
+    {% endif %}
+</form>
+{% endif %}

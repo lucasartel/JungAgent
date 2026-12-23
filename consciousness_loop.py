@@ -108,6 +108,12 @@ class ConsciousnessLoopManager:
 
         return WorldConsciousnessFetcher(agent_instance=self.agent_instance)
 
+    def _is_default_instance(self) -> bool:
+        import instance_config
+
+        default_instance = str(getattr(instance_config, "AGENT_INSTANCE", "") or "").strip()
+        return bool(self.agent_instance and default_instance and self.agent_instance == default_instance)
+
     def _rumination_ownership_scope(self, cursor, table: str):
         columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
         relation_id = None
@@ -121,6 +127,7 @@ class ConsciousnessLoopManager:
             except Exception as exc:
                 logger.warning("LOOP could not resolve admin rumination Relation: %s", exc)
 
+        is_default = self._is_default_instance()
         clauses, params = [], []
         if "relation_id" in columns:
             if relation_id:
@@ -132,9 +139,14 @@ class ConsciousnessLoopManager:
             if relation_id:
                 clauses.append("agent_instance = ?")
                 params.append(str(self.agent_instance))
-            else:
+            elif is_default:
                 clauses.append("(agent_instance = ? OR agent_instance IS NULL)")
                 params.append(str(self.agent_instance))
+            else:
+                clauses.append("agent_instance = ?")
+                params.append(str(self.agent_instance))
+        elif not is_default:
+            clauses.append("1 = 0")
         suffix = "".join(f" AND {clause}" for clause in clauses)
         return relation_id, columns, suffix, params
 

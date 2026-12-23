@@ -15,12 +15,11 @@
     {% set is_org_admin = current_admin and current_admin.role == 'org_admin' %}
     {% set path = request.url.path %}
     {% set dashboard_href = '/admin' if is_master_admin else '/admin/org/dashboard' if is_org_admin else '/admin' %}
-    {% set legacy_href = '/admin/master/dashboard' if is_master_admin else '/admin/org/dashboard' if is_org_admin else '/admin' %}
     {% set users_href = '/admin/users' if is_master_admin else '/admin/org/users' if is_org_admin else '/admin/users' %}
-    {% set operation_href = '/admin/sync-check' if is_master_admin else dashboard_href %}
     {% set relations_path = path.startswith('/admin/relations') %}
     {% set instances_path = path.startswith('/admin/instances') %}
-    {% set wellness_path = path.startswith('/admin/wellness') or path.startswith('/admin/irt') or (path.startswith('/admin/user/') and ('psychometrics' in path or 'analysis' in path)) %}
+    {% set active_instance = selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None %}
+    {% set instance_qs = ('?agent_instance=' ~ (active_instance|urlencode)) if active_instance else '' %}
     <header class="admin-topbar-v2">
         <div class="admin-topbar-inner-v2">
             <a href="{{ dashboard_href }}" class="admin-brand-v2" aria-label="JungAgent Admin">
@@ -30,14 +29,11 @@
 
             <nav class="admin-nav-v2" aria-label="Navegacao principal">
                 {% if is_org_admin %}
+                <a href="{{ dashboard_href }}" class="admin-nav-link-v2{% if path == '/admin/org/dashboard' %} is-active{% endif %}">
+                    Cockpit
+                </a>
                 <a href="{{ users_href }}" class="admin-nav-link-v2{% if path.startswith('/admin/org/users') %} is-active{% endif %}">
                     Users
-                </a>
-                <a href="{{ dashboard_href }}" class="admin-nav-link-v2">
-                    Instance
-                </a>
-                <a href="{{ dashboard_href }}" class="admin-nav-link-v2{% if path == '/admin/org/dashboard' %} is-active{% endif %}">
-                    Legacy
                 </a>
                 <a href="/admin/relations" class="admin-nav-link-v2{% if relations_path %} is-active{% endif %}">
                     Relations
@@ -46,44 +42,8 @@
                 <a href="/admin" class="admin-nav-link-v2{% if path == '/admin' %} is-active{% endif %}">
                     Cockpit
                 </a>
-                <a href="/admin/consciousness-loop/dashboard" class="admin-nav-link-v2{% if path.startswith('/admin/consciousness-loop') %} is-active{% endif %}">
-                    Loop
-                </a>
-                <a href="/admin/research" class="admin-nav-link-v2{% if path == '/admin/research' %} is-active{% endif %}">
-                    Will
-                </a>
-                <a href="/admin/dreams" class="admin-nav-link-v2{% if path == '/admin/dreams' %} is-active{% endif %}">
-                    Dreams
-                </a>
-                <a href="/admin/jung-lab" class="admin-nav-link-v2{% if path == '/admin/jung-lab' or path == '/admin/jung-mind' %} is-active{% endif %}">
-                    Rumination
-                </a>
-                <a href="/admin/world-consciousness/dashboard" class="admin-nav-link-v2{% if path.startswith('/admin/world-consciousness') %} is-active{% endif %}">
-                    World
-                </a>
-                <a href="/admin/agent-identity/dashboard" class="admin-nav-link-v2{% if path.startswith('/admin/agent-identity') %} is-active{% endif %}">
-                    Identity
-                </a>
-                <a href="/admin/art/dashboard" class="admin-nav-link-v2{% if path.startswith('/admin/art') %} is-active{% endif %}">
-                    Art
-                </a>
-                <a href="/admin/work/dashboard" class="admin-nav-link-v2{% if path.startswith('/admin/work') %} is-active{% endif %}">
-                    Work
-                </a>
-                <a href="/admin/memory-metrics" class="admin-nav-link-v2{% if path == '/admin/memory-metrics' %} is-active{% endif %}">
-                    Memory
-                </a>
-                <a href="/admin/jung-mind" class="admin-nav-link-v2{% if path == '/admin/jung-mind' %} is-active{% endif %}">
-                    Maps
-                </a>
-                <a href="/admin/relations" class="admin-nav-link-v2{% if relations_path %} is-active{% endif %}">
-                    Relations
-                </a>
-                {% if is_master_admin %}<a href="/admin/instances" class="admin-nav-link-v2{% if instances_path %} is-active{% endif %}">
+                <a href="/admin/instances" class="admin-nav-link-v2{% if instances_path %} is-active{% endif %}">
                     Instances
-                </a>{% endif %}
-                <a href="{{ legacy_href }}" class="admin-nav-link-v2{% if path == '/admin/master/dashboard' or path.startswith('/admin/instance/') %} is-active{% endif %}">
-                    Legacy
                 </a>
                 {% endif %}
             </nav>
@@ -94,6 +54,29 @@
                 {% block topbar_meta %}{% endblock %}
             </div>
         </div>
+        {% if active_instance %}
+        <div class="admin-subnav-bar-v2">
+            <div class="admin-subnav-inner-v2">
+                <a href="/admin/instances/{{ active_instance|urlencode }}/cycle" class="admin-subnav-instance-v2{% if path == '/admin/instances/' ~ active_instance ~ '/cycle' %} is-active{% endif %}" title="Ciclo circadiano da instância">
+                    <code>{{ active_instance }}</code>
+                </a>
+                <nav class="admin-subnav-links-v2" aria-label="Submenu da instancia">
+                    {% if is_org_admin %}
+                    <a href="/admin/relations{{ instance_qs }}" class="admin-subnav-link-v2{% if relations_path %} is-active{% endif %}">Relations</a>
+                    {% else %}
+                    <a href="/admin/consciousness-loop/dashboard{{ instance_qs }}" class="admin-subnav-link-v2{% if path.startswith('/admin/consciousness-loop') %} is-active{% endif %}">Loop</a>
+                    <a href="/admin/agent-identity/dashboard{{ instance_qs }}" class="admin-subnav-link-v2{% if path.startswith('/admin/agent-identity') %} is-active{% endif %}">Identity</a>
+                    <a href="/admin/research{{ instance_qs }}" class="admin-subnav-link-v2{% if path == '/admin/research' %} is-active{% endif %}">Will</a>
+                    <a href="/admin/relations{{ instance_qs }}" class="admin-subnav-link-v2{% if relations_path %} is-active{% endif %}">Relations</a>
+                    <a href="/admin/dreams{{ instance_qs }}" class="admin-subnav-link-v2{% if path == '/admin/dreams' %} is-active{% endif %}">Dreams</a>
+                    <a href="/admin/jung-lab{{ instance_qs }}" class="admin-subnav-link-v2{% if path == '/admin/jung-lab' %} is-active{% endif %}">Rumination</a>
+                    <a href="/admin/memory-metrics{{ instance_qs }}" class="admin-subnav-link-v2{% if path == '/admin/memory-metrics' %} is-active{% endif %}">Memory</a>
+                    <a href="/admin/jung-mind{{ instance_qs }}" class="admin-subnav-link-v2{% if path == '/admin/jung-mind' %} is-active{% endif %}">Maps</a>
+                    {% endif %}
+                </nav>
+            </div>
+        </div>
+        {% endif %}
     </header>
 
     <main class="admin-main-v2">

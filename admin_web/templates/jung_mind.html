@@ -40,6 +40,7 @@
         <p class="page-subtitle-v2">Symbolic Knowledge Graph (SKG) and Rumination Metabolism topology.</p>
     </div>
 </header>
+{% include "partials/instance_selector.html" %}
 
 <!-- ==================== 1. SYMBOLIC KNOWLEDGE GRAPH (FASE V) ==================== -->
 <section class="panel-v2">
@@ -186,12 +187,14 @@
 
 {% block scripts %}
 <script>
+const SELECTED_INSTANCE = {{ (selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None)|tojson }};
+const INSTANCE_QS = SELECTED_INSTANCE ? `?agent_instance=${encodeURIComponent(SELECTED_INSTANCE)}` : "";
 // ==================== 1. SYMBOLIC GRAPH JAVASCRIPT ====================
 let symNetwork=null, symNodes=null, symEdges=null, allSymNodes=[], allSymEdges=[], allSymNodesData=[], allSymEdgesData=[];
 
 async function loadSymbolicData(){
     try {
-        const r = await fetch("/admin/api/symbolic-graph-data");
+        const r = await fetch(`/admin/api/symbolic-graph-data${INSTANCE_QS}`);
         const d = await r.json();
         if(d.error){
             document.getElementById("symbolic-loading").textContent = "Error loading Symbolic Graph.";
@@ -343,7 +346,7 @@ document.querySelectorAll("[data-sfilter]").forEach(btn => btn.addEventListener(
 let network=null,nodes=null,edges=null,allNodes=[],allEdges=[],allNodesData=[],allEdgesData=[];
 async function loadData(){
     try{
-        const r=await fetch("/admin/api/jung-mind-data");
+        const r=await fetch(`/admin/api/jung-mind-data${INSTANCE_QS}`);
         const d=await r.json();
         if(d.error){document.getElementById("loading").textContent="Error loading map data.";return;}
         allNodes=d.nodes||[];allEdges=d.edges||[];allNodesData=[...allNodes];allEdgesData=[...allEdges];
