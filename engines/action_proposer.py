@@ -378,6 +378,29 @@ class ActionProposer:
             relational_state=relational_state,
             latest_conversation_id=latest_conversation_id,
         )
+        if selected and not source_refs:
+            logger.warning(
+                "action_proposal skipped cycle=%s reason=source_refs_unavailable "
+                "has_will=%s has_relational=%s has_conversation=%s",
+                cycle_id,
+                bool(will_state and will_state.get("id")),
+                bool(relational_state and relational_state.get("id")),
+                latest_conversation_id is not None,
+            )
+            return {
+                "cycle_id": cycle_id,
+                "proposed_count": 0,
+                "proposals": [],
+                "skipped_reason": "source_refs_unavailable",
+                "signals": {
+                    "dominant_will": (will_state or {}).get("dominant_will"),
+                    "silence_delta_hours": (relational_state or {}).get("silence_delta_hours"),
+                    "active_tensions": active_tensions,
+                    "working_memory_focus": working_memory_focus,
+                    "open_goal_threads": open_goal_threads,
+                },
+                "catalog_version": CATALOG_VERSION,
+            }
         persisted: List[Dict[str, Any]] = []
         for action_type_key, confidence, rationale, evidence_kinds in selected:
             catalog_entry = get_action_type(action_type_key)
