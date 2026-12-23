@@ -1426,9 +1426,11 @@ class AgentIdentityContextBuilder:
 
     def _get_latest_world_knowledge_signal(self) -> Optional[Dict]:
         try:
-            from world_consciousness import world_consciousness
+            from world_consciousness import WorldConsciousnessFetcher
 
-            world_state = world_consciousness.get_world_state(force_refresh=False)
+            world_state = WorldConsciousnessFetcher(
+                agent_instance=self.agent_instance
+            ).get_world_state(force_refresh=False)
         except Exception:
             return None
 

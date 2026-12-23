@@ -284,11 +284,12 @@ def test_phase_input_summary_uses_manager_instance(tmp_path: Path) -> None:
     _make_cli_dump(db_path, with_relations=False)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    # Linha legada de verdade (sem carimbo) + 2 conversas da outra instância.
+    # Linha legada de verdade (sem carimbo) + 3 conversas da outra instância.
     for row_id, inst, ts in (
         (5, None, "2026-01-05"),
         (6, "outra_instancia", "2026-01-06"),
         (7, "outra_instancia", "2026-01-07"),
+        (8, "outra_instancia", "2026-01-08"),
     ):
         conn.execute(
             "INSERT INTO conversations"
@@ -305,8 +306,9 @@ def test_phase_input_summary_uses_manager_instance(tmp_path: Path) -> None:
     )
     summary = method(self, "2026-01-01", "will")
     conn.close()
-    # Com `self.agent_instance`: legada (NULL) + 2 da outra_instancia = 3.
-    # Sem o fix (resolver do ambiente): só a legada + a row de env = 2.
+    # Com `self.agent_instance` não padrão: filtro estrito exclui a legada (NULL)
+    # e a linha do ambiente; conta apenas as 3 linhas de `outra_instancia`.
+    # Sem o fix (resolver do ambiente): legada (NULL) + a row de env = 2.
     assert "conversas_admin=3" in summary
     assert "conversas_admin=2" not in summary
 

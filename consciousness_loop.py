@@ -1702,7 +1702,12 @@ class ConsciousnessLoopManager:
             try:
                 from will_engine import load_latest_will_state
 
-                will_row = load_latest_will_state(self.db, self.admin_user_id, cycle_id=cycle_id)
+                will_row = load_latest_will_state(
+                    self.db,
+                    self.admin_user_id,
+                    cycle_id=cycle_id,
+                    agent_instance=self.agent_instance,
+                )
             except Exception:
                 will_row = None
             if will_row:
@@ -2367,7 +2372,12 @@ class ConsciousnessLoopManager:
         from will_engine import load_latest_will_state
 
         self._promote_from_placeholder(result)
-        will_state = load_latest_will_state(self.db, self.admin_user_id, cycle_id=result["cycle_id"])
+        will_state = load_latest_will_state(
+            self.db,
+            self.admin_user_id,
+            cycle_id=result["cycle_id"],
+            agent_instance=self.agent_instance,
+        )
         world_state = self._world_fetcher().get_world_state(force_refresh=True, will_state=will_state)
         result["raw_result"]["world_state"] = {
             "dominant_tensions": world_state.get("dominant_tensions", []),

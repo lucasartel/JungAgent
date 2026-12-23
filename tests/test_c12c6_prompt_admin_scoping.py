@@ -335,9 +335,12 @@ def test_architectural_context_refuses_will_of_revoked_relation():
     assert not [ref for ref in refs if ref.startswith(("will#", "dream#"))]
 
 
-def test_diagnose_facts_route_executes_scoped_sql():
+def test_diagnose_facts_route_executes_scoped_sql(monkeypatch):
     """C6/P2: a rota de diagnóstico executa de verdade (sem '{quarantine_sql}'
     literal) e só devolve fatos legados SEM carimbo desta instância."""
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     import ast
     import asyncio
 
@@ -419,9 +422,12 @@ def test_diagnose_facts_route_executes_scoped_sql():
     assert "Ana de outra instancia" not in values
 
 
-def test_diagnose_rumination_scope_covers_last_and_recent_samples():
+def test_diagnose_rumination_scope_covers_last_and_recent_samples(monkeypatch):
     """C6/P1: no diagnóstico da ruminação, last e recent_samples aplicam a
     MESMA quarentena das contagens (revisão do PR #50)."""
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     import ast
     import asyncio
 
