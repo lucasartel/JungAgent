@@ -533,6 +533,136 @@ def test_will_expressions_dashboard_isolates_scopes_sanitizes_reasons_and_limits
         db.conn.close()
 
 
+@pytest.mark.parametrize(
+    ("handler_name", "path"),
+    [
+        ("research_dashboard", "/admin/research"),
+        ("will_expressions_dashboard", "/admin/will-expressions"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("status", "consent"),
+    [
+        ("revoked", "revoked"),
+        ("paused", "granted"),
+        ("active", "pending"),
+    ],
+)
+def test_will_screens_reject_ineligible_admin_relation(monkeypatch, handler_name, path, status, consent):
+    db = _setup(monkeypatch)
+    try:
+        _seed_relation(db, "rel-bad-v1", "jung_v1", ADMIN_USER_ID, status=status, consent=consent)
+        db.conn.execute(
+            "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, relation_id, created_at, updated_at) "
+            "VALUES (?, 'v1-null', 'will', 'generated', 'jung_v1', NULL, '2026-12-23 10:00:00', '2026-12-23 10:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO will_expressions (id, agent_instance, relation_id, scope_kind, user_id, cycle_id, will_name, capability_key, gate_level, cost_class, idempotency_key, status, created_at, updated_at) "
+            "VALUES (1, 'jung_v1', NULL, 'global', ?, 'v1-null', 'saber', 'saber_world_refresh', 'admin_communicate', 'world_refresh', 'k-null', 'delivered', '2026-12-23 10:00:00', '2026-12-23 10:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        db.conn.commit()
+        handler = getattr(research_lab_dashboards, handler_name)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                handler(_FakeRequest(path, {"agent_instance": "jung_v1"}), admin={"role": "master"})
+            )
+        assert exc.value.status_code == 403
+        assert str(exc.value.detail).startswith("relation_not_eligible")
+    finally:
+        db.conn.close()
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "path"),
+    [
+        ("research_dashboard", "/admin/research"),
+        ("will_expressions_dashboard", "/admin/will-expressions"),
+    ],
+)
+@pytest.mark.parametrize("failure_mode", ["missing_table", "resolve_sqlite_error", "eligibility_sqlite_error"])
+def test_will_screens_fail_closed_on_relation_db_errors(monkeypatch, handler_name, path, failure_mode):
+    db = _setup(monkeypatch)
+    try:
+        db.conn.execute(
+            "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, relation_id, created_at, updated_at) "
+            "VALUES (?, 'v1-null', 'will', 'generated', 'jung_v1', NULL, '2026-12-23 10:00:00', '2026-12-23 10:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO will_expressions (id, agent_instance, relation_id, scope_kind, user_id, cycle_id, will_name, capability_key, gate_level, cost_class, idempotency_key, status, created_at, updated_at) "
+            "VALUES (1, 'jung_v1', NULL, 'global', ?, 'v1-null', 'saber', 'saber_world_refresh', 'admin_communicate', 'world_refresh', 'k-null', 'delivered', '2026-12-23 10:00:00', '2026-12-23 10:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        if failure_mode == "missing_table":
+            db.conn.execute("DROP TABLE agent_relations")
+        elif failure_mode == "resolve_sqlite_error":
+            def _boom(**kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            monkeypatch.setattr(db, "resolve_relation_id", _boom)
+        else:
+            _seed_relation(db, "rel-admin-v1", "jung_v1", ADMIN_USER_ID)
+
+            def _boom_get(relation_id):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            monkeypatch.setattr(db, "get_agent_relation", _boom_get)
+        db.conn.commit()
+        handler = getattr(research_lab_dashboards, handler_name)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                handler(_FakeRequest(path, {"agent_instance": "jung_v1"}), admin={"role": "master"})
+            )
+        assert exc.value.status_code == 403
+        assert exc.value.detail == "consent_gate_unavailable_for_relation_scope"
+    finally:
+        db.conn.close()
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "path", "rows_key"),
+    [
+        ("research_dashboard", "/admin/research", "will_states"),
+        ("will_expressions_dashboard", "/admin/will-expressions", "expressions"),
+    ],
+)
+def test_will_screens_allow_no_relation_only_when_absent_confirmed(monkeypatch, handler_name, path, rows_key):
+    db = _setup(monkeypatch)
+    try:
+        db.conn.execute(
+            "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, relation_id, created_at, updated_at) "
+            "VALUES (?, 'norel-null', 'will', 'generated', 'jung_norel', NULL, '2026-12-23 10:00:00', '2026-12-23 10:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, relation_id, created_at, updated_at) "
+            "VALUES (?, 'norel-rel', 'will', 'generated', 'jung_norel', 'rel-other', '2026-12-23 11:00:00', '2026-12-23 11:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO will_expressions (id, agent_instance, relation_id, scope_kind, user_id, cycle_id, will_name, capability_key, gate_level, cost_class, idempotency_key, status, created_at, updated_at) "
+            "VALUES (10, 'jung_norel', NULL, 'global', ?, 'norel-null', 'saber', 'saber_world_refresh', 'admin_communicate', 'world_refresh', 'k-norel-null', 'delivered', '2026-12-23 10:00:00', '2026-12-23 10:00:00')",
+            (ADMIN_USER_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO will_expressions (id, agent_instance, relation_id, scope_kind, user_id, cycle_id, will_name, capability_key, gate_level, cost_class, idempotency_key, status, created_at, updated_at) "
+            "VALUES (11, 'jung_norel', 'rel-other', 'relation', 'other-user', 'norel-rel', 'relacionar', 'relacionar_proactive_message', 'admin_communicate', 'proactive_message', 'k-norel-rel', 'delivered', '2026-12-23 11:00:00', '2026-12-23 11:00:00')",
+            (),
+        )
+        db.conn.commit()
+        handler = getattr(research_lab_dashboards, handler_name)
+        resp = asyncio.run(
+            handler(_FakeRequest(path, {"agent_instance": "jung_norel"}), admin={"role": "master"})
+        )
+        assert resp["admin_relation_resolved"] is False
+        assert [row["cycle_id"] for row in resp[rows_key]] == ["norel-null"]
+        assert resp[rows_key][0]["scope_label"] == "sem relação"
+    finally:
+        db.conn.close()
+
+
 def test_will_expressions_template_and_route_are_read_only():
     tpl = (ROOT / "admin_web" / "templates" / "dashboards" / "will_expressions.html").read_text(encoding="utf-8").lower()
     assert "<form" not in tpl

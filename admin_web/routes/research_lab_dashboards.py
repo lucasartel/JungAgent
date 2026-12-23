@@ -1,6 +1,7 @@
 """Dashboard handlers for legacy research lab routes."""
 import json
 import re
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 
@@ -132,29 +133,32 @@ _WILL_EXPRESSIONS_LIMIT = 50
 
 
 def _resolve_admin_will_scope(db, instance: str):
-    """Resolve verified admin Relation for the validated instance.
+    """Resolve verified admin Relation for the validated instance (fail-closed).
 
-    Never accepts a relation_id from request query parameters.
-    - Eligible admin Relation -> scope with relation_id set.
-    - No Relation registered (or legacy DB without agent_relations) -> relation_id=None.
-    - Revoked/paused/consent_required/ineligible -> raises HTTP 403 (fail-closed).
+    Never accepts a relation_id from request query parameters and never falls
+    back to the no-relation scope on verification/database errors:
+    - Eligible admin Relation -> scope with relation_id set (status="relation").
+    - Confirmed absence of registration (agent_relations queried without error
+      and no matching row) -> relation_id=None (status="no_relation").
+    - Revoked/paused/consent_required/ineligible OR unverifiable (SQLite error,
+      missing agent_relations table, missing reader, empty instance) -> HTTP 403.
     """
     from instance_config import ADMIN_USER_ID
-    from core.db.relation_scope import resolve_relation_query_scope
+    from core.db.relation_scope import resolve_personal_export_scope
 
     try:
-        scope = resolve_relation_query_scope(
+        return resolve_personal_export_scope(
             db,
             ADMIN_USER_ID,
             agent_instance=instance,
-            bound_instance=instance,
-            admin_user_id=ADMIN_USER_ID,
         )
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
-    if not scope.allowed:
-        raise HTTPException(status_code=403, detail=scope.denied or "relation_scope_denied")
-    return scope
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="consent_gate_unavailable_for_relation_scope",
+        ) from exc
 
 
 def _tag_will_scope(row: Dict) -> Dict:

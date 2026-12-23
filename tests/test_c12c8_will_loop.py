@@ -246,6 +246,7 @@ def _research_dashboard(conn):
     namespace = {
         "json": json,
         "re": re,
+        "sqlite3": sqlite3,
         "datetime": datetime,
         "timedelta": timedelta,
         "Dict": dict,
@@ -264,6 +265,10 @@ def _research_dashboard(conn):
 def _dashboard_fixture() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
+    from core.db.relation_scope import RawConnectionRelationsAPI
+
+    # Tabela vazia confirma ausencia genuina de cadastro de Relation.
+    RawConnectionRelationsAPI(conn)._init_relations_schema()
     conn.executescript(
         """
         CREATE TABLE agent_will_states (
