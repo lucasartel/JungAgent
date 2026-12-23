@@ -36,8 +36,6 @@ _SABER_DELIVERY_MAX_CHARS = 900
 _SABER_PUBLIC_PRODUCERS = frozenset({"world_consciousness"})
 _SABER_PUBLIC_SOURCE_ORIGINS = frozenset({"world", "web"})
 _SABER_PUBLIC_KNOWLEDGE_KINDS = frozenset({"factual", "conceitual", "tecnico"})
-_SABER_PRIVATE_SOURCE_ORIGINS = frozenset({"conversation", "rumination", "dream"})
-_SABER_PRIVATE_KNOWLEDGE_KINDS = frozenset({"relacional", "autobiografico"})
 RELATIONAL_NO_MESSAGE_SUMMARIES = {
     "scope_denied": "A proatividade relacional foi recusada pelo escopo da relacao.",
     "cooldown": "A proatividade relacional esta no intervalo minimo entre contatos.",
@@ -1013,13 +1011,6 @@ ESTADO QUALITATIVO:
             return False
         return True
 
-    def _saber_source_is_private(self, source: Any) -> bool:
-        if not isinstance(source, dict):
-            return False
-        origin = str(source.get("source_origin") or "").strip().lower()
-        kind = str(source.get("knowledge_kind") or "").strip().lower()
-        return origin in _SABER_PRIVATE_SOURCE_ORIGINS or kind in _SABER_PRIVATE_KNOWLEDGE_KINDS
-
     def _saber_source_is_proven_public(self, source: Any) -> bool:
         if not isinstance(source, dict):
             return False
@@ -1031,7 +1022,7 @@ ESTADO QUALITATIVO:
         )
 
     def _saber_epistemic_fields_allowed(self, world_state: Dict[str, Any]) -> bool:
-        # Fail-closed: only emit epistemic findings/journal/work_seeds when
+        # Fail-closed: only emit epistemic findings/journal/seeds when
         # top-level provenance AND epistemic metadata explicitly prove public world origin.
         if not self._saber_has_public_world_provenance(world_state):
             return False
@@ -1044,19 +1035,42 @@ ESTADO QUALITATIVO:
                 return False
         return True
 
+    def _saber_seed_has_epistemic_provenance(
+        self,
+        world_state: Dict[str, Any],
+        seed: Any,
+    ) -> bool:
+        # Fail-closed: top_seed comes from work_seeds/hobby_seeds, which may
+        # include panel or other entries unrelated to knowledge_gap. Only allow
+        # it under epistemic_allowed when it matches a field actually produced
+        # by the proven-public knowledge probe or epistemic object.
+        candidate_key = _saber_text_key(_normalize_saber_sentence(seed))
+        if not candidate_key:
+            return False
+        proven_sources: List[Any] = [world_state.get("knowledge_seed")]
+        epistemic_object = world_state.get("epistemic_object")
+        if isinstance(epistemic_object, dict):
+            proven_sources.append(epistemic_object.get("conceptual_shape"))
+            proven_sources.append(epistemic_object.get("found_fact"))
+        proven_keys = {
+            _saber_text_key(_normalize_saber_sentence(value))
+            for value in proven_sources
+            if isinstance(value, str)
+        }
+        proven_keys.discard("")
+        return candidate_key in proven_keys
+
     def _saber_panel_is_proven_public(
         self,
         world_state: Dict[str, Any],
         panel: Dict[str, Any],
     ) -> bool:
         # Fail-closed: area_panels only enter outbound text when world_state
-        # has proven public provenance, no gap/epistemic source is private,
+        # has proven public provenance, knowledge_gap (and epistemic_object,
+        # when present) explicitly prove public world/web origin and kind
+        # (never internal/unknown origins like will, identity, or work),
         # and the panel itself carries explicit public world/web provenance.
-        if not self._saber_has_public_world_provenance(world_state):
-            return False
-        if self._saber_source_is_private(world_state.get("knowledge_gap")):
-            return False
-        if self._saber_source_is_private(world_state.get("epistemic_object")):
+        if not self._saber_epistemic_fields_allowed(world_state):
             return False
         if not isinstance(panel, dict):
             return False
@@ -1133,7 +1147,11 @@ ESTADO QUALITATIVO:
         if epistemic_allowed:
             _try_append(world_state.get("knowledge_journal_entry"))
             _try_append(world_state.get("knowledge_findings"))
-            if len(sentences) < 4 and top_seed:
+            if (
+                len(sentences) < 4
+                and top_seed
+                and self._saber_seed_has_epistemic_provenance(world_state, top_seed)
+            ):
                 _try_append(top_seed, prefix="Semente principal: ")
 
         if panel_allowed and len(sentences) < 4:

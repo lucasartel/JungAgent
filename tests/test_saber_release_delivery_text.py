@@ -122,6 +122,7 @@ def test_saber_delivery_deduplicates_fallback_journal_and_adds_seed(monkeypatch)
         },
         "knowledge_journal_entry": f"Aprendi neste ciclo: {finding}.",
         "knowledge_findings": finding,
+        "knowledge_seed": "Mapear iniciativas de preservacao digital de baixo custo",
         "work_seeds": ["Mapear iniciativas de preservacao digital de baixo custo"],
     }
     engine, conn = _make_engine(monkeypatch, world_state)
@@ -158,6 +159,8 @@ def test_saber_delivery_deduplicates_fallback_journal_and_adds_seed(monkeypatch)
         {"knowledge_gap": {"target_area": "cultura", "source_origin": "rumination", "knowledge_kind": "factual"}},
         {"knowledge_gap": {"target_area": "cultura", "source_origin": "dream", "knowledge_kind": "factual"}},
         {"knowledge_gap": {"target_area": "cultura", "source_origin": "will", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "identity", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "work", "knowledge_kind": "factual"}},
         {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "relacional"}},
         {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "autobiografico"}},
         {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "unknown"}},
@@ -191,13 +194,25 @@ def test_saber_delivery_fails_closed_for_all_paths_when_unverified_or_private(mo
         conn.close()
 
 
-def test_saber_delivery_rejects_panel_even_with_public_panel_marker_if_world_or_gap_is_private(monkeypatch):
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "conversation", "knowledge_kind": "relacional"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "will", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "identity", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "work", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "unknown", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "origem_desconhecida", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "unknown"}},
+        {"epistemic_object": {"source_origin": "will", "knowledge_kind": "factual"}},
+        {"epistemic_object": {"source_origin": "identity", "knowledge_kind": "factual"}},
+        {"epistemic_object": {"source_origin": "work", "knowledge_kind": "factual"}},
+        {"epistemic_object": {"source_origin": "unknown", "knowledge_kind": "factual"}},
+    ],
+)
+def test_saber_delivery_rejects_panel_with_internal_unknown_or_private_context(monkeypatch, overrides):
     world_state = _all_private_markers_state(
-        knowledge_gap={
-            "target_area": "cultura",
-            "source_origin": "conversation",
-            "knowledge_kind": "relacional",
-        },
         area_panels={
             "cultura": {
                 "provenance": {
@@ -210,6 +225,7 @@ def test_saber_delivery_rejects_panel_even_with_public_panel_marker_if_world_or_
                 "seed_candidates": {"work": ["MARKER_PANEL_WORK_SEED_PRIVATE"]},
             }
         },
+        **overrides,
     )
     engine, conn = _make_engine(monkeypatch, world_state)
     try:
@@ -229,9 +245,11 @@ def test_saber_delivery_allows_panel_only_with_explicit_public_provenance(monkey
         "ownership_class": "instance_global",
         "provenance": dict(_PUBLIC_PROVENANCE),
         "knowledge_source_decision": "web_required",
-        "knowledge_gap": {"target_area": "cultura"},
-        "knowledge_findings": "MARKER_UNVERIFIED_FINDING",
-        "knowledge_journal_entry": "MARKER_UNVERIFIED_JOURNAL",
+        "knowledge_gap": {
+            "target_area": "cultura",
+            "source_origin": "world",
+            "knowledge_kind": "factual",
+        },
         "work_seeds": ["MARKER_UNVERIFIED_TOP_SEED"],
         "will_bias_summary": "MARKER_UNVERIFIED_WILL_BIAS",
         "area_panels": {
@@ -252,12 +270,122 @@ def test_saber_delivery_allows_panel_only_with_explicit_public_provenance(monkey
     engine, conn = _make_engine(monkeypatch, world_state)
     try:
         text = engine._execute_saber_release("admin", "2026-12-23")["pending_delivery"]["text"]
-        assert "MARKER_UNVERIFIED_FINDING" not in text
-        assert "MARKER_UNVERIFIED_JOURNAL" not in text
         assert "MARKER_UNVERIFIED_TOP_SEED" not in text
         assert "MARKER_UNVERIFIED_WILL_BIAS" not in text
         assert "Museus publicos ampliaram programacao gratuita no semestre." in text
         assert "acompanhar programacao gratuita em museus." in text
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"work_seeds": ["MARKER_SEED_SEM_ORIGEM"]},
+        {"knowledge_seed": "Outra semente publica", "work_seeds": ["MARKER_SEED_DIFERENTE"]},
+        {"work_seeds": [], "hobby_seeds": ["MARKER_HOBBY_SEM_ORIGEM"]},
+        {
+            "knowledge_seed": "MARKER_SEED_SEM_ORIGEM",
+            "work_seeds": ["MARKER_SEED_SEM_ORIGEM"],
+            "knowledge_gap": {"target_area": "cultura", "source_origin": "conversation", "knowledge_kind": "relacional"},
+        },
+        {
+            "knowledge_seed": "MARKER_SEED_SEM_ORIGEM",
+            "work_seeds": ["MARKER_SEED_SEM_ORIGEM"],
+            "knowledge_gap": {"target_area": "cultura", "source_origin": "will", "knowledge_kind": "factual"},
+        },
+        {
+            "knowledge_seed": "MARKER_SEED_SEM_ORIGEM",
+            "work_seeds": ["MARKER_SEED_SEM_ORIGEM"],
+            "knowledge_gap": {"target_area": "cultura", "source_origin": "identity", "knowledge_kind": "factual"},
+        },
+        {
+            "knowledge_seed": "MARKER_SEED_SEM_ORIGEM",
+            "work_seeds": ["MARKER_SEED_SEM_ORIGEM"],
+            "epistemic_object": {"source_origin": "rumination", "knowledge_kind": "factual"},
+        },
+    ],
+)
+def test_saber_delivery_omits_top_seed_without_proven_public_origin(monkeypatch, overrides):
+    world_state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
+        "knowledge_source_decision": "web_required",
+        "knowledge_gap": {
+            "target_area": "cultura",
+            "source_origin": "world",
+            "knowledge_kind": "factual",
+        },
+    }
+    world_state.update(overrides)
+    engine, conn = _make_engine(monkeypatch, world_state)
+    try:
+        text = engine._execute_saber_release("admin", "2026-12-23")["pending_delivery"]["text"]
+        assert "Semente principal:" not in text
+        for marker in (
+            "MARKER_SEED_SEM_ORIGEM",
+            "MARKER_SEED_DIFERENTE",
+            "MARKER_HOBBY_SEM_ORIGEM",
+        ):
+            assert marker not in text
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("extra_state", "expected_seed"),
+    [
+        (
+            {
+                "knowledge_seed": "Mapear acervos digitais abertos de cinema brasileiro.",
+                "work_seeds": ["Mapear acervos digitais abertos de cinema brasileiro"],
+            },
+            "Semente principal: Mapear acervos digitais abertos de cinema brasileiro.",
+        ),
+        (
+            {
+                "epistemic_object": {
+                    "source_origin": "web",
+                    "knowledge_kind": "conceitual",
+                    "conceptual_shape": "Catalogar mostras gratuitas de arquivo historico",
+                },
+                "work_seeds": ["Catalogar mostras gratuitas de arquivo historico"],
+            },
+            "Semente principal: Catalogar mostras gratuitas de arquivo historico.",
+        ),
+        (
+            {
+                "epistemic_object": {
+                    "source_origin": "world",
+                    "knowledge_kind": "factual",
+                    "found_fact": "Bibliotecas publicas ampliaram acesso remoto ao catalogo",
+                },
+                "work_seeds": ["Bibliotecas publicas ampliaram acesso remoto ao catalogo"],
+            },
+            "Semente principal: Bibliotecas publicas ampliaram acesso remoto ao catalogo.",
+        ),
+    ],
+)
+def test_saber_delivery_includes_top_seed_with_matching_proven_public_origin(
+    monkeypatch,
+    extra_state,
+    expected_seed,
+):
+    world_state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
+        "knowledge_source_decision": "web_required",
+        "knowledge_gap": {
+            "target_area": "cultura",
+            "source_origin": "world",
+            "knowledge_kind": "factual",
+        },
+    }
+    world_state.update(extra_state)
+    engine, conn = _make_engine(monkeypatch, world_state)
+    try:
+        text = engine._execute_saber_release("admin", "2026-12-23")["pending_delivery"]["text"]
+        assert expected_seed in text
     finally:
         conn.close()
 
