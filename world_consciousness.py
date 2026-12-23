@@ -1439,9 +1439,16 @@ Contexto:
         }
 
     def _can_import_legacy_world_files(self) -> bool:
-        from instance_config import AGENT_INSTANCE
+        import instance_config
 
-        return self.agent_instance == AGENT_INSTANCE
+        default_instance = str(
+            getattr(instance_config, "DEFAULT_AGENT_INSTANCE", "") or ""
+        ).strip()
+        return bool(
+            self.agent_instance
+            and default_instance
+            and self.agent_instance == default_instance
+        )
 
     def _load_recent_history(self) -> List[Dict]:
         history_path = self.history_file

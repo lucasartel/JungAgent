@@ -119,7 +119,7 @@ def _make_dreams_db():
 def test_quarantine_hides_relation_derived_rows(monkeypatch):
     import instance_config
 
-    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "inst-a")
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "inst-a")
     conn = _make_dreams_db()
     cursor = conn.cursor()
     clause, params = legacy_quarantine_clause(
@@ -140,7 +140,7 @@ def test_quarantine_hides_relation_derived_rows(monkeypatch):
 def test_quarantine_hides_legacy_rows_without_instance_from_non_default(monkeypatch):
     import instance_config
 
-    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "inst-a")
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "inst-a")
     conn = _make_dreams_db()
     cursor = conn.cursor()
     clause, params = legacy_quarantine_clause(
@@ -156,11 +156,16 @@ def test_quarantine_hides_legacy_rows_without_instance_from_non_default(monkeypa
 
 
 def test_quarantine_no_columns_means_no_clause():
-    """Bases legadas sem as colunas seguem funcionando (aditivo)."""
+    """Bases legadas sem as colunas seguem funcionando apenas na instancia padrao."""
+    from instance_config import DEFAULT_AGENT_INSTANCE
+
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT)")
     clause, params = legacy_quarantine_clause(
-        conn.cursor(), table="agent_dreams", relation_column="origin_relation_id",
+        conn.cursor(),
+        table="agent_dreams",
+        relation_column="origin_relation_id",
+        agent_instance=DEFAULT_AGENT_INSTANCE,
     )
     assert clause == ""
     assert params == []

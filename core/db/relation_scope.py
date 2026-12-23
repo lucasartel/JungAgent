@@ -250,7 +250,9 @@ def _is_default_instance(instance: str) -> bool:
     try:
         import instance_config
 
-        default_instance = str(getattr(instance_config, "AGENT_INSTANCE", "") or "").strip()
+        default_instance = str(
+            getattr(instance_config, "DEFAULT_AGENT_INSTANCE", "") or ""
+        ).strip()
     except ImportError:
         return False
     return bool(default_instance and instance == default_instance)

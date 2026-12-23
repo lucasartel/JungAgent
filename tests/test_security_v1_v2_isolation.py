@@ -249,3 +249,137 @@ def test_goal_manager_and_action_proposer_pass_agent_instance_to_load_latest_wil
     with pytest.raises(ValueError, match="latest_will_state_not_found"):
         manager.create_from_latest_will(user_id="u-v2", cycle_id="2026-12-23")
     assert seen[-1] == ("u-v2", "2026-12-23", "jung_openbot")
+
+
+def test_clauses_exclude_legacy_null_and_missing_col_when_process_is_jung_openbot(monkeypatch):
+    import instance_config
+
+    # Simulate a v2 process where runtime AGENT_INSTANCE is jung_openbot.
+    monkeypatch.setenv("AGENT_INSTANCE", "jung_openbot")
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_openbot")
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+
+    db = _LoopStubDB("jung_openbot")
+    _seed_dreams(db, "admin-1")
+    cursor = db.conn.cursor()
+
+    lq_sql, lq_params = legacy_quarantine_clause(
+        cursor, table="agent_dreams", relation_column="origin_relation_id", agent_instance="jung_openbot"
+    )
+    lq_themes = [
+        r[0]
+        for r in cursor.execute(
+            f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{lq_sql} ORDER BY id",
+            ("admin-1", *lq_params),
+        ).fetchall()
+    ]
+    assert lq_themes == ["SONHO_V2_GLOBAL"]
+
+    ps_none_sql, ps_none_params = personal_scope_clause(
+        cursor,
+        table="agent_dreams",
+        relation_column="origin_relation_id",
+        relation_id=None,
+        agent_instance="jung_openbot",
+    )
+    ps_none_themes = [
+        r[0]
+        for r in cursor.execute(
+            f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{ps_none_sql} ORDER BY id",
+            ("admin-1", *ps_none_params),
+        ).fetchall()
+    ]
+    assert ps_none_themes == ["SONHO_V2_GLOBAL"]
+
+    ps_rel_sql, ps_rel_params = personal_scope_clause(
+        cursor,
+        table="agent_dreams",
+        relation_column="origin_relation_id",
+        relation_id="rel-v2",
+        agent_instance="jung_openbot",
+    )
+    ps_rel_themes = [
+        r[0]
+        for r in cursor.execute(
+            f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{ps_rel_sql} ORDER BY id",
+            ("admin-1", *ps_rel_params),
+        ).fetchall()
+    ]
+    assert ps_rel_themes == ["SONHO_V2_GLOBAL", "SONHO_V2_RELACAO"]
+
+    # Tables without agent_instance fail closed for jung_openbot in BOTH clauses even when process AGENT_INSTANCE=jung_openbot.
+    cursor.execute("CREATE TABLE legacy_no_inst_v2 (id INTEGER PRIMARY KEY, origin_relation_id TEXT)")
+    lq_missing_sql, lq_missing_params = legacy_quarantine_clause(
+        cursor, table="legacy_no_inst_v2", relation_column="origin_relation_id", agent_instance="jung_openbot"
+    )
+    ps_missing_sql, ps_missing_params = personal_scope_clause(
+        cursor,
+        table="legacy_no_inst_v2",
+        relation_column="origin_relation_id",
+        relation_id=None,
+        agent_instance="jung_openbot",
+    )
+    assert "1 = 0" in lq_missing_sql and lq_missing_params == []
+    assert "1 = 0" in ps_missing_sql and ps_missing_params == []
+
+    # Implicit instance (None -> runtime AGENT_INSTANCE=jung_openbot) also stays strict.
+    lq_env_sql, lq_env_params = legacy_quarantine_clause(
+        cursor, table="agent_dreams", relation_column="origin_relation_id"
+    )
+    lq_env_themes = [
+        r[0]
+        for r in cursor.execute(
+            f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{lq_env_sql} ORDER BY id",
+            ("admin-1", *lq_env_params),
+        ).fetchall()
+    ]
+    assert lq_env_themes == ["SONHO_V2_GLOBAL"]
+
+    # Default legacy instance (jung_v1) still keeps legacy NULL access even inside a v2 process.
+    lq_v1_sql, lq_v1_params = legacy_quarantine_clause(
+        cursor, table="agent_dreams", relation_column="origin_relation_id", agent_instance="jung_v1"
+    )
+    lq_v1_themes = [
+        r[0]
+        for r in cursor.execute(
+            f"SELECT symbolic_theme FROM agent_dreams WHERE user_id = ?{lq_v1_sql} ORDER BY id",
+            ("admin-1", *lq_v1_params),
+        ).fetchall()
+    ]
+    assert lq_v1_themes == ["LEGADO_NULL_V1"]
+    lq_v1_missing_sql, lq_v1_missing_params = legacy_quarantine_clause(
+        cursor, table="legacy_no_inst_v2", relation_column="origin_relation_id", agent_instance="jung_v1"
+    )
+    assert lq_v1_missing_sql == " AND origin_relation_id IS NULL" and lq_v1_missing_params == []
+
+
+def test_world_consciousness_ignores_legacy_files_when_process_is_jung_openbot(tmp_path, monkeypatch):
+    import json
+
+    import instance_config
+    from world_consciousness import WorldConsciousnessFetcher
+
+    monkeypatch.setenv("AGENT_INSTANCE", "jung_openbot")
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_openbot")
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+
+    legacy_cache = tmp_path / "world_state_cache.json"
+    legacy_history = tmp_path / "world_state_history.jsonl"
+    legacy_cache.write_text(
+        json.dumps({"atmosphere": "LEGADO_V1_CACHE_MARKER", "dominant_tensions": ["segredo"]}),
+        encoding="utf-8",
+    )
+    legacy_history.write_text(
+        json.dumps({"atmosphere": "LEGADO_V1_HIST_MARKER"}) + "\n",
+        encoding="utf-8",
+    )
+
+    v2 = WorldConsciousnessFetcher(cache_dir=str(tmp_path), agent_instance="jung_openbot")
+    assert v2._can_import_legacy_world_files() is False
+    assert v2._load_cache() == {}
+    assert v2._load_recent_history() == []
+
+    v1 = WorldConsciousnessFetcher(cache_dir=str(tmp_path), agent_instance="jung_v1")
+    assert v1._can_import_legacy_world_files() is True
+    assert v1._load_cache().get("atmosphere") == "LEGADO_V1_CACHE_MARKER"
+    assert len(v1._load_recent_history()) == 1
