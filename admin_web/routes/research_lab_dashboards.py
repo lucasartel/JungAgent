@@ -373,6 +373,7 @@ async def research_dashboard(
         "failed_actions": 0,
         "refractory_blocks": 0,
         "threshold": 51,
+        "last_pulse_at": None,
         "next_pulse_at": None,
         "next_pulse_overdue": False,
     }
@@ -458,13 +459,9 @@ async def research_dashboard(
         pressure_stats["refractory_blocks"] = cursor.fetchone()[0]
 
         if pulse_events:
-            try:
-                next_pulse_dt = datetime.fromisoformat(pulse_events[0]["created_at"]) + timedelta(hours=3)
-                pressure_stats["next_pulse_at"] = next_pulse_dt.strftime("%Y-%m-%d %H:%M:%S")
-                pressure_stats["next_pulse_overdue"] = next_pulse_dt < datetime.now()
-            except Exception:
-                pressure_stats["next_pulse_at"] = None
-                pressure_stats["next_pulse_overdue"] = False
+            pressure_stats["last_pulse_at"] = pulse_events[0].get("created_at") or None
+            pressure_stats["next_pulse_at"] = None
+            pressure_stats["next_pulse_overdue"] = False
 
     cursor.execute("PRAGMA table_info(external_research)")
     research_columns = {row[1] for row in cursor.fetchall()}

@@ -340,10 +340,23 @@ def test_will_dashboard_scopes_admin_relation_labels_and_isolates_instances(monk
         assert v1["latest_pressure"]["cycle_id"] == "v1-admin-rel"
         assert v1["latest_pressure"]["scope_label"] == "relação do admin"
         assert {p["cycle_id"] for p in v1["pulse_events"]} == {"v1-null", "v1-admin-rel"}
-        # Next pulse now reflects the latest scoped pulse (2026-12-23 + 3h), not stale 2026-12-21.
-        assert v1["pressure_stats"]["next_pulse_at"] is not None
-        assert v1["pressure_stats"]["next_pulse_at"].startswith("2026-12-23 ")
+        # Last pulse reflects the exact latest scoped pulse (2026-12-23 15:00:00 UTC -> localtime), not a +3h estimate.
+        expected_last_pulse = db.conn.execute(
+            "SELECT datetime('2026-12-23 15:00:00', 'localtime')"
+        ).fetchone()[0]
+        assert v1["pressure_stats"]["last_pulse_at"] == expected_last_pulse
+        assert v1["pressure_stats"]["next_pulse_at"] is None
+        assert v1["pressure_stats"]["next_pulse_overdue"] is False
         assert v1["admin_relation_resolved"] is True
+        research_tpl = (
+            Path(__file__).resolve().parents[1]
+            / "admin_web"
+            / "templates"
+            / "dashboards"
+            / "research.html"
+        ).read_text(encoding="utf-8")
+        assert "pulso a cada hora" not in research_tpl
+        assert "Next pulse" not in research_tpl
 
         # v2 never sees v1 rows or rel-other-v1.
         v2 = asyncio.run(
