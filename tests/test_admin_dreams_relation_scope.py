@@ -10,10 +10,17 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-_fastapi = sys.modules.setdefault("fastapi", types.ModuleType("fastapi"))
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import instance_config
+from core.db.relations import RelationsDatabaseMixin
+from instance_config import ADMIN_USER_ID
 
 
 class _StubHTTPException(Exception):
@@ -23,33 +30,6 @@ class _StubHTTPException(Exception):
         super().__init__(detail)
 
 
-if not hasattr(_fastapi, "HTTPException"):
-    _fastapi.HTTPException = _StubHTTPException
-if not hasattr(_fastapi, "Request"):
-    _fastapi.Request = object
-if not hasattr(_fastapi, "Depends"):
-    _fastapi.Depends = lambda value=None: value
-if not hasattr(_fastapi, "APIRouter"):
-    _fastapi.APIRouter = type("Router", (), {
-        "__init__": lambda self, *args, **kwargs: None,
-        "get": lambda self, *args, **kwargs: (lambda fn: fn),
-        "post": lambda self, *args, **kwargs: (lambda fn: fn),
-        "patch": lambda self, *args, **kwargs: (lambda fn: fn),
-        "delete": lambda self, *args, **kwargs: (lambda fn: fn),
-    })
-if not hasattr(_fastapi, "status"):
-    _fastapi.status = SimpleNamespace(
-        HTTP_401_UNAUTHORIZED=401,
-        HTTP_403_FORBIDDEN=403,
-        HTTP_404_NOT_FOUND=404,
-        HTTP_302_FOUND=302,
-        HTTP_303_SEE_OTHER=303,
-    )
-HTTPException = _fastapi.HTTPException
-
-_responses = sys.modules.setdefault("fastapi.responses", types.ModuleType("fastapi.responses"))
-
-
 class _StubJSONResponse:
     def __init__(self, content, status_code: int = 200):
         self.content = content
@@ -57,23 +37,7 @@ class _StubJSONResponse:
         self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
 
 
-if not hasattr(_responses, "JSONResponse"):
-    _responses.JSONResponse = _StubJSONResponse
-if not hasattr(_responses, "HTMLResponse"):
-    _responses.HTMLResponse = object
-
-_templating = sys.modules.setdefault("fastapi.templating", types.ModuleType("fastapi.templating"))
-if not hasattr(_templating, "Jinja2Templates"):
-    _templating.Jinja2Templates = lambda *args, **kwargs: SimpleNamespace(
-        TemplateResponse=lambda name, context, **kw: {"template": name, **context}
-    )
-
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-
-def _load_module(name: str, rel_path: str):
+def _load_isolated_module(name: str, rel_path: str):
     path = ROOT / rel_path
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -82,17 +46,68 @@ def _load_module(name: str, rel_path: str):
     return mod
 
 
-_routes_pkg = types.ModuleType("admin_web.routes")
-_routes_pkg.__path__ = [str(ROOT / "admin_web" / "routes")]
-sys.modules.setdefault("admin_web.routes", _routes_pkg)
+@pytest.fixture(scope="module")
+def dreams_env():
+    """Load admin dream modules with isolated FastAPI stubs, restoring sys.modules afterwards."""
+    fastapi_stub = types.ModuleType("fastapi")
+    fastapi_stub.HTTPException = _StubHTTPException
+    fastapi_stub.Request = object
+    fastapi_stub.Depends = lambda value=None: value
+    fastapi_stub.APIRouter = type("Router", (), {
+        "__init__": lambda self, *args, **kwargs: None,
+        "get": lambda self, *args, **kwargs: (lambda fn: fn),
+        "post": lambda self, *args, **kwargs: (lambda fn: fn),
+        "patch": lambda self, *args, **kwargs: (lambda fn: fn),
+        "delete": lambda self, *args, **kwargs: (lambda fn: fn),
+    })
+    fastapi_stub.status = SimpleNamespace(
+        HTTP_401_UNAUTHORIZED=401,
+        HTTP_403_FORBIDDEN=403,
+        HTTP_404_NOT_FOUND=404,
+        HTTP_302_FOUND=302,
+        HTTP_303_SEE_OTHER=303,
+    )
 
-import admin_web.instance_selector as instance_selector
-import instance_config
-research_lab_context = _load_module("admin_web.routes.research_lab_context", "admin_web/routes/research_lab_context.py")
-_load_module("admin_web.routes.research_lab_memory", "admin_web/routes/research_lab_memory.py")
-research_lab_dashboards = _load_module("admin_web.routes.research_lab_dashboards", "admin_web/routes/research_lab_dashboards.py")
-from core.db.relations import RelationsDatabaseMixin
-from instance_config import ADMIN_USER_ID
+    responses_stub = types.ModuleType("fastapi.responses")
+    responses_stub.JSONResponse = _StubJSONResponse
+    responses_stub.HTMLResponse = object
+
+    templating_stub = types.ModuleType("fastapi.templating")
+    templating_stub.Jinja2Templates = lambda *args, **kwargs: SimpleNamespace(
+        TemplateResponse=lambda name, context, **kw: {"template": name, **context}
+    )
+
+    routes_pkg = types.ModuleType("admin_web.routes")
+    routes_pkg.__path__ = [str(ROOT / "admin_web" / "routes")]
+
+    overrides = {
+        "fastapi": fastapi_stub,
+        "fastapi.responses": responses_stub,
+        "fastapi.templating": templating_stub,
+        "admin_web.routes": routes_pkg,
+    }
+    with patch.dict(sys.modules, overrides):
+        inst_sel = _load_isolated_module(
+            "admin_web.instance_selector", "admin_web/instance_selector.py"
+        )
+        ctx = _load_isolated_module(
+            "admin_web.routes.research_lab_context",
+            "admin_web/routes/research_lab_context.py",
+        )
+        _load_isolated_module(
+            "admin_web.routes.research_lab_memory",
+            "admin_web/routes/research_lab_memory.py",
+        )
+        dash = _load_isolated_module(
+            "admin_web.routes.research_lab_dashboards",
+            "admin_web/routes/research_lab_dashboards.py",
+        )
+        yield SimpleNamespace(
+            HTTPException=_StubHTTPException,
+            instance_selector=inst_sel,
+            research_lab_context=ctx,
+            research_lab_dashboards=dash,
+        )
 
 
 class _FakeRequest:
@@ -171,21 +186,21 @@ def _seed_relation(db: _TestDB, relation_id: str, instance: str, user_id: str, *
     db.conn.commit()
 
 
-def _setup(monkeypatch, *, include_user_id: bool = True):
+def _setup(monkeypatch, dreams_env, *, include_user_id: bool = True):
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     db = _TestDB(conn, include_user_id=include_user_id)
     monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
     monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
-    monkeypatch.setattr(instance_selector, "AGENT_INSTANCE", "jung_v1")
-    monkeypatch.setattr(research_lab_context, "get_db", lambda: db)
-    monkeypatch.setattr(research_lab_dashboards, "get_db", lambda: db)
-    monkeypatch.setattr(research_lab_dashboards, "templates", _CaptureTemplates())
+    monkeypatch.setattr(dreams_env.instance_selector, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(dreams_env.research_lab_context, "get_db", lambda: db)
+    monkeypatch.setattr(dreams_env.research_lab_dashboards, "get_db", lambda: db)
+    monkeypatch.setattr(dreams_env.research_lab_dashboards, "templates", _CaptureTemplates())
     return db
 
 
-def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch):
-    db = _setup(monkeypatch)
+def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch, dreams_env):
+    db = _setup(monkeypatch, dreams_env)
     try:
         _seed_relation(db, "rel-admin-v1", "jung_v1", ADMIN_USER_ID)
         _seed_relation(db, "rel-other-v1", "jung_v1", "other-user")
@@ -216,7 +231,7 @@ def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch):
 
         # v1 ignores forged relation_id / origin_relation_id query params.
         v1 = asyncio.run(
-            research_lab_dashboards.dreams_dashboard(
+            dreams_env.research_lab_dashboards.dreams_dashboard(
                 _FakeRequest(
                     "/admin/dreams",
                     {
@@ -237,7 +252,7 @@ def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch):
 
         # v2 never sees v1 or other-user dreams.
         v2 = asyncio.run(
-            research_lab_dashboards.dreams_dashboard(
+            dreams_env.research_lab_dashboards.dreams_dashboard(
                 _FakeRequest("/admin/dreams", {"agent_instance": "jung_openbot"}),
                 admin=master,
             )
@@ -249,7 +264,7 @@ def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch):
 
         # Instance without admin relation shows only ADMIN_USER_ID NULL dreams.
         norel = asyncio.run(
-            research_lab_dashboards.dreams_dashboard(
+            dreams_env.research_lab_dashboards.dreams_dashboard(
                 _FakeRequest("/admin/dreams", {"agent_instance": "jung_norel"}),
                 admin=master,
             )
@@ -260,9 +275,9 @@ def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch):
         assert norel["admin_relation_resolved"] is False
 
         # Invalid instance returns 404.
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(dreams_env.HTTPException) as exc:
             asyncio.run(
-                research_lab_dashboards.dreams_dashboard(
+                dreams_env.research_lab_dashboards.dreams_dashboard(
                     _FakeRequest("/admin/dreams", {"agent_instance": "does_not_exist"}),
                     admin=master,
                 )
@@ -280,8 +295,8 @@ def test_dreams_dashboard_scopes_admin_relation_user_and_instance(monkeypatch):
         ("active", "pending"),
     ],
 )
-def test_dreams_dashboard_rejects_ineligible_admin_relation(monkeypatch, status, consent):
-    db = _setup(monkeypatch)
+def test_dreams_dashboard_rejects_ineligible_admin_relation(monkeypatch, dreams_env, status, consent):
+    db = _setup(monkeypatch, dreams_env)
     try:
         _seed_relation(db, "rel-bad-v1", "jung_v1", ADMIN_USER_ID, status=status, consent=consent)
         db.conn.execute(
@@ -290,9 +305,9 @@ def test_dreams_dashboard_rejects_ineligible_admin_relation(monkeypatch, status,
             (ADMIN_USER_ID,),
         )
         db.conn.commit()
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(dreams_env.HTTPException) as exc:
             asyncio.run(
-                research_lab_dashboards.dreams_dashboard(
+                dreams_env.research_lab_dashboards.dreams_dashboard(
                     _FakeRequest("/admin/dreams", {"agent_instance": "jung_v1"}),
                     admin={"role": "master"},
                 )
@@ -304,8 +319,8 @@ def test_dreams_dashboard_rejects_ineligible_admin_relation(monkeypatch, status,
 
 
 @pytest.mark.parametrize("failure_mode", ["missing_table", "resolve_sqlite_error", "eligibility_sqlite_error", "empty_admin_id"])
-def test_dreams_dashboard_fails_closed_on_verification_errors(monkeypatch, failure_mode):
-    db = _setup(monkeypatch)
+def test_dreams_dashboard_fails_closed_on_verification_errors(monkeypatch, dreams_env, failure_mode):
+    db = _setup(monkeypatch, dreams_env)
     try:
         db.conn.execute(
             "INSERT INTO agent_dreams (user_id, agent_instance, origin_relation_id, dream_content, status, created_at) "
@@ -329,9 +344,9 @@ def test_dreams_dashboard_fails_closed_on_verification_errors(monkeypatch, failu
         else:
             monkeypatch.setattr(instance_config, "ADMIN_USER_ID", "   ")
         db.conn.commit()
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(dreams_env.HTTPException) as exc:
             asyncio.run(
-                research_lab_dashboards.dreams_dashboard(
+                dreams_env.research_lab_dashboards.dreams_dashboard(
                     _FakeRequest("/admin/dreams", {"agent_instance": "jung_v1"}),
                     admin={"role": "master"},
                 )
@@ -342,8 +357,8 @@ def test_dreams_dashboard_fails_closed_on_verification_errors(monkeypatch, failu
         db.conn.close()
 
 
-def test_dreams_dashboard_fails_closed_when_user_id_column_missing(monkeypatch):
-    db = _setup(monkeypatch, include_user_id=False)
+def test_dreams_dashboard_fails_closed_when_user_id_column_missing(monkeypatch, dreams_env):
+    db = _setup(monkeypatch, dreams_env, include_user_id=False)
     try:
         db.conn.execute(
             "INSERT INTO agent_dreams (agent_instance, origin_relation_id, dream_content, status, created_at) "
@@ -351,7 +366,7 @@ def test_dreams_dashboard_fails_closed_when_user_id_column_missing(monkeypatch):
         )
         db.conn.commit()
         resp = asyncio.run(
-            research_lab_dashboards.dreams_dashboard(
+            dreams_env.research_lab_dashboards.dreams_dashboard(
                 _FakeRequest("/admin/dreams", {"agent_instance": "jung_v1"}),
                 admin={"role": "master"},
             )
@@ -362,6 +377,10 @@ def test_dreams_dashboard_fails_closed_when_user_id_column_missing(monkeypatch):
 
 
 def test_dreams_template_renders_scope_badges_escapes_xss_and_is_read_only():
+    import jinja2
+
+    assert hasattr(jinja2, "Environment"), "jinja2 must be installed in CI test environment"
+
     tpl_path = ROOT / "admin_web" / "templates" / "dashboards" / "dreams.html"
     tpl_src = tpl_path.read_text(encoding="utf-8").lower()
     assert "<form" not in tpl_src
@@ -380,9 +399,6 @@ def test_dreams_template_renders_scope_badges_escapes_xss_and_is_read_only():
     assert "admin_relation_resolved" in tpl_raw
     assert "dream_scope_counts" in tpl_raw
 
-    jinja2 = pytest.importorskip("jinja2")
-    if not hasattr(jinja2, "Environment"):
-        pytest.skip("jinja2 not installed in minimal offline environment")
     env = jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(ROOT / "admin_web" / "templates")),
         autoescape=jinja2.select_autoescape(["html", "xml"]),
@@ -408,16 +424,42 @@ def test_dreams_template_renders_scope_badges_escapes_xss_and_is_read_only():
                 "delivered_at": "2026-12-23 00:05:00",
                 "scope": "relation",
                 "scope_label": "relação do admin",
-            }
+            },
+            {
+                "id": 43,
+                "user_id": "admin-123456",
+                "dream_content": "Sem relacao ok",
+                "symbolic_theme": "",
+                "regulatory_function": "",
+                "compensated_attitude": "",
+                "dream_mood": "",
+                "extracted_insight": "",
+                "status": "pending",
+                "image_url": "",
+                "image_prompt": "",
+                "image_provider": "",
+                "image_model": "",
+                "image_status": "",
+                "created_at": "2026-09-30 10:00:00",
+                "delivered_at": None,
+                "scope": "no_relation",
+                "scope_label": "sem relação",
+            },
         ],
         admin_relation_resolved=True,
-        dream_scope_counts={"relation": 1, "no_relation": 0},
+        dream_scope_counts={"relation": 1, "no_relation": 1},
         active_nav="dreams",
         agent_instance="jung_v1",
         available_instances=[],
         selected_instance="jung_v1",
-        request=SimpleNamespace(url=SimpleNamespace(path="/admin/dreams"), query_params={}),
+        request=SimpleNamespace(
+            url=SimpleNamespace(path="/admin/dreams"),
+            query_params={},
+            state=SimpleNamespace(admin={"role": "master"}),
+        ),
     )
     assert "relação do admin" in rendered
+    assert "sem relação" in rendered
+    assert "1 relação do admin · 1 sem relação" in rendered
     assert "<script>alert(1)</script>" not in rendered
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
