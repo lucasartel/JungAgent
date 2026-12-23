@@ -120,10 +120,10 @@
                     <p class="metric-note-v2">Pressure for form, symbol, and aesthetic catharsis.</p>
                 </article>
                 <article class="metric-card-v2">
-                    <span class="metric-label-v2">Next pulse</span>
-                    <strong class="metric-value-v2">{{ pressure_stats.next_pulse_at or '-' }}</strong>
+                    <span class="metric-label-v2">Último pulso</span>
+                    <strong class="metric-value-v2">{{ pressure_stats.last_pulse_at or '-' }}</strong>
                     <p class="metric-note-v2">
-                        Current threshold: {{ pressure_stats.threshold }} · last update {{ latest_pressure.updated_at }}{% if pressure_stats.next_pulse_overdue %} · estimado (+3h do último pulso visível, atrasado){% elif pressure_stats.next_pulse_at %} · estimado (+3h do último pulso visível){% endif %}.
+                        Current threshold: {{ pressure_stats.threshold }} · last update {{ latest_pressure.updated_at }} · pulso a cada hora.
                     </p>
                 </article>
             </section>

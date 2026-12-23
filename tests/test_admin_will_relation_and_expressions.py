@@ -340,9 +340,11 @@ def test_will_dashboard_scopes_admin_relation_labels_and_isolates_instances(monk
         assert v1["latest_pressure"]["cycle_id"] == "v1-admin-rel"
         assert v1["latest_pressure"]["scope_label"] == "relação do admin"
         assert {p["cycle_id"] for p in v1["pulse_events"]} == {"v1-null", "v1-admin-rel"}
-        # Next pulse now reflects the latest scoped pulse (2026-12-23 + 3h), not stale 2026-12-21.
-        assert v1["pressure_stats"]["next_pulse_at"] is not None
-        assert v1["pressure_stats"]["next_pulse_at"].startswith("2026-12-23 ")
+        # Last pulse reflects the actual latest scoped pulse (2026-12-23 15:00:00), not a +3h estimate.
+        assert v1["pressure_stats"]["last_pulse_at"] is not None
+        assert v1["pressure_stats"]["last_pulse_at"].startswith("2026-12-23 ")
+        assert v1["pressure_stats"]["next_pulse_at"] is None
+        assert v1["pressure_stats"]["next_pulse_overdue"] is False
         assert v1["admin_relation_resolved"] is True
 
         # v2 never sees v1 rows or rel-other-v1.
