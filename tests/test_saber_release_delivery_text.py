@@ -1,4 +1,4 @@
-"""Regression tests for world-only synthesis text in saber release deliveries."""
+"""Regression tests for fail-closed public provenance in saber release text."""
 
 from __future__ import annotations
 
@@ -7,12 +7,21 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import will_engine
 from will_pressure import WillPressureEngine, _SABER_DELIVERY_MAX_CHARS
+
+
+_PUBLIC_PROVENANCE = {
+    "producer": "world_consciousness",
+    "private_derived": False,
+    "raw_relational_text_used": False,
+}
 
 
 def _make_engine(monkeypatch, world_state):
@@ -34,16 +43,42 @@ def _make_engine(monkeypatch, world_state):
     return engine, conn
 
 
-def test_saber_delivery_includes_world_synthesis_without_llm(monkeypatch):
-    world_state = {
-        "provenance": {
-            "producer": "world_consciousness",
-            "private_derived": False,
-            "raw_relational_text_used": False,
-        },
+def _all_private_markers_state(**overrides):
+    state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
         "knowledge_source_decision": "web_required",
         "knowledge_gap": {
             "target_area": "cultura",
+            "source_origin": "world",
+            "knowledge_kind": "factual",
+        },
+        "knowledge_findings": "MARKER_FINDINGS_PRIVATE",
+        "knowledge_journal_entry": "MARKER_JOURNAL_PRIVATE",
+        "work_seeds": ["MARKER_TOP_SEED_PRIVATE"],
+        "will_bias_summary": "MARKER_WILL_BIAS_PRIVATE",
+        "area_panels": {
+            "cultura": {
+                "dominant_reading": "MARKER_DOMINANT_READING_PRIVATE",
+                "seed_candidates": {"work": ["MARKER_PANEL_WORK_SEED_PRIVATE"]},
+            }
+        },
+    }
+    state.update(overrides)
+    return state
+
+
+def test_saber_delivery_includes_proven_public_world_synthesis(monkeypatch):
+    world_state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
+        "knowledge_source_decision": "web_required",
+        "knowledge_gap": {
+            "target_area": "cultura",
+            "source_origin": "world",
+            "knowledge_kind": "factual",
+        },
+        "epistemic_object": {
             "source_origin": "world",
             "knowledge_kind": "factual",
         },
@@ -56,6 +91,7 @@ def test_saber_delivery_includes_world_synthesis_without_llm(monkeypatch):
         "work_seeds": [
             "Cultura e Entretenimento: produzir leitura sobre memoria audiovisual."
         ],
+        "will_bias_summary": "MARKER_WILL_BIAS_INTERNAL",
     }
     engine, conn = _make_engine(monkeypatch, world_state)
     try:
@@ -67,6 +103,7 @@ def test_saber_delivery_includes_world_synthesis_without_llm(monkeypatch):
         assert "A elaboracao do saber precisou de atualizacao externa do mundo." in text
         assert "Aprendi que mostras independentes estao aproximando cinema e arquivo historico." in text
         assert "Festivais regionais passaram a combinar acervo digital e debates presenciais." in text
+        assert "MARKER_WILL_BIAS_INTERNAL" not in text
         assert len(text) <= _SABER_DELIVERY_MAX_CHARS
     finally:
         conn.close()
@@ -75,6 +112,8 @@ def test_saber_delivery_includes_world_synthesis_without_llm(monkeypatch):
 def test_saber_delivery_deduplicates_fallback_journal_and_adds_seed(monkeypatch):
     finding = "Pesquisas abertas sobre preservacao digital ganharam tracao na America Latina"
     world_state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
         "knowledge_source_decision": "latent_sufficient",
         "knowledge_gap": {
             "target_area": "cultura",
@@ -98,25 +137,111 @@ def test_saber_delivery_deduplicates_fallback_journal_and_adds_seed(monkeypatch)
         conn.close()
 
 
-def test_saber_delivery_omits_private_origin_fields_and_uses_public_world_panel(monkeypatch):
-    private_marker = "CONVERSA_INTIMA_SECRETA_123"
-    world_state = {
-        "provenance": {
-            "producer": "world_consciousness",
-            "private_derived": False,
-            "raw_relational_text_used": False,
-        },
-        "knowledge_source_decision": "already_integrated",
-        "knowledge_gap": {
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # Missing or non-global ownership_class
+        {"ownership_class": None},
+        {"ownership_class": "legacy_unscoped"},
+        # Missing, incomplete, legacy, or private provenance
+        {"provenance": None},
+        {"provenance": {}},
+        {"provenance": {"producer": "unknown", "private_derived": False, "raw_relational_text_used": False}},
+        {"provenance": {"producer": "world_consciousness", "private_derived": None, "raw_relational_text_used": False}},
+        {"provenance": {"producer": "world_consciousness", "private_derived": True, "raw_relational_text_used": False}},
+        {"provenance": {"producer": "world_consciousness", "private_derived": False, "raw_relational_text_used": True}},
+        {"provenance": {"producer": "world_consciousness", "private_derived": False, "raw_relational_text_used": False, "legacy_world_file": True}},
+        # Private, missing, or unknown source_origin / knowledge_kind on knowledge_gap
+        {"knowledge_gap": {"target_area": "cultura"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "unknown", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "conversation", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "rumination", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "dream", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "will", "knowledge_kind": "factual"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "relacional"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "autobiografico"}},
+        {"knowledge_gap": {"target_area": "cultura", "source_origin": "world", "knowledge_kind": "unknown"}},
+        # epistemic_object private/unknown even if knowledge_gap says world/factual
+        {"epistemic_object": {"source_origin": "conversation", "knowledge_kind": "factual"}},
+        {"epistemic_object": {"source_origin": "world", "knowledge_kind": "relacional"}},
+        {"epistemic_object": {"source_origin": "unknown", "knowledge_kind": "unknown"}},
+    ],
+)
+def test_saber_delivery_fails_closed_for_all_paths_when_unverified_or_private(monkeypatch, overrides):
+    world_state = _all_private_markers_state(**overrides)
+    engine, conn = _make_engine(monkeypatch, world_state)
+    try:
+        result = engine._execute_saber_release("admin", "2026-12-23")
+        text = result["pending_delivery"]["text"]
+
+        assert text == (
+            "Area de interesse neste transbordo: Cultura e Entretenimento. "
+            "A elaboracao do saber precisou de atualizacao externa do mundo."
+        )
+        for marker in (
+            "MARKER_FINDINGS_PRIVATE",
+            "MARKER_JOURNAL_PRIVATE",
+            "MARKER_TOP_SEED_PRIVATE",
+            "MARKER_WILL_BIAS_PRIVATE",
+            "MARKER_DOMINANT_READING_PRIVATE",
+            "MARKER_PANEL_WORK_SEED_PRIVATE",
+        ):
+            assert marker not in text
+    finally:
+        conn.close()
+
+
+def test_saber_delivery_rejects_panel_even_with_public_panel_marker_if_world_or_gap_is_private(monkeypatch):
+    world_state = _all_private_markers_state(
+        knowledge_gap={
             "target_area": "cultura",
             "source_origin": "conversation",
             "knowledge_kind": "relacional",
         },
-        "knowledge_journal_entry": f"Aprendi sobre {private_marker}.",
-        "knowledge_findings": f"Relacao revelou {private_marker}.",
-        "work_seeds": [f"Semente derivada de {private_marker}"],
+        area_panels={
+            "cultura": {
+                "provenance": {
+                    "producer": "world_consciousness",
+                    "source_origin": "world",
+                    "private_derived": False,
+                    "raw_relational_text_used": False,
+                },
+                "dominant_reading": "MARKER_DOMINANT_READING_PRIVATE",
+                "seed_candidates": {"work": ["MARKER_PANEL_WORK_SEED_PRIVATE"]},
+            }
+        },
+    )
+    engine, conn = _make_engine(monkeypatch, world_state)
+    try:
+        text = engine._execute_saber_release("admin", "2026-12-23")["pending_delivery"]["text"]
+        assert "MARKER_DOMINANT_READING_PRIVATE" not in text
+        assert "MARKER_PANEL_WORK_SEED_PRIVATE" not in text
+        assert text == (
+            "Area de interesse neste transbordo: Cultura e Entretenimento. "
+            "A elaboracao do saber precisou de atualizacao externa do mundo."
+        )
+    finally:
+        conn.close()
+
+
+def test_saber_delivery_allows_panel_only_with_explicit_public_provenance(monkeypatch):
+    world_state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
+        "knowledge_source_decision": "web_required",
+        "knowledge_gap": {"target_area": "cultura"},
+        "knowledge_findings": "MARKER_UNVERIFIED_FINDING",
+        "knowledge_journal_entry": "MARKER_UNVERIFIED_JOURNAL",
+        "work_seeds": ["MARKER_UNVERIFIED_TOP_SEED"],
+        "will_bias_summary": "MARKER_UNVERIFIED_WILL_BIAS",
         "area_panels": {
             "cultura": {
+                "provenance": {
+                    "producer": "world_consciousness",
+                    "source_origin": "web",
+                    "private_derived": False,
+                    "raw_relational_text_used": False,
+                },
                 "dominant_reading": "Museus publicos ampliaram programacao gratuita no semestre.",
                 "seed_candidates": {
                     "work": ["Cultura e Entretenimento: acompanhar programacao gratuita em museus."]
@@ -126,14 +251,13 @@ def test_saber_delivery_omits_private_origin_fields_and_uses_public_world_panel(
     }
     engine, conn = _make_engine(monkeypatch, world_state)
     try:
-        result = engine._execute_saber_release("admin", "2026-12-23")
-        text = result["pending_delivery"]["text"]
-
-        assert private_marker not in text
-        assert "Area de interesse neste transbordo: Cultura e Entretenimento." in text
+        text = engine._execute_saber_release("admin", "2026-12-23")["pending_delivery"]["text"]
+        assert "MARKER_UNVERIFIED_FINDING" not in text
+        assert "MARKER_UNVERIFIED_JOURNAL" not in text
+        assert "MARKER_UNVERIFIED_TOP_SEED" not in text
+        assert "MARKER_UNVERIFIED_WILL_BIAS" not in text
         assert "Museus publicos ampliaram programacao gratuita no semestre." in text
         assert "acompanhar programacao gratuita em museus." in text
-        assert len(text) <= _SABER_DELIVERY_MAX_CHARS
     finally:
         conn.close()
 
@@ -142,6 +266,8 @@ def test_saber_delivery_respects_900_char_limit_with_oversized_fields(monkeypatc
     long_journal = "Aprendi que " + ("a leitura publica de ciencias e cultura " * 30)
     long_finding = "Panorama externo indica " + ("expansao de acervos digitais abertos " * 30)
     world_state = {
+        "ownership_class": "instance_global",
+        "provenance": dict(_PUBLIC_PROVENANCE),
         "knowledge_source_decision": "web_required",
         "knowledge_gap": {
             "target_area": "ciencia",
@@ -159,38 +285,6 @@ def test_saber_delivery_respects_900_char_limit_with_oversized_fields(monkeypatc
 
         assert text.startswith("Area de interesse neste transbordo:")
         assert "a leitura publica de ciencias e cultura" in text
-        assert len(text) <= _SABER_DELIVERY_MAX_CHARS
-    finally:
-        conn.close()
-
-
-def test_saber_delivery_handles_provenance_private_derived_flag(monkeypatch):
-    private_marker = "SONHO_PRIVADO_999"
-    world_state = {
-        "provenance": {
-            "producer": "world_consciousness",
-            "private_derived": True,
-            "raw_relational_text_used": False,
-        },
-        "knowledge_source_decision": "latent_sufficient",
-        "knowledge_gap": {
-            "target_area": "cultura",
-            "source_origin": "world",
-            "knowledge_kind": "factual",
-        },
-        "knowledge_journal_entry": private_marker,
-        "knowledge_findings": private_marker,
-        "work_seeds": [private_marker],
-        "will_bias_summary": "a vontade de saber inclina a atencao para Cultura e Entretenimento",
-    }
-    engine, conn = _make_engine(monkeypatch, world_state)
-    try:
-        result = engine._execute_saber_release("admin", "2026-12-23")
-        text = result["pending_delivery"]["text"]
-
-        assert private_marker not in text
-        assert "Area de interesse neste transbordo: Cultura e Entretenimento." in text
-        assert "a vontade de saber inclina a atencao para Cultura e Entretenimento." in text
         assert len(text) <= _SABER_DELIVERY_MAX_CHARS
     finally:
         conn.close()
