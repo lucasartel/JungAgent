@@ -581,9 +581,6 @@ def test_telegram_bot_normal_text_audio_and_document_replies_work_with_switch_of
 
     telegram_bot = _import_telegram_bot_for_test()
 
-    import engines.participant_files as participant_files
-    import user_profile_writer
-
     class _FakeChat:
         def __init__(self):
             self.actions = []
@@ -715,14 +712,26 @@ def test_telegram_bot_normal_text_audio_and_document_replies_work_with_switch_of
     assert len(audio_events) == 1
 
     # 3. Normal document reply flow (/meu_perfil with profile > 4096 chars).
+    # Other tests in the full CI suite replace `sys.modules["user_profile_writer"]`
+    # and `sys.modules["engines.participant_files"]` with stubs, so bind isolated
+    # modules for the duration of this test via monkeypatch.setitem.
     profile_content = "# Perfil consolidado\n" + ("linha de perfil\n" * 300)
     assert len(profile_content) > 4096
-    monkeypatch.setattr(user_profile_writer, "DATA_DIR", str(tmp_path))
+    pf_spec = importlib.util.spec_from_file_location(
+        "_kill_switch_real_participant_files",
+        ROOT / "engines" / "participant_files.py",
+    )
+    participant_files = importlib.util.module_from_spec(pf_spec)
+    pf_spec.loader.exec_module(participant_files)
     monkeypatch.setattr(
         participant_files,
         "relation_file_scope",
         lambda _db, _uid: ("jung_v1", "rel-admin"),
     )
+    fake_upw = types.ModuleType("user_profile_writer")
+    fake_upw.DATA_DIR = str(tmp_path)
+    monkeypatch.setitem(sys.modules, "user_profile_writer", fake_upw)
+    monkeypatch.setitem(sys.modules, "engines.participant_files", participant_files)
     profile_dir = participant_files.participant_dir(
         str(tmp_path),
         agent_instance="jung_v1",
