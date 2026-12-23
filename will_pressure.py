@@ -33,8 +33,9 @@ PULSE_INTERVAL_HOURS = 3
 REFRACTORY_HOURS = 6
 PRESSURE_ORDER = ("saber", "relacionar", "expressar")
 _SABER_DELIVERY_MAX_CHARS = 900
-_SABER_PRIVATE_SOURCE_ORIGINS = frozenset({"conversation", "rumination", "dream"})
-_SABER_PRIVATE_KNOWLEDGE_KINDS = frozenset({"relacional", "autobiografico"})
+_SABER_PUBLIC_PRODUCERS = frozenset({"world_consciousness"})
+_SABER_PUBLIC_SOURCE_ORIGINS = frozenset({"world", "web"})
+_SABER_PUBLIC_KNOWLEDGE_KINDS = frozenset({"factual", "conceitual", "tecnico"})
 RELATIONAL_NO_MESSAGE_SUMMARIES = {
     "scope_denied": "A proatividade relacional foi recusada pelo escopo da relacao.",
     "cooldown": "A proatividade relacional esta no intervalo minimo entre contatos.",
@@ -992,20 +993,137 @@ ESTADO QUALITATIVO:
         self._inject_frustration_into_rumination(state["user_id"], winner, action_summary)
         return refreshed
 
-    def _saber_epistemic_fields_allowed(self, world_state: Dict[str, Any]) -> bool:
-        provenance = world_state.get("provenance")
-        if isinstance(provenance, dict) and (
-            provenance.get("private_derived") or provenance.get("raw_relational_text_used")
-        ):
+    def _saber_has_public_world_provenance(self, world_state: Dict[str, Any]) -> bool:
+        if not isinstance(world_state, dict):
             return False
-        for source in (world_state.get("knowledge_gap"), world_state.get("epistemic_object")):
-            if not isinstance(source, dict):
-                continue
-            origin = str(source.get("source_origin") or "").strip().lower()
-            kind = str(source.get("knowledge_kind") or "").strip().lower()
-            if origin in _SABER_PRIVATE_SOURCE_ORIGINS or kind in _SABER_PRIVATE_KNOWLEDGE_KINDS:
+        if world_state.get("ownership_class") != "instance_global":
+            return False
+        provenance = world_state.get("provenance")
+        if not isinstance(provenance, dict):
+            return False
+        if provenance.get("producer") not in _SABER_PUBLIC_PRODUCERS:
+            return False
+        if provenance.get("private_derived") is not False:
+            return False
+        if provenance.get("raw_relational_text_used") is not False:
+            return False
+        if provenance.get("legacy_world_file"):
+            return False
+        return True
+
+    def _saber_source_is_proven_public(self, source: Any) -> bool:
+        if not isinstance(source, dict):
+            return False
+        origin = str(source.get("source_origin") or "").strip().lower()
+        kind = str(source.get("knowledge_kind") or "").strip().lower()
+        return (
+            origin in _SABER_PUBLIC_SOURCE_ORIGINS
+            and kind in _SABER_PUBLIC_KNOWLEDGE_KINDS
+        )
+
+    def _saber_epistemic_fields_allowed(self, world_state: Dict[str, Any]) -> bool:
+        # Fail-closed: only emit epistemic findings/journal/seeds when
+        # top-level provenance AND epistemic metadata explicitly prove public world origin.
+        if not self._saber_has_public_world_provenance(world_state):
+            return False
+        knowledge_gap = world_state.get("knowledge_gap")
+        if not self._saber_source_is_proven_public(knowledge_gap):
+            return False
+        epistemic_object = world_state.get("epistemic_object")
+        if epistemic_object:
+            if not self._saber_source_is_proven_public(epistemic_object):
                 return False
         return True
+
+    def _saber_field_is_proven_public(
+        self,
+        container: Any,
+        field_name: str,
+    ) -> bool:
+        # Fail-closed: never inherit public proof from knowledge_gap,
+        # epistemic_object, or top-level/panel provenance alone. Every
+        # outbound field requires its own producer-written field_provenance
+        # marker proving zero private, relational, will, or cached non-public
+        # inputs.
+        if not isinstance(container, dict):
+            return False
+        field_map = container.get("field_provenance")
+        if not isinstance(field_map, dict):
+            return False
+        meta = field_map.get(field_name)
+        if not isinstance(meta, dict):
+            return False
+        origin = str(meta.get("source_origin") or "").strip().lower()
+        kind = str(meta.get("knowledge_kind") or "").strip().lower()
+        return (
+            meta.get("producer") in _SABER_PUBLIC_PRODUCERS
+            and origin in _SABER_PUBLIC_SOURCE_ORIGINS
+            and kind in _SABER_PUBLIC_KNOWLEDGE_KINDS
+            and meta.get("private_derived") is False
+            and meta.get("raw_relational_text_used") is False
+            and meta.get("will_state_used") is False
+            and meta.get("cached_private_used") is False
+            and not meta.get("legacy_world_file")
+        )
+
+    def _saber_seed_has_epistemic_provenance(
+        self,
+        world_state: Dict[str, Any],
+        seed: Any,
+    ) -> bool:
+        # Fail-closed: top_seed comes from work_seeds/hobby_seeds, which mix
+        # knowledge_seed, epistemic_object, and area_panels seed_candidates
+        # (including will bias and history). Require both per-field proof on
+        # top_seed AND an exact match against a source field that carries its
+        # own proven-public field_provenance marker.
+        if not self._saber_field_is_proven_public(world_state, "top_seed"):
+            return False
+        candidate_key = _saber_text_key(_normalize_saber_sentence(seed))
+        if not candidate_key:
+            return False
+        proven_keys = set()
+        candidate_sources = [
+            (world_state, "knowledge_seed"),
+        ]
+        epistemic_object = world_state.get("epistemic_object")
+        if isinstance(epistemic_object, dict):
+            candidate_sources.append((epistemic_object, "conceptual_shape"))
+            candidate_sources.append((epistemic_object, "found_fact"))
+        for container, field_name in candidate_sources:
+            if not self._saber_field_is_proven_public(container, field_name):
+                continue
+            value = container.get(field_name)
+            if isinstance(value, str):
+                key = _saber_text_key(_normalize_saber_sentence(value))
+                if key:
+                    proven_keys.add(key)
+        return candidate_key in proven_keys
+
+    def _saber_panel_is_proven_public(
+        self,
+        world_state: Dict[str, Any],
+        panel: Dict[str, Any],
+    ) -> bool:
+        # Fail-closed: area_panels only enter outbound text when world_state
+        # has proven public provenance, knowledge_gap (and epistemic_object,
+        # when present) explicitly prove public world/web origin and kind
+        # (never internal/unknown origins like will, identity, or work),
+        # and the panel itself carries explicit public world/web provenance.
+        if not self._saber_epistemic_fields_allowed(world_state):
+            return False
+        if not isinstance(panel, dict):
+            return False
+        prov = panel.get("provenance")
+        if not isinstance(prov, dict):
+            return False
+        origin = str(prov.get("source_origin") or "").strip().lower()
+        return (
+            prov.get("producer") in _SABER_PUBLIC_PRODUCERS
+            and origin in _SABER_PUBLIC_SOURCE_ORIGINS
+            and prov.get("private_derived") is False
+            and prov.get("raw_relational_text_used") is False
+            and not prov.get("legacy_world_file")
+        )
 
     def _build_saber_delivery_text(
         self,
@@ -1060,27 +1178,37 @@ ESTADO QUALITATIVO:
         epistemic_allowed = self._saber_epistemic_fields_allowed(world_state)
         area_panels = world_state.get("area_panels")
         panel = area_panels.get(target_area) if isinstance(area_panels, dict) and target_area else None
-        panel = panel if isinstance(panel, dict) else {}
+        panel_allowed = self._saber_panel_is_proven_public(world_state, panel) if isinstance(panel, dict) else False
 
+        # Never include will_bias_summary in outbound saber text (internal will state,
+        # not proven public world knowledge). Every remaining field requires its own
+        # producer-written field_provenance marker; never inherit proof from
+        # knowledge_gap, epistemic_object, or top-level/panel provenance alone.
+        # If nothing has explicit per-field public provenance, return strictly
+        # header + generic decision_line.
         if epistemic_allowed:
-            _try_append(world_state.get("knowledge_journal_entry"))
-            _try_append(world_state.get("knowledge_findings"))
-            if len(sentences) < 3:
-                _try_append(panel.get("dominant_reading"))
-            if len(sentences) < 3:
-                _try_append(world_state.get("will_bias_summary"))
-            if len(sentences) < 4 and top_seed:
+            if self._saber_field_is_proven_public(world_state, "knowledge_journal_entry"):
+                _try_append(world_state.get("knowledge_journal_entry"))
+            if self._saber_field_is_proven_public(world_state, "knowledge_findings"):
+                _try_append(world_state.get("knowledge_findings"))
+            if (
+                len(sentences) < 4
+                and top_seed
+                and self._saber_seed_has_epistemic_provenance(world_state, top_seed)
+            ):
                 _try_append(top_seed, prefix="Semente principal: ")
-        else:
-            # Skip epistemic findings/journal/work_seeds when derived from private sources.
-            _try_append(panel.get("dominant_reading"))
-            if len(sentences) < 4:
+
+        if panel_allowed and len(sentences) < 4:
+            if self._saber_field_is_proven_public(panel, "dominant_reading"):
+                _try_append(panel.get("dominant_reading"))
+            if (
+                len(sentences) < 4
+                and self._saber_field_is_proven_public(panel, "seed_candidates")
+            ):
                 seed_candidates = panel.get("seed_candidates")
                 panel_seeds = seed_candidates.get("work") if isinstance(seed_candidates, dict) else None
                 if isinstance(panel_seeds, list) and panel_seeds:
                     _try_append(panel_seeds[0], prefix="Semente principal: ")
-            if len(sentences) < 3:
-                _try_append(world_state.get("will_bias_summary"))
 
         result = " ".join(sentences)
         if len(result) > max_chars:
