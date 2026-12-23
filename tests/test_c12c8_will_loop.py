@@ -210,17 +210,39 @@ class _FakeTemplates:
         return {"template": name, **context}
 
 
+class _StubHTTPException(Exception):
+    def __init__(self, status_code: int = 500, detail=None):
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(detail)
+
+
 def _research_dashboard(conn):
     source = (
         REPO_ROOT / "admin_web/routes/research_lab_dashboards.py"
     ).read_text(encoding="utf-8")
     tree = ast.parse(source)
-    fn = next(
+    helper_names = {
+        "_resolve_admin_will_scope",
+        "_tag_will_scope",
+        "_will_scope_counts",
+        "research_dashboard",
+    }
+    nodes = [
         node
         for node in tree.body
-        if isinstance(node, ast.AsyncFunctionDef)
-        and node.name == "research_dashboard"
-    )
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "_WILL_SCOPE_LABELS"
+                for target in node.targets
+            )
+        )
+        or (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name in helper_names
+        )
+    ]
     namespace = {
         "json": json,
         "re": re,
@@ -229,11 +251,12 @@ def _research_dashboard(conn):
         "Dict": dict,
         "Optional": Optional,
         "Request": object,
+        "HTTPException": _StubHTTPException,
         "get_db": lambda: SimpleNamespace(conn=conn),
         "templates": _FakeTemplates(),
         "UNSAFE_ADMIN_ENDPOINTS_ENABLED": True,
     }
-    module = ast.Module(body=[fn], type_ignores=[])
+    module = ast.Module(body=nodes, type_ignores=[])
     exec(compile(module, "research_lab_dashboards.py", "exec"), namespace)
     return namespace["research_dashboard"]
 
