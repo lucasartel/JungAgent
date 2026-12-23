@@ -50,6 +50,11 @@ async def research_dashboard(request: Request, admin: Dict = Depends(require_mas
     return await research_lab_dashboards.research_dashboard(request, admin)
 
 
+@router.get("/will-expressions", response_class=HTMLResponse)
+async def will_expressions_dashboard(request: Request, admin: Dict = Depends(require_master)):
+    return await research_lab_dashboards.will_expressions_dashboard(request, admin)
+
+
 @router.get("/jung-lab", response_class=HTMLResponse)
 async def jung_lab_dashboard(request: Request, admin: Dict = Depends(require_master)):
     return await research_lab_rumination.jung_lab_dashboard(request, admin)
