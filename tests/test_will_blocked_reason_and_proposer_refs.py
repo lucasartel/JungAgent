@@ -99,8 +99,12 @@ def test_expressar_blocked_surfaces_safe_reason_in_pulse_and_logs(
     monkeypatch.setenv("WILL_PAID_CAPABILITIES_ENABLED", paid_enabled)
     monkeypatch.setenv("WILL_VISUAL_DAILY_LIMIT", daily_limit)
 
+    import engines.will_expression as will_expression_mod
     import instance_config
 
+    monkeypatch.setitem(
+        will_expression_mod.CAPABILITY_BY_WILL, "expressar", "expressar_visual_artifact"
+    )
     monkeypatch.setattr(instance_config, "IMAGE_GENERATION_ENABLED", image_enabled)
 
     if seed_completed_today:
@@ -141,6 +145,11 @@ def test_expressar_blocked_surfaces_safe_reason_in_pulse_and_logs(
 
 
 def test_replayed_blocked_free_text_reason_falls_back_to_safe_code(tmp_path, monkeypatch, caplog):
+    import engines.will_expression as will_expression_mod
+
+    monkeypatch.setitem(
+        will_expression_mod.CAPABILITY_BY_WILL, "expressar", "expressar_visual_artifact"
+    )
     db = _db(tmp_path)
     _seed_expressar_high_pressure(db)
     _stub_recalculate(monkeypatch)
@@ -175,6 +184,11 @@ def test_replayed_blocked_free_text_reason_falls_back_to_safe_code(tmp_path, mon
 
 
 def test_replayed_blocked_code_like_secret_falls_back_to_safe_code(tmp_path, monkeypatch, caplog):
+    import engines.will_expression as will_expression_mod
+
+    monkeypatch.setitem(
+        will_expression_mod.CAPABILITY_BY_WILL, "expressar", "expressar_visual_artifact"
+    )
     db = _db(tmp_path)
     _seed_expressar_high_pressure(db)
     _stub_recalculate(monkeypatch)
