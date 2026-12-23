@@ -316,8 +316,11 @@ def _dashboard_fixture() -> sqlite3.Connection:
     return conn
 
 
-def test_t2_20_research_dashboard_counts_stay_in_legacy_quarantine():
+def test_t2_20_research_dashboard_counts_stay_in_legacy_quarantine(monkeypatch):
     """T2-20: contagens/listagens do dashboard nao contam material de Relation."""
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     conn = _dashboard_fixture()
     dashboard = _research_dashboard(conn)
     response = asyncio.run(dashboard(request=SimpleNamespace(), admin=None))

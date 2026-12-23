@@ -464,7 +464,10 @@ class TestWorkScheduler:
         assert project["progress_value"] == 105
         assert project["status"] == "completed"
 
-    def test_get_reading_context_returns_text(self):
+    def test_get_reading_context_returns_text(self, monkeypatch):
+        import instance_config
+
+        monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
         db = _make_db()
         cursor = db.conn.cursor()
         cursor.execute(

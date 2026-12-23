@@ -217,8 +217,11 @@ def test_scoped_query_excludes_other_relation_rows():
     conn.close()
 
 
-def test_personal_visibility_used_by_proactive_diagnostic_endpoint():
+def test_personal_visibility_used_by_proactive_diagnostic_endpoint(monkeypatch):
     """Regra do /test/proactive: visibilidade pessoal sobre a mesma tabela."""
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", instance_config.AGENT_INSTANCE)
     from core.db.relation_scope import personal_read_clause
 
     conn = _conn()
