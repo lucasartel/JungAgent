@@ -516,7 +516,8 @@ def test_admin_block_routes_use_scoped_readers_at_source_level():
             'table="rumination_fragments"',
         ],
         "admin_web/routes/research_lab_mind.py": [
-            "resolve_personal_export_scope(db, ADMIN_USER_ID)",
+            "resolve_personal_export_scope(",
+            "db, ADMIN_USER_ID, agent_instance=instance",
             "personal_scope_clause",
         ],
         "admin_web/routes/research_lab_rumination.py": [
