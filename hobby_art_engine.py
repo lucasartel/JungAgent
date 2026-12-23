@@ -358,7 +358,11 @@ Responda APENAS com JSON valido:
   "image_prompt": "prompt visual rico, concreto e imagetico para geracao de arte, obedecendo a politica estetica obrigatoria"
 }}
 """
-        raw = get_llm_response(prompt, temperature=0.7, max_tokens=500)
+        # OpenRouter applies a 1024-token floor to Anthropic reasoning budgets;
+        # 500 tokens can starve the JSON payload if visual composition runs.
+        raw = get_llm_response(
+            prompt, temperature=0.7, max_tokens=1800, reasoning_effort="low"
+        )
         data = self._extract_json(raw)
         image_prompt = (data.get("image_prompt") or "").strip()
         if not image_prompt:
@@ -385,7 +389,11 @@ Responda APENAS com JSON valido:
   "summary": "um pequeno gesto poetico autocontido, com duas a quatro frases"
 }}
 """
-        raw = get_llm_response(prompt, temperature=0.7, max_tokens=320)
+        # OpenRouter applies a 1024-token floor to Anthropic reasoning budgets;
+        # 320 tokens guaranteed empty content (finish_reason=length, reasoning_tokens=320).
+        raw = get_llm_response(
+            prompt, temperature=0.7, max_tokens=1800, reasoning_effort="low"
+        )
         data = self._extract_json(raw)
         title = (data.get("title") or "Gesto Textual do Ciclo").strip()
         summary = (data.get("summary") or "O ciclo pede uma pausa breve para ganhar forma em palavras.").strip()
