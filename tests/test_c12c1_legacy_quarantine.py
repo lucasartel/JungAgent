@@ -116,7 +116,10 @@ def _make_dreams_db():
     return conn
 
 
-def test_quarantine_hides_relation_derived_rows():
+def test_quarantine_hides_relation_derived_rows(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "inst-a")
     conn = _make_dreams_db()
     cursor = conn.cursor()
     clause, params = legacy_quarantine_clause(
@@ -134,7 +137,10 @@ def test_quarantine_hides_relation_derived_rows():
     assert "sonho-da-outra-instancia" not in themes
 
 
-def test_quarantine_keeps_legacy_rows_without_instance():
+def test_quarantine_hides_legacy_rows_without_instance_from_non_default(monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "inst-a")
     conn = _make_dreams_db()
     cursor = conn.cursor()
     clause, params = legacy_quarantine_clause(
@@ -146,7 +152,7 @@ def test_quarantine_keeps_legacy_rows_without_instance():
         params,
     ).fetchall()
     themes = [row[0] for row in rows]
-    assert themes == ["sonho-da-outra-instancia", "sonho-legado-sem-instancia"]
+    assert themes == ["sonho-da-outra-instancia"]
 
 
 def test_quarantine_no_columns_means_no_clause():

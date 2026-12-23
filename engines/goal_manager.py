@@ -144,7 +144,12 @@ class GoalManager:
     def create_from_latest_will(self, *, user_id: str, cycle_id: Optional[str] = None) -> Dict[str, Any]:
         from will_engine import load_latest_will_state
 
-        will_state = load_latest_will_state(self.db, user_id=user_id, cycle_id=cycle_id)
+        will_state = load_latest_will_state(
+            self.db,
+            user_id=user_id,
+            cycle_id=cycle_id,
+            agent_instance=self.agent_instance,
+        )
         if not will_state:
             raise ValueError("latest_will_state_not_found")
         return self.create_from_will_state(will_state)
