@@ -153,7 +153,9 @@ def test_consciousness_loop_opt_in_persists_and_defaults_off(tmp_path):
     assert disabled["consciousness_loop_enabled"] == 0
 
 
-def test_telegram_phase_notifications_defaults_on_and_migrates(tmp_path):
+def test_telegram_phase_notifications_defaults_off_and_migrates(tmp_path):
+    from core.db.agent_instances import telegram_phase_notifications_enabled
+
     db = _db(tmp_path)
     jung_v1 = db.register_agent_instance(
         instance_id="jung_v1", display_name="Jung v1", host_kind="native"
@@ -161,30 +163,41 @@ def test_telegram_phase_notifications_defaults_on_and_migrates(tmp_path):
     jung_openbot = db.register_agent_instance(
         instance_id="jung_openbot", display_name="Jung OpenBot", host_kind="openbot"
     )
-    assert jung_v1["telegram_phase_notifications_enabled"] == 1
-    assert jung_openbot["telegram_phase_notifications_enabled"] == 1
+    assert jung_v1["telegram_phase_notifications_enabled"] == 0
+    assert jung_openbot["telegram_phase_notifications_enabled"] == 0
+    assert telegram_phase_notifications_enabled(db, "jung_v1") is False
+    assert telegram_phase_notifications_enabled(db, "jung_openbot") is False
+    assert telegram_phase_notifications_enabled(db, "missing_instance") is False
+    assert telegram_phase_notifications_enabled(db, "") is False
 
-    disabled = db.update_agent_instance_telegram_phase_notifications("jung_openbot", False)
-    assert disabled["telegram_phase_notifications_enabled"] == 0
-    assert db.get_agent_instance("jung_openbot")["telegram_phase_notifications_enabled"] == 0
-    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 1
+    enabled = db.update_agent_instance_telegram_phase_notifications("jung_openbot", True)
+    assert enabled["telegram_phase_notifications_enabled"] == 1
+    assert db.get_agent_instance("jung_openbot")["telegram_phase_notifications_enabled"] == 1
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    assert telegram_phase_notifications_enabled(db, "jung_openbot") is True
+    assert telegram_phase_notifications_enabled(db, "jung_v1") is False
 
     listed = {row["instance_id"]: row for row in db.list_agent_instances()}
-    assert listed["jung_openbot"]["telegram_phase_notifications_enabled"] == 0
-    assert listed["jung_v1"]["telegram_phase_notifications_enabled"] == 1
+    assert listed["jung_openbot"]["telegram_phase_notifications_enabled"] == 1
+    assert listed["jung_v1"]["telegram_phase_notifications_enabled"] == 0
 
     with pytest.raises(ValueError, match="agent_instance_telegram_phase_notifications_invalid"):
         db.update_agent_instance_telegram_phase_notifications("jung_openbot", "false")
     with pytest.raises(ValueError, match="agent_instance_not_found"):
         db.update_agent_instance_telegram_phase_notifications("missing_instance", False)
 
-    enabled = db.update_agent_instance_telegram_phase_notifications("jung_openbot", True)
-    assert enabled["telegram_phase_notifications_enabled"] == 1
+    disabled = db.update_agent_instance_telegram_phase_notifications("jung_openbot", False)
+    assert disabled["telegram_phase_notifications_enabled"] == 0
+    assert telegram_phase_notifications_enabled(db, "jung_openbot") is False
 
+    # Migrating existing instances without the column keeps phase alerts OFF (DEFAULT 0).
     db.conn.execute("ALTER TABLE agent_instances DROP COLUMN telegram_phase_notifications_enabled")
     db.conn.commit()
     db._init_agent_instances_schema()
-    assert db.get_agent_instance("jung_openbot")["telegram_phase_notifications_enabled"] == 1
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    assert db.get_agent_instance("jung_openbot")["telegram_phase_notifications_enabled"] == 0
+    assert telegram_phase_notifications_enabled(db, "jung_v1") is False
+    assert telegram_phase_notifications_enabled(db, "jung_openbot") is False
 
 
 def test_core_context_and_engines_accept_explicit_instance_without_db_global(tmp_path):

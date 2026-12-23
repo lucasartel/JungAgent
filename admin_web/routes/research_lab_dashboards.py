@@ -79,43 +79,55 @@ async def dreams_dashboard(
         resolve_selected_instance,
         strict_instance_clause,
     )
+    from core.db.legacy_exports import _col_or_null, _table_columns
+    from core.db.relation_scope import personal_scope_clause
 
     db = get_db()
     selected = resolve_selected_instance(db, request, admin)
     instance = effective_instance(selected, db)
     cursor = db.conn.cursor()
 
-    # Buscar sonhos globais do banco (C12c: material derivado de Relations
-    # privadas nao entra em dashboards de pesquisa).
-    from core.db.relation_scope import legacy_quarantine_clause
+    # Sonhos: inclui linhas sem Relation e a Relation verificada do admin para
+    # a instancia validada (nunca aceita relation_id/origin_relation_id da URL),
+    # sempre restrito a user_id = ADMIN_USER_ID (fail-closed).
+    dream_scope = _resolve_admin_will_scope(db, instance)
 
-    dream_clause, dream_clause_params = legacy_quarantine_clause(
+    dream_cols = _table_columns(cursor, "agent_dreams")
+    dream_user_sql, dream_user_params = _admin_user_clause(dream_cols)
+    dream_clause, dream_clause_params = personal_scope_clause(
         cursor,
         table="agent_dreams",
         relation_column="origin_relation_id",
+        relation_id=dream_scope.relation_id,
         agent_instance=instance,
     )
     strict_clause, strict_params = strict_instance_clause(
         cursor, "agent_dreams", instance
     )
     cursor.execute(f"""
-        SELECT id, user_id, dream_content, symbolic_theme,
+        SELECT id, {_col_or_null(dream_cols, "user_id")}, dream_content, symbolic_theme,
                regulatory_function, compensated_attitude, dream_mood,
                extracted_insight, status, image_url, image_prompt,
                image_provider, image_model, image_status,
+               {_col_or_null(dream_cols, "origin_relation_id")},
                datetime(created_at, 'localtime') as created_at,
                datetime(delivered_at, 'localtime') as delivered_at
         FROM agent_dreams
-        WHERE 1 = 1{dream_clause}{strict_clause}
-        ORDER BY created_at DESC
+        WHERE 1 = 1{dream_user_sql}{dream_clause}{strict_clause}
+        ORDER BY created_at DESC, id DESC
         LIMIT 100
-    """, (*dream_clause_params, *strict_params))
-    dreams = [dict(row) for row in cursor.fetchall()]
+    """, (*dream_user_params, *dream_clause_params, *strict_params))
+    dreams = [
+        _tag_will_scope(dict(row), relation_column="origin_relation_id")
+        for row in cursor.fetchall()
+    ]
     nav = instance_nav_context(db, request, admin, explicit=selected or "")
 
     return templates.TemplateResponse("dashboards/dreams.html", {
         "request": request,
         "dreams": dreams,
+        "admin_relation_resolved": bool(dream_scope.relation_id),
+        "dream_scope_counts": _will_scope_counts(dreams),
         "active_nav": "dreams",
         "agent_instance": instance,
         **nav,
@@ -177,8 +189,8 @@ def _admin_user_clause(cols, *, prefix: str = "") -> tuple[str, tuple[str, ...]]
     return f" AND {prefix}user_id = ?", (admin_user_id,)
 
 
-def _tag_will_scope(row: Dict) -> Dict:
-    scope_key = "relation" if row.get("relation_id") else "no_relation"
+def _tag_will_scope(row: Dict, *, relation_column: str = "relation_id") -> Dict:
+    scope_key = "relation" if row.get(relation_column) else "no_relation"
     row["scope"] = scope_key
     row["scope_label"] = _WILL_SCOPE_LABELS[scope_key]
     return row
@@ -187,7 +199,9 @@ def _tag_will_scope(row: Dict) -> Dict:
 def _will_scope_counts(rows) -> Dict[str, int]:
     counts = {"relation": 0, "no_relation": 0}
     for row in rows:
-        key = row.get("scope") or ("relation" if row.get("relation_id") else "no_relation")
+        key = row.get("scope") or (
+            "relation" if (row.get("relation_id") or row.get("origin_relation_id")) else "no_relation"
+        )
         counts[key] = counts.get(key, 0) + 1
     return counts
 

@@ -133,23 +133,26 @@ def test_scheduler_respects_telegram_phase_notification_flag_with_safe_default()
     assert calls == [
         ("jung_v1", "scheduled_trigger", False),
         ("jung_openbot", "scheduled_trigger", False),
-        ("other_absent", "scheduled_trigger", True),
+        ("other_absent", "scheduled_trigger", False),
         ("other_enabled", "scheduled_trigger", True),
     ]
 
 
-def test_execute_phase_skips_telegram_notifications_when_instance_disabled(tmp_path):
+def test_execute_phase_skips_telegram_notifications_by_default_and_after_migration(tmp_path):
     from consciousness_loop import CONSECUTIVE_FAILURE_ALERT_THRESHOLD, ConsciousnessLoopManager
     from tests.m2_transport_identity_support import _db
 
     db = _db(tmp_path)
     db.register_agent_instance(
+        instance_id="jung_v1", display_name="Jung v1", host_kind="native"
+    )
+    db.register_agent_instance(
         instance_id="jung_openbot", display_name="Jung OpenBot", host_kind="openbot"
     )
     db.register_agent_instance(
-        instance_id="other_instance", display_name="Other Instance", host_kind="native"
+        instance_id="explicit_on", display_name="Explicit On", host_kind="native"
     )
-    db.update_agent_instance_telegram_phase_notifications("jung_openbot", False)
+    db.update_agent_instance_telegram_phase_notifications("explicit_on", True)
 
     def _run_with_spy(instance_id, phase_key, *, notify_admin=True, fail=False):
         manager = ConsciousnessLoopManager(db, agent_instance=instance_id)
@@ -171,15 +174,21 @@ def test_execute_phase_skips_telegram_notifications_when_instance_disabled(tmp_p
         manager.execute_phase(phase_key, "2026-12-20-cycle", notify_admin=notify_admin)
         return calls
 
-    # Disabled instance suppresses phase, knowledge journal, hobby art, and failure alerts.
+    # Without explicit 1, instances suppress phase, knowledge journal, hobby art, and failure alerts.
     assert _run_with_spy("jung_openbot", "world") == []
     assert _run_with_spy("jung_openbot", "hobby") == []
     assert _run_with_spy("jung_openbot", "identity", notify_admin=False, fail=True) == []
+    assert _run_with_spy("jung_v1", "world") == []
+    assert _run_with_spy("unregistered_legacy", "world") == []
 
-    # Other instance keeps current behavior unchanged (default=1).
-    assert _run_with_spy("other_instance", "world") == [("phase", "world"), ("knowledge", "world")]
-    assert _run_with_spy("other_instance", "hobby") == [("phase", "hobby"), ("hobby", "hobby")]
-    assert _run_with_spy("other_instance", "identity", notify_admin=False, fail=True) == [("phase", "identity")]
+    # Only explicit 1 sends phase, knowledge journal, hobby art, and failure alerts.
+    assert _run_with_spy("explicit_on", "world") == [("phase", "world"), ("knowledge", "world")]
+    assert _run_with_spy("explicit_on", "hobby") == [("phase", "hobby"), ("hobby", "hobby")]
+    assert _run_with_spy("explicit_on", "identity", notify_admin=False, fail=True) == [("phase", "identity")]
 
-    # Instance absent from agent_instances (no flag row) also keeps current behavior unchanged.
-    assert _run_with_spy("unregistered_legacy", "world") == [("phase", "world"), ("knowledge", "world")]
+    # After migrating an existing table without the column, jung_v1 still does NOT send.
+    db.conn.execute("ALTER TABLE agent_instances DROP COLUMN telegram_phase_notifications_enabled")
+    db.conn.commit()
+    db._init_agent_instances_schema()
+    assert db.get_agent_instance("jung_v1")["telegram_phase_notifications_enabled"] == 0
+    assert _run_with_spy("jung_v1", "world") == []

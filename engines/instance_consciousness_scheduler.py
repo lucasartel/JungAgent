@@ -271,6 +271,6 @@ def sync_scheduled_instances(db: Any, *, legacy_instance: str, manager_factory: 
     outcomes = []
     for row in _scheduled_instance_rows(db, legacy_instance=legacy_instance):
         instance_id = str(row.get("instance_id") or "").strip()
-        notify_admin = flag_enabled(row.get("telegram_phase_notifications_enabled"), absent=True)
+        notify_admin = flag_enabled(row.get("telegram_phase_notifications_enabled"), absent=False)
         outcomes.append(_run_one(db, instance_id, manager_factory, notify_admin=notify_admin))
     return outcomes
