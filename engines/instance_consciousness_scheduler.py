@@ -1,8 +1,11 @@
 """Opt-in, instance-scoped runner for the persisted consciousness loop."""
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 import threading
+import types
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -103,10 +106,29 @@ def _release_lease(db: Any, instance_id: str, owner: str) -> None:
         )
 
 
+_MISSING = object()
+
+
 class _InstanceDatabaseView:
-    """Delegate database operations while giving legacy engines an explicit scope."""
+    """Delegate database operations while binding calls to this view's instance.
+
+    Structural rule:
+    - Any callable on the underlying DB whose signature declares ``bound_instance``
+      or ``agent_instance`` (without a separate ``bound_instance`` claim check)
+      has that parameter bound to ``self.agent_instance`` and rejects conflicting
+      explicit values with ``ValueError("agent_instance_authentication_mismatch")``.
+    - Any method defined on the underlying DB class is rebound via the descriptor
+      protocol so internal reads of ``self.agent_instance`` (including methods
+      without an ``agent_instance`` parameter, such as ``get_user_conversations``
+      and ``save_conversation``) observe this view's instance instead of the
+      underlying DB default.
+    """
 
     def __init__(self, db: Any, instance_id: str):
+        if isinstance(db, _InstanceDatabaseView):
+            if db.agent_instance != instance_id:
+                raise ValueError("agent_instance_authentication_mismatch")
+            db = db._db
         self._db = db
         self.agent_instance = instance_id
 
@@ -123,25 +145,73 @@ class _InstanceDatabaseView:
 
         return _resolve_will_scope(self, **kwargs)
 
-    def _bind_agent_instance(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """Bind cognitive DB writers to this view's instance without overriding conflicts."""
-        supplied = kwargs.get("agent_instance")
-        if supplied and str(supplied).strip() != self.agent_instance:
-            raise ValueError("agent_instance_authentication_mismatch")
-        kwargs["agent_instance"] = self.agent_instance
-        return kwargs
+    def _bind_scope_params(
+        self,
+        func: Callable[..., Any],
+        param_names: tuple[str, ...],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        bound = inspect.signature(func).bind_partial(*args, **kwargs)
+        for param_name in param_names:
+            supplied = bound.arguments.get(param_name)
+            if supplied is not None and str(supplied).strip() != "":
+                cleaned = str(supplied).strip()
+                if cleaned != self.agent_instance:
+                    raise ValueError("agent_instance_authentication_mismatch")
+                bound.arguments[param_name] = cleaned
+            else:
+                bound.arguments[param_name] = self.agent_instance
+        return func(*bound.args, **bound.kwargs)
 
-    def save_dream(self, *args: Any, **kwargs: Any) -> Any:
-        return self._db.save_dream(*args, **self._bind_agent_instance(kwargs))
+    def _maybe_wrap_instance_callable(self, func: Callable[..., Any]) -> Callable[..., Any]:
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return func
 
-    def add_knowledge_gap(self, *args: Any, **kwargs: Any) -> Any:
-        return self._db.add_knowledge_gap(*args, **self._bind_agent_instance(kwargs))
+        allowed_kinds = (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        # Keep bound_instance authoritative when a method accepts both (so a
+        # caller's agent_instance claim can still be checked by the callee).
+        if "bound_instance" in params and params["bound_instance"].kind in allowed_kinds:
+            param_names: tuple[str, ...] = ("bound_instance",)
+        elif "agent_instance" in params and params["agent_instance"].kind in allowed_kinds:
+            param_names = ("agent_instance",)
+        else:
+            return func
 
-    def upsert_epistemic_knowledge_gap(self, *args: Any, **kwargs: Any) -> Any:
-        return self._db.upsert_epistemic_knowledge_gap(*args, **self._bind_agent_instance(kwargs))
+        @functools.wraps(func)
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            return self._bind_scope_params(func, param_names, args, kwargs)
+
+        return _wrapped
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._db, name)
+        db = self._db
+        if name.startswith("__") and name.endswith("__"):
+            return getattr(db, name)
+
+        db_dict = getattr(db, "__dict__", None)
+        if isinstance(db_dict, dict) and name in db_dict:
+            attr = db_dict[name]
+            if callable(attr) and not isinstance(attr, type):
+                return self._maybe_wrap_instance_callable(attr)
+            return attr
+
+        db_cls = type(db)
+        descriptor = inspect.getattr_static(db_cls, name, _MISSING)
+        if isinstance(descriptor, types.FunctionType):
+            rebound = descriptor.__get__(self, db_cls)
+            return self._maybe_wrap_instance_callable(rebound)
+
+        attr = getattr(db, name)
+        if callable(attr) and not isinstance(attr, type):
+            return self._maybe_wrap_instance_callable(attr)
+        return attr
 
 
 def _run_one(
