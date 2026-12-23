@@ -257,7 +257,7 @@
     "path": "/export/download",
     "full_path": "/admin/agent-identity/export/download",
     "endpoint": "download_endojung_snapshot",
-    "line": 746,
+    "line": 755,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -266,7 +266,7 @@
     "path": "/dashboard",
     "full_path": "/admin/agent-identity/dashboard",
     "endpoint": "agent_identity_dashboard",
-    "line": 777,
+    "line": 795,
     "migration_bucket": "agent_identity_routes"
   },
   {
@@ -392,7 +392,7 @@
     "path": "/state",
     "full_path": "/admin/consciousness-loop/state",
     "endpoint": "get_loop_state",
-    "line": 49,
+    "line": 54,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -401,7 +401,7 @@
     "path": "/events",
     "full_path": "/admin/consciousness-loop/events",
     "endpoint": "get_loop_events",
-    "line": 71,
+    "line": 76,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -410,7 +410,7 @@
     "path": "/results",
     "full_path": "/admin/consciousness-loop/results",
     "endpoint": "get_loop_results",
-    "line": 89,
+    "line": 94,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -419,7 +419,7 @@
     "path": "/sync",
     "full_path": "/admin/consciousness-loop/sync",
     "endpoint": "sync_loop",
-    "line": 107,
+    "line": 112,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -428,7 +428,7 @@
     "path": "/execute-current",
     "full_path": "/admin/consciousness-loop/execute-current",
     "endpoint": "execute_current_phase",
-    "line": 118,
+    "line": 128,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -437,7 +437,7 @@
     "path": "/phase-config/pulse-count",
     "full_path": "/admin/consciousness-loop/phase-config/pulse-count",
     "endpoint": "update_phase_pulse_count",
-    "line": 129,
+    "line": 144,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -446,7 +446,7 @@
     "path": "/dashboard",
     "full_path": "/admin/consciousness-loop/dashboard",
     "endpoint": "consciousness_loop_dashboard",
-    "line": 145,
+    "line": 165,
     "migration_bucket": "consciousness_loop_routes"
   },
   {
@@ -779,7 +779,7 @@
     "path": "/memory-metrics",
     "full_path": "/admin/memory-metrics",
     "endpoint": "memory_metrics_dashboard",
-    "line": 20,
+    "line": 31,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -788,7 +788,7 @@
     "path": "/dreams",
     "full_path": "/admin/dreams",
     "endpoint": "dreams_dashboard",
-    "line": 33,
+    "line": 44,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -797,7 +797,7 @@
     "path": "/research",
     "full_path": "/admin/research",
     "endpoint": "research_dashboard",
-    "line": 38,
+    "line": 49,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -806,7 +806,7 @@
     "path": "/jung-lab",
     "full_path": "/admin/jung-lab",
     "endpoint": "jung_lab_dashboard",
-    "line": 43,
+    "line": 54,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -815,7 +815,7 @@
     "path": "/api/jung-lab/digest",
     "full_path": "/admin/api/jung-lab/digest",
     "endpoint": "run_manual_digest",
-    "line": 48,
+    "line": 59,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -824,7 +824,7 @@
     "path": "/api/jung-lab/scheduler/{action}",
     "full_path": "/admin/api/jung-lab/scheduler/{action}",
     "endpoint": "control_scheduler",
-    "line": 53,
+    "line": 64,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -833,7 +833,7 @@
     "path": "/api/jung-lab/diagnose",
     "full_path": "/admin/api/jung-lab/diagnose",
     "endpoint": "diagnose_rumination",
-    "line": 58,
+    "line": 70,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -842,7 +842,7 @@
     "path": "/api/jung-lab/fix-platform",
     "full_path": "/admin/api/jung-lab/fix-platform",
     "endpoint": "fix_platform_issue",
-    "line": 65,
+    "line": 77,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -851,7 +851,7 @@
     "path": "/api/jung-lab/debug-full",
     "full_path": "/admin/api/jung-lab/debug-full",
     "endpoint": "debug_rumination_full",
-    "line": 70,
+    "line": 83,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -860,7 +860,7 @@
     "path": "/api/jung-lab/why-no-insights",
     "full_path": "/admin/api/jung-lab/why-no-insights",
     "endpoint": "why_no_insights",
-    "line": 75,
+    "line": 89,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -869,7 +869,7 @@
     "path": "/api/jung-lab/export-fragments",
     "full_path": "/admin/api/jung-lab/export-fragments",
     "endpoint": "export_fragments",
-    "line": 80,
+    "line": 94,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -878,7 +878,7 @@
     "path": "/api/jung-lab/export-tensions",
     "full_path": "/admin/api/jung-lab/export-tensions",
     "endpoint": "export_tensions",
-    "line": 85,
+    "line": 99,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -887,7 +887,7 @@
     "path": "/api/jung-lab/export-insights",
     "full_path": "/admin/api/jung-lab/export-insights",
     "endpoint": "export_insights",
-    "line": 90,
+    "line": 104,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -896,7 +896,7 @@
     "path": "/jung-mind",
     "full_path": "/admin/jung-mind",
     "endpoint": "jung_mind_page",
-    "line": 95,
+    "line": 109,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -905,7 +905,7 @@
     "path": "/api/jung-mind-data",
     "full_path": "/admin/api/jung-mind-data",
     "endpoint": "jung_mind_data",
-    "line": 100,
+    "line": 114,
     "migration_bucket": "research_lab_routes"
   },
   {
@@ -914,7 +914,7 @@
     "path": "/api/symbolic-graph-data",
     "full_path": "/admin/api/symbolic-graph-data",
     "endpoint": "symbolic_graph_data",
-    "line": 105,
+    "line": 119,
     "migration_bucket": "research_lab_routes"
   },
   {

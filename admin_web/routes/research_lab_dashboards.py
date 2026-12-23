@@ -49,7 +49,7 @@ async def memory_metrics_dashboard(
         from admin_web.auth.middleware import verify_user_access
 
         verify_user_access(admin, user_id)
-        return JSONResponse(_fetch_user_memory_detail(db, user_id))
+        return JSONResponse(_fetch_user_memory_detail(db, user_id, agent_instance=instance))
 
     initial_data = _build_memory_metrics_payload(db, admin, agent_instance=instance)
     nav = instance_nav_context(db, request, admin, explicit=selected or "")

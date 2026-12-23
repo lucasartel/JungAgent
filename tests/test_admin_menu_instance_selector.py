@@ -356,11 +356,15 @@ def test_submenu_routes_isolate_v1_v2_and_reject_invalid_instance(tmp_path, monk
         asyncio.run(research_lab_dashboards.research_dashboard(_req("/admin/research", instance="invalid_id"), admin=master))
     assert exc.value.status_code == 404
 
-    # Rumination (/admin/jung-lab)
+    # Rumination (/admin/jung-lab) — both lists and stats must honor strict instance scoping.
     rum_v1 = asyncio.run(research_lab_rumination.jung_lab_dashboard(_req("/admin/jung-lab", instance="jung_v1"), admin=master))
     rum_v2 = asyncio.run(research_lab_rumination.jung_lab_dashboard(_req("/admin/jung-lab", instance="jung_openbot"), admin=master))
     assert {f["content"] for f in rum_v1["fragments"]} == {"frag-v1", "frag-legacy-null"}
     assert {f["content"] for f in rum_v2["fragments"]} == {"frag-v2"}
+    assert rum_v1["stats"]["fragments_total"] == 2
+    assert rum_v2["stats"]["fragments_total"] == 1
+    assert rum_v1["is_non_default_instance"] is False
+    assert rum_v2["is_non_default_instance"] is True
     with pytest.raises(HTTPException) as exc:
         asyncio.run(research_lab_rumination.jung_lab_dashboard(_req("/admin/jung-lab", instance="invalid_id"), admin=master))
     assert exc.value.status_code == 404
@@ -394,17 +398,21 @@ def test_submenu_routes_isolate_v1_v2_and_reject_invalid_instance(tmp_path, monk
     assert AGENT_INSTANCE  # sanity
 
 
-def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp_path):
+def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp_path, monkeypatch):
+    import instance_config
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
     db = _setup_two_instances(tmp_path)
     db.conn.executemany(
         """INSERT INTO consciousness_loop_phase_results
            (agent_instance, cycle_id, phase, status, metrics_json, output_summary, errors_json, completed_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         [
-            ("jung_openbot", "2026-12-22", "rumination_intro", "failed", '{"failure_category": "llm_timeout"}', "private-err-summary", '["private-raw-error"]', "2026-12-22T03:00:00+00:00"),
+            ("jung_openbot", "2026-12-22", "rumination_intro", "failed", '{"failure_category": "recoverable_external"}', "private-err-summary", '["private-raw-error"]', "2026-12-22T03:00:00+00:00"),
             ("jung_openbot", "2026-12-23", "rumination_intro", "success", "{}", "private-ok-summary", "[]", "2026-12-23T03:00:00+00:00"),
-            ("jung_openbot", "2026-12-23", "dream", "failed", '{"failure_category": "bad text with spaces"}', "private-dream-err", "[]", "2026-12-23T01:00:00+00:00"),
-            ("jung_v1", "2026-12-23", "dream", "failed", '{"failure_category": "v1_only_err"}', "private-v1", "[]", "2026-12-23T02:00:00+00:00"),
+            ("jung_openbot", "2026-12-23", "dream", "failed", '{"failure_category": "private_word"}', "private-dream-err", "[]", "2026-12-23T01:00:00+00:00"),
+            ("jung_openbot", "2026-12-23", "identity", "failed", '{"failure_category": "bad text with spaces"}', "private-id-err", "[]", "2026-12-23T01:30:00+00:00"),
+            ("jung_v1", "2026-12-23", "dream", "failed", '{"failure_category": "configuration"}', "private-v1", "[]", "2026-12-23T02:00:00+00:00"),
         ],
     )
     db.conn.executemany(
@@ -424,6 +432,7 @@ def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp
             (ADMIN_USER_ID, "jung_openbot", "private-frag-2", 0),
             (ADMIN_USER_ID, "jung_openbot", "private-frag-3", 1),
             (ADMIN_USER_ID, "jung_v1", "private-frag-v1", 0),
+            (ADMIN_USER_ID, None, "private-frag-null", 0),
         ],
     )
     db.conn.executemany(
@@ -435,6 +444,7 @@ def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp
             (ADMIN_USER_ID, "jung_openbot", "maturing"),
             (ADMIN_USER_ID, "jung_openbot", "ready_for_synthesis"),
             (ADMIN_USER_ID, "jung_v1", "ready_for_synthesis"),
+            (ADMIN_USER_ID, None, "open"),
         ],
     )
     db.conn.executemany(
@@ -444,6 +454,7 @@ def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp
             (ADMIN_USER_ID, "jung_openbot", "private-insight-1", "ready", "2026-12-22 10:00:00"),
             (ADMIN_USER_ID, "jung_openbot", "private-insight-2", "delivered", "2026-12-23 11:00:00"),
             (ADMIN_USER_ID, "jung_v1", "private-insight-v1", "ready", "2026-12-24 12:00:00"),
+            (ADMIN_USER_ID, None, "private-insight-null", "delivered", "2026-12-25 13:00:00"),
         ],
     )
     db.conn.commit()
@@ -454,8 +465,9 @@ def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp
         now=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
     )
     assert "private" not in repr(cycle)
+    assert "private_word" not in repr(cycle)
     assert "bad text" not in repr(cycle)
-    assert "v1_only_err" not in repr(cycle)
+    assert "configuration" not in repr(cycle)
 
     summary = cycle["summary"]
     assert summary["dreams_total"] == 1
@@ -474,16 +486,36 @@ def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp
     phases = {p["phase"]: p for p in cycle["phases"]}
     assert phases["rumination_intro"]["status"] == "success"
     assert phases["rumination_intro"]["last_failed_cycle_id"] == "2026-12-22"
-    assert phases["rumination_intro"]["last_failure_category"] == "llm_timeout"
+    assert phases["rumination_intro"]["last_failure_category"] == "recoverable_external"
     assert phases["rumination_intro"]["last_failed_at"] == "22/12/2026 00:00 UTC-0300"
     assert phases["dream"]["last_failure_category"] is None
+    assert phases["identity"]["last_failure_category"] is None
     assert phases["will"]["last_failed_at"] is None
+
+    # Default instance (jung_v1) includes legacy NULL rows without leaking jung_openbot.
+    cycle_v1 = read_instance_cycle(
+        db, "jung_v1", org_id=None, is_master=True,
+        now=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+    )
+    summary_v1 = cycle_v1["summary"]
+    assert summary_v1["dreams_total"] == 2
+    assert summary_v1["last_dream_at"] == "25/12/2026 00:03 UTC-0300"
+    assert summary_v1["fragments_total"] == 2
+    assert summary_v1["fragments_unprocessed"] == 2
+    assert summary_v1["tensions_total"] == 2
+    assert summary_v1["tensions_open"] == 1
+    assert summary_v1["tensions_ready"] == 1
+    assert summary_v1["insights_total"] == 2
+    assert summary_v1["insights_ready"] == 1
+    assert summary_v1["insights_delivered"] == 1
+    assert {p["phase"]: p for p in cycle_v1["phases"]}["dream"]["last_failure_category"] == "configuration"
 
     cycle_src = (TEMPLATES_DIR / "dashboards" / "instance_cycle.html").read_text(encoding="utf-8")
     assert "Última falha" in cycle_src
-    assert "Abertas {{ summary.tensions_open or 0 }} · Amadurecendo {{ summary.tensions_maturing or 0 }} · Prontas {{ summary.tensions_ready or 0 }}" in cycle_src
-    assert "Não processados: {{ summary.fragments_unprocessed or 0 }}" in cycle_src
-    assert "Prontos {{ summary.insights_ready or 0 }} · Último: {{ summary.last_insight_at or \"—\" }}" in cycle_src
+    assert 'summary.tensions_open is none' in cycle_src
+    assert 'summary.fragments_unprocessed is none' in cycle_src
+    assert 'summary.insights_ready is none' in cycle_src
+    assert 'summary.dreams_total is none' in cycle_src
     assert "dream_content" not in cycle_src
     assert "full_message" not in cycle_src
 
@@ -499,8 +531,369 @@ def test_expanded_cycle_dashboard_counts_dates_failures_without_private_text(tmp
         instance_selector_mode="cycle",
     )
     assert "private" not in html
-    assert "llm_timeout" in html
+    assert "recoverable_external" in html
     assert "Abertas 2 · Amadurecendo 1 · Prontas 1" in html
     assert "Não processados: 2" in html
     assert "Prontos 1 · Último: 23/12/2026 08:00 UTC-0300" in html
     assert "/admin/instances/" in html and "encodeURIComponent" in html
+
+
+def test_cycle_summary_marks_missing_tables_and_columns_unavailable_not_zero(tmp_path):
+    db = _setup_two_instances(tmp_path)
+    db.conn.executescript(
+        """
+        DROP TABLE agent_dreams;
+        DROP TABLE rumination_fragments;
+        DROP TABLE rumination_tensions;
+        DROP TABLE rumination_insights;
+        CREATE TABLE rumination_insights (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_instance TEXT
+        );
+        INSERT INTO rumination_insights (agent_instance) VALUES ('jung_openbot');
+        """
+    )
+    db.conn.commit()
+    cycle = read_instance_cycle(db, "jung_openbot", org_id=None, is_master=True)
+    summary = cycle["summary"]
+    assert summary["dreams_total"] is None
+    assert summary["fragments_total"] is None
+    assert summary["fragments_unprocessed"] is None
+    assert summary["tensions_total"] is None
+    assert summary["tensions_open"] is None
+    assert summary["tensions_maturing"] is None
+    assert summary["tensions_ready"] is None
+    assert summary["insights_total"] == 1
+    assert summary["insights_ready"] is None
+    assert summary["insights_delivered"] is None
+    assert summary["last_insight_at"] is None
+
+
+def test_identity_self_awareness_excludes_legacy_null_for_non_default_instance(tmp_path, monkeypatch):
+    import instance_config
+    from agent_identity_context_builder import AgentIdentityContextBuilder
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    db = _setup_two_instances(tmp_path)
+    db.conn.executemany(
+        """INSERT INTO agent_dreams (user_id, agent_instance, origin_relation_id, symbolic_theme, extracted_insight, dream_content, status, created_at)
+           VALUES (?, ?, NULL, ?, ?, ?, 'pending', ?)""",
+        [
+            (ADMIN_USER_ID, None, "tema-null", "sonho-legado-null", "conteudo-null", "2026-12-25 01:00:00"),
+            (ADMIN_USER_ID, "jung_v1", "tema-v1", "sonho-v1", "conteudo-v1", "2026-12-21 01:00:00"),
+        ],
+    )
+    db.conn.executemany(
+        """INSERT INTO agent_will_states (user_id, agent_instance, scope_kind, relation_id, cycle_id, phase, status, dominant_will, will_conflict, created_at, updated_at)
+           VALUES (?, ?, 'global', NULL, ?, 'will', 'generated', ?, ?, ?, ?)""",
+        [
+            (ADMIN_USER_ID, None, "c-null", "saber", "vontade-legada-null", "2026-12-25", "2026-12-25"),
+            (ADMIN_USER_ID, "jung_v1", "c-v1", "expressar", "vontade-v1", "2026-12-21", "2026-12-21"),
+        ],
+    )
+    db.conn.commit()
+
+    # Non-default instance sees neither NULL nor jung_v1 legacy rows.
+    ctx_v2 = AgentIdentityContextBuilder(db, agent_instance="jung_openbot").build_architectural_self_awareness_context(ADMIN_USER_ID)
+    evidence_v2 = repr(ctx_v2["evidence"])
+    assert "sonho-legado-null" not in evidence_v2
+    assert "sonho-v1" not in evidence_v2
+    assert "vontade-legada-null" not in evidence_v2
+    assert "vontade-v1" not in evidence_v2
+
+    # Default instance still sees legacy NULL rows.
+    ctx_v1 = AgentIdentityContextBuilder(db, agent_instance="jung_v1").build_architectural_self_awareness_context(ADMIN_USER_ID)
+    evidence_v1 = repr(ctx_v1["evidence"])
+    assert "sonho-legado-null" in evidence_v1
+    assert "vontade-legada-null" in evidence_v1
+
+    # Missing agent_instance column fails closed for non-default instances.
+    legacy_dir = tmp_path / "legacy_schema"
+    legacy_dir.mkdir()
+    raw_db = _setup_two_instances(legacy_dir)
+    raw_db.conn.executescript(
+        """
+        DROP TABLE agent_dreams;
+        CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, dream_content TEXT);
+        """
+    )
+    cur = raw_db.conn.cursor()
+    scope_v2, _ = AgentIdentityContextBuilder(raw_db, agent_instance="jung_openbot")._dream_visibility_scope(cur, ADMIN_USER_ID)
+    scope_v1, _ = AgentIdentityContextBuilder(raw_db, agent_instance="jung_v1")._dream_visibility_scope(cur, ADMIN_USER_ID)
+    assert scope_v2 == "1 = 0"
+    assert scope_v1 == "1 = 1"
+
+
+def test_memory_detail_facts_isolates_same_user_across_instances(tmp_path, monkeypatch):
+    import instance_config
+    import admin_web.instance_selector as sel
+    from admin_web.routes import research_lab_context, research_lab_dashboards
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(sel, "AGENT_INSTANCE", "jung_v1")
+    db = _setup_two_instances(tmp_path)
+    monkeypatch.setattr(research_lab_context, "get_db", lambda: db)
+    monkeypatch.setattr(research_lab_dashboards, "get_db", lambda: db)
+
+    class _FakeMem0:
+        def __init__(self):
+            self.calls = []
+
+        def get_all_memories(self, user_id, **kwargs):
+            self.calls.append((user_id, kwargs))
+            rel = kwargs.get("relation_id")
+            return [{"memory": f"mem-for-{rel}"}]
+
+    db.mem0 = _FakeMem0()
+
+    db.conn.execute(
+        "INSERT OR IGNORE INTO users (user_id, user_name, platform) VALUES ('u-shared', 'Shared User', 'telegram')"
+    )
+    rel_v1 = db.register_agent_relation(
+        agent_instance="jung_v1", participant_user_id="u-shared", consent_status="granted"
+    )
+    rel_v2 = db.register_agent_relation(
+        agent_instance="jung_openbot", participant_user_id="u-shared", consent_status="granted"
+    )
+    db.conn.executemany(
+        """INSERT INTO conversations (user_id, user_name, agent_instance, relation_id, timestamp, user_input, ai_response)
+           VALUES ('u-shared', 'Shared User', ?, ?, datetime('now'), ?, ?)""",
+        [
+            ("jung_v1", rel_v1, "msg-v1", "resp-v1"),
+            ("jung_openbot", rel_v2, "msg-v2", "resp-v2"),
+            ("jung_openbot", rel_v2, "msg-v2-2", "resp-v2-2"),
+        ],
+    )
+    db.conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS user_facts_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            agent_instance TEXT,
+            relation_id TEXT,
+            fact_category TEXT,
+            fact_type TEXT,
+            fact_attribute TEXT,
+            fact_value TEXT,
+            confidence REAL,
+            extraction_method TEXT,
+            context TEXT,
+            source_conversation_id INTEGER,
+            is_current INTEGER DEFAULT 1,
+            version INTEGER DEFAULT 1
+        );
+        """
+    )
+    db.conn.executemany(
+        """INSERT INTO user_facts_v2 (user_id, agent_instance, relation_id, fact_category, fact_type, fact_attribute, fact_value, is_current, version)
+           VALUES ('u-shared', ?, ?, 'pref', 'theme', 'color', ?, 1, 1)""",
+        [
+            ("jung_v1", rel_v1, "blue-v1"),
+            ("jung_openbot", rel_v2, "green-v2"),
+        ],
+    )
+    db.conn.executemany(
+        """INSERT INTO knowledge_gaps (user_id, agent_instance, origin_relation_id, ownership_class, origin_class, topic, the_gap, importance_score, status, source_kind, dedup_key, observation_count, last_observed_at, origin_quarantined)
+           VALUES ('u-shared', ?, ?, 'relation_private', 'relation_private', ?, 'gap-text', 0.8, 'open', 'chat', ?, 1, '2026-12-23T00:00:00', 0)""",
+        [
+            ("jung_v1", rel_v1, "topic-v1", "k-v1"),
+            ("jung_openbot", rel_v2, "topic-v2", "k-v2"),
+        ],
+    )
+    db.conn.commit()
+
+    import admin_web.auth.middleware as auth_mw
+    monkeypatch.setattr(auth_mw, "verify_user_access", lambda admin, uid: True)
+    master = {"role": "master", "email": "admin@test.local"}
+    resp_v1 = asyncio.run(
+        research_lab_dashboards.memory_metrics_dashboard(
+            _req("/admin/memory-metrics", instance="jung_v1"),
+            format="facts",
+            user_id="u-shared",
+            admin=master,
+        )
+    )
+    resp_v2 = asyncio.run(
+        research_lab_dashboards.memory_metrics_dashboard(
+            _req("/admin/memory-metrics", instance="jung_openbot"),
+            format="facts",
+            user_id="u-shared",
+            admin=master,
+        )
+    )
+    data_v1 = json.loads(resp_v1.body)
+    data_v2 = json.loads(resp_v2.body)
+
+    assert data_v1["agent_instance"] == "jung_v1"
+    assert data_v1["summary"]["conversation_count"] == 1
+    assert [f["value"] for f in data_v1["sqlite"]["facts_v2"]] == ["blue-v1"]
+    assert [g["topic"] for g in data_v1["knowledge_gaps"]] == ["topic-v1"]
+    assert data_v1["mem0"]["memories"] == [{"memory": f"mem-for-{rel_v1}"}]
+
+    assert data_v2["agent_instance"] == "jung_openbot"
+    assert data_v2["summary"]["conversation_count"] == 2
+    assert [f["value"] for f in data_v2["sqlite"]["facts_v2"]] == ["green-v2"]
+    assert [g["topic"] for g in data_v2["knowledge_gaps"]] == ["topic-v2"]
+    assert data_v2["mem0"]["memories"] == [{"memory": f"mem-for-{rel_v2}"}]
+
+    # Invalid instance fails with 404.
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            research_lab_dashboards.memory_metrics_dashboard(
+                _req("/admin/memory-metrics", instance="invalid_id"),
+                format="facts",
+                user_id="u-shared",
+                admin=master,
+            )
+        )
+    assert exc.value.status_code == 404
+
+    # Legacy NULL admin facts and gaps must not leak into non-default instance.
+    db.conn.execute("INSERT OR IGNORE INTO users (user_id, user_name, platform) VALUES (?, 'Admin', 'telegram')", (ADMIN_USER_ID,))
+    db.conn.execute(
+        """INSERT INTO user_facts_v2 (user_id, agent_instance, relation_id, fact_category, fact_type, fact_attribute, fact_value, is_current, version)
+           VALUES (?, NULL, NULL, 'pref', 'theme', 'legacy', 'null-fact', 1, 1)""",
+        (ADMIN_USER_ID,),
+    )
+    db.conn.execute(
+        """INSERT INTO knowledge_gaps (user_id, agent_instance, origin_relation_id, ownership_class, origin_class, topic, the_gap, importance_score, status, source_kind, dedup_key, observation_count, last_observed_at, origin_quarantined)
+           VALUES (?, NULL, NULL, 'legacy_unscoped', 'legacy_unscoped', 'null-gap', 'gap-null', 0.8, 'open', 'chat', 'k-null', 1, '2026-12-23T00:00:00', 0)""",
+        (ADMIN_USER_ID,),
+    )
+    db.conn.commit()
+
+    admin_v1 = json.loads(asyncio.run(
+        research_lab_dashboards.memory_metrics_dashboard(
+            _req("/admin/memory-metrics", instance="jung_v1"),
+            format="facts",
+            user_id=ADMIN_USER_ID,
+            admin=master,
+        )
+    ).body)
+    admin_v2 = json.loads(asyncio.run(
+        research_lab_dashboards.memory_metrics_dashboard(
+            _req("/admin/memory-metrics", instance="jung_openbot"),
+            format="facts",
+            user_id=ADMIN_USER_ID,
+            admin=master,
+        )
+    ).body)
+    assert [f["value"] for f in admin_v1["sqlite"]["facts_v2"]] == ["null-fact"]
+    assert [g["topic"] for g in admin_v1["knowledge_gaps"]] == ["null-gap"]
+    assert admin_v2["sqlite"]["facts_v2"] == []
+    assert admin_v2["knowledge_gaps"] == []
+
+
+def test_action_templates_and_guards_prevent_cross_instance_writes(tmp_path, monkeypatch):
+    import instance_config
+    import admin_web.instance_selector as sel
+    from admin_web.routes import research_lab_context, research_lab_rumination
+    from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(sel, "AGENT_INSTANCE", "jung_v1")
+    db = _setup_two_instances(tmp_path)
+    monkeypatch.setattr(research_lab_context, "get_db", lambda: db)
+    monkeypatch.setattr(research_lab_rumination, "get_db", lambda: db)
+
+    loop_src = (TEMPLATES_DIR / "dashboards" / "consciousness_loop.html").read_text(encoding="utf-8")
+    assert "`/admin/consciousness-loop/sync${INSTANCE_QS}`" in loop_src
+    assert "`/admin/consciousness-loop/execute-current${INSTANCE_QS}`" in loop_src
+    assert "`/admin/consciousness-loop/phase-config/pulse-count${INSTANCE_QS}`" in loop_src
+
+    id_src = (TEMPLATES_DIR / "dashboards" / "agent_identity.html").read_text(encoding="utf-8")
+    assert "`/admin/agent-identity/consolidate${INSTANCE_QS}`" in id_src
+    assert "not (is_non_default_instance|default(false))" in id_src
+
+    lab_src = (TEMPLATES_DIR / "jung_lab.html").read_text(encoding="utf-8")
+    assert "`/admin/api/jung-lab/digest${INSTANCE_QS}`" in lab_src
+    assert "`/admin/api/jung-lab/diagnose${INSTANCE_QS}`" in lab_src
+    assert "is_non_default_instance|default(false)" in lab_src
+
+    mem_src = (TEMPLATES_DIR / "memory_metrics.html").read_text(encoding="utf-8")
+    assert "`/admin/memory-metrics?format=facts&user_id=${encodeURIComponent(userId)}${INSTANCE_SUFFIX}`" in mem_src
+    assert "not (is_non_default_instance|default(false))" in mem_src
+
+    # Global-only guard in research_lab_routes rejects non-default instances.
+    import importlib.util
+    routes_path = Path(__file__).resolve().parents[1] / "admin_web" / "routes" / "research_lab_routes.py"
+    spec = importlib.util.spec_from_file_location("research_lab_routes_guard_test", routes_path)
+    routes_mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(routes_mod)
+    monkeypatch.setattr(routes_mod, "get_db", lambda: db)
+    master = {"role": "master"}
+    routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform"), master)
+    routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform", instance="jung_v1"), master)
+    with pytest.raises(HTTPException) as exc:
+        routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform", instance="jung_openbot"), master)
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        routes_mod._reject_non_default_instance(_req("/admin/api/jung-lab/fix-platform", instance="invalid_id"), master)
+    assert exc.value.status_code == 404
+
+    # run_manual_digest validates instance and binds DB view to requested instance.
+    seen = {}
+
+    class _FakeRum:
+        def __init__(self, inner_db, agent_instance=None):
+            seen["db"] = inner_db
+            seen["instance"] = agent_instance
+
+        def digest(self, uid):
+            return {"uid": uid}
+
+        def check_and_deliver(self, uid):
+            return None
+
+        def get_stats(self, uid):
+            return {}
+
+    import jung_rumination
+    monkeypatch.setattr(jung_rumination, "RuminationEngine", _FakeRum)
+    resp = asyncio.run(research_lab_rumination.run_manual_digest(_req("/admin/api/jung-lab/digest", instance="jung_openbot"), admin=master))
+    assert resp.status_code == 200
+    assert seen["instance"] == "jung_openbot"
+    assert isinstance(seen["db"], _InstanceDatabaseView)
+    assert seen["db"].agent_instance == "jung_openbot"
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(research_lab_rumination.run_manual_digest(_req("/admin/api/jung-lab/digest", instance="invalid_id"), admin=master))
+    assert exc.value.status_code == 404
+
+    # diagnose_rumination rejects unknown instance and applies strict instance filter.
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(research_lab_rumination.diagnose_rumination(agent_instance="invalid_id", admin=master))
+    assert exc.value.status_code == 404
+    db.conn.executemany(
+        """INSERT INTO rumination_fragments (user_id, agent_instance, relation_id, fragment_type, content, processed)
+           VALUES (?, ?, NULL, 'thought', ?, 0)""",
+        [
+            (ADMIN_USER_ID, None, "diag-null"),
+            (ADMIN_USER_ID, "jung_openbot", "diag-v2"),
+        ],
+    )
+    db.conn.commit()
+    monkeypatch.setattr(research_lab_rumination, "UNSAFE_ADMIN_ENDPOINTS_ENABLED", True)
+    diag = json.loads(asyncio.run(research_lab_rumination.diagnose_rumination(agent_instance="jung_openbot", admin=master)).body)
+    assert diag["rumination_tables"]["rumination_fragments"]["count"] == 1
+
+    # consciousness_loop_routes.get_loop_manager wraps DB in _InstanceDatabaseView.
+    cl_path = Path(__file__).resolve().parents[1] / "admin_web" / "routes" / "consciousness_loop_routes.py"
+    cl_spec = importlib.util.spec_from_file_location("consciousness_loop_routes_guard_test", cl_path)
+    cl_mod = importlib.util.module_from_spec(cl_spec)
+    assert cl_spec.loader is not None
+    cl_spec.loader.exec_module(cl_mod)
+    monkeypatch.setattr(cl_mod, "get_hybrid_db", lambda: db)
+    seen_cl = {}
+    import consciousness_loop
+
+    class _FakeCLM:
+        def __init__(self, inner_db, agent_instance=None):
+            seen_cl["db"] = inner_db
+            seen_cl["instance"] = agent_instance
+
+    monkeypatch.setattr(consciousness_loop, "ConsciousnessLoopManager", _FakeCLM)
+    cl_mod.get_loop_manager("jung_openbot")
+    assert seen_cl["instance"] == "jung_openbot"
+    assert isinstance(seen_cl["db"], _InstanceDatabaseView)
+    assert seen_cl["db"].agent_instance == "jung_openbot"

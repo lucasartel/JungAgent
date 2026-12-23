@@ -30,23 +30,23 @@
     <section class="metric-grid-v2 metric-grid-v2--quad">
         <article class="metric-card-v2">
             <span class="metric-label-v2">Último sonho</span>
-            <strong class="cell-primary-v2">{{ summary.last_dream_at or "Sem registro" }}</strong>
-            <p class="metric-note-v2">Total: {{ summary.dreams_total or 0 }}</p>
+            <strong class="cell-primary-v2">{{ "Indisponível" if summary.dreams_total is none else (summary.last_dream_at or "Sem registro") }}</strong>
+            <p class="metric-note-v2">Total: {{ "—" if summary.dreams_total is none else summary.dreams_total }}</p>
         </article>
         <article class="metric-card-v2">
             <span class="metric-label-v2">Fragmentos</span>
-            <strong class="metric-value-v2">{{ summary.fragments_total or 0 }}</strong>
-            <p class="metric-note-v2">Não processados: {{ summary.fragments_unprocessed or 0 }}</p>
+            <strong class="metric-value-v2">{{ "—" if summary.fragments_total is none else summary.fragments_total }}</strong>
+            <p class="metric-note-v2">Não processados: {{ "—" if summary.fragments_unprocessed is none else summary.fragments_unprocessed }}</p>
         </article>
         <article class="metric-card-v2">
             <span class="metric-label-v2">Tensões</span>
-            <strong class="metric-value-v2">{{ summary.tensions_total or 0 }}</strong>
-            <p class="metric-note-v2">Abertas {{ summary.tensions_open or 0 }} · Amadurecendo {{ summary.tensions_maturing or 0 }} · Prontas {{ summary.tensions_ready or 0 }}</p>
+            <strong class="metric-value-v2">{{ "—" if summary.tensions_total is none else summary.tensions_total }}</strong>
+            <p class="metric-note-v2">Abertas {{ "—" if summary.tensions_open is none else summary.tensions_open }} · Amadurecendo {{ "—" if summary.tensions_maturing is none else summary.tensions_maturing }} · Prontas {{ "—" if summary.tensions_ready is none else summary.tensions_ready }}</p>
         </article>
         <article class="metric-card-v2">
             <span class="metric-label-v2">Insights</span>
-            <strong class="metric-value-v2">{{ summary.insights_total or 0 }}</strong>
-            <p class="metric-note-v2">Prontos {{ summary.insights_ready or 0 }} · Último: {{ summary.last_insight_at or "—" }}</p>
+            <strong class="metric-value-v2">{{ "—" if summary.insights_total is none else summary.insights_total }}</strong>
+            <p class="metric-note-v2">Prontos {{ "—" if summary.insights_ready is none else summary.insights_ready }} · Último: {{ summary.last_insight_at or "—" }}</p>
         </article>
     </section>
 

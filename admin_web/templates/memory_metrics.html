@@ -12,7 +12,7 @@
         </div>
         <div class="page-actions-v2">
             <button class="button-v2" onclick="reloadMetrics()">Refresh data</button>
-            {% if unsafe_admin_endpoints_enabled %}
+            {% if unsafe_admin_endpoints_enabled and not (is_non_default_instance|default(false)) %}
             <button class="button-v2 button-v2--ghost" id="btnConsolidate" onclick="runConsolidation()">Run consolidation</button>
             {% endif %}
         </div>
@@ -76,6 +76,8 @@
 {% block scripts %}
 <script>
 const initialData = {{ initial_data_json | safe }};
+const SELECTED_INSTANCE = {{ (selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None)|tojson }};
+const INSTANCE_SUFFIX = SELECTED_INSTANCE ? `&agent_instance=${encodeURIComponent(SELECTED_INSTANCE)}` : '';
 let dashboardData = initialData;
 
 function escapeHtml(value) {
@@ -183,9 +185,7 @@ function renderUsers() {
 
 async function reloadMetrics() {
     try {
-        const selectedInstance = {{ (selected_agent_instance if selected_agent_instance is defined and selected_agent_instance else None)|tojson }};
-        const suffix = selectedInstance ? `&agent_instance=${encodeURIComponent(selectedInstance)}` : '';
-        const response = await fetch(`/admin/memory-metrics?format=json${suffix}`);
+        const response = await fetch(`/admin/memory-metrics?format=json${INSTANCE_SUFFIX}`);
         dashboardData = await response.json();
         renderAll();
         showAlert('Data refreshed successfully.');
@@ -221,7 +221,7 @@ async function openFactsModal(userId, userName) {
     modal.classList.add('open');
 
     try {
-        const response = await fetch(`/admin/memory-metrics?format=facts&user_id=${encodeURIComponent(userId)}`);
+        const response = await fetch(`/admin/memory-metrics?format=facts&user_id=${encodeURIComponent(userId)}${INSTANCE_SUFFIX}`);
         const data = await response.json();
         if (data.error || data.detail) throw new Error(data.error || data.detail);
         document.getElementById('modalSubtitle').textContent = `${data.user.platform || 'N/A'} · last_seen ${data.user.last_seen}`;

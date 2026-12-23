@@ -619,11 +619,12 @@ async def run_manual_consolidation(
 
         # Conectar ao banco
         db = get_hybrid_db()
-        instance = _agent_instance(request, db)
+        instance = _agent_instance(request, db, admin)
         cursor = db.conn.cursor()
 
         # Buscar conversas do master admin não processadas (C12c: dialogo
         # privado de Relations nao entra na identidade global do agente).
+        from admin_web.instance_selector import strict_instance_clause
         from core.db.relation_scope import legacy_quarantine_clause
 
         quarantine_clause, quarantine_params = legacy_quarantine_clause(
@@ -633,15 +634,18 @@ async def run_manual_consolidation(
             agent_instance=instance,
             prefix="c.",
         )
+        strict_clause, strict_params = strict_instance_clause(
+            cursor, "conversations", instance, prefix="c."
+        )
         cursor.execute(f"""
             SELECT c.id, c.user_input, c.ai_response, c.timestamp
             FROM conversations c
             LEFT JOIN agent_identity_extractions e ON c.id = e.conversation_id
-            WHERE c.user_id = ?{quarantine_clause}
+            WHERE c.user_id = ?{quarantine_clause}{strict_clause}
               AND e.conversation_id IS NULL
             ORDER BY c.timestamp DESC
             LIMIT ?
-        """, (ADMIN_USER_ID, *quarantine_params, MAX_CONVERSATIONS_PER_CONSOLIDATION))
+        """, (ADMIN_USER_ID, *quarantine_params, *strict_params, MAX_CONVERSATIONS_PER_CONSOLIDATION))
 
         conversations = cursor.fetchall()
 
@@ -657,7 +661,10 @@ async def run_manual_consolidation(
             })
 
         # Inicializar extrator
-        extractor = AgentIdentityExtractor(db, agent_instance=instance)
+        from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+        scoped_db = _InstanceDatabaseView(db, instance)
+        extractor = AgentIdentityExtractor(scoped_db, agent_instance=instance)
 
         # Processar cada conversa
         total_elements = 0
@@ -734,6 +741,8 @@ async def run_manual_consolidation(
             "current_identity_stats": current_stats
         })
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"❌ Erro na consolidação manual: {e}", exc_info=True)
         return JSONResponse(
@@ -744,6 +753,7 @@ async def run_manual_consolidation(
 
 @router.get("/export/download")
 async def download_endojung_snapshot(
+    request: Request,
     admin: Dict = Depends(require_master)
 ):
     """
@@ -751,6 +761,14 @@ async def download_endojung_snapshot(
 
     Restrito ao master admin.
     """
+    from admin_web.instance_selector import is_default_instance, resolve_selected_instance
+
+    selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+    if selected and not is_default_instance(selected):
+        raise HTTPException(
+            status_code=400,
+            detail="global_snapshot_unavailable_for_non_default_instance",
+        )
     try:
         from endojung_snapshot_export import create_endojung_snapshot_zip_from_sqlite
 

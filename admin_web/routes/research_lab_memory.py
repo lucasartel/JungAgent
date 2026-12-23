@@ -27,10 +27,17 @@ def _group_counts(cursor, query: str, params: tuple = ()) -> Dict[str, int]:
     }
 
 
-def _fetch_current_sqlite_facts(db, user_id: str) -> Dict[str, object]:
+def _fetch_current_sqlite_facts(db, user_id: str, *, agent_instance: Optional[str] = None) -> Dict[str, object]:
     cursor = db.conn.cursor()
     has_v2 = _sqlite_table_exists(cursor, "user_facts_v2")
     has_v1 = _sqlite_table_exists(cursor, "user_facts")
+
+    def _strict_clause(table: str):
+        if not agent_instance:
+            return "", []
+        from admin_web.instance_selector import strict_instance_clause
+
+        return strict_instance_clause(cursor, table, agent_instance)
 
     def _fact_scope(table: str):
         # C12c6: contrato structured_facts — Relation resolvida/verificada;
@@ -46,13 +53,14 @@ def _fetch_current_sqlite_facts(db, user_id: str) -> Dict[str, object]:
     facts_v2 = []
     if has_v2:
         scope_sql, scope_params = _fact_scope("user_facts_v2")
+        strict_sql, strict_params = _strict_clause("user_facts_v2")
         cursor.execute(f"""
             SELECT fact_category, fact_type, fact_attribute, fact_value,
                    confidence, extraction_method, context, source_conversation_id, version
             FROM user_facts_v2
-            WHERE user_id = ? AND is_current = 1{scope_sql}
+            WHERE user_id = ? AND is_current = 1{scope_sql}{strict_sql}
             ORDER BY fact_category, fact_type, fact_attribute, confidence DESC, version DESC
-        """, (user_id, *scope_params))
+        """, (user_id, *scope_params, *strict_params))
         facts_v2 = [
             {
                 "category": row["fact_category"],
@@ -71,13 +79,14 @@ def _fetch_current_sqlite_facts(db, user_id: str) -> Dict[str, object]:
     facts_v1 = []
     if has_v1:
         scope_sql, scope_params = _fact_scope("user_facts")
+        strict_sql, strict_params = _strict_clause("user_facts")
         cursor.execute(f"""
             SELECT fact_category, fact_key, fact_value, confidence,
                    source_conversation_id, version
             FROM user_facts
-            WHERE user_id = ? AND is_current = 1{scope_sql}
+            WHERE user_id = ? AND is_current = 1{scope_sql}{strict_sql}
             ORDER BY fact_category, fact_key, version DESC
-        """, (user_id, *scope_params))
+        """, (user_id, *scope_params, *strict_params))
         facts_v1 = [
             {
                 "category": row["fact_category"],
@@ -102,8 +111,15 @@ def _fetch_current_sqlite_facts(db, user_id: str) -> Dict[str, object]:
     }
 
 
-def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
-    cursor = db.conn.cursor()
+def _fetch_user_memory_detail(db, user_id: str, *, agent_instance: Optional[str] = None) -> Dict[str, object]:
+    requested_instance = str(agent_instance or "").strip() or None
+    if requested_instance:
+        from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+        scoped_db = _InstanceDatabaseView(db, requested_instance)
+    else:
+        scoped_db = db
+    cursor = scoped_db.conn.cursor()
 
     cursor.execute("""
         SELECT user_id,
@@ -125,20 +141,25 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
         row[1] for row in cursor.execute("PRAGMA table_info(conversations)")
     }
     try:
-        conv_relation = db._resolve_relation_id(user_id, None)
+        conv_relation = scoped_db._resolve_relation_id(
+            user_id, None, agent_instance=requested_instance
+        )
         if conv_relation:
             from core.db.relations import require_eligible_relation
 
-            require_eligible_relation(db, conv_relation)
+            require_eligible_relation(scoped_db, conv_relation)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
-    conv_instance = db._conversation_agent_instance()
+    conv_instance = requested_instance or scoped_db._conversation_agent_instance()
     stats_clauses = ["user_id = ?"]
     stats_params: list = [user_id]
     if conv_relation and "relation_id" in conv_columns:
         stats_clauses.append("relation_id = ?")
         stats_params.append(conv_relation)
-    elif conv_relation or db._legacy_admin_conversation_allowed(user_id):
+        if conv_instance and "agent_instance" in conv_columns:
+            stats_clauses.append("agent_instance = ?")
+            stats_params.append(conv_instance)
+    elif conv_relation or scoped_db._legacy_admin_conversation_allowed(user_id):
         if conv_instance and "agent_instance" in conv_columns:
             stats_clauses.append("agent_instance = ?")
             stats_params.append(conv_instance)
@@ -153,7 +174,9 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
     """, tuple(stats_params))
     conversation_stats = cursor.fetchone()
 
-    sqlite_facts = _fetch_current_sqlite_facts(db, user_id)
+    sqlite_facts = _fetch_current_sqlite_facts(
+        scoped_db, user_id, agent_instance=conv_instance
+    )
 
     knowledge_gaps = []
     if _sqlite_table_exists(cursor, "knowledge_gaps"):
@@ -165,7 +188,9 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
         # C12c6: visibilidade pessoal fail-CLOSED do dono dos dados —
         # Relation revogada/não verificável ⇒ 403 com sentinel canônica.
         try:
-            gap_scope = resolve_personal_export_scope(db, user_id)
+            gap_scope = resolve_personal_export_scope(
+                scoped_db, user_id, agent_instance=conv_instance
+            )
         except ValueError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
         gap_sql, gap_params = personal_scope_clause(
@@ -173,7 +198,16 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
             table="knowledge_gaps",
             relation_column="origin_relation_id",
             relation_id=gap_scope.relation_id,
+            agent_instance=conv_instance,
         )
+        gap_strict_sql = ""
+        gap_strict_params: list = []
+        if requested_instance:
+            from admin_web.instance_selector import strict_instance_clause
+
+            gap_strict_sql, gap_strict_params = strict_instance_clause(
+                cursor, "knowledge_gaps", requested_instance
+            )
         # F-5/L1: o marcador de quarentena vale para TODOS os leitores,
         # inclusive a rota administrativa — a recusa de admissao (F-5a..c)
         # so protege se a leitura obedece. Coluna ausente em schema antigo:
@@ -187,10 +221,10 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
         cursor.execute(f"""
             SELECT topic, the_gap, importance_score, status, created_at
             FROM knowledge_gaps
-            WHERE user_id = ? AND status = 'open'{gap_sql}{quarantine_sql}
+            WHERE user_id = ? AND status = 'open'{gap_sql}{gap_strict_sql}{quarantine_sql}
             ORDER BY importance_score DESC, created_at DESC
             LIMIT 20
-        """, (user_id, *gap_params))
+        """, (user_id, *gap_params, *gap_strict_params))
         knowledge_gaps = [
             {
                 "topic": row["topic"],
@@ -206,15 +240,16 @@ def _fetch_user_memory_detail(db, user_id: str) -> Dict[str, object]:
     mem0_error = None
     # The unscoped admin/history namespace has no provable Relation owner.
     # Only an eligible, resolved Relation can be passed to the exact reader.
-    if getattr(db, "mem0", None) and conv_relation:
+    if getattr(scoped_db, "mem0", None) and conv_relation:
         try:
-            mem0_memories = db.mem0.get_all_memories(user_id, relation_id=conv_relation)
+            mem0_memories = scoped_db.mem0.get_all_memories(user_id, relation_id=conv_relation)
         except Exception as exc:
             mem0_error = "relation_scoped_memory_unavailable"
-    elif getattr(db, "mem0", None):
+    elif getattr(scoped_db, "mem0", None):
         mem0_error = "relation_scope_required_for_semantic_memory"
 
     return {
+        "agent_instance": conv_instance,
         "user": {
             "user_id": user_row["user_id"],
             "user_name": user_row["user_name"],

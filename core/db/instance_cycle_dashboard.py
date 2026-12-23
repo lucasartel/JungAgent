@@ -1,11 +1,17 @@
 """Read the persisted circadian cycle without bootstrapping the scheduler."""
 
-import re
 from datetime import datetime, timedelta, timezone
 
 from consciousness_loop import LOOP_TIMEZONE, PHASES
 
-_SAFE_CATEGORY_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+# Explicit allowlist matching ConsciousnessLoopManager._classify_phase_exception.
+ALLOWED_FAILURE_CATEGORIES = frozenset({
+    "fatal_code",
+    "configuration",
+    "recoverable_external",
+    "data_or_parse",
+    "unknown",
+})
 
 
 def list_cycle_instances(db, *, org_id):
@@ -62,7 +68,7 @@ def read_instance_cycle(db, instance_id, *, org_id, is_master, now=None):
     selected_id = first["instance_id"]
     results = {row["result_phase"]: row for row in rows}
     failures = _read_last_failures(db, selected_id)
-    summary = _read_cycle_summary(db, selected_id)
+    summary = _read_cycle_summary(db, selected_id, include_legacy=_is_default_instance(selected_id))
     current_time = now or datetime.now(LOOP_TIMEZONE)
     next_phase_at = _parse_time(first["phase_deadline_at"])
 
@@ -100,9 +106,16 @@ def _table_columns(db, table_name):
     return {row[1] for row in db.conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
 
 
+def _is_default_instance(instance_id):
+    import instance_config
+
+    default_instance = str(getattr(instance_config, "AGENT_INSTANCE", "") or "").strip()
+    return bool(instance_id and default_instance and str(instance_id).strip() == default_instance)
+
+
 def _safe_category(value):
     text = str(value or "").strip()
-    if text and _SAFE_CATEGORY_RE.fullmatch(text):
+    if text in ALLOWED_FAILURE_CATEGORIES:
         return text
     return None
 
@@ -131,94 +144,130 @@ def _read_last_failures(db, instance_id):
     return {row["phase"]: row for row in rows}
 
 
-def _read_cycle_summary(db, instance_id):
-    """Read strictly text-free operational counts and timestamps for one instance."""
+def _read_cycle_summary(db, instance_id, *, include_legacy=False):
+    """Read strictly text-free operational counts and timestamps for one instance.
+
+    Missing tables or required columns remain ``None`` (unavailable) rather than
+    being coerced to ``0``. Legacy ``agent_instance IS NULL`` rows are included
+    only for the configured default instance.
+    """
     summary = {
-        "dreams_total": 0,
+        "dreams_total": None,
         "last_dream_at": None,
-        "fragments_total": 0,
-        "fragments_unprocessed": 0,
-        "tensions_total": 0,
-        "tensions_open": 0,
-        "tensions_maturing": 0,
-        "tensions_ready": 0,
-        "insights_total": 0,
-        "insights_ready": 0,
-        "insights_delivered": 0,
+        "fragments_total": None,
+        "fragments_unprocessed": None,
+        "tensions_total": None,
+        "tensions_open": None,
+        "tensions_maturing": None,
+        "tensions_ready": None,
+        "insights_total": None,
+        "insights_ready": None,
+        "insights_delivered": None,
         "last_insight_at": None,
     }
+    where_clause = (
+        "(agent_instance = ? OR agent_instance IS NULL)"
+        if include_legacy
+        else "agent_instance = ?"
+    )
 
     dream_cols = _table_columns(db, "agent_dreams")
     if "agent_instance" in dream_cols:
+        last_expr = "MAX(created_at)" if "created_at" in dream_cols else "NULL"
         row = db.conn.execute(
-            """
-            SELECT COUNT(*) AS total, MAX(created_at) AS last_at
+            f"""
+            SELECT COUNT(*) AS total, {last_expr} AS last_at
             FROM agent_dreams
-            WHERE agent_instance = ?
+            WHERE {where_clause}
             """,
             (instance_id,),
         ).fetchone()
         summary["dreams_total"] = int(row["total"] or 0)
-        summary["last_dream_at"] = _format_time(
-            _parse_time(row["last_at"], naive_timezone=timezone.utc)
-        )
+        if "created_at" in dream_cols:
+            summary["last_dream_at"] = _format_time(
+                _parse_time(row["last_at"], naive_timezone=timezone.utc)
+            )
 
     frag_cols = _table_columns(db, "rumination_fragments")
     if "agent_instance" in frag_cols:
+        has_processed = "processed" in frag_cols
         unproc_expr = (
-            "SUM(CASE WHEN processed = 0 THEN 1 ELSE 0 END)"
-            if "processed" in frag_cols
-            else "0"
+            "COALESCE(SUM(CASE WHEN processed = 0 THEN 1 ELSE 0 END), 0)"
+            if has_processed
+            else "NULL"
         )
         row = db.conn.execute(
             f"""
-            SELECT COUNT(*) AS total, COALESCE({unproc_expr}, 0) AS unprocessed
+            SELECT COUNT(*) AS total, {unproc_expr} AS unprocessed
             FROM rumination_fragments
-            WHERE agent_instance = ?
+            WHERE {where_clause}
             """,
             (instance_id,),
         ).fetchone()
         summary["fragments_total"] = int(row["total"] or 0)
-        summary["fragments_unprocessed"] = int(row["unprocessed"] or 0)
+        if has_processed:
+            summary["fragments_unprocessed"] = int(row["unprocessed"] or 0)
 
     tension_cols = _table_columns(db, "rumination_tensions")
-    if "agent_instance" in tension_cols and "status" in tension_cols:
-        row = db.conn.execute(
-            """
-            SELECT COUNT(*) AS total,
-                   COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS open_count,
-                   COALESCE(SUM(CASE WHEN status = 'maturing' THEN 1 ELSE 0 END), 0) AS maturing_count,
-                   COALESCE(SUM(CASE WHEN status = 'ready_for_synthesis' THEN 1 ELSE 0 END), 0) AS ready_count
-            FROM rumination_tensions
-            WHERE agent_instance = ?
-            """,
-            (instance_id,),
-        ).fetchone()
-        summary["tensions_total"] = int(row["total"] or 0)
-        summary["tensions_open"] = int(row["open_count"] or 0)
-        summary["tensions_maturing"] = int(row["maturing_count"] or 0)
-        summary["tensions_ready"] = int(row["ready_count"] or 0)
+    if "agent_instance" in tension_cols:
+        has_status = "status" in tension_cols
+        if has_status:
+            row = db.conn.execute(
+                f"""
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS open_count,
+                       COALESCE(SUM(CASE WHEN status = 'maturing' THEN 1 ELSE 0 END), 0) AS maturing_count,
+                       COALESCE(SUM(CASE WHEN status = 'ready_for_synthesis' THEN 1 ELSE 0 END), 0) AS ready_count
+                FROM rumination_tensions
+                WHERE {where_clause}
+                """,
+                (instance_id,),
+            ).fetchone()
+            summary["tensions_total"] = int(row["total"] or 0)
+            summary["tensions_open"] = int(row["open_count"] or 0)
+            summary["tensions_maturing"] = int(row["maturing_count"] or 0)
+            summary["tensions_ready"] = int(row["ready_count"] or 0)
+        else:
+            row = db.conn.execute(
+                f"SELECT COUNT(*) AS total FROM rumination_tensions WHERE {where_clause}",
+                (instance_id,),
+            ).fetchone()
+            summary["tensions_total"] = int(row["total"] or 0)
 
     insight_cols = _table_columns(db, "rumination_insights")
-    if "agent_instance" in insight_cols and "status" in insight_cols:
-        last_expr = "MAX(crystallized_at)" if "crystallized_at" in insight_cols else "NULL"
+    if "agent_instance" in insight_cols:
+        has_status = "status" in insight_cols
+        has_crystallized = "crystallized_at" in insight_cols
+        ready_expr = (
+            "COALESCE(SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0)"
+            if has_status
+            else "NULL"
+        )
+        delivered_expr = (
+            "COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0)"
+            if has_status
+            else "NULL"
+        )
+        last_expr = "MAX(crystallized_at)" if has_crystallized else "NULL"
         row = db.conn.execute(
             f"""
             SELECT COUNT(*) AS total,
-                   COALESCE(SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count,
-                   COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered_count,
+                   {ready_expr} AS ready_count,
+                   {delivered_expr} AS delivered_count,
                    {last_expr} AS last_at
             FROM rumination_insights
-            WHERE agent_instance = ?
+            WHERE {where_clause}
             """,
             (instance_id,),
         ).fetchone()
         summary["insights_total"] = int(row["total"] or 0)
-        summary["insights_ready"] = int(row["ready_count"] or 0)
-        summary["insights_delivered"] = int(row["delivered_count"] or 0)
-        summary["last_insight_at"] = _format_time(
-            _parse_time(row["last_at"], naive_timezone=timezone.utc)
-        )
+        if has_status:
+            summary["insights_ready"] = int(row["ready_count"] or 0)
+            summary["insights_delivered"] = int(row["delivered_count"] or 0)
+        if has_crystallized:
+            summary["last_insight_at"] = _format_time(
+                _parse_time(row["last_at"], naive_timezone=timezone.utc)
+            )
 
     return summary
 

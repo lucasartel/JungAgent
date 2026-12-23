@@ -12,7 +12,9 @@
         </div>
         <div class="page-actions-v2">
             <button class="button-v2" onclick="runConsolidation()">Consolidate identity</button>
+            {% if not (is_non_default_instance|default(false)) %}
             <a class="button-v2 button-v2--ghost" href="/admin/agent-identity/export/download">Download snapshot</a>
+            {% endif %}
         </div>
     </header>
     {% include "partials/instance_selector.html" %}
@@ -307,7 +309,7 @@ async function loadIdentity() {
 }
 
 async function runConsolidation() {
-    await fetch("/admin/agent-identity/consolidate", { method: "POST" });
+    await fetch(`/admin/agent-identity/consolidate${INSTANCE_QS}`, { method: "POST" });
     await loadIdentity();
 }
 

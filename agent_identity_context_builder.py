@@ -246,8 +246,8 @@ class AgentIdentityContextBuilder:
             if user_id and self._identity_table_exists(cursor, "agent_will_states"):
                 # T2-04 (C6): esta leitura alimenta o prompt de autoconsciência —
                 # mesmo escopo da irmã _get_latest_will_signal (instância +
-                # Relation), com agent_instance NULL visível para legado
-                # migrado sem carimbo (legacy_quarantine_clause).
+                # Relation), com agent_instance NULL visível apenas para a
+                # instância padrão (legacy_quarantine_clause).
                 will_columns = {
                     row[1]
                     for row in cursor.execute("PRAGMA table_info(agent_will_states)")
@@ -255,8 +255,13 @@ class AgentIdentityContextBuilder:
                 will_clauses = ["user_id = ?"]
                 will_params: List[Any] = [user_id]
                 if "agent_instance" in will_columns:
-                    will_clauses.append("(agent_instance = ? OR agent_instance IS NULL)")
+                    if self._is_default_instance():
+                        will_clauses.append("(agent_instance = ? OR agent_instance IS NULL)")
+                    else:
+                        will_clauses.append("agent_instance = ?")
                     will_params.append(self.agent_instance)
+                elif not self._is_default_instance():
+                    will_clauses.append("1 = 0")
                 will_relation = self._resolve_identity_relation(user_id)
                 if {"scope_kind", "relation_id"}.issubset(will_columns):
                     if will_relation:
@@ -1297,10 +1302,16 @@ class AgentIdentityContextBuilder:
 
         return "; ".join(instructions[:4]) + "."
 
+    def _is_default_instance(self) -> bool:
+        import instance_config
+
+        default_instance = str(getattr(instance_config, "AGENT_INSTANCE", "") or "").strip()
+        return bool(self.agent_instance and default_instance and self.agent_instance == default_instance)
+
     def _dream_visibility_scope(self, cursor, user_id: str) -> tuple[str, list]:
         columns = {row[1] for row in cursor.execute("PRAGMA table_info(agent_dreams)")}
         if "agent_instance" not in columns or "origin_relation_id" not in columns:
-            return "1 = 1", []
+            return ("1 = 1", []) if self._is_default_instance() else ("1 = 0", [])
         resolver = getattr(self.db, "resolve_relation_id", None)
         resolved_relation = None
         if callable(resolver):
@@ -1322,8 +1333,13 @@ class AgentIdentityContextBuilder:
             )
         if callable(resolver) and str(user_id) != str(ADMIN_USER_ID):
             return "1 = 0", []
+        if self._is_default_instance():
+            return (
+                "(agent_instance = ? OR agent_instance IS NULL) AND origin_relation_id IS NULL",
+                [self.agent_instance],
+            )
         return (
-            "(agent_instance = ? OR agent_instance IS NULL) AND origin_relation_id IS NULL",
+            "agent_instance = ? AND origin_relation_id IS NULL",
             [self.agent_instance],
         )
 

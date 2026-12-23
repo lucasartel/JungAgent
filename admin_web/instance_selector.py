@@ -123,6 +123,16 @@ def effective_instance(
     return str(AGENT_INSTANCE or "").strip()
 
 
+def is_default_instance(instance_id: Optional[str]) -> bool:
+    """Return True when ``instance_id`` is unset or matches the configured default instance."""
+    if not instance_id:
+        return True
+    import instance_config
+
+    default_instance = str(getattr(instance_config, "AGENT_INSTANCE", "") or "").strip()
+    return bool(default_instance and str(instance_id).strip() == default_instance)
+
+
 def strict_instance_clause(
     cursor: Any,
     table: str,
@@ -136,7 +146,7 @@ def strict_instance_clause(
     compatibility. When inspecting a non-default instance (e.g. ``jung_openbot``),
     this extra clause prevents legacy NULL rows from bleeding across instances.
     """
-    if not instance_id or instance_id == str(AGENT_INSTANCE):
+    if not instance_id or is_default_instance(instance_id):
         return "", []
     cursor.execute(f"PRAGMA table_info({table})")
     cols = {row[1] for row in cursor.fetchall()}
@@ -158,4 +168,5 @@ def instance_nav_context(
     return {
         "selected_agent_instance": selected,
         "selectable_instances": instances,
+        "is_non_default_instance": bool(selected and not is_default_instance(selected)),
     }

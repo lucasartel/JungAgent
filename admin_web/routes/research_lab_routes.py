@@ -1,12 +1,23 @@
 """Legacy research lab admin routes."""
 from typing import Dict, Optional
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from admin_web.auth.middleware import require_master
 from admin_web.routes import research_lab_dashboards, research_lab_debug, research_lab_exports, research_lab_mind, research_lab_rumination
-from admin_web.routes.research_lab_context import init_research_lab_context
+from admin_web.routes.research_lab_context import get_db, init_research_lab_context
+
+
+def _reject_non_default_instance(request: Request, admin: Dict) -> None:
+    from admin_web.instance_selector import is_default_instance, resolve_selected_instance
+
+    selected = resolve_selected_instance(get_db(), request, admin)
+    if selected and not is_default_instance(selected):
+        raise HTTPException(
+            status_code=400,
+            detail="global_action_unavailable_for_non_default_instance",
+        )
 
 router = APIRouter(prefix="/admin", tags=["research_lab"])
 
@@ -50,7 +61,8 @@ async def run_manual_digest(request: Request, admin: Dict = Depends(require_mast
 
 
 @router.post("/api/jung-lab/scheduler/{action}")
-async def control_scheduler(action: str, admin: Dict = Depends(require_master)):
+async def control_scheduler(action: str, request: Request, admin: Dict = Depends(require_master)):
+    _reject_non_default_instance(request, admin)
     return await research_lab_rumination.control_scheduler(action, admin)
 
 
@@ -62,12 +74,14 @@ async def diagnose_rumination(request: Request, admin: Dict = Depends(require_ma
 
 
 @router.post("/api/jung-lab/fix-platform")
-async def fix_platform_issue(admin: Dict = Depends(require_master)):
+async def fix_platform_issue(request: Request, admin: Dict = Depends(require_master)):
+    _reject_non_default_instance(request, admin)
     return await research_lab_debug.fix_platform_issue(admin)
 
 
 @router.get("/api/jung-lab/debug-full")
-async def debug_rumination_full(admin: Dict = Depends(require_master)):
+async def debug_rumination_full(request: Request, admin: Dict = Depends(require_master)):
+    _reject_non_default_instance(request, admin)
     return await research_lab_debug.debug_rumination_full(admin)
 
 

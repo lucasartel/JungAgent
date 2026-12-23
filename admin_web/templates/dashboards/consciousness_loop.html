@@ -213,12 +213,12 @@ function escapeHtml(value) {
 }
 
 async function syncLoop() {
-    await fetch("/admin/consciousness-loop/sync", { method: "POST" });
+    await fetch(`/admin/consciousness-loop/sync${INSTANCE_QS}`, { method: "POST" });
     await loadDashboard();
 }
 
 async function executeCurrent() {
-    await fetch("/admin/consciousness-loop/execute-current", { method: "POST" });
+    await fetch(`/admin/consciousness-loop/execute-current${INSTANCE_QS}`, { method: "POST" });
     await loadDashboard();
 }
 
@@ -227,7 +227,7 @@ async function savePulseCount(phase) {
     const input = document.querySelector(`[data-phase-pulse-input="${cssEscape(phase)}"]`);
     if (!input) return;
     status.textContent = "saving";
-    const response = await fetch("/admin/consciousness-loop/phase-config/pulse-count", {
+    const response = await fetch(`/admin/consciousness-loop/phase-config/pulse-count${INSTANCE_QS}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phase, pulse_count: Number(input.value || 1) })

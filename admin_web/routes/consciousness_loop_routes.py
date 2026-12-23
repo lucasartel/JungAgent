@@ -42,7 +42,12 @@ def get_hybrid_db():
 def get_loop_manager(agent_instance=None):
     from consciousness_loop import ConsciousnessLoopManager
 
-    return ConsciousnessLoopManager(get_hybrid_db(), agent_instance=agent_instance)
+    db = get_hybrid_db()
+    if agent_instance:
+        from engines.instance_consciousness_scheduler import _InstanceDatabaseView
+
+        db = _InstanceDatabaseView(db, agent_instance)
+    return ConsciousnessLoopManager(db, agent_instance=agent_instance)
 
 
 @router.get("/state")
@@ -106,9 +111,14 @@ async def get_loop_results(request: Request, limit: int = 20, admin: Dict = Depe
 @router.post("/sync")
 async def sync_loop(request: Request, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager(request.query_params.get("agent_instance"))
+        from admin_web.instance_selector import resolve_selected_instance
+
+        selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+        manager = get_loop_manager(selected)
         result = await asyncio.to_thread(manager.sync_loop, "manual_admin_trigger", True)
         return {"success": True, "result": result}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao sincronizar loop: {e}")
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -117,9 +127,14 @@ async def sync_loop(request: Request, admin: Dict = Depends(require_master)):
 @router.post("/execute-current")
 async def execute_current_phase(request: Request, admin: Dict = Depends(require_master)):
     try:
-        manager = get_loop_manager(request.query_params.get("agent_instance"))
+        from admin_web.instance_selector import resolve_selected_instance
+
+        selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+        manager = get_loop_manager(selected)
         result = await asyncio.to_thread(manager.execute_current_phase, "manual_admin_trigger", True)
         return {"success": True, "result": result}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Erro ao executar fase atual do loop: {e}")
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -128,12 +143,17 @@ async def execute_current_phase(request: Request, admin: Dict = Depends(require_
 @router.post("/phase-config/pulse-count")
 async def update_phase_pulse_count(request: Request, admin: Dict = Depends(require_master)):
     try:
+        from admin_web.instance_selector import resolve_selected_instance
+
         payload = await request.json()
         phase = payload.get("phase")
         pulse_count = payload.get("pulse_count")
-        manager = get_loop_manager(request.query_params.get("agent_instance"))
+        selected = resolve_selected_instance(get_hybrid_db(), request, admin)
+        manager = get_loop_manager(selected)
         result = await asyncio.to_thread(manager.update_phase_pulse_count, phase, pulse_count)
         return {"success": True, "result": result, "phase_config": manager.get_phase_config()}
+    except HTTPException:
+        raise
     except ValueError as exc:
         return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
     except Exception as e:
