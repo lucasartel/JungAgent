@@ -12,6 +12,14 @@
         </div>
     </header>
     {% include "partials/instance_selector.html" %}
+    <div class="meta-line-v2">
+        {% if admin_relation_resolved %}
+        <span>Escopo visível: <strong>relação do admin + sem relação</strong> (instância <code>{{ agent_instance }}</code>)</span>
+        · <span>Sonhos: {{ dream_scope_counts.relation }} relação do admin · {{ dream_scope_counts.no_relation }} sem relação</span>
+        {% else %}
+        <span>Escopo visível: <strong>apenas sem relação</strong> (nenhuma relação do admin resolvida para <code>{{ agent_instance }}</code>)</span>
+        {% endif %}
+    </div>
 
 
     <section class="metric-grid-v2 metric-grid-v2--triple">
@@ -41,6 +49,9 @@
                 <div>
                     <h2 class="panel-title-v2">Dream #{{ dream.id }}</h2>
                     <p class="panel-subtitle-v2">{{ dream.created_at }} · {{ dream.user_id[:8] }}... · {{ dream.status|upper }}</p>
+                </div>
+                <div class="tag-list-v2">
+                    <span class="tag-v2">{{ dream.scope_label }}</span>
                 </div>
             </div>
             <div class="panel-body-v2">

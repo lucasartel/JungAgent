@@ -16,7 +16,7 @@ Stubs injetados (comentario justifica cada um):
   - langchain*           : dependencias do chromadb legado
   - sentence_transformers: embeddings; nao usado pelos modulos testados
   - fastapi / uvicorn    : web layer; nao usado pelos modulos testados
-  - jinja2               : templates web; nao usado pelos modulos testados
+  - jinja2               : stubado apenas se ausente; CI instala jinja2>=3.1.0
   - reportlab            : geracao de PDF; nao usado pelos modulos testados
   - bcrypt               : autenticacao web; nao usado pelos modulos testados
   - rank_bm25            : busca hibrida; nao usado pelos modulos testados
@@ -27,6 +27,7 @@ Stubs injetados (comentario justifica cada um):
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import types
@@ -69,7 +70,6 @@ _HEAVY_DEPS = [
     "fastapi.staticfiles",
     "fastapi.templating",
     "uvicorn",
-    "jinja2",
     "reportlab",
     "reportlab.lib",
     "reportlab.lib.pagesizes",
@@ -87,6 +87,11 @@ _HEAVY_DEPS = [
 for _mod_name in _HEAVY_DEPS:
     if _mod_name not in sys.modules:
         sys.modules[_mod_name] = types.ModuleType(_mod_name)
+
+# Stub Jinja2 only when not installed so template rendering and XSS autoescape
+# tests execute against real Jinja2 in CI (requirements-test.txt).
+if "jinja2" not in sys.modules and importlib.util.find_spec("jinja2") is None:
+    sys.modules["jinja2"] = types.ModuleType("jinja2")
 
 # ---------------------------------------------------------------------------
 # 3. Fixtures compartilhadas

@@ -38,17 +38,17 @@ def _status(value: Any) -> str:
 
 
 def telegram_phase_notifications_enabled(db: Any, instance_id: Optional[str]) -> bool:
-    """Return False only when the instance explicitly disables Telegram phase alerts."""
+    """Return True only when the instance explicitly enables Telegram phase alerts (opt-in = 1)."""
     raw_id = str(instance_id or "").strip()
     if not raw_id or not INSTANCE_ID_RE.fullmatch(raw_id):
-        return True
+        return False
     getter = getattr(db, "get_agent_instance", None)
     if getter is None:
-        return True
+        return False
     row = getter(raw_id)
     if not row:
-        return True
-    return flag_enabled(dict(row).get("telegram_phase_notifications_enabled"), absent=True)
+        return False
+    return flag_enabled(dict(row).get("telegram_phase_notifications_enabled"), absent=False)
 
 
 class AgentInstancesDatabaseMixin:
@@ -83,6 +83,12 @@ class AgentInstancesDatabaseMixin:
                 "CREATE INDEX IF NOT EXISTS idx_agent_instances_org "
                 "ON agent_instances(org_id, status)"
             )
+            cursor.execute(
+                """CREATE TABLE IF NOT EXISTS agent_instance_schema_migrations (
+                    migration_id TEXT PRIMARY KEY,
+                    applied_at DATETIME NOT NULL
+                )"""
+            )
             columns = {row[1] for row in cursor.execute("PRAGMA table_info(agent_instances)")}
             if "proactivity_enabled" not in columns:
                 cursor.execute(
@@ -94,10 +100,38 @@ class AgentInstancesDatabaseMixin:
                     "ALTER TABLE agent_instances ADD COLUMN consciousness_loop_enabled "
                     "INTEGER NOT NULL DEFAULT 0"
                 )
-            if "telegram_phase_notifications_enabled" not in columns:
+            had_telegram_col = "telegram_phase_notifications_enabled" in columns
+            if not had_telegram_col:
                 cursor.execute(
                     "ALTER TABLE agent_instances ADD COLUMN telegram_phase_notifications_enabled "
-                    "INTEGER NOT NULL DEFAULT 1"
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+            migration_id = "telegram_phase_notifications_opt_in_v1"
+            migration_done = (
+                cursor.execute(
+                    "SELECT 1 FROM agent_instance_schema_migrations WHERE migration_id = ?",
+                    (migration_id,),
+                ).fetchone()
+                is not None
+            )
+            if not migration_done:
+                if had_telegram_col:
+                    reset_cursor = cursor.execute(
+                        "UPDATE agent_instances "
+                        "SET telegram_phase_notifications_enabled = 0, updated_at = ? "
+                        "WHERE telegram_phase_notifications_enabled != 0",
+                        (now,),
+                    )
+                    if reset_cursor.rowcount:
+                        logger.info(
+                            "agent_instances: reset telegram_phase_notifications_enabled=0 on %d "
+                            "existing instance(s) for opt-in migration",
+                            reset_cursor.rowcount,
+                        )
+                cursor.execute(
+                    "INSERT INTO agent_instance_schema_migrations (migration_id, applied_at) "
+                    "VALUES (?, ?)",
+                    (migration_id, now),
                 )
             if not name:
                 logger.warning(
@@ -117,7 +151,7 @@ class AgentInstancesDatabaseMixin:
                      status, is_default, metadata_json, created_at, updated_at,
                      proactivity_enabled, consciousness_loop_enabled,
                      telegram_phase_notifications_enabled)
-                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0, 0, 1)""",
+                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0, 0, 0)""",
                 (instance_id, name, now, now),
             )
             cursor.execute(
@@ -168,7 +202,7 @@ class AgentInstancesDatabaseMixin:
                      status, is_default, metadata_json, created_at, updated_at,
                      proactivity_enabled, consciousness_loop_enabled,
                      telegram_phase_notifications_enabled)
-                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0, 0, 1)""",
+                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0, 0, 0)""",
                 (instance_id, display_name, org_id, host_kind, description,
                  metadata_json, now, now),
             )
