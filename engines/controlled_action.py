@@ -387,6 +387,11 @@ class ControlledActionRunner:
     def _send_telegram_message(self, text: str) -> bool:
         """Send a text message to the admin via Telegram Bot API.
         Returns True on success, False on failure."""
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("controlled_action_admin_communicate", logger):
+            return False
+
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
             logger.warning("admin_communicate: TELEGRAM_BOT_TOKEN not set")

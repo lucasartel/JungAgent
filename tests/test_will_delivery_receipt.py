@@ -333,13 +333,15 @@ def test_probe_shows_pending_integration_without_transport_payload(delivery):
     assert "message_ids" not in str(payload)
 
 
-def _sender():
+def _sender(enabled: bool = True):
     # Load the real adapter without importing main and starting its runtime dependencies.
     path = Path(__file__).resolve().parents[1] / "main.py"
     tree = ast.parse(path.read_text())
     function = next(node for node in tree.body
                     if isinstance(node, ast.AsyncFunctionDef) and node.name == "_send_will_delivery_via_telegram")
     namespace = {"Dict": Dict, "Optional": Optional,
+                 "allow_telegram_non_reply": lambda *_a, **_kw: enabled,
+                 "logger": SimpleNamespace(info=lambda *_a, **_kw: None),
                  "_chunk_telegram_text": lambda text: [text[:3], text[3:]] if len(text) > 3 else [text],
                  "_truncate_telegram_text": lambda text, limit: text[:limit]}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)

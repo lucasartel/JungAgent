@@ -2259,6 +2259,11 @@ class RuminationEngine:
         Returns:
             ID do insight entregue
         """
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("rumination_insight", logger):
+            return None
+
         user_id = insight['user_id']
         user = self.db.get_user(user_id) or {}
         message = insight['full_message']
@@ -2358,6 +2363,11 @@ class RuminationEngine:
         return chunks
 
     def _send_telegram_text_chunks(self, token: str, telegram_id: str, message: str) -> bool:
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("rumination_telegram_chunks", logger):
+            return False
+
         try:
             import requests
 

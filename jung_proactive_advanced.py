@@ -34,7 +34,7 @@ from typing import Optional, Dict, List, Literal, Tuple, Any
 from dataclasses import dataclass
 from enum import Enum
 from instance_settings import get_setting_value
-from security_config import proactive_messages_enabled
+from security_config import allow_telegram_non_reply, proactive_messages_enabled
 from irt_scope import resolve_irt_instance
 
 # ✅ IMPORTS HÍBRIDOS v4.0
@@ -1486,6 +1486,8 @@ Tom esperado: {archetype_pair.description}
 
         if not proactive_messages_enabled():
             logger.info(f"⏸️ [PROATIVO] Kill switch ativo. Geração bloqueada para {user_name} ({user_id[:8]}...).")
+            return None
+        if not allow_telegram_non_reply("proactive_advanced_message", logger):
             return None
 
         logger.info(f"\n{'='*60}")

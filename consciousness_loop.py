@@ -1793,6 +1793,11 @@ class ConsciousnessLoopManager:
         return telegram_phase_notifications_enabled(self.db, self.agent_instance)
 
     def _notify_admin(self, result: Dict):
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("consciousness_loop_phase_or_failure", logger):
+            return
+
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         chat_id = self._get_admin_chat_id()
 
@@ -1821,6 +1826,11 @@ class ConsciousnessLoopManager:
             logger.warning("LOOP NOTIFY erro ao enviar mensagem ao admin: %s", exc)
 
     def _send_admin_message(self, token: str, chat_id: str, text: str):
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("consciousness_loop_admin_message", logger):
+            return None
+
         import httpx
 
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -1856,6 +1866,11 @@ class ConsciousnessLoopManager:
         return chunks
 
     def _send_admin_photo(self, httpx_module, token: str, chat_id: str, image_url: str, caption: str):
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("consciousness_loop_admin_photo", logger):
+            return None
+
         url = f"https://api.telegram.org/bot{token}/sendPhoto"
         if image_url.startswith("data:image/"):
             header, encoded = image_url.split(",", 1)
@@ -1884,6 +1899,11 @@ class ConsciousnessLoopManager:
         )
 
     def _notify_admin_dream(self, dream_row: Dict) -> bool:
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("consciousness_loop_dream", logger):
+            return False
+
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         chat_id = self._get_admin_chat_id()
 
@@ -1992,6 +2012,11 @@ class ConsciousnessLoopManager:
         return delivered_ids
 
     def _notify_admin_hobby_art(self, result: Dict):
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("consciousness_loop_hobby_art", logger):
+            return
+
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         chat_id = self._get_admin_chat_id()
 
@@ -2090,6 +2115,11 @@ class ConsciousnessLoopManager:
                 logger.warning("LOOP HOBBY NOTIFY fallback final tambem falhou: %s", fallback_exc)
 
     def _notify_admin_knowledge_journal(self, result: Dict):
+        from security_config import allow_telegram_non_reply
+
+        if not allow_telegram_non_reply("consciousness_loop_knowledge_journal", logger):
+            return
+
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         chat_id = self._get_admin_chat_id()
 

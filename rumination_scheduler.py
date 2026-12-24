@@ -61,11 +61,15 @@ def run_rumination_job():
 
                     import os
                     import httpx
+                    from security_config import allow_telegram_non_reply
 
-                    telegram_token = os.getenv("TELEGRAM_TOKEN")
-
-                    cursor.execute("SELECT telegram_id FROM users WHERE user_id = ?", (user_id,))
-                    user_row = cursor.fetchone()
+                    if not allow_telegram_non_reply("rumination_scheduler_dream", logger):
+                        telegram_token = None
+                        user_row = None
+                    else:
+                        telegram_token = os.getenv("TELEGRAM_TOKEN")
+                        cursor.execute("SELECT telegram_id FROM users WHERE user_id = ?", (user_id,))
+                        user_row = cursor.fetchone()
 
                     if user_row and user_row[0] and telegram_token and image_url:
                         chat_id = user_row[0]

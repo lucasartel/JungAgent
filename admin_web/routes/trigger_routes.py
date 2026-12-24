@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from admin_web.auth.middleware import require_master
 from typing import Dict
-from security_config import proactive_messages_enabled
+from security_config import allow_telegram_non_reply, proactive_messages_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +148,8 @@ async def trigger_proactive_messages(request: Request, admin: Dict = Depends(req
     """Aciona a verificação e envio de mensagens proativas manualmente"""
     if not proactive_messages_enabled():
         return {"status": "skipped", "message": "Proactive mode disabled in ENV variables"}
+    if not allow_telegram_non_reply("trigger_proactive_messages", logger):
+        return {"status": "skipped", "message": "Telegram non-reply outbound disabled"}
 
     logger.info("⚙️ GATILHO: Acionando Verificação de Mensagens Proativas")
     try:
