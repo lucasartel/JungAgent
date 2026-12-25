@@ -1072,7 +1072,12 @@ class JungianEngine:
         if is_admin:
             add(
                 "autobiography_and_meta",
-                self._build_autobiographical_profile_block(development_policy.get("state") or {}),
+                self._build_autobiographical_profile_block(
+                    development_policy.get("state") or {},
+                    agent_instance=scope.agent_instance,
+                    relation_id=scope.relation_id,
+                    user_id=str(user_id),
+                ),
             )
             try:
                 from world_consciousness import world_consciousness
@@ -1263,18 +1268,52 @@ class JungianEngine:
         self,
         development_state: Optional[Dict[str, Any]] = None,
         max_tokens: int = 900,
+        *,
+        agent_instance: Optional[str] = None,
+        relation_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> str:
-        configured_dir = os.getenv("AGENT_DIARY_DIR")
-        if configured_dir:
-            base_dir = configured_dir
-        else:
-            volume_root = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
-            if volume_root:
-                base_dir = os.path.join(volume_root, "agent")
-            elif os.path.exists("/data"):
-                base_dir = os.path.join("/data", "agent")
-            else:
-                base_dir = os.path.join(".", "data", "agent")
+        from agent_diary import _default_agent_dir, resolve_agent_diary_dir
+        from engines.will_scope import resolve_instance
+
+        db = getattr(self, "db", None)
+        bound_instance = getattr(db, "agent_instance", None)
+        if agent_instance is not None and bound_instance is not None and hasattr(db, "_db"):
+            if str(agent_instance).strip() != str(bound_instance).strip():
+                raise ValueError("agent_instance_authentication_mismatch")
+        effective_instance = resolve_instance(
+            agent_instance
+            or bound_instance
+            or os.getenv("AGENT_INSTANCE")
+            or getattr(Config, "AGENT_INSTANCE", None)
+        )
+        effective_relation = (
+            str(relation_id).strip()
+            if relation_id is not None and str(relation_id).strip()
+            else None
+        )
+        if user_id is not None:
+            from core.db.relation_scope import resolve_relation_query_scope
+
+            try:
+                scope = resolve_relation_query_scope(
+                    db,
+                    str(user_id),
+                    relation_id=effective_relation,
+                    agent_instance=effective_instance,
+                )
+            except ValueError:
+                return ""
+            if not scope.allowed:
+                return ""
+            effective_relation = scope.relation_id
+        base_dir = str(
+            resolve_agent_diary_dir(
+                _default_agent_dir(),
+                agent_instance=effective_instance,
+                relation_id=effective_relation,
+            )
+        )
         profile_path = os.path.join(base_dir, "profile.md")
         meta_path = os.path.join(base_dir, "profile_meta.json")
         if not os.path.exists(profile_path):

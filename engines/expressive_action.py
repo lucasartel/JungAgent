@@ -41,13 +41,18 @@ def _relation_scope(db: Any, user_id: str) -> Any:
     )
 
 
-def _resolve_agent_dir() -> Path:
-    volume = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
-    if volume:
-        return Path(volume) / "agent"
-    if os.path.exists("/data"):
-        return Path("/data") / "agent"
-    return Path(".") / "data" / "agent"
+def _resolve_agent_dir(
+    agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
+) -> Path:
+    from agent_diary import _default_agent_dir, resolve_agent_diary_dir
+    from engines.will_scope import resolve_instance
+
+    return resolve_agent_diary_dir(
+        _default_agent_dir(),
+        agent_instance=resolve_instance(agent_instance),
+        relation_id=relation_id,
+    )
 
 
 def _read_file(path: Path, limit: int = 5000) -> str:
@@ -86,7 +91,10 @@ def handle_compose_essay_draft(
     # elegivel (ou admin legado na quarentena).
     scope = _relation_scope(db, user_id).require_production()
 
-    agent_dir = _resolve_agent_dir()
+    agent_dir = _resolve_agent_dir(
+        getattr(db, "agent_instance", None),
+        relation_id=scope.relation_id,
+    )
     profile_text = _read_file(agent_dir / "profile.md", limit=4000)
     timeline_text = _read_file(agent_dir / "timeline.json", limit=3000)
     sessions = sorted((agent_dir / "sessions").glob("*.md"), reverse=True)[:3]
