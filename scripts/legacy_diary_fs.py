@@ -153,6 +153,27 @@ def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
+def write_bytes_no_overwrite(data: bytes, destination: Path) -> bool:
+    """Write ``data`` to a temp file, fsync, and link exclusively to ``destination``."""
+    fd, tmp_name = tempfile.mkstemp(prefix=".legacy_copy.", suffix=".tmp", dir=str(destination.parent))
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            dst.write(data)
+            dst.flush()
+            os.fsync(dst.fileno())
+        try:
+            os.link(tmp_name, str(destination))
+        except FileExistsError:
+            return False
+        _fsync_dir(destination.parent)
+        return True
+    finally:
+        try:
+            Path(tmp_name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("legacy_diary_temp_cleanup_failed path=%s error=%s", tmp_name, exc)
+
+
 def copy_file_no_overwrite(source: Path, destination: Path) -> bool:
     """Write ``source`` to a temp file, fsync, and link exclusively to ``destination``."""
     fd, tmp_name = tempfile.mkstemp(prefix=".legacy_copy.", suffix=".tmp", dir=str(destination.parent))
@@ -178,8 +199,11 @@ def copy_file_no_overwrite(source: Path, destination: Path) -> bool:
 def build_manifest_payload(
     *, instance: str, relation_id: str, user_id: str, status: str,
     migrated_at: str, updated_at: str, provenance: Dict[str, Any], files: List[Dict[str, Any]],
+    drop_conflicting_sources: bool = False,
+    conflicting_sources_omitted: Optional[List[str]] = None,
+    omissions: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    return {
+    payload: Dict[str, Any] = {
         "schema_version": 1,
         "status": status,
         "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
@@ -192,3 +216,8 @@ def build_manifest_payload(
         "db_provenance": provenance,
         "files": files,
     }
+    if drop_conflicting_sources or conflicting_sources_omitted or omissions:
+        payload["drop_conflicting_sources"] = bool(drop_conflicting_sources)
+        payload["conflicting_sources_omitted"] = list(conflicting_sources_omitted or [])
+        payload["omissions"] = list(omissions or [])
+    return payload

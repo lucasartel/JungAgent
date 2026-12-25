@@ -61,7 +61,13 @@ from scripts.legacy_diary_fs import (
     manifest_path,
     migration_lock,
     sha256_file,
+    write_bytes_no_overwrite as _write_bytes_no_overwrite,
     write_json_atomic,
+)
+from scripts.legacy_diary_sanitize import (
+    SanitizedFile,
+    plan_sanitized_files,
+    verify_sanitized_entry,
 )
 
 LEGACY_TOP_LEVEL_FILES = ("profile.md", "profile_meta.json", "timeline.json")
@@ -207,7 +213,8 @@ def _verify_source_provenance(
 
 
 def _execute_migration(
-    db: Any, root: Path, *, instance: str, relation_id: str, user_id: str, apply: bool
+    db: Any, root: Path, *, instance: str, relation_id: str, user_id: str,
+    apply: bool, drop_conflicting_sources: bool = False,
 ) -> Dict[str, Any]:
     dest_dir = resolve_agent_diary_dir(root, agent_instance=instance, relation_id=relation_id)
     mpath = manifest_path(root)
@@ -219,11 +226,17 @@ def _execute_migration(
     provenance = _verify_source_provenance(
         getattr(db, "conn", db), files, instance=instance, relation_id=relation_id, user_id=user_id
     )
-    if provenance["conflicts"]:
+    conflicting_handles = {item["source"] for item in provenance["conflicts"]}
+    if conflicting_handles and not drop_conflicting_sources:
         raise ValueError(
             "legacy_diary_source_provenance_conflict:"
             + ",".join(item["source"] for item in provenance["conflicts"])
         )
+    sanitized_plan: Dict[str, SanitizedFile] = (
+        plan_sanitized_files(files, conflicting_handles) if drop_conflicting_sources else {}
+    )
+    omissions = [san.to_omission_record() for san in sanitized_plan.values()]
+    omitted_sources = sorted({s for san in sanitized_plan.values() for s in san.omitted_sources})
 
     now = datetime.now(timezone.utc).isoformat()
     migrated_at = (existing_manifest.get("migrated_at") if existing_manifest else now) or now
@@ -232,6 +245,8 @@ def _execute_migration(
         claim = build_manifest_payload(
             instance=instance, relation_id=relation_id, user_id=user_id, status="in_progress",
             migrated_at=migrated_at, updated_at=now, provenance=provenance, files=[],
+            drop_conflicting_sources=drop_conflicting_sources,
+            conflicting_sources_omitted=omitted_sources, omissions=omissions,
         )
         try:
             create_manifest_exclusive(mpath, claim)
@@ -252,25 +267,40 @@ def _execute_migration(
         if apply:
             destination.parent.mkdir(parents=True, exist_ok=True)
         assert_within(destination, dest_dir, "legacy_diary_destination_outside_relation")
+        san = sanitized_plan.get(rel_path)
         source_hash = sha256_file(source)
+        expected_hash = san.destination_sha256 if san is not None else source_hash
         record: Dict[str, Any] = {
             "rel_path": rel_path,
             "source_path": str(source),
             "destination_path": str(destination),
-            "sha256": source_hash,
-            "bytes": source.stat().st_size,
+            "sha256": expected_hash,
+            "bytes": len(san.content) if san is not None else source.stat().st_size,
             "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
         }
+        if san is not None:
+            record.update({
+                "source_sha256": san.source_sha256,
+                "source_bytes": source.stat().st_size,
+                "sanitized": True,
+                "omitted_count": san.omitted_count,
+                "omitted_sources": san.omitted_sources,
+                "omitted_by_source": san.omitted_by_source,
+            })
         copied_now = False
         if apply and not destination.exists():
-            copied_now = _copy_file_no_overwrite(source, destination)
+            copied_now = (
+                _write_bytes_no_overwrite(san.content, destination)
+                if san is not None
+                else _copy_file_no_overwrite(source, destination)
+            )
         if copied_now:
             record["status"], record["copied_at"] = "copied", now
             totals["copied"] += 1
         elif destination.is_file():
             dest_hash = sha256_file(destination)
             record["copied_at"] = previous_files.get(rel_path, {}).get("copied_at") or now
-            if dest_hash == source_hash:
+            if dest_hash == expected_hash:
                 record["status"] = "identical"
                 totals["identical"] += 1
             else:
@@ -286,6 +316,8 @@ def _execute_migration(
         write_json_atomic(mpath, build_manifest_payload(
             instance=instance, relation_id=relation_id, user_id=user_id, status=final_status,
             migrated_at=migrated_at, updated_at=now, provenance=provenance, files=entries,
+            drop_conflicting_sources=drop_conflicting_sources,
+            conflicting_sources_omitted=omitted_sources, omissions=omissions,
         ))
         manifest_written = True
     return {
@@ -298,6 +330,9 @@ def _execute_migration(
         "destination_dir": str(dest_dir),
         "manifest_path": str(mpath),
         "manifest_written": manifest_written,
+        "drop_conflicting_sources": bool(drop_conflicting_sources),
+        "conflicting_sources_omitted": omitted_sources,
+        "omissions": omissions,
         "totals": totals,
         "db_provenance": provenance,
         "files": entries,
@@ -313,6 +348,7 @@ def migrate_legacy_agent_diary(
     user_id: str,
     apply: bool = False,
     confirm_legacy_owner: bool = False,
+    drop_conflicting_sources: bool = False,
 ) -> Dict[str, Any]:
     """Plan or execute an exclusive, proven-link copy of legacy root diary files."""
     if apply and not confirm_legacy_owner:
@@ -327,10 +363,12 @@ def migrate_legacy_agent_diary(
             raise ValueError(f"legacy_diary_symlink_rejected:{root}")
         with migration_lock(root):
             return _execute_migration(
-                db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user, apply=True
+                db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
+                apply=True, drop_conflicting_sources=drop_conflicting_sources,
             )
     return _execute_migration(
-        db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user, apply=apply
+        db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
+        apply=apply, drop_conflicting_sources=drop_conflicting_sources,
     )
 
 
@@ -348,24 +386,56 @@ def verify_legacy_agent_diary(
     clean_relation = _safe_path_segment(relation_id, "invalid_relation_id_path")
     clean_user = str(user_id).strip()
     root = Path(root_dir)
+    if root.is_symlink():
+        raise ValueError(f"legacy_diary_symlink_rejected:{root}")
     dest_dir = resolve_agent_diary_dir(root, agent_instance=clean_instance, relation_id=clean_relation)
     existing_manifest = load_existing_manifest(manifest_path(root))
-    check_manifest_claim(
+    manifest_files = check_manifest_claim(
         existing_manifest, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
     )
     manifest_status = str(existing_manifest.get("status") or "in_progress") if existing_manifest else None
+    manifest_drop = bool(existing_manifest and existing_manifest.get("drop_conflicting_sources"))
+    manifest_omitted = set((existing_manifest or {}).get("conflicting_sources_omitted") or [])
+    manifest_omissions = {
+        str(item["rel_path"]): item
+        for item in ((existing_manifest or {}).get("omissions") or [])
+        if isinstance(item, dict) and item.get("rel_path")
+    }
     files = _discover_legacy_files(root)
+    has_sanitized = any(bool(e.get("sanitized")) for e in manifest_files.values())
+    live_conflicts: set[str] = set()
+    if has_sanitized:
+        prov = _verify_source_provenance(
+            getattr(db, "conn", db), files, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
+        )
+        live_conflicts = {item["source"] for item in prov["conflicts"]}
     missing: List[str] = []
     mismatches: List[str] = []
+    sanitized_verified = 0
     for rel_path, source in files:
         destination = dest_dir / rel_path
         assert_no_symlink_in_path(destination, root)
         if not destination.is_file():
             missing.append(rel_path)
+            continue
+        entry = manifest_files.get(rel_path) or {}
+        if entry.get("sanitized"):
+            ok_san = verify_sanitized_entry(
+                rel_path=rel_path, source_bytes=source.read_bytes(),
+                source_sha256=sha256_file(source), destination_sha256=sha256_file(destination),
+                entry=entry, audit=manifest_omissions.get(rel_path) or {},
+                manifest_drop=manifest_drop, manifest_omitted=manifest_omitted,
+                live_conflicts=live_conflicts,
+            )
+            if not ok_san:
+                mismatches.append(rel_path)
+                continue
+            sanitized_verified += 1
         elif sha256_file(source) != sha256_file(destination):
             mismatches.append(rel_path)
     return {
         "checked": len(files),
+        "sanitized_verified": sanitized_verified,
         "missing": missing,
         "mismatches": mismatches,
         "manifest_present": existing_manifest is not None,
@@ -389,6 +459,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--user-id", required=True)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm-legacy-owner", action="store_true")
+    parser.add_argument("--drop-conflicting-sources", action="store_true")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args(argv)
     db_path = args.db_path
@@ -407,6 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         report = migrate_legacy_agent_diary(
             conn, args.root_dir, instance=args.instance, relation_id=args.relation_id, user_id=args.user_id,
             apply=args.apply, confirm_legacy_owner=args.confirm_legacy_owner,
+            drop_conflicting_sources=args.drop_conflicting_sources,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if report["totals"]["conflict"] else 0
