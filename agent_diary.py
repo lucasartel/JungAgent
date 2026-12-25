@@ -254,6 +254,8 @@ class AgentDiaryWriter:
                     self.db,
                     cycle_id=cycle_id,
                     base_dir=self.base_dir,
+                    user_id=self.user_id,
+                    relation_id=self.relation_id,
                     force=False,
                     use_llm=development_use_llm,
                 )

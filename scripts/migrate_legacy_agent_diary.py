@@ -167,6 +167,7 @@ def _verify_source_provenance(
     checked = matched = 0
     missing_rows: List[str] = []
     skipped_tables: List[str] = []
+    unverified_rows: List[Dict[str, Any]] = []
     conflicts: List[Dict[str, Any]] = []
     for kind in sorted(refs):
         table, user_col, inst_col, rel_col = _SOURCE_TABLE_MAP[kind]
@@ -195,6 +196,9 @@ def _verify_source_provenance(
                         reasons.append(f"{tag}:{val}")
             if reasons:
                 conflicts.append({"source": f"{kind}#{row_id}", "table": table, "reasons": reasons})
+            elif user_col and (user_col not in row or not str(row[user_col] or "").strip()):
+                reason = "user_column_missing" if user_col not in row else "user_id_empty"
+                unverified_rows.append({"source": f"{kind}#{row_id}", "table": table, "reason": reason})
             else:
                 matched += 1
     return {
@@ -202,8 +206,20 @@ def _verify_source_provenance(
         "matched": matched,
         "missing_rows": missing_rows,
         "skipped_tables": skipped_tables,
+        "unverified_rows": unverified_rows,
         "conflicts": conflicts,
     }
+
+
+def _provenance_gaps(provenance: Dict[str, Any]) -> List[str]:
+    gaps: List[str] = []
+    for table in provenance.get("skipped_tables") or []:
+        gaps.append(f"table_missing:{table}")
+    for source in provenance.get("missing_rows") or []:
+        gaps.append(f"row_missing:{source}")
+    for item in provenance.get("unverified_rows") or []:
+        gaps.append(f"{item['reason']}:{item['source']}")
+    return gaps
 
 
 def _execute_migration(
@@ -224,6 +240,9 @@ def _execute_migration(
             "legacy_diary_source_provenance_conflict:"
             + ",".join(item["source"] for item in provenance["conflicts"])
         )
+    gaps = _provenance_gaps(provenance)
+    if apply and gaps:
+        raise ValueError("legacy_diary_source_provenance_unverified:" + ",".join(gaps))
 
     now = datetime.now(timezone.utc).isoformat()
     migrated_at = (existing_manifest.get("migrated_at") if existing_manifest else now) or now
@@ -281,7 +300,7 @@ def _execute_migration(
             totals["would_copy"] += 1
         entries.append(record)
 
-    final_status = "dry_run" if not apply else ("conflict" if totals["conflict"] else "complete")
+    final_status = ("unverified" if gaps else "dry_run") if not apply else ("conflict" if totals["conflict"] else "complete")
     if apply and entries:
         write_json_atomic(mpath, build_manifest_payload(
             instance=instance, relation_id=relation_id, user_id=user_id, status=final_status,
@@ -348,6 +367,8 @@ def verify_legacy_agent_diary(
     clean_relation = _safe_path_segment(relation_id, "invalid_relation_id_path")
     clean_user = str(user_id).strip()
     root = Path(root_dir)
+    if root.is_symlink():
+        raise ValueError(f"legacy_diary_symlink_rejected:{root}")
     dest_dir = resolve_agent_diary_dir(root, agent_instance=clean_instance, relation_id=clean_relation)
     existing_manifest = load_existing_manifest(manifest_path(root))
     check_manifest_claim(
@@ -409,7 +430,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             apply=args.apply, confirm_legacy_owner=args.confirm_legacy_owner,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 1 if report["totals"]["conflict"] else 0
+        return 1 if (report["totals"]["conflict"] or report["status"] == "unverified") else 0
     finally:
         conn.close()
 

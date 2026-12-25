@@ -147,11 +147,17 @@ class NarrativeDevelopmentEvaluator:
         base_dir: Optional[os.PathLike[str] | str] = None,
         *,
         user_id: str = ADMIN_USER_ID,
+        relation_id: Optional[str] = None,
     ) -> None:
         self.db = db_connection
         self.conn = getattr(db_connection, "conn", db_connection)
         self.base_dir = Path(base_dir) if base_dir else _default_agent_dir()
-        self.user_id = user_id
+        self.user_id = str(user_id).strip() if user_id is not None else ADMIN_USER_ID
+        self.relation_id = (
+            str(relation_id).strip()
+            if relation_id is not None and str(relation_id).strip()
+            else None
+        )
 
     def evaluate(
         self,
@@ -499,7 +505,7 @@ Eventos:
         """
         from core.db.agent_development import _development_scope
 
-        return _development_scope(self.db, self.user_id)
+        return _development_scope(self.db, self.user_id, self.relation_id)
 
     def _get_or_create_state(self) -> Dict[str, Any]:
         from core.db.agent_development import _adopt_legacy_state
@@ -612,10 +618,17 @@ def evaluate_agent_development(
     cycle_id: Optional[str] = None,
     base_dir: Optional[os.PathLike[str] | str] = None,
     *,
+    user_id: Optional[str] = None,
+    relation_id: Optional[str] = None,
     force: bool = False,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
-    return NarrativeDevelopmentEvaluator(db_connection, base_dir=base_dir).evaluate(
+    return NarrativeDevelopmentEvaluator(
+        db_connection,
+        base_dir=base_dir,
+        user_id=ADMIN_USER_ID if user_id is None else user_id,
+        relation_id=relation_id,
+    ).evaluate(
         cycle_id=cycle_id,
         force=force,
         use_llm=use_llm,

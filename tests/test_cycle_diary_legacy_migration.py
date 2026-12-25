@@ -115,6 +115,12 @@ def _register(db: _MigrationTestDB, rel_id: str, *, instance: str, user_id: str,
     db.conn.commit()
 
 
+def _seed_owner_rows(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO conversations (id, user_id, agent_instance, relation_id, timestamp, user_input, ai_response, platform) VALUES (1, 'admin-main', 'jung_v1', NULL, '2026-12-20T10:00:00', 'HIST-CONV', 'HIST-RESP', 'telegram')")
+    conn.execute("INSERT INTO agent_development (id, user_id, agent_instance, relation_id, phase, total_interactions) VALUES (1, 'admin-main', 'jung_v1', NULL, 2, 10)")
+    conn.commit()
+
+
 def _seed_legacy_root(root: Path) -> None:
     (root / "sessions").mkdir(parents=True, exist_ok=True)
     (root / "profile.md").write_text(
@@ -166,22 +172,7 @@ def test_proven_legacy_migration_keeps_owner_continuity_and_blocks_other_relatio
     _register(base_db, "rel-owner", instance="jung_v1", user_id="admin-main")
     _register(base_db, "rel-other", instance="jung_v1", user_id="other-user")
 
-    conn.execute(
-        """
-        INSERT INTO conversations
-            (id, user_id, agent_instance, relation_id, timestamp, user_input, ai_response, platform)
-        VALUES (1, 'admin-main', 'jung_v1', NULL, '2026-12-20T10:00:00',
-                'HIST-CONV', 'HIST-RESP', 'telegram')
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO agent_development
-            (id, user_id, agent_instance, relation_id, phase, total_interactions)
-        VALUES (1, 'admin-main', 'jung_v1', NULL, 2, 10)
-        """
-    )
-    conn.commit()
+    _seed_owner_rows(conn)
     _seed_legacy_root(root)
 
     owner_db = _MigrationTestDB(conn, agent_instance="jung_v1", resolved_relation="rel-owner")
@@ -363,6 +354,7 @@ def test_migration_rejects_symlinks_and_preserves_destination_conflicts(monkeypa
     conn = _setup_db(tmp_path)
     db = _MigrationTestDB(conn, agent_instance="jung_v1")
     _register(db, "rel-owner", instance="jung_v1", user_id="admin-main")
+    _seed_owner_rows(conn)
     _seed_legacy_root(root)
 
     # Pre-existing differing destination file must never be overwritten.
@@ -444,14 +436,7 @@ def test_migration_two_relations_same_instance_single_claim_lock(monkeypatch, tm
     db = _MigrationTestDB(conn, agent_instance="jung_v1")
     _register(db, "rel-a", instance="jung_v1", user_id="admin-main")
     _register(db, "rel-b", instance="jung_v1", user_id="second-admin")
-    conn.execute(
-        """
-        INSERT INTO conversations
-            (id, user_id, agent_instance, relation_id, timestamp, user_input, ai_response, platform)
-        VALUES (1, 'admin-main', 'jung_v1', NULL, '2026-12-20T10:00:00', 'X', 'Y', 'telegram')
-        """
-    )
-    conn.commit()
+    _seed_owner_rows(conn)
     _seed_legacy_root(root)
 
     res = migrate_legacy_agent_diary(
