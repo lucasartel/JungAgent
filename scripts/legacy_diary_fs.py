@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from scripts.legacy_diary_attest import validate_attestation_record
+
 logger = logging.getLogger(__name__)
 
 ORIGIN_CLASS_MIGRATED_LEGACY = "migrated_legacy_root"
@@ -274,6 +276,13 @@ def validate_manifest_integrity(
         errors.append("manifest_omitted_sources_mismatch")
     if (sanitized_paths or omissions_map or omitted_set) and not manifest_drop:
         errors.append("manifest_sanitized_without_drop_flag")
+    if "pre_multiinstance_attestation" in existing:
+        errors.extend(
+            validate_attestation_record(
+                existing.get("pre_multiinstance_attestation"),
+                expected_instance=str(existing.get("agent_instance") or "").strip() or None,
+            )
+        )
     return files_map, omissions_map, omitted_set, errors
 
 
@@ -360,6 +369,7 @@ def build_manifest_payload(
     drop_conflicting_sources: bool = False,
     conflicting_sources_omitted: Optional[List[str]] = None,
     omissions: Optional[List[Dict[str, Any]]] = None,
+    pre_multiinstance_attestation: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "schema_version": 1,
@@ -378,4 +388,6 @@ def build_manifest_payload(
         payload["drop_conflicting_sources"] = bool(drop_conflicting_sources)
         payload["conflicting_sources_omitted"] = list(conflicting_sources_omitted or [])
         payload["omissions"] = list(omissions or [])
+    if pre_multiinstance_attestation is not None:
+        payload["pre_multiinstance_attestation"] = dict(pre_multiinstance_attestation)
     return payload

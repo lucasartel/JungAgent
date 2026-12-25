@@ -46,6 +46,13 @@ from agent_diary import (
 )
 from core.db.relation_scope import relations_api
 from core.db.relations import assert_relation_eligible
+from scripts.legacy_diary_attest import (
+    VALID_CUTOFF_SOURCE_TABLES,
+    compare_live_attestation,
+    find_pre_cutoff_foreign_activity,
+    prepare_attestation_context,
+    summarize_attestation,
+)
 from scripts.legacy_diary_fs import (
     LOCK_FILENAME,
     MANIFEST_FILENAME,
@@ -169,6 +176,8 @@ def _verify_source_provenance(
     instance: str,
     relation_id: str,
     user_id: str,
+    attestation_cutoff_dt: Optional[datetime] = None,
+    attested_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     refs: Dict[str, set[int]] = {}
     for snap in snapshots:
@@ -211,6 +220,8 @@ def _verify_source_provenance(
                 table_cache=table_cache,
                 result_cache=result_cache,
                 visiting=visiting,
+                attestation_cutoff_dt=attestation_cutoff_dt,
+                attested_map=attested_map,
             )
             if status == "missing_row":
                 missing_rows.append(handle)
@@ -244,6 +255,7 @@ def _provenance_gaps(provenance: Dict[str, Any]) -> List[str]:
 def _execute_migration(
     db: Any, root: Path, *, instance: str, relation_id: str, user_id: str,
     apply: bool, drop_conflicting_sources: bool = False,
+    attest_pre_multiinstance_owner: bool = False,
 ) -> Dict[str, Any]:
     dest_dir = resolve_agent_diary_dir(root, agent_instance=instance, relation_id=relation_id)
     mpath = manifest_path(root)
@@ -251,10 +263,65 @@ def _execute_migration(
     previous_files = check_manifest_claim(
         existing_manifest, instance=instance, relation_id=relation_id, user_id=user_id
     )
+    conn = getattr(db, "conn", db)
+    has_prior_att = bool(existing_manifest is not None and "pre_multiinstance_attestation" in existing_manifest)
+    prior_att = existing_manifest.get("pre_multiinstance_attestation") if has_prior_att else None
+    if apply and has_prior_att and not attest_pre_multiinstance_owner:
+        raise ValueError("legacy_diary_attestation_flag_required_on_resume")
+    cutoff_iso: Optional[str] = None
+    cutoff_dt: Optional[datetime] = None
+    cutoff_source_table: Optional[str] = None
+    cutoff_source_id: Optional[str] = None
+    attested_map: Optional[Dict[str, str]] = None
+    if attest_pre_multiinstance_owner:
+        cutoff_iso, cutoff_dt, cutoff_source_table, cutoff_source_id, attested_map, _ = prepare_attestation_context(
+            conn, canonical_instance=instance, prior_attestation=prior_att,
+            has_prior_attestation=has_prior_att, require_match=True,
+        )
     snapshots = read_legacy_snapshots(_discover_legacy_files(root))
     provenance = _verify_source_provenance(
-        getattr(db, "conn", db), snapshots, instance=instance, relation_id=relation_id, user_id=user_id
+        conn, snapshots, instance=instance, relation_id=relation_id, user_id=user_id,
+        attestation_cutoff_dt=cutoff_dt, attested_map=attested_map,
     )
+    attestation_record: Optional[Dict[str, Any]] = None
+    if attest_pre_multiinstance_owner:
+        clean_source_table = str(cutoff_source_table or "").strip()
+        clean_source_id = str(cutoff_source_id or "").strip()
+        if (
+            not cutoff_iso
+            or cutoff_dt is None
+            or clean_source_table not in VALID_CUTOFF_SOURCE_TABLES
+            or not clean_source_id
+            or attested_map is None
+        ):
+            raise ValueError("legacy_diary_attestation_context_incomplete")
+        foreign_errors = find_pre_cutoff_foreign_activity(
+            conn,
+            canonical_instance=instance,
+            cutoff_dt=cutoff_dt,
+        )
+        if foreign_errors:
+            raise ValueError(
+                "legacy_diary_attestation_foreign_pre_cutoff:" + ",".join(foreign_errors)
+            )
+        if has_prior_att:
+            mismatch_errors = compare_live_attestation(
+                manifest_attestation=prior_att, canonical_instance=instance,
+                live_iso=cutoff_iso, live_dt=cutoff_dt,
+                live_source_table=clean_source_table, live_source_id=clean_source_id,
+                live_attested_map=attested_map,
+            )
+            if mismatch_errors:
+                raise ValueError("legacy_diary_attestation_mismatch:" + ",".join(mismatch_errors))
+        attestation_record = summarize_attestation(
+            canonical_instance=instance,
+            cutoff_iso=cutoff_iso,
+            cutoff_source_table=clean_source_table,
+            cutoff_source_id=clean_source_id,
+            attested_map=attested_map,
+        )
+        provenance["attested_total"] = attestation_record["attested_total"]
+        provenance["attested_by_table"] = attestation_record["attested_by_table"]
     conflicting_handles = {item["source"] for item in provenance["conflicts"]}
     if conflicting_handles and not drop_conflicting_sources:
         raise ValueError(
@@ -280,6 +347,7 @@ def _execute_migration(
             migrated_at=migrated_at, updated_at=now, provenance=provenance, files=[],
             drop_conflicting_sources=drop_conflicting_sources,
             conflicting_sources_omitted=omitted_sources, omissions=omissions,
+            pre_multiinstance_attestation=attestation_record,
         )
         try:
             create_manifest_exclusive(mpath, claim)
@@ -339,6 +407,7 @@ def _execute_migration(
             migrated_at=migrated_at, updated_at=now, provenance=provenance, files=entries,
             drop_conflicting_sources=drop_conflicting_sources,
             conflicting_sources_omitted=omitted_sources, omissions=omissions,
+            pre_multiinstance_attestation=attestation_record,
         ))
         manifest_written = True
     return {
@@ -354,6 +423,7 @@ def _execute_migration(
         "drop_conflicting_sources": bool(drop_conflicting_sources),
         "conflicting_sources_omitted": omitted_sources,
         "omissions": omissions,
+        "pre_multiinstance_attestation": attestation_record,
         "totals": totals,
         "db_provenance": provenance,
         "files": entries,
@@ -370,8 +440,11 @@ def migrate_legacy_agent_diary(
     apply: bool = False,
     confirm_legacy_owner: bool = False,
     drop_conflicting_sources: bool = False,
+    attest_pre_multiinstance_owner: bool = False,
 ) -> Dict[str, Any]:
     """Plan or execute an exclusive, proven-link copy of legacy root diary files."""
+    if attest_pre_multiinstance_owner and not confirm_legacy_owner:
+        raise ValueError("legacy_diary_attestation_requires_confirmation")
     if apply and not confirm_legacy_owner:
         raise ValueError("legacy_diary_confirmation_required")
     clean_instance = str(instance or "").strip() or _canonical_root_instance()
@@ -386,10 +459,12 @@ def migrate_legacy_agent_diary(
             return _execute_migration(
                 db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
                 apply=True, drop_conflicting_sources=drop_conflicting_sources,
+                attest_pre_multiinstance_owner=attest_pre_multiinstance_owner,
             )
     return _execute_migration(
         db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
         apply=apply, drop_conflicting_sources=drop_conflicting_sources,
+        attest_pre_multiinstance_owner=attest_pre_multiinstance_owner,
     )
 
 
@@ -417,11 +492,51 @@ def verify_legacy_agent_diary(
     snapshots = read_legacy_snapshots(_discover_legacy_files(root))
 
     def _check_provenance() -> Tuple[set[str], List[str]]:
+        conn = getattr(db, "conn", db)
+        manifest_att = existing_manifest.get("pre_multiinstance_attestation") if existing_manifest else None
+        live_iso = live_source_table = live_source_id = None
+        live_dt: Optional[datetime] = None
+        live_attested_map: Optional[Dict[str, str]] = None
+        att_errors: List[str] = []
+        if manifest_att is not None:
+            if isinstance(manifest_att, dict):
+                live_iso, live_dt, live_source_table, live_source_id, live_attested_map, att_errors = prepare_attestation_context(
+                    conn, canonical_instance=clean_instance, prior_attestation=manifest_att,
+                    has_prior_attestation=True, require_match=False,
+                )
+            else:
+                att_errors = ["manifest_attestation_invalid"]
         prov = _verify_source_provenance(
-            getattr(db, "conn", db), snapshots,
-            instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
+            conn, snapshots, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
+            attestation_cutoff_dt=live_dt, attested_map=live_attested_map,
         )
-        return {item["source"] for item in prov["conflicts"]}, _provenance_gaps(prov)
+        if isinstance(manifest_att, dict) and live_dt is not None:
+            clean_table = str(live_source_table or "").strip()
+            clean_id = str(live_source_id or "").strip()
+            if (
+                not live_iso
+                or clean_table not in VALID_CUTOFF_SOURCE_TABLES
+                or not clean_id
+                or live_attested_map is None
+            ):
+                att_errors.append("legacy_diary_attestation_context_incomplete")
+            else:
+                foreign_errors = find_pre_cutoff_foreign_activity(
+                    conn,
+                    canonical_instance=clean_instance,
+                    cutoff_dt=live_dt,
+                )
+                att_errors.extend(
+                    f"legacy_diary_attestation_foreign_pre_cutoff:{err}"
+                    for err in foreign_errors
+                )
+                att_errors.extend(compare_live_attestation(
+                    manifest_attestation=manifest_att, canonical_instance=clean_instance,
+                    live_iso=live_iso, live_dt=live_dt,
+                    live_source_table=clean_table, live_source_id=clean_id,
+                    live_attested_map=live_attested_map,
+                ))
+        return {item["source"] for item in prov["conflicts"]}, att_errors + _provenance_gaps(prov)
 
     return verify_manifest_and_snapshots(
         root=root, dest_dir=dest_dir, existing_manifest=existing_manifest,
@@ -446,6 +561,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm-legacy-owner", action="store_true")
     parser.add_argument("--drop-conflicting-sources", action="store_true")
+    parser.add_argument("--attest-pre-multiinstance-owner", action="store_true")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args(argv)
     db_path = args.db_path
@@ -456,6 +572,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     conn = _open_sqlite(db_path)
     try:
         if args.verify:
+            if args.attest_pre_multiinstance_owner:
+                raise ValueError("legacy_diary_verify_does_not_accept_attestation_flag")
             report = verify_legacy_agent_diary(
                 conn, args.root_dir, instance=args.instance, relation_id=args.relation_id, user_id=args.user_id
             )
@@ -465,6 +583,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             conn, args.root_dir, instance=args.instance, relation_id=args.relation_id, user_id=args.user_id,
             apply=args.apply, confirm_legacy_owner=args.confirm_legacy_owner,
             drop_conflicting_sources=args.drop_conflicting_sources,
+            attest_pre_multiinstance_owner=args.attest_pre_multiinstance_owner,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if (report["totals"]["conflict"] or report["status"] == "unverified") else 0
