@@ -109,7 +109,12 @@ Responda ESTRITAMENTE em JSON valido:
   "philosophical_framework": "{philosophical_framework}"
 }}
 """
-        raw_response = get_llm_response(prompt, temperature=0.7, max_tokens=1500)
+        raw_response = get_llm_response(
+            prompt,
+            temperature=0.7,
+            max_tokens=3000,
+            reasoning_effort="low",
+        )
 
         cleaned = (raw_response or "").strip()
         if cleaned.startswith("```json"):
@@ -132,6 +137,11 @@ Responda ESTRITAMENTE em JSON valido:
                 except Exception:
                     pass
         if not data:
+            logger.warning(
+                "EssayEngine: JSON parsing failed cycle_id=%s response_chars=%s",
+                cycle_id,
+                len(raw_response or ""),
+            )
             return {
                 "status": "parsing_failed",
                 "raw_text": raw_response
@@ -157,9 +167,17 @@ Responda ESTRITAMENTE em JSON valido:
                     philosophical_framework=framework,
                 )
             except Exception as exc:
-                logger.warning("EssayEngine: save error: %s", exc)
+                logger.warning(
+                    "EssayEngine: save error cycle_id=%s error_type=%s",
+                    cycle_id,
+                    type(exc).__name__,
+                )
 
         if essay_id == 0:
+            logger.warning(
+                "EssayEngine: essay not persisted cycle_id=%s",
+                cycle_id,
+            )
             return {
                 "status": "failure"
             }
