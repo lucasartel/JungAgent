@@ -1,0 +1,194 @@
+"""Filesystem locking, durable single-claim manifest, and no-overwrite copy helpers.
+
+Used by ``scripts/migrate_legacy_agent_diary.py`` to keep legacy ``jung_v1``
+root diary migration safe across concurrent processes and crash recovery.
+"""
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+logger = logging.getLogger(__name__)
+
+ORIGIN_CLASS_MIGRATED_LEGACY = "migrated_legacy_root"
+MANIFEST_FILENAME = "legacy_diary_migration_manifest.json"
+LOCK_FILENAME = ".legacy_diary_migration.lock"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def manifest_path(root_dir: Path) -> Path:
+    return root_dir / MANIFEST_FILENAME
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    fd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def migration_lock(root_dir: Path) -> Iterator[None]:
+    """Serialize apply runs across processes using an advisory flock."""
+    lock_path = root_dir / LOCK_FILENAME
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"legacy_diary_symlink_rejected:{lock_path}") from exc
+        raise
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            logger.warning("legacy_diary_unlock_failed path=%s error=%s", lock_path, exc)
+        os.close(fd)
+
+
+def assert_no_symlink_in_path(path: Path, stop_at: Path) -> None:
+    current = path
+    while True:
+        if current.is_symlink():
+            raise ValueError(f"legacy_diary_symlink_rejected:{current}")
+        if current == stop_at or current.parent == current:
+            break
+        current = current.parent
+
+
+def assert_within(path: Path, root: Path, error_code: str) -> None:
+    resolved_root = root.resolve()
+    resolved_path = path.resolve()
+    if resolved_path != resolved_root and resolved_root not in resolved_path.parents:
+        raise ValueError(f"{error_code}:{path}")
+
+
+def load_existing_manifest(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"legacy_diary_symlink_rejected:{path}") from exc
+        raise
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception as exc:
+        raise ValueError(f"legacy_diary_manifest_invalid:{path}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"legacy_diary_manifest_invalid:{path}")
+    return data
+
+
+def check_manifest_claim(
+    existing: Optional[Dict[str, Any]], *, instance: str, relation_id: str, user_id: str
+) -> Dict[str, Dict[str, Any]]:
+    if existing is None:
+        return {}
+    if (
+        str(existing.get("agent_instance") or "").strip() != instance
+        or str(existing.get("relation_id") or "").strip() != relation_id
+        or str(existing.get("participant_user_id") or "").strip() != user_id
+    ):
+        raise ValueError("legacy_diary_already_claimed_by_other_relation")
+    return {
+        str(e["rel_path"]): e
+        for e in (existing.get("files") or [])
+        if isinstance(e, dict) and e.get("rel_path")
+    }
+
+
+def create_manifest_exclusive(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically claim the root manifest before copying any file."""
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"legacy_diary_symlink_rejected:{path}") from exc
+        raise
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _fsync_dir(path.parent)
+
+
+def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".legacy_diary_manifest.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        try:
+            Path(tmp_name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("legacy_diary_temp_cleanup_failed path=%s error=%s", tmp_name, exc)
+        raise
+
+
+def copy_file_no_overwrite(source: Path, destination: Path) -> bool:
+    """Write ``source`` to a temp file, fsync, and link exclusively to ``destination``."""
+    fd, tmp_name = tempfile.mkstemp(prefix=".legacy_copy.", suffix=".tmp", dir=str(destination.parent))
+    try:
+        with os.fdopen(fd, "wb") as dst, source.open("rb") as src:
+            while chunk := src.read(65536):
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        try:
+            os.link(tmp_name, str(destination))
+        except FileExistsError:
+            return False
+        _fsync_dir(destination.parent)
+        return True
+    finally:
+        try:
+            Path(tmp_name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("legacy_diary_temp_cleanup_failed path=%s error=%s", tmp_name, exc)
+
+
+def build_manifest_payload(
+    *, instance: str, relation_id: str, user_id: str, status: str,
+    migrated_at: str, updated_at: str, provenance: Dict[str, Any], files: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "status": status,
+        "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
+        "agent_instance": instance,
+        "relation_id": relation_id,
+        "participant_user_id": user_id,
+        "confirmed_by_operator": True,
+        "migrated_at": migrated_at,
+        "updated_at": updated_at,
+        "db_provenance": provenance,
+        "files": files,
+    }

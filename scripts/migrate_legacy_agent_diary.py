@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Safe, explicit migration for legacy root ``jung_v1`` diary files.
 
-Follows the repository's C12c4 "copy + manifest, originals untouched" pattern
+Follows the C12c4 "copy + manifest, originals untouched" pattern
 (``scripts/migrate_legacy_user_data.py``). When a Relation is active on
 ``jung_v1``, runtime code isolates files under
 ``<root>/instances/<instance>/relations/<relation_id>/`` and never attributes
@@ -12,31 +12,24 @@ Guards:
 - Requires explicit ``--relation-id`` and ``--user-id`` (no auto-selection).
 - Accepts only ``DEFAULT_AGENT_INSTANCE`` (canonical root instance).
 - Verifies ``agent_relations`` ownership and eligibility (active + granted).
-- Scans ``source#id`` handles in legacy files and aborts before copying on any
-  SQLite conflict (different user, instance, or Relation).
-- Rejects symlinks and path traversal on source and destination.
-- Writes an atomic single-claim ``legacy_diary_migration_manifest.json`` so a
-  second Relation cannot claim the same root. Re-runs for the same owner are
-  idempotent and never overwrite conflicting destination files.
+- Scans ``source#id`` handles in legacy files and aborts before claiming or
+  copying on any SQLite conflict (different user, instance, or Relation).
+- Rejects symlinks (``O_NOFOLLOW``) and path traversal on source and destination.
+- Under an exclusive cross-process ``flock``, durably creates the single-claim
+  ``legacy_diary_migration_manifest.json`` (``O_CREAT | O_EXCL`` + ``fsync``)
+  with ``status="in_progress"`` BEFORE copying any file. A concurrent or later
+  run for another Relation fails closed without copying a byte; re-running for
+  the same owner resumes safely after interruption.
+- Copies via temp file + ``fsync`` + ``os.link`` (never overwrites).
 - Originals in ``<root>`` are never modified or deleted.
-
-Usage:
-    python scripts/migrate_legacy_agent_diary.py --relation-id REL --user-id UID
-    python scripts/migrate_legacy_agent_diary.py --relation-id REL --user-id UID --apply --confirm-legacy-owner
-    python scripts/migrate_legacy_agent_diary.py --relation-id REL --user-id UID --verify
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import logging
-import os
 import re
-import shutil
 import sqlite3
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -54,17 +47,29 @@ from agent_diary import (
 )
 from core.db.relation_scope import relations_api
 from core.db.relations import assert_relation_eligible
+from scripts.legacy_diary_fs import (
+    LOCK_FILENAME,
+    MANIFEST_FILENAME,
+    ORIGIN_CLASS_MIGRATED_LEGACY,
+    assert_no_symlink_in_path,
+    assert_within,
+    build_manifest_payload,
+    check_manifest_claim,
+    copy_file_no_overwrite as _copy_file_no_overwrite,
+    create_manifest_exclusive,
+    load_existing_manifest,
+    manifest_path,
+    migration_lock,
+    sha256_file,
+    write_json_atomic,
+)
 
-logger = logging.getLogger(__name__)
-ORIGIN_CLASS_MIGRATED_LEGACY = "migrated_legacy_root"
-MANIFEST_FILENAME = "legacy_diary_migration_manifest.json"
 LEGACY_TOP_LEVEL_FILES = ("profile.md", "profile_meta.json", "timeline.json")
 
 _SOURCE_REF_PARSE_RE = re.compile(
     r"\b(loop|conversation|dream|will|meta|rumination_insight|work_run|"
     r"work_ticket|work_delivery|hobby_artifact|agent_development)#(\d+)\b"
 )
-# Source handle -> (table, user_col, instance_col, relation_col)
 _SOURCE_TABLE_MAP: Dict[str, Tuple[str, Optional[str], Optional[str], Optional[str]]] = {
     "conversation": ("conversations", "user_id", "agent_instance", "relation_id"),
     "dream": ("agent_dreams", "user_id", "agent_instance", "origin_relation_id"),
@@ -80,39 +85,9 @@ _SOURCE_TABLE_MAP: Dict[str, Tuple[str, Optional[str], Optional[str], Optional[s
 }
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def manifest_path(root_dir: Path) -> Path:
-    return root_dir / MANIFEST_FILENAME
-
-
-def _assert_no_symlink_in_path(path: Path, stop_at: Path) -> None:
-    current = path
-    while True:
-        if current.is_symlink():
-            raise ValueError(f"legacy_diary_symlink_rejected:{current}")
-        if current == stop_at or current.parent == current:
-            break
-        current = current.parent
-
-
-def _assert_within(path: Path, root: Path, error_code: str) -> None:
-    resolved_root = root.resolve()
-    resolved_path = path.resolve()
-    if resolved_path != resolved_root and resolved_root not in resolved_path.parents:
-        raise ValueError(f"{error_code}:{path}")
-
-
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
-        (table_name,),
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1", (table_name,)
     ).fetchone() is not None
 
 
@@ -155,7 +130,7 @@ def _discover_legacy_files(root_dir: Path) -> List[Tuple[str, Path]]:
         if candidate.is_symlink():
             raise ValueError(f"legacy_diary_symlink_rejected:{candidate}")
         if candidate.is_file():
-            _assert_within(candidate, root_dir, "legacy_diary_source_outside_root")
+            assert_within(candidate, root_dir, "legacy_diary_source_outside_root")
             found.append((name, candidate))
     sessions_dir = root_dir / "sessions"
     if sessions_dir.is_symlink():
@@ -165,7 +140,7 @@ def _discover_legacy_files(root_dir: Path) -> List[Tuple[str, Path]]:
             if entry.is_symlink():
                 raise ValueError(f"legacy_diary_symlink_rejected:{entry}")
             if entry.is_file() and entry.suffix == ".md":
-                _assert_within(entry, root_dir, "legacy_diary_source_outside_root")
+                assert_within(entry, root_dir, "legacy_diary_source_outside_root")
                 found.append((f"sessions/{entry.name}", entry))
     return found
 
@@ -231,53 +206,102 @@ def _verify_source_provenance(
     }
 
 
-def _load_existing_manifest(path: Path) -> Optional[Dict[str, Any]]:
-    if path.is_symlink():
-        raise ValueError(f"legacy_diary_symlink_rejected:{path}")
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise ValueError(f"legacy_diary_manifest_invalid:{path}") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"legacy_diary_manifest_invalid:{path}")
-    return data
+def _execute_migration(
+    db: Any, root: Path, *, instance: str, relation_id: str, user_id: str, apply: bool
+) -> Dict[str, Any]:
+    dest_dir = resolve_agent_diary_dir(root, agent_instance=instance, relation_id=relation_id)
+    mpath = manifest_path(root)
+    existing_manifest = load_existing_manifest(mpath)
+    previous_files = check_manifest_claim(
+        existing_manifest, instance=instance, relation_id=relation_id, user_id=user_id
+    )
+    files = _discover_legacy_files(root)
+    provenance = _verify_source_provenance(
+        getattr(db, "conn", db), files, instance=instance, relation_id=relation_id, user_id=user_id
+    )
+    if provenance["conflicts"]:
+        raise ValueError(
+            "legacy_diary_source_provenance_conflict:"
+            + ",".join(item["source"] for item in provenance["conflicts"])
+        )
 
-
-def _check_manifest_claim(
-    existing: Optional[Dict[str, Any]], *, instance: str, relation_id: str, user_id: str
-) -> Dict[str, Dict[str, Any]]:
-    if existing is None:
-        return {}
-    if (
-        str(existing.get("agent_instance") or "").strip() != instance
-        or str(existing.get("relation_id") or "").strip() != relation_id
-        or str(existing.get("participant_user_id") or "").strip() != user_id
-    ):
-        raise ValueError("legacy_diary_already_claimed_by_other_relation")
-    return {
-        str(e["rel_path"]): e
-        for e in (existing.get("files") or [])
-        if isinstance(e, dict) and e.get("rel_path")
-    }
-
-
-def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=".legacy_diary_manifest.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
+    now = datetime.now(timezone.utc).isoformat()
+    migrated_at = (existing_manifest.get("migrated_at") if existing_manifest else now) or now
+    manifest_written = False
+    if apply and files and existing_manifest is None:
+        claim = build_manifest_payload(
+            instance=instance, relation_id=relation_id, user_id=user_id, status="in_progress",
+            migrated_at=migrated_at, updated_at=now, provenance=provenance, files=[],
+        )
         try:
-            os.unlink(tmp_name)
-        except OSError as exc:
-            logger.warning("legacy_diary_temp_cleanup_failed path=%s error=%s", tmp_name, exc)
-        raise
+            create_manifest_exclusive(mpath, claim)
+        except FileExistsError:
+            existing_manifest = load_existing_manifest(mpath)
+            previous_files = check_manifest_claim(
+                existing_manifest, instance=instance, relation_id=relation_id, user_id=user_id
+            )
+        else:
+            existing_manifest = claim
+            manifest_written = True
+
+    entries: List[Dict[str, Any]] = []
+    totals = {"copied": 0, "identical": 0, "conflict": 0, "would_copy": 0}
+    for rel_path, source in files:
+        destination = dest_dir / rel_path
+        assert_no_symlink_in_path(destination, root)
+        if apply:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        assert_within(destination, dest_dir, "legacy_diary_destination_outside_relation")
+        source_hash = sha256_file(source)
+        record: Dict[str, Any] = {
+            "rel_path": rel_path,
+            "source_path": str(source),
+            "destination_path": str(destination),
+            "sha256": source_hash,
+            "bytes": source.stat().st_size,
+            "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
+        }
+        copied_now = False
+        if apply and not destination.exists():
+            copied_now = _copy_file_no_overwrite(source, destination)
+        if copied_now:
+            record["status"], record["copied_at"] = "copied", now
+            totals["copied"] += 1
+        elif destination.is_file():
+            dest_hash = sha256_file(destination)
+            record["copied_at"] = previous_files.get(rel_path, {}).get("copied_at") or now
+            if dest_hash == source_hash:
+                record["status"] = "identical"
+                totals["identical"] += 1
+            else:
+                record["status"], record["destination_sha256"] = "conflict", dest_hash
+                totals["conflict"] += 1
+        else:
+            record["status"], record["copied_at"] = "would_copy", now
+            totals["would_copy"] += 1
+        entries.append(record)
+
+    final_status = "dry_run" if not apply else ("conflict" if totals["conflict"] else "complete")
+    if apply and entries:
+        write_json_atomic(mpath, build_manifest_payload(
+            instance=instance, relation_id=relation_id, user_id=user_id, status=final_status,
+            migrated_at=migrated_at, updated_at=now, provenance=provenance, files=entries,
+        ))
+        manifest_written = True
+    return {
+        "mode": "apply" if apply else "dry-run",
+        "status": final_status,
+        "agent_instance": instance,
+        "relation_id": relation_id,
+        "participant_user_id": user_id,
+        "root_dir": str(root),
+        "destination_dir": str(dest_dir),
+        "manifest_path": str(mpath),
+        "manifest_written": manifest_written,
+        "totals": totals,
+        "db_provenance": provenance,
+        "files": entries,
+    }
 
 
 def migrate_legacy_agent_diary(
@@ -290,7 +314,7 @@ def migrate_legacy_agent_diary(
     apply: bool = False,
     confirm_legacy_owner: bool = False,
 ) -> Dict[str, Any]:
-    """Plan or execute a proven-link copy of legacy root diary files."""
+    """Plan or execute an exclusive, proven-link copy of legacy root diary files."""
     if apply and not confirm_legacy_owner:
         raise ValueError("legacy_diary_confirmation_required")
     clean_instance = str(instance or "").strip() or _canonical_root_instance()
@@ -298,86 +322,16 @@ def migrate_legacy_agent_diary(
     clean_relation = _safe_path_segment(relation_id, "invalid_relation_id_path")
     clean_user = str(user_id).strip()
     root = Path(root_dir)
-    dest_dir = resolve_agent_diary_dir(root, agent_instance=clean_instance, relation_id=clean_relation)
-    mpath = manifest_path(root)
-    existing_manifest = _load_existing_manifest(mpath)
-    previous_files = _check_manifest_claim(
-        existing_manifest, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
+    if apply and root.exists():
+        if root.is_symlink():
+            raise ValueError(f"legacy_diary_symlink_rejected:{root}")
+        with migration_lock(root):
+            return _execute_migration(
+                db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user, apply=True
+            )
+    return _execute_migration(
+        db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user, apply=apply
     )
-    files = _discover_legacy_files(root)
-    provenance = _verify_source_provenance(
-        getattr(db, "conn", db), files, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
-    )
-    if provenance["conflicts"]:
-        raise ValueError(
-            "legacy_diary_source_provenance_conflict:"
-            + ",".join(item["source"] for item in provenance["conflicts"])
-        )
-
-    now = datetime.now(timezone.utc).isoformat()
-    entries: List[Dict[str, Any]] = []
-    totals = {"copied": 0, "identical": 0, "conflict": 0, "would_copy": 0}
-    for rel_path, source in files:
-        destination = dest_dir / rel_path
-        _assert_no_symlink_in_path(destination, root)
-        if apply:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-        _assert_within(destination, dest_dir, "legacy_diary_destination_outside_relation")
-        source_hash = sha256_file(source)
-        record: Dict[str, Any] = {
-            "rel_path": rel_path,
-            "source_path": str(source),
-            "destination_path": str(destination),
-            "sha256": source_hash,
-            "bytes": source.stat().st_size,
-            "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
-        }
-        if destination.is_file():
-            dest_hash = sha256_file(destination)
-            record["copied_at"] = previous_files.get(rel_path, {}).get("copied_at") or now
-            if dest_hash == source_hash:
-                record["status"] = "identical"
-                totals["identical"] += 1
-            else:
-                record["status"] = "conflict"
-                record["destination_sha256"] = dest_hash
-                totals["conflict"] += 1
-        else:
-            record["status"] = "copied" if apply else "would_copy"
-            record["copied_at"] = now
-            totals["copied" if apply else "would_copy"] += 1
-            if apply:
-                shutil.copy2(source, destination)
-        entries.append(record)
-
-    manifest_written = False
-    if apply and entries:
-        _write_json_atomic(mpath, {
-            "schema_version": 1,
-            "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
-            "agent_instance": clean_instance,
-            "relation_id": clean_relation,
-            "participant_user_id": clean_user,
-            "confirmed_by_operator": True,
-            "migrated_at": (existing_manifest.get("migrated_at") if existing_manifest else now) or now,
-            "updated_at": now,
-            "db_provenance": provenance,
-            "files": entries,
-        })
-        manifest_written = True
-    return {
-        "mode": "apply" if apply else "dry-run",
-        "agent_instance": clean_instance,
-        "relation_id": clean_relation,
-        "participant_user_id": clean_user,
-        "root_dir": str(root),
-        "destination_dir": str(dest_dir),
-        "manifest_path": str(mpath),
-        "manifest_written": manifest_written,
-        "totals": totals,
-        "db_provenance": provenance,
-        "files": entries,
-    }
 
 
 def verify_legacy_agent_diary(
@@ -388,23 +342,24 @@ def verify_legacy_agent_diary(
     relation_id: str,
     user_id: str,
 ) -> Dict[str, Any]:
-    """Verify every legacy root file matches the target Relation copy."""
+    """Verify every legacy root file matches the target Relation copy and claim is complete."""
     clean_instance = str(instance or "").strip() or _canonical_root_instance()
     _validate_target_binding(db, instance=clean_instance, relation_id=relation_id, user_id=user_id)
     clean_relation = _safe_path_segment(relation_id, "invalid_relation_id_path")
     clean_user = str(user_id).strip()
     root = Path(root_dir)
     dest_dir = resolve_agent_diary_dir(root, agent_instance=clean_instance, relation_id=clean_relation)
-    existing_manifest = _load_existing_manifest(manifest_path(root))
-    _check_manifest_claim(
+    existing_manifest = load_existing_manifest(manifest_path(root))
+    check_manifest_claim(
         existing_manifest, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
     )
+    manifest_status = str(existing_manifest.get("status") or "in_progress") if existing_manifest else None
     files = _discover_legacy_files(root)
     missing: List[str] = []
     mismatches: List[str] = []
     for rel_path, source in files:
         destination = dest_dir / rel_path
-        _assert_no_symlink_in_path(destination, root)
+        assert_no_symlink_in_path(destination, root)
         if not destination.is_file():
             missing.append(rel_path)
         elif sha256_file(source) != sha256_file(destination):
@@ -414,7 +369,8 @@ def verify_legacy_agent_diary(
         "missing": missing,
         "mismatches": mismatches,
         "manifest_present": existing_manifest is not None,
-        "ok": existing_manifest is not None and not missing and not mismatches,
+        "manifest_status": manifest_status,
+        "ok": manifest_status == "complete" and not missing and not mismatches,
     }
 
 
@@ -435,7 +391,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--confirm-legacy-owner", action="store_true")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args(argv)
-
     db_path = args.db_path
     if not db_path:
         from core.config import Config
