@@ -1277,7 +1277,11 @@ class ConsciousnessLoopManager:
                 )
             return essay_res
         except Exception as exc:
-            logger.debug("LOOP Phase VII Ensaio filosofico nao gerado neste ciclo: %s", exc)
+            logger.warning(
+                "LOOP Phase VII Ensaio filosofico falhou cycle_id=%s error_type=%s",
+                cycle_id,
+                type(exc).__name__,
+            )
             return None
 
     def _promote_from_placeholder(self, result: Dict):

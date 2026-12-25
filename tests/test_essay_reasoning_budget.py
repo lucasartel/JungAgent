@@ -120,3 +120,36 @@ def test_loop_logs_content_free_warning_when_essay_not_success(monkeypatch, capl
     assert any("status=parsing_failed" in msg and "cycle_id=2026-12-25" in msg for msg in warnings)
     for msg in warnings:
         assert secret_raw_marker not in msg
+
+
+def test_loop_warns_without_exception_text_when_essay_raises(monkeypatch, caplog):
+    _ensure_openai_stub(monkeypatch)
+    from consciousness_loop import ConsciousnessLoopManager
+    from engines import essay_engine
+
+    secret_error_text = "SECRET-PROVIDER-ERROR-TEXT-XYZ"
+
+    class _RaisingEngine:
+        def __init__(self, db_manager, *, agent_instance=None):
+            pass
+
+        def generate_cycle_essay(self, *, cycle_id):
+            raise RuntimeError(secret_error_text)
+
+    monkeypatch.setattr(essay_engine, "PhilosophicalEssayEngine", _RaisingEngine)
+    manager = ConsciousnessLoopManager.__new__(ConsciousnessLoopManager)
+    manager.db = _FakeEssayDB()
+    manager.agent_instance = "jung_test"
+    manager.record_artifact = lambda *args, **kwargs: pytest.fail("must not record artifact on exception")
+
+    with caplog.at_level(logging.WARNING, logger="consciousness_loop"):
+        result = manager._run_epistemic_agency_essay({"cycle_id": "2026-12-25"})
+
+    assert result is None
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        "cycle_id=2026-12-25" in msg and "error_type=RuntimeError" in msg
+        for msg in warnings
+    )
+    for msg in warnings:
+        assert secret_error_text not in msg
