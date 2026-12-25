@@ -117,21 +117,32 @@ def _safe_instance_segment(agent_instance: str) -> str:
     return value
 
 
+def _canonical_root_instance() -> str:
+    """Return the fixed legacy root instance shared across processes."""
+    try:
+        from instance_config import DEFAULT_AGENT_INSTANCE as root_instance
+
+        return str(root_instance or "").strip()
+    except Exception:  # pragma: no cover - allows local one-file smoke tests
+        return ""
+
+
 def resolve_agent_diary_dir(
     base_dir: Optional[os.PathLike[str] | str] = None,
     *,
     agent_instance: Optional[str] = None,
 ) -> Path:
-    """Resolve the diary directory for an instance without moving legacy files.
+    """Resolve the diary directory for an instance with a process-stable mapping.
 
-    The configured default instance keeps ``<root>`` (e.g. ``/data/agent``) so
-    existing files remain in place. Any other instance gets its own isolated
-    subdirectory ``<root>/instances/<agent_instance>``.
+    Only the canonical root instance (``instance_config.DEFAULT_AGENT_INSTANCE``,
+    i.e. ``jung_v1``) keeps ``<root>`` (e.g. ``/data/agent``) regardless of each
+    process's ``AGENT_INSTANCE`` env var so existing files remain in place. Every
+    other instance maps deterministically to ``<root>/instances/<agent_instance>``.
     """
     root = Path(base_dir) if base_dir else DEFAULT_AGENT_DIR
-    clean_instance = str(agent_instance or "").strip()
-    default_instance = _default_agent_instance()
-    if not clean_instance or clean_instance == default_instance:
+    clean_instance = str(agent_instance or "").strip() or _default_agent_instance()
+    root_instance = _canonical_root_instance()
+    if root_instance and clean_instance == root_instance:
         return root
     return root / "instances" / _safe_instance_segment(clean_instance)
 
