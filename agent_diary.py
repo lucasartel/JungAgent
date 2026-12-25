@@ -1245,9 +1245,28 @@ Evidencias:
 
     def _fetch_development_state(self) -> Optional[Dict[str, Any]]:
         scope = self._query_scope()
-        clause, clause_params = scope.sql(("id", "user_id", "agent_instance"))
+        if not scope.allowed:
+            return None
         if not self._table_exists("agent_development"):
             return None
+        from types import SimpleNamespace
+        from core.db.agent_development import _development_scope
+
+        # Usa o filtro cognitivo canonico com a instancia do writer e a
+        # Relation ja verificada em `scope` (sem re-resolver outro vinculo).
+        scoped_manager = SimpleNamespace(
+            conn=self.conn,
+            agent_instance=self.agent_instance,
+        )
+        _instance, _relation, clause, clause_params, _has_columns = _development_scope(
+            scoped_manager, self.user_id, scope.relation_id
+        )
+        if self._has_column("agent_development", "agent_instance"):
+            order_by = "ORDER BY CASE WHEN agent_instance = ? THEN 0 ELSE 1 END, id DESC"
+            order_params: Tuple[Any, ...] = (self.agent_instance,)
+        else:
+            order_by = "ORDER BY id DESC"
+            order_params = ()
         return self._fetch_one(
             f"""
             SELECT id, user_id, phase, total_interactions, self_awareness_score,
@@ -1255,9 +1274,10 @@ Evidencias:
                    depth_level, autonomy_level, last_updated
             FROM agent_development
             WHERE user_id = ?{clause}
+            {order_by}
             LIMIT 1
             """,
-            (self.user_id, *clause_params),
+            (self.user_id, *clause_params, *order_params),
         )
 
     def _query_scope(self):
