@@ -220,3 +220,88 @@ def test_resume_idempotent_when_cutoff_origin_and_counts_match(monkeypatch, tmp_
     )
     assert ver["ok"] is True
     assert json.loads(mpath.read_text(encoding="utf-8"))["pre_multiinstance_attestation"]["attested_total"] == 5
+
+
+@pytest.mark.parametrize("bad_rel_id", ["", "   ", None])
+def test_blank_other_instance_relation_id_blocks_dry_run_apply_and_verify(monkeypatch, tmp_path: Path, bad_rel_id):
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    db_path = tmp_path / "blank_rel.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, origin_relation_id TEXT, created_at TEXT)")
+    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00')")
+    db = _ResumeDB(conn)
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "
+        "VALUES ('rel-owner', 'jung_v1', 'admin-main', 'operator', 'active', 'granted', '2026-11-01T10:00:00', '2026-11-01T10:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "
+        "VALUES (?, 'jung_openbot', 'admin-main', 'operator', 'active', 'granted', '2026-12-15T14:59:04', '2026-12-15T14:59:04')",
+        (bad_rel_id,),
+    )
+    conn.commit()
+    root = tmp_path / "agent"
+    root.mkdir()
+    (root / "profile.md").write_text("Resumo dream#1.\n", encoding="utf-8")
+    dest_dir = resolve_agent_diary_dir(root, agent_instance="jung_v1", relation_id="rel-owner")
+
+    for do_apply in (False, True):
+        with pytest.raises(ValueError, match="blank_relation_id:jung_openbot"):
+            migrate_legacy_agent_diary(
+                db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                apply=do_apply, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+            )
+    assert not (root / MANIFEST_FILENAME).exists()
+    assert not dest_dir.exists()
+
+    # Verify must also fail closed when live DB has blank relation_id.
+    (root / MANIFEST_FILENAME).write_text(
+        json.dumps({
+            "schema_version": 1, "status": "complete", "origin_class": "migrated_legacy_root",
+            "agent_instance": "jung_v1", "relation_id": "rel-owner", "participant_user_id": "admin-main",
+            "confirmed_by_operator": True, "files": [],
+            "pre_multiinstance_attestation": {
+                "attested_by_operator": True, "canonical_instance": "jung_v1",
+                "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2",
+                "attested_total": 1, "attested_by_table": {"agent_dreams": 1},
+            },
+        }),
+        encoding="utf-8",
+    )
+    ver = verify_legacy_agent_diary(db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main")
+    assert ver["ok"] is False
+    assert any("blank_relation_id:jung_openbot" in g for g in ver["provenance_gaps"])
+
+
+def test_incomplete_attestation_context_aborts_before_any_write(monkeypatch, tmp_path: Path):
+    import scripts.migrate_legacy_agent_diary as mod
+
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    conn = sqlite3.connect(str(tmp_path / "ctx.sqlite"))
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, origin_relation_id TEXT, created_at TEXT)")
+    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00')")
+    db = _ResumeDB(conn)
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "
+        "VALUES ('rel-owner', 'jung_v1', 'admin-main', 'operator', 'active', 'granted', '2026-11-01T10:00:00', '2026-11-01T10:00:00')"
+    )
+    conn.commit()
+    root = tmp_path / "agent"
+    root.mkdir()
+    (root / "profile.md").write_text("Resumo dream#1.\n", encoding="utf-8")
+    dest_dir = resolve_agent_diary_dir(root, agent_instance="jung_v1", relation_id="rel-owner")
+
+    from datetime import datetime, timezone
+    monkeypatch.setattr(
+        mod, "prepare_attestation_context",
+        lambda *_a, **_kw: ("2026-12-15T14:59:04+00:00", datetime(2026, 12, 15, 14, 59, 4, tzinfo=timezone.utc), "", {}, []),
+    )
+    with pytest.raises(ValueError, match="legacy_diary_attestation_context_incomplete"):
+        migrate_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+            apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+        )
+    assert not (root / MANIFEST_FILENAME).exists()
+    assert not dest_dir.exists()

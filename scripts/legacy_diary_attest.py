@@ -114,6 +114,10 @@ def derive_pre_multiinstance_cutoff(
             )
         if inst == clean_canonical:
             continue
+        if not rel_id:
+            raise ValueError(
+                f"legacy_diary_multiinstance_cutoff_unavailable:blank_relation_id:{inst}"
+            )
         dt = parse_utc_timestamp(created_at)
         if dt is None:
             raise ValueError(
@@ -180,6 +184,9 @@ def summarize_attestation(
     attested_map: Dict[str, str],
 ) -> Dict[str, Any]:
     """Build manifest-safe attestation metadata (counts only, no content)."""
+    clean_rel = str(cutoff_source_relation_id or "").strip()
+    if not clean_rel:
+        raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:blank_relation_id")
     counts: Dict[str, int] = {}
     for table in attested_map.values():
         counts[table] = counts.get(table, 0) + 1
@@ -188,7 +195,7 @@ def summarize_attestation(
         "attested_by_operator": True,
         "canonical_instance": canonical_instance,
         "cutoff_created_at": cutoff_iso,
-        "cutoff_source_relation_id": cutoff_source_relation_id,
+        "cutoff_source_relation_id": clean_rel,
         "attested_total": sum(by_table.values()),
         "attested_by_table": by_table,
     }
@@ -305,7 +312,8 @@ def prepare_attestation_context(
     if require_match and has_prior_attestation:
         prior_dt = parse_utc_timestamp(prior_attestation.get("cutoff_created_at"))
         if (
-            prior_dt != cutoff_dt
+            not cutoff_rel_id
+            or prior_dt != cutoff_dt
             or str(prior_attestation.get("cutoff_source_relation_id") or "").strip() != cutoff_rel_id
         ):
             raise ValueError("legacy_diary_attestation_cutoff_mismatch")

@@ -281,11 +281,14 @@ def _execute_migration(
         attestation_cutoff_dt=cutoff_dt, attested_map=attested_map,
     )
     attestation_record: Optional[Dict[str, Any]] = None
-    if attest_pre_multiinstance_owner and cutoff_iso and cutoff_dt and cutoff_rel_id and attested_map is not None:
+    if attest_pre_multiinstance_owner:
+        if not cutoff_iso or cutoff_dt is None or not str(cutoff_rel_id or "").strip() or attested_map is None:
+            raise ValueError("legacy_diary_attestation_context_incomplete")
+        clean_cutoff_rel = str(cutoff_rel_id).strip()
         if has_prior_att:
             mismatch_errors = compare_live_attestation(
                 manifest_attestation=prior_att, canonical_instance=instance,
-                live_iso=cutoff_iso, live_dt=cutoff_dt, live_rel_id=cutoff_rel_id,
+                live_iso=cutoff_iso, live_dt=cutoff_dt, live_rel_id=clean_cutoff_rel,
                 live_attested_map=attested_map,
             )
             if mismatch_errors:
@@ -293,7 +296,7 @@ def _execute_migration(
         attestation_record = summarize_attestation(
             canonical_instance=instance,
             cutoff_iso=cutoff_iso,
-            cutoff_source_relation_id=cutoff_rel_id,
+            cutoff_source_relation_id=clean_cutoff_rel,
             attested_map=attested_map,
         )
         provenance["attested_total"] = attestation_record["attested_total"]
@@ -486,12 +489,15 @@ def verify_legacy_agent_diary(
             conn, snapshots, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
             attestation_cutoff_dt=live_dt, attested_map=live_attested_map,
         )
-        if isinstance(manifest_att, dict) and live_dt is not None and live_iso and live_rel_id and live_attested_map is not None:
-            att_errors.extend(compare_live_attestation(
-                manifest_attestation=manifest_att, canonical_instance=clean_instance,
-                live_iso=live_iso, live_dt=live_dt, live_rel_id=live_rel_id,
-                live_attested_map=live_attested_map,
-            ))
+        if isinstance(manifest_att, dict) and live_dt is not None:
+            if not live_iso or not str(live_rel_id or "").strip() or live_attested_map is None:
+                att_errors.append("legacy_diary_attestation_context_incomplete")
+            else:
+                att_errors.extend(compare_live_attestation(
+                    manifest_attestation=manifest_att, canonical_instance=clean_instance,
+                    live_iso=live_iso, live_dt=live_dt, live_rel_id=str(live_rel_id).strip(),
+                    live_attested_map=live_attested_map,
+                ))
         return {item["source"] for item in prov["conflicts"]}, att_errors + _provenance_gaps(prov)
 
     return verify_manifest_and_snapshots(
