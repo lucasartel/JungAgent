@@ -87,6 +87,8 @@ def _make_erase_conn(db_path: Path):
         CREATE TABLE conversations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id TEXT,
+            agent_instance TEXT,
+            relation_id TEXT,
             user_input TEXT,
             ai_response TEXT
         );
@@ -104,7 +106,7 @@ def _make_erase_conn(db_path: Path):
         );
         INSERT INTO users (user_id, user_name, platform) VALUES ('u1', 'Alice', 'telegram');
         INSERT INTO users (user_id, user_name, platform) VALUES ('u2', 'Bob', 'telegram');
-        INSERT INTO conversations (user_id, user_input, ai_response) VALUES ('u1', 'oi', 'ola');
+        INSERT INTO conversations (user_id, agent_instance, relation_id, user_input, ai_response) VALUES ('u1', 'jung_v1', 'rel-u1-v1', 'oi', 'ola');
         INSERT INTO user_organization_mapping (user_id, org_id, status) VALUES ('u1', 'org-1', 'active');
         INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, status, consent_status)
             VALUES ('rel-u1-v1', 'jung_v1', 'u1', 'active', 'granted');
@@ -223,7 +225,15 @@ def test_delete_user_reports_legacy_remaining_when_no_other_instance(
     assert report["sqlite_deleted"] is True
     assert report["vectors_clean"] is False
     assert report["vectors_reason"] == "legacy_vectors_remaining"
+    assert report["reason"] == "legacy_vectors_remaining"
     assert store["u1"] == 3
+    assert db.get_user("u1") is not None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 1
+    )
     conn.close()
 
 
@@ -238,7 +248,13 @@ def test_delete_user_reports_unknown_when_qdrant_url_absent(monkeypatch, tmp_pat
     db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
 
     assert db.delete_user_completely("u1") is False
-    assert db.get_user("u1") is None
+    assert db.get_user("u1") is not None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 1
+    )
     conn.close()
 
 
@@ -780,7 +796,218 @@ def test_delete_user_covers_user_facts_v2_and_files_and_blocks_legacy_data(
     assert rep_c["files_clean"] is False
     assert rep_c["reason"] == "legacy_files_present"
     assert legacy_file.exists()
+    assert db_c.get_user("u1") is not None
+    assert (
+        conn_c.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 1
+    )
     conn_c.close()
+
+
+def test_delete_user_preserves_account_on_remote_failure_and_allows_retry(
+    monkeypatch, tmp_path
+):
+    """Remote vector failure must preserve global account tables (users and
+    user_organization_mapping) so the deletion can be retried cleanly once the
+    remote service recovers."""
+    _ensure_stub_modules(monkeypatch)
+    import mem0_memory_adapter
+
+    class _FailingAdapter:
+        def relation_state(self, _rel_id):
+            raise RuntimeError("SECRET_QDRANT_RETRY_TOKEN")
+
+        def delete_relation(self, _rel_id):
+            raise AssertionError("delete_relation must not run after failed preflight")
+
+        def namespace_state(self, _ns):
+            raise RuntimeError("SECRET_QDRANT_RETRY_TOKEN")
+
+    monkeypatch.setenv("SEMANTIC_MEMORY_ENABLED", "false")
+    monkeypatch.setenv("QDRANT_URL", "https://qdrant.example.invalid")
+    monkeypatch.setattr(
+        mem0_memory_adapter, "create_mem0_adapter", lambda: _FailingAdapter()
+    )
+
+    users_root = tmp_path / "users_retry_remote"
+    conn = _make_full_scoped_erase_conn(tmp_path / "retry_remote.sqlite")
+    db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
+
+    rep_fail = db.delete_user_with_report("u1", users_root=users_root)
+    assert rep_fail["clean"] is False
+    assert rep_fail["sqlite_clean"] is False
+    assert rep_fail["vectors_clean"] is False
+    assert "SECRET_QDRANT_RETRY_TOKEN" not in repr(rep_fail)
+    assert db.get_user("u1") is not None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 1
+    )
+
+    # Retry once remote adapter is healthy.
+    store = {"relation:rel-u1-v1": 2, "u1": 0}
+    monkeypatch.setattr(
+        mem0_memory_adapter, "create_mem0_adapter", lambda: _FakeVectorAdapter(store)
+    )
+    rep_ok = db.delete_user_with_report("u1", users_root=users_root)
+    assert rep_ok["clean"] is True
+    assert rep_ok["sqlite_clean"] is True
+    assert rep_ok["files_clean"] is True
+    assert rep_ok["vectors_clean"] is True
+    assert rep_ok["reason"] is None
+    assert store["relation:rel-u1-v1"] == 0
+    assert db.get_user("u1") is None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 0
+    )
+    conn.close()
+
+
+def test_delete_user_preserves_account_on_legacy_files_and_allows_retry(
+    monkeypatch, tmp_path
+):
+    """Pending legacy files must preserve global account tables (users and
+    user_organization_mapping) and avoid deleting the account until the legacy
+    files are resolved and a retry confirms all surfaces are clean."""
+    _ensure_stub_modules(monkeypatch)
+    import mem0_memory_adapter
+
+    users_root = tmp_path / "users_retry_legacy"
+    legacy_file = users_root / "u1" / "profile.md"
+    legacy_file.parent.mkdir(parents=True)
+    legacy_file.write_text("perfil legado", encoding="utf-8")
+
+    store = {"relation:rel-u1-v1": 1, "u1": 0}
+    monkeypatch.setenv("SEMANTIC_MEMORY_ENABLED", "false")
+    monkeypatch.setenv("QDRANT_URL", "https://qdrant.example.invalid")
+    monkeypatch.setattr(
+        mem0_memory_adapter, "create_mem0_adapter", lambda: _FakeVectorAdapter(store)
+    )
+
+    conn = _make_full_scoped_erase_conn(tmp_path / "retry_legacy.sqlite")
+    db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
+
+    rep_blocked = db.delete_user_with_report("u1", users_root=users_root)
+    assert rep_blocked["clean"] is False
+    assert rep_blocked["sqlite_clean"] is False
+    assert rep_blocked["files_clean"] is False
+    assert rep_blocked["reason"] == "legacy_files_present"
+    assert legacy_file.exists()
+    assert db.get_user("u1") is not None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 1
+    )
+
+    # Remove legacy file and retry deletion.
+    legacy_file.unlink()
+    rep_ok = db.delete_user_with_report("u1", users_root=users_root)
+    assert rep_ok["clean"] is True
+    assert rep_ok["sqlite_clean"] is True
+    assert rep_ok["files_clean"] is True
+    assert rep_ok["vectors_clean"] is True
+    assert rep_ok["reason"] is None
+    assert db.get_user("u1") is None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 0
+    )
+    conn.close()
+
+
+def test_delete_user_preserves_unscoped_inventory_table_without_other_instance(
+    monkeypatch, tmp_path
+):
+    """Inventory tables lacking relation_id/origin_relation_id and agent_instance
+    must never be deleted by user_id even when no other instance exists; both
+    their rows and global account tables must be preserved."""
+    _ensure_stub_modules(monkeypatch)
+    import mem0_memory_adapter
+
+    store = {"relation:rel-u1-v1": 0, "u1": 0}
+    monkeypatch.setenv("SEMANTIC_MEMORY_ENABLED", "false")
+    monkeypatch.setenv("QDRANT_URL", "https://qdrant.example.invalid")
+    monkeypatch.setattr(
+        mem0_memory_adapter, "create_mem0_adapter", lambda: _FakeVectorAdapter(store)
+    )
+
+    conn = sqlite3.connect(str(tmp_path / "unscoped_table.sqlite"))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE users (
+            user_id TEXT PRIMARY KEY,
+            user_name TEXT,
+            platform TEXT
+        );
+        CREATE TABLE user_organization_mapping (
+            user_id TEXT,
+            org_id TEXT,
+            status TEXT
+        );
+        CREATE TABLE agent_relations (
+            relation_id TEXT PRIMARY KEY,
+            agent_instance TEXT NOT NULL,
+            participant_user_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            consent_status TEXT NOT NULL
+        );
+        CREATE TABLE conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            user_input TEXT,
+            ai_response TEXT
+        );
+        INSERT INTO users (user_id, user_name, platform) VALUES ('u1', 'Alice', 'telegram');
+        INSERT INTO users (user_id, user_name, platform) VALUES ('u2', 'Bob', 'telegram');
+        INSERT INTO user_organization_mapping (user_id, org_id, status) VALUES ('u1', 'org-1', 'active');
+        INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, status, consent_status)
+            VALUES ('rel-u1-v1', 'jung_v1', 'u1', 'active', 'granted');
+        INSERT INTO conversations (user_id, user_input, ai_response) VALUES ('u1', 'legado u1', 'resp u1');
+        INSERT INTO conversations (user_id, user_input, ai_response) VALUES ('u2', 'legado u2', 'resp u2');
+        """
+    )
+    conn.commit()
+    db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
+
+    report = db.delete_user_with_report("u1", users_root=tmp_path / "users_unscoped")
+    assert report["clean"] is False
+    assert report["sqlite_clean"] is False
+    assert report["reason"] == "legacy_sqlite_remaining"
+    assert report["legacy_sqlite_remaining"] == {"conversations": 1}
+
+    # Unscoped rows and global account records are preserved.
+    assert (
+        conn.execute(
+            "SELECT user_input FROM conversations WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == "legado u1"
+    )
+    assert (
+        conn.execute(
+            "SELECT user_input FROM conversations WHERE user_id = 'u2'"
+        ).fetchone()[0]
+        == "legado u2"
+    )
+    assert db.get_user("u1") is not None
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM user_organization_mapping WHERE user_id = 'u1'"
+        ).fetchone()[0]
+        == 1
+    )
+    conn.close()
 
 
 def test_memory_flush_same_user_two_relations_isolated(monkeypatch):

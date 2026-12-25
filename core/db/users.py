@@ -405,7 +405,8 @@ class UserDatabaseMixin:
         - nunca apaga por ``user_id`` linhas pertencentes a outra instancia ou
           sem escopo (legado);
         - nunca apaga ``users``/assinaturas/organizacao quando ha vinculos ou
-          linhas em outra instancia ou dados legados pendentes;
+          linhas em outra instancia, dados legados pendentes, arquivos pendentes
+          ou vetores nao verificados/limpos;
         - so marca ``clean=True`` quando SQLite, arquivos e vetores forem
           verificados limpos no escopo completo.
         """
@@ -652,49 +653,17 @@ class UserDatabaseMixin:
                             other_instance_sqlite_remaining[table] = oth_cnt
                         continue
 
-                    # Tabela sem relation_id e sem agent_instance: so apaga se
-                    # o registro de Relations existir e nao houver vinculos/linhas
-                    # em outra instancia.
-                    if has_relations_table and not other_instance_rows_exist:
-                        cursor.execute(
-                            f"DELETE FROM {table} WHERE user_id = ?",
-                            (uid,),
-                        )
-                    else:
-                        cnt = int(
-                            cursor.execute(
-                                f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
-                                (uid,),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        if cnt > 0:
-                            other_instance_sqlite_remaining[table] = cnt
-
-                # 3) Tabelas de conta (globais por user_id): preservadas se houver
-                # outra instancia, legado pendente ou registro indisponivel.
-                can_delete_account = bool(
-                    has_relations_table
-                    and sqlite_relations_clean
-                    and not other_instance_rows_exist
-                    and not other_instance_sqlite_remaining
-                    and not legacy_sqlite_remaining
-                )
-                for table in account_tables:
-                    exists, cols = self._table_exists_and_columns(cursor, table)
-                    if not exists or "user_id" not in cols:
-                        continue
-                    if can_delete_account:
-                        cursor.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
-                    rem_cnt = int(
+                    # Tabela sem relation_id e sem agent_instance: propriedade
+                    # nao pode ser comprovada; preservar linhas legadas.
+                    cnt = int(
                         cursor.execute(
                             f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
                             (uid,),
                         ).fetchone()[0]
                         or 0
                     )
-                    if rem_cnt > 0:
-                        account_rows_remaining[table] = rem_cnt
+                    if cnt > 0:
+                        legacy_sqlite_remaining[table] = cnt
 
                 self.conn.commit()
 
@@ -717,6 +686,40 @@ class UserDatabaseMixin:
                 and all_relation_files_clean
                 and not legacy_files_blocking
             )
+            vectors_clean = bool(vector_report["clean"])
+
+            # 3) Tabelas de conta (globais por user_id): preservadas enquanto
+            # houver outra instancia, legado pendente, registro indisponivel,
+            # arquivos pendentes/falha de leitura ou vetores nao verificados.
+            can_delete_account = bool(
+                has_relations_table
+                and sqlite_relations_clean
+                and not other_instance_rows_exist
+                and not other_instance_sqlite_remaining
+                and not legacy_sqlite_remaining
+                and files_clean
+                and vectors_clean
+            )
+            with self._lock:
+                cursor = self.conn.cursor()
+                for table in account_tables:
+                    exists, cols = self._table_exists_and_columns(cursor, table)
+                    if not exists or "user_id" not in cols:
+                        continue
+                    if can_delete_account:
+                        cursor.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
+                    rem_cnt = int(
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
+                            (uid,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if rem_cnt > 0:
+                        account_rows_remaining[table] = rem_cnt
+                if can_delete_account:
+                    self.conn.commit()
+
             sqlite_clean = bool(
                 has_relations_table
                 and sqlite_relations_clean
@@ -725,7 +728,6 @@ class UserDatabaseMixin:
                 and not legacy_sqlite_remaining
                 and not account_rows_remaining
             )
-            vectors_clean = bool(vector_report["clean"])
             clean = bool(sqlite_clean and files_clean and vectors_clean)
 
             reason: Optional[str] = None
@@ -737,14 +739,14 @@ class UserDatabaseMixin:
                 reason = "sqlite_relation_erase_incomplete"
             elif legacy_sqlite_remaining:
                 reason = "legacy_sqlite_remaining"
-            elif account_rows_remaining:
-                reason = "account_rows_remaining"
             elif not all_relation_files_clean:
                 reason = "files_erase_incomplete"
             elif legacy_files_blocking:
                 reason = "legacy_files_present"
             elif not vectors_clean:
                 reason = vector_report["reason"]
+            elif account_rows_remaining:
+                reason = "account_rows_remaining"
 
             if clean:
                 logger.info(
