@@ -185,26 +185,6 @@ def _load_flush_module():
         emb_stub = type(sys)("core.embeddings")
         emb_stub.OpenAICompatibleEmbeddings = object
         sys.modules["core.embeddings"] = emb_stub
-    if "user_profile_writer" not in sys.modules:
-        upw = type(sys)("user_profile_writer")
-        upw.write_session_entry = lambda **kw: None
-        sys.modules["user_profile_writer"] = upw
-    if "engines.participant_files" not in sys.modules:
-        pf = type(sys)("engines.participant_files")
-        pf.relation_file_scope = lambda db, uid: ("jung_v1", "rel-1")
-        sys.modules["engines.participant_files"] = pf
-    import types as _types
-    ant = _types.ModuleType("anthropic")
-
-    class _FakeMsg:
-        content = [_types.SimpleNamespace(text="fragmento relevante")]
-
-    class _FakeMsgs:
-        def create(self, **kw):
-            return _FakeMsg()
-
-    ant.Anthropic = lambda **kw: _types.SimpleNamespace(messages=_FakeMsgs())
-    sys.modules["anthropic"] = ant
     return _load_module("memory_flush_test", REPO_ROOT / "memory_flush.py")
 
 
@@ -234,14 +214,23 @@ def _run_flush(db, extractor=None, user_id="participant-A"):
             return _FakeMsg()
 
     stub_mod.Anthropic = lambda **kw: _types.SimpleNamespace(messages=_FakeMsgs())
+    upw = type(sys)("user_profile_writer")
+    upw.write_session_entry = lambda **kw: None
+    pf = type(sys)("engines.participant_files")
+    pf.relation_file_scope = lambda db, uid: ("jung_v1", "rel-1")
+
     real_import = builtins.__import__
     def fake_import(name, *args, **kwargs):
         if name == "anthropic":
             return stub_mod
         return real_import(name, *args, **kwargs)
     old_mod = sys.modules.get("anthropic")
+    old_upw = sys.modules.get("user_profile_writer")
+    old_pf = sys.modules.get("engines.participant_files")
     old_import = builtins.__import__
     sys.modules["anthropic"] = stub_mod
+    sys.modules["user_profile_writer"] = upw
+    sys.modules["engines.participant_files"] = pf
     builtins.__import__ = fake_import
     try:
         mod._extract_and_persist(
@@ -255,6 +244,16 @@ def _run_flush(db, extractor=None, user_id="participant-A"):
         builtins.__import__ = old_import
         if old_mod is not None:
             sys.modules["anthropic"] = old_mod
+        else:
+            sys.modules.pop("anthropic", None)
+        if old_upw is not None:
+            sys.modules["user_profile_writer"] = old_upw
+        else:
+            sys.modules.pop("user_profile_writer", None)
+        if old_pf is not None:
+            sys.modules["engines.participant_files"] = old_pf
+        else:
+            sys.modules.pop("engines.participant_files", None)
 
 
 class TestFlushFix:

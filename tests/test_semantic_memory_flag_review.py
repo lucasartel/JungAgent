@@ -156,7 +156,7 @@ def test_delete_user_erases_historical_vectors_with_flag_off(monkeypatch, tmp_pa
     conn = _make_erase_conn(tmp_path / "erase_ok.sqlite")
     db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
 
-    report = db.delete_user_with_report("u1")
+    report = db.delete_user_with_report("u1", users_root=tmp_path / "users")
     assert report["sqlite_deleted"] is True
     assert report["vectors_clean"] is True
     assert report["clean"] is True
@@ -194,7 +194,7 @@ def test_delete_user_refuses_false_clean_for_legacy_vectors_and_other_instance(
     conn.commit()
     db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
 
-    report = db.delete_user_with_report("u1")
+    report = db.delete_user_with_report("u1", users_root=tmp_path / "users")
     assert report["sqlite_deleted"] is True
     assert report["vectors_clean"] is False
     assert report["vectors_reason"] == "other_instance_relations_present"
@@ -219,7 +219,7 @@ def test_delete_user_reports_legacy_remaining_when_no_other_instance(
     conn = _make_erase_conn(tmp_path / "erase_legacy.sqlite")
     db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
 
-    report = db.delete_user_with_report("u1")
+    report = db.delete_user_with_report("u1", users_root=tmp_path / "users")
     assert report["sqlite_deleted"] is True
     assert report["vectors_clean"] is False
     assert report["vectors_reason"] == "legacy_vectors_remaining"
@@ -230,6 +230,9 @@ def test_delete_user_reports_legacy_remaining_when_no_other_instance(
 def test_delete_user_reports_unknown_when_qdrant_url_absent(monkeypatch, tmp_path):
     monkeypatch.setenv("SEMANTIC_MEMORY_ENABLED", "false")
     monkeypatch.delenv("QDRANT_URL", raising=False)
+    import user_profile_writer
+
+    monkeypatch.setattr(user_profile_writer, "DATA_DIR", str(tmp_path / "users"), raising=False)
 
     conn = _make_erase_conn(tmp_path / "erase_no_qdrant.sqlite")
     db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
@@ -303,6 +306,9 @@ def test_dashboard_delete_route_warns_instead_of_full_success_when_unverified(
     monkeypatch.setenv("SEMANTIC_MEMORY_ENABLED", "false")
     monkeypatch.delenv("QDRANT_URL", raising=False)
 
+    import user_profile_writer
+
+    monkeypatch.setattr(user_profile_writer, "DATA_DIR", str(tmp_path / "users"), raising=False)
     conn = _make_erase_conn(tmp_path / "route_warn.sqlite")
     db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
     dashboard_routes._db_manager = db

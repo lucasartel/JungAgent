@@ -529,26 +529,56 @@ class UserDatabaseMixin:
                         sqlite_relations_clean = False
                         sqlite_remaining[f"{rel_id}:work"] = work_rem
 
-                    erase_relation_files(self.conn, rel_id, users_root=users_root)
-                    frem = verify_relation_files_erased(
-                        self.conn, rel_id, users_root=users_root
-                    )
-                    files_remaining.append(frem)
-                    if not files_are_clean(frem):
-                        all_relation_files_clean = False
+                    try:
+                        erase_relation_files(self.conn, rel_id, users_root=users_root)
+                        frem = verify_relation_files_erased(
+                            self.conn, rel_id, users_root=users_root
+                        )
+                        files_remaining.append(frem)
+                        if not files_are_clean(frem):
+                            all_relation_files_clean = False
 
-                    linv = legacy_file_inventory(
-                        self.conn, rel_id, users_root=users_root
-                    )
-                    for cand in linv.get("candidates") or []:
-                        legacy_files.append(cand)
+                        linv = legacy_file_inventory(
+                            self.conn, rel_id, users_root=users_root
+                        )
+                        for cand in linv.get("candidates") or []:
+                            legacy_files.append(cand)
+                    except Exception as file_exc:
+                        logger.warning(
+                            "delete_user_files: falha ao verificar/apagar arquivos (%s)",
+                            type(file_exc).__name__,
+                        )
+                        all_relation_files_clean = False
+                        files_remaining.append(
+                            {
+                                "scope": "users_root_unavailable",
+                                "files": 0,
+                                "scan_failures": 1,
+                                "error": type(file_exc).__name__,
+                            }
+                        )
 
                 if not relation_ids:
-                    legacy_files.extend(
-                        self._scan_legacy_files_without_relation(
-                            uid, instance, users_root=users_root
+                    try:
+                        legacy_files.extend(
+                            self._scan_legacy_files_without_relation(
+                                uid, instance, users_root=users_root
+                            )
                         )
-                    )
+                    except Exception as file_exc:
+                        logger.warning(
+                            "delete_user_files: falha no inventario legado (%s)",
+                            type(file_exc).__name__,
+                        )
+                        all_relation_files_clean = False
+                        files_remaining.append(
+                            {
+                                "scope": "users_root_unavailable",
+                                "files": 0,
+                                "scan_failures": 1,
+                                "error": type(file_exc).__name__,
+                            }
+                        )
 
                 # 2) Tabelas do inventario sem coluna relation_id (apenas escopo autorizado)
                 # e verificacao de sobreviventes legados / outras instancias.
