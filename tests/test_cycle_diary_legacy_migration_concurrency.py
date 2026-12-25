@@ -139,10 +139,12 @@ def test_claim_persists_before_copy_and_recovers_after_interruption(monkeypatch,
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    real_copy = _copy_file_no_overwrite
+    import scripts.migrate_legacy_agent_diary as mod
+
+    real_copy = mod._write_bytes_no_overwrite
     calls = {"n": 0}
 
-    def _fail_second_copy(source: Path, destination: Path) -> bool:
+    def _fail_second_copy(data: bytes, destination: Path) -> bool:
         calls["n"] += 1
         # Verify durable claim already exists on disk BEFORE the very first copy.
         if calls["n"] == 1:
@@ -151,11 +153,9 @@ def test_claim_persists_before_copy_and_recovers_after_interruption(monkeypatch,
             assert claimed["relation_id"] == "rel-a"
         if calls["n"] == 2:
             raise RuntimeError("simulated_crash_mid_copy")
-        return real_copy(source, destination)
+        return real_copy(data, destination)
 
-    import scripts.migrate_legacy_agent_diary as mod
-
-    monkeypatch.setattr(mod, "_copy_file_no_overwrite", _fail_second_copy)
+    monkeypatch.setattr(mod, "_write_bytes_no_overwrite", _fail_second_copy)
     with pytest.raises(RuntimeError, match="simulated_crash_mid_copy"):
         migrate_legacy_agent_diary(
             conn, root, instance="jung_v1", relation_id="rel-a", user_id="user-a",
@@ -179,7 +179,7 @@ def test_claim_persists_before_copy_and_recovers_after_interruption(monkeypatch,
     assert not (root / "instances" / "jung_v1" / "relations" / "rel-b").exists()
 
     # Same owner resumes cleanly and finishes.
-    monkeypatch.setattr(mod, "_copy_file_no_overwrite", real_copy)
+    monkeypatch.setattr(mod, "_write_bytes_no_overwrite", real_copy)
     resumed = migrate_legacy_agent_diary(
         conn, root, instance="jung_v1", relation_id="rel-a", user_id="user-a",
         apply=True, confirm_legacy_owner=True,
