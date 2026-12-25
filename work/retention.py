@@ -144,41 +144,11 @@ def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = N
         ).fetchall()
     for (raw,) in rows:
         raw_str = str(raw)
-        fallback = _resolve_app_fallback_relative_path(raw_str)
-        target = fallback[1] if fallback is not None else Path(raw_str)
         try:
-            live.add(target.resolve())
+            live.add(Path(raw_str).resolve())
         except (OSError, RuntimeError, ValueError):
-            live.add(os.path.abspath(str(target)))
+            live.add(os.path.abspath(raw_str))
     return live
-
-
-def _resolve_app_fallback_relative_path(
-    raw_str: str,
-) -> Optional[Tuple[Path, Path, Tuple[str, ...]]]:
-    """Resolve apenas caminhos relativos gerados pelo fallback do Work
-    (``data/work_attachments/<...>`` ou ``./data/work_attachments/<...>``),
-    sem ``..``, contra a raiz de fallback da aplicacao.
-
-    Retorna ``(app_root, target_path, rel_parts)`` onde ``rel_parts`` comeca
-    em ``("data", "work_attachments", ...)`` para que todos os niveis sejam
-    inspecionados sem seguir symlinks. Qualquer outro caminho relativo
-    retorna ``None`` (permanece recusado como ``relative_path``).
-    """
-    raw_path = Path(raw_str)
-    if raw_path.is_absolute() or ".." in raw_path.parts:
-        return None
-    parts = raw_path.parts
-    if len(parts) < 3 or parts[0] != "data" or parts[1] != "work_attachments":
-        return None
-    app_root = Path(os.path.abspath(str(_data_root().parent)))
-    target_path = app_root.joinpath(*parts)
-    fallback_root = app_root / "data" / "work_attachments"
-    try:
-        target_path.relative_to(fallback_root)
-    except ValueError:
-        return None
-    return app_root, target_path, parts
 
 
 # Unicos status que comprovam que o anexo da Relation foi tratado com seguranca:
@@ -327,24 +297,7 @@ def _remove_attached_files_with_report(
                 failed += 1
                 continue
 
-            matched_root: Optional[Path] = None
-            inspect_parts: Optional[Tuple[str, ...]] = None
-            target_path = raw_path
-
-            if not is_abs:
-                fallback = _resolve_app_fallback_relative_path(raw_str)
-                if fallback is None:
-                    entry = {
-                        "path": raw_str,
-                        "status": "relative_path",
-                        "error": "relative_or_traversal_path",
-                    }
-                    status_by_raw[raw_str] = entry
-                    files.append(entry)
-                    relative_path += 1
-                    continue
-                matched_root, target_path, inspect_parts = fallback
-            elif has_dotdot:
+            if not is_abs or has_dotdot:
                 entry = {
                     "path": raw_str,
                     "status": "relative_path",
@@ -354,20 +307,20 @@ def _remove_attached_files_with_report(
                 files.append(entry)
                 relative_path += 1
                 continue
-            else:
-                matched_root = _match_allowed_root(raw_path, root_candidates)
-                if matched_root is None:
-                    entry = {
-                        "path": raw_str,
-                        "status": "outside_root",
-                        "error": "outside_allowed_roots",
-                    }
-                    status_by_raw[raw_str] = entry
-                    files.append(entry)
-                    outside_root += 1
-                    continue
-                inspect_parts = raw_path.relative_to(matched_root).parts
 
+            matched_root = _match_allowed_root(raw_path, root_candidates)
+            if matched_root is None:
+                entry = {
+                    "path": raw_str,
+                    "status": "outside_root",
+                    "error": "outside_allowed_roots",
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                outside_root += 1
+                continue
+
+            inspect_parts = raw_path.relative_to(matched_root).parts
             inspection_issue = _inspect_path_under_root(matched_root, inspect_parts)
             if inspection_issue is not None:
                 issue_status, issue_error = inspection_issue
@@ -391,7 +344,7 @@ def _remove_attached_files_with_report(
                 continue
 
             try:
-                candidate = target_path.resolve()
+                candidate = raw_path.resolve()
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning(
                     "work_retention: falha ao resolver caminho de anexo (%s)",
@@ -427,14 +380,14 @@ def _remove_attached_files_with_report(
                 status_by_raw[raw_str] = entry
                 continue
 
-            if candidate in live or os.path.abspath(str(target_path)) in live:
+            if candidate in live or os.path.abspath(raw_str) in live:
                 entry = {"path": raw_str, "status": "retained_live_ref"}
                 retained += 1
             else:
                 try:
-                    target_path.unlink()
+                    raw_path.unlink()
                     try:
-                        os.lstat(target_path)
+                        os.lstat(raw_path)
                     except FileNotFoundError:
                         entry = {"path": raw_str, "status": "removed"}
                         removed += 1

@@ -65,7 +65,8 @@ def _resolve_attachment_dir() -> Path:
     elif os.path.exists("/data"):
         path = Path("/data/work_attachments")
     else:
-        path = Path("./data/work_attachments")
+        path = Path(__file__).resolve().parents[1] / "data" / "work_attachments"
+    path = path.resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -88,7 +89,7 @@ class WorkAttachmentMixin:
 
         att_dir = _resolve_attachment_dir()
         safe_name = Path(filename).name or f"attachment_project{project_id}"
-        stored_path = att_dir / f"project{project_id}_{safe_name}"
+        stored_path = (att_dir / f"project{project_id}_{safe_name}").resolve()
         size_bytes = len(content)
         mime_type = _guess_mime_type(filename)
 
