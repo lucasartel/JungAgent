@@ -12,9 +12,11 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +26,64 @@ LOCK_FILENAME = ".legacy_diary_migration.lock"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+@dataclass(frozen=True)
+class LegacyFileSnapshot:
+    """Immutable snapshot of one legacy file read once via O_NOFOLLOW."""
+    rel_path: str
+    source_path: Path
+    raw_bytes: bytes
+    sha256: str
+    size: int
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_regular_file_bytes(path: Path) -> bytes:
+    """Read a regular file once without following symlinks."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"legacy_diary_symlink_rejected:{path}") from exc
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"legacy_diary_non_regular_file:{path}")
+        return handle.read()
+
+
+def read_legacy_snapshots(files: Sequence[Tuple[str, Path]]) -> List[LegacyFileSnapshot]:
+    """Capture every discovered legacy file once before verification or copy."""
+    snapshots: List[LegacyFileSnapshot] = []
+    for rel_path, source in files:
+        raw = read_regular_file_bytes(source)
+        snapshots.append(
+            LegacyFileSnapshot(
+                rel_path=rel_path,
+                source_path=source,
+                raw_bytes=raw,
+                sha256=sha256_bytes(raw),
+                size=len(raw),
+            )
+        )
+    return snapshots
+
+
 def sha256_file(path: Path) -> str:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"legacy_diary_symlink_rejected:{path}") from exc
+        raise
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"legacy_diary_non_regular_file:{path}")
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()

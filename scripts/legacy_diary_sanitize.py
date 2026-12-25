@@ -61,13 +61,60 @@ def _extract_handles(text: str) -> Set[str]:
     return set(PROFILE_SOURCE_RE.findall(text))
 
 
+def _extract_json_handles(rel_path: str, text: str) -> Set[str]:
+    handles: Set[str] = set()
+
+    def _pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for key, value in pairs:
+            if isinstance(key, str):
+                handles.update(_extract_handles(key))
+            if key in out:
+                for piece in _collect_strings(out[key]):
+                    handles.update(_extract_handles(piece))
+            out[key] = value
+        return out
+
+    try:
+        data = json.loads(text, object_pairs_hook=_pairs_hook)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"legacy_diary_invalid_json:{rel_path}") from exc
+    for piece in _collect_strings(data):
+        handles.update(_extract_handles(piece))
+    return handles
+
+
+def extract_handles_from_text(rel_path: str, text: str) -> Set[str]:
+    """Extract source#id handles, decoding JSON keys and values first."""
+    if rel_path.lower().endswith(".json"):
+        return _extract_json_handles(rel_path, text)
+    return _extract_handles(text)
+
+
 def _sanitize_timeline_json(
     rel_path: str, text: str, conflicting_handles: Set[str]
 ) -> Tuple[bytes, int, Dict[str, int]]:
+    dup_handles: Set[str] = set()
+
+    def _pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                if isinstance(key, str):
+                    dup_handles.update(_extract_handles(key))
+                for piece in _collect_strings(out[key]):
+                    dup_handles.update(_extract_handles(piece))
+                for piece in _collect_strings(value):
+                    dup_handles.update(_extract_handles(piece))
+            out[key] = value
+        return out
+
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_pairs_hook)
     except json.JSONDecodeError as exc:
         raise ValueError(f"legacy_diary_unsanitizable_conflict:{rel_path}:invalid_json") from exc
+    if dup_handles & conflicting_handles:
+        raise ValueError(f"legacy_diary_unsanitizable_conflict:{rel_path}:duplicate_key")
     if not isinstance(data, list):
         raise ValueError(f"legacy_diary_unsanitizable_conflict:{rel_path}:not_a_list")
 
@@ -137,7 +184,7 @@ def sanitize_legacy_file(
     except UnicodeDecodeError as exc:
         raise ValueError(f"legacy_diary_unreadable_file:{rel_path}") from exc
 
-    hits = _extract_handles(text) & conflicting_handles
+    hits = extract_handles_from_text(rel_path, text) & conflicting_handles
     if not hits:
         return None
 
@@ -156,7 +203,7 @@ def sanitize_legacy_file(
             f"legacy_diary_unsanitizable_conflict:{rel_path}:{','.join(sorted(hits))}"
         )
 
-    remaining = _extract_handles(sanitized_bytes.decode("utf-8")) & conflicting_handles
+    remaining = extract_handles_from_text(rel_path, sanitized_bytes.decode("utf-8")) & conflicting_handles
     if remaining:
         raise ValueError(
             f"legacy_diary_unsanitizable_conflict:{rel_path}:{','.join(sorted(remaining))}"
@@ -174,18 +221,30 @@ def sanitize_legacy_file(
     )
 
 
+def plan_sanitized_bytes(
+    items: Sequence[Tuple[str, bytes]], conflicting_handles: Set[str]
+) -> Dict[str, SanitizedFile]:
+    """Sanitize verified snapshot bytes in memory before claiming or copying."""
+    if not conflicting_handles:
+        return {}
+    planned: Dict[str, SanitizedFile] = {}
+    for rel_path, raw_bytes in items:
+        sanitized = sanitize_legacy_file(rel_path, raw_bytes, conflicting_handles)
+        if sanitized is not None:
+            planned[rel_path] = sanitized
+    return planned
+
+
 def plan_sanitized_files(
     files: Sequence[Tuple[str, Path]], conflicting_handles: Set[str]
 ) -> Dict[str, SanitizedFile]:
     """Sanitize all affected legacy files in memory before claiming or copying."""
     if not conflicting_handles:
         return {}
-    planned: Dict[str, SanitizedFile] = {}
-    for rel_path, source in files:
-        sanitized = sanitize_legacy_file(rel_path, source.read_bytes(), conflicting_handles)
-        if sanitized is not None:
-            planned[rel_path] = sanitized
-    return planned
+    return plan_sanitized_bytes(
+        [(rel_path, source.read_bytes()) for rel_path, source in files],
+        conflicting_handles,
+    )
 
 
 def verify_sanitized_entry(

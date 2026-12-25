@@ -40,7 +40,6 @@ if str(_ROOT) not in sys.path:
 
 from agent_diary import (
     DEFAULT_AGENT_DIR,
-    PROFILE_SOURCE_RE,
     _canonical_root_instance,
     _safe_path_segment,
     resolve_agent_diary_dir,
@@ -51,6 +50,7 @@ from scripts.legacy_diary_fs import (
     LOCK_FILENAME,
     MANIFEST_FILENAME,
     ORIGIN_CLASS_MIGRATED_LEGACY,
+    LegacyFileSnapshot,
     assert_no_symlink_in_path,
     assert_within,
     build_manifest_payload,
@@ -60,13 +60,15 @@ from scripts.legacy_diary_fs import (
     load_existing_manifest,
     manifest_path,
     migration_lock,
+    read_legacy_snapshots,
     sha256_file,
     write_bytes_no_overwrite as _write_bytes_no_overwrite,
     write_json_atomic,
 )
 from scripts.legacy_diary_sanitize import (
     SanitizedFile,
-    plan_sanitized_files,
+    extract_handles_from_text,
+    plan_sanitized_bytes,
     verify_sanitized_entry,
 )
 
@@ -153,19 +155,19 @@ def _discover_legacy_files(root_dir: Path) -> List[Tuple[str, Path]]:
 
 def _verify_source_provenance(
     conn: sqlite3.Connection,
-    files: Sequence[Tuple[str, Path]],
+    snapshots: Sequence[LegacyFileSnapshot],
     *,
     instance: str,
     relation_id: str,
     user_id: str,
 ) -> Dict[str, Any]:
     refs: Dict[str, set[int]] = {}
-    for _rel, src in files:
+    for snap in snapshots:
         try:
-            text = src.read_text(encoding="utf-8")
+            text = snap.raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise ValueError(f"legacy_diary_unreadable_file:{src}") from exc
-        for handle in PROFILE_SOURCE_RE.findall(text):
+            raise ValueError(f"legacy_diary_unreadable_file:{snap.source_path}") from exc
+        for handle in extract_handles_from_text(snap.rel_path, text):
             match = _SOURCE_REF_PARSE_RE.fullmatch(handle)
             if match:
                 refs.setdefault(match.group(1), set()).add(int(match.group(2)))
@@ -173,6 +175,7 @@ def _verify_source_provenance(
     checked = matched = 0
     missing_rows: List[str] = []
     skipped_tables: List[str] = []
+    unverified_rows: List[Dict[str, Any]] = []
     conflicts: List[Dict[str, Any]] = []
     for kind in sorted(refs):
         table, user_col, inst_col, rel_col = _SOURCE_TABLE_MAP[kind]
@@ -201,15 +204,22 @@ def _verify_source_provenance(
                         reasons.append(f"{tag}:{val}")
             if reasons:
                 conflicts.append({"source": f"{kind}#{row_id}", "table": table, "reasons": reasons})
+            elif user_col and (user_col not in row or not str(row[user_col] or "").strip()):
+                reason = "user_column_missing" if user_col not in row else "user_id_empty"
+                unverified_rows.append({"source": f"{kind}#{row_id}", "table": table, "reason": reason})
             else:
                 matched += 1
     return {
-        "checked": checked,
-        "matched": matched,
-        "missing_rows": missing_rows,
-        "skipped_tables": skipped_tables,
-        "conflicts": conflicts,
+        "checked": checked, "matched": matched, "missing_rows": missing_rows,
+        "skipped_tables": skipped_tables, "unverified_rows": unverified_rows, "conflicts": conflicts,
     }
+
+
+def _provenance_gaps(provenance: Dict[str, Any]) -> List[str]:
+    gaps = [f"table_missing:{t}" for t in (provenance.get("skipped_tables") or [])]
+    gaps.extend(f"row_missing:{s}" for s in (provenance.get("missing_rows") or []))
+    gaps.extend(f"{i['reason']}:{i['source']}" for i in (provenance.get("unverified_rows") or []))
+    return gaps
 
 
 def _execute_migration(
@@ -222,9 +232,9 @@ def _execute_migration(
     previous_files = check_manifest_claim(
         existing_manifest, instance=instance, relation_id=relation_id, user_id=user_id
     )
-    files = _discover_legacy_files(root)
+    snapshots = read_legacy_snapshots(_discover_legacy_files(root))
     provenance = _verify_source_provenance(
-        getattr(db, "conn", db), files, instance=instance, relation_id=relation_id, user_id=user_id
+        getattr(db, "conn", db), snapshots, instance=instance, relation_id=relation_id, user_id=user_id
     )
     conflicting_handles = {item["source"] for item in provenance["conflicts"]}
     if conflicting_handles and not drop_conflicting_sources:
@@ -232,8 +242,12 @@ def _execute_migration(
             "legacy_diary_source_provenance_conflict:"
             + ",".join(item["source"] for item in provenance["conflicts"])
         )
+    gaps = _provenance_gaps(provenance)
+    if apply and gaps:
+        raise ValueError("legacy_diary_source_provenance_unverified:" + ",".join(gaps))
     sanitized_plan: Dict[str, SanitizedFile] = (
-        plan_sanitized_files(files, conflicting_handles) if drop_conflicting_sources else {}
+        plan_sanitized_bytes([(s.rel_path, s.raw_bytes) for s in snapshots], conflicting_handles)
+        if drop_conflicting_sources else {}
     )
     omissions = [san.to_omission_record() for san in sanitized_plan.values()]
     omitted_sources = sorted({s for san in sanitized_plan.values() for s in san.omitted_sources})
@@ -241,7 +255,7 @@ def _execute_migration(
     now = datetime.now(timezone.utc).isoformat()
     migrated_at = (existing_manifest.get("migrated_at") if existing_manifest else now) or now
     manifest_written = False
-    if apply and files and existing_manifest is None:
+    if apply and snapshots and existing_manifest is None:
         claim = build_manifest_payload(
             instance=instance, relation_id=relation_id, user_id=user_id, status="in_progress",
             migrated_at=migrated_at, updated_at=now, provenance=provenance, files=[],
@@ -261,39 +275,27 @@ def _execute_migration(
 
     entries: List[Dict[str, Any]] = []
     totals = {"copied": 0, "identical": 0, "conflict": 0, "would_copy": 0}
-    for rel_path, source in files:
+    for snap in snapshots:
+        rel_path, source = snap.rel_path, snap.source_path
         destination = dest_dir / rel_path
         assert_no_symlink_in_path(destination, root)
         if apply:
             destination.parent.mkdir(parents=True, exist_ok=True)
         assert_within(destination, dest_dir, "legacy_diary_destination_outside_relation")
         san = sanitized_plan.get(rel_path)
-        source_hash = sha256_file(source)
-        expected_hash = san.destination_sha256 if san is not None else source_hash
+        payload_bytes = san.content if san is not None else snap.raw_bytes
+        expected_hash = san.destination_sha256 if san is not None else snap.sha256
         record: Dict[str, Any] = {
-            "rel_path": rel_path,
-            "source_path": str(source),
-            "destination_path": str(destination),
-            "sha256": expected_hash,
-            "bytes": len(san.content) if san is not None else source.stat().st_size,
-            "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
+            "rel_path": rel_path, "source_path": str(source), "destination_path": str(destination),
+            "sha256": expected_hash, "bytes": len(payload_bytes), "origin_class": ORIGIN_CLASS_MIGRATED_LEGACY,
         }
         if san is not None:
             record.update({
-                "source_sha256": san.source_sha256,
-                "source_bytes": source.stat().st_size,
-                "sanitized": True,
-                "omitted_count": san.omitted_count,
-                "omitted_sources": san.omitted_sources,
+                "source_sha256": san.source_sha256, "source_bytes": snap.size, "sanitized": True,
+                "omitted_count": san.omitted_count, "omitted_sources": san.omitted_sources,
                 "omitted_by_source": san.omitted_by_source,
             })
-        copied_now = False
-        if apply and not destination.exists():
-            copied_now = (
-                _write_bytes_no_overwrite(san.content, destination)
-                if san is not None
-                else _copy_file_no_overwrite(source, destination)
-            )
+        copied_now = _write_bytes_no_overwrite(payload_bytes, destination) if (apply and not destination.exists()) else False
         if copied_now:
             record["status"], record["copied_at"] = "copied", now
             totals["copied"] += 1
@@ -311,7 +313,7 @@ def _execute_migration(
             totals["would_copy"] += 1
         entries.append(record)
 
-    final_status = "dry_run" if not apply else ("conflict" if totals["conflict"] else "complete")
+    final_status = ("unverified" if gaps else "dry_run") if not apply else ("conflict" if totals["conflict"] else "complete")
     if apply and entries:
         write_json_atomic(mpath, build_manifest_payload(
             instance=instance, relation_id=relation_id, user_id=user_id, status=final_status,
@@ -401,18 +403,21 @@ def verify_legacy_agent_diary(
         for item in ((existing_manifest or {}).get("omissions") or [])
         if isinstance(item, dict) and item.get("rel_path")
     }
-    files = _discover_legacy_files(root)
+    snapshots = read_legacy_snapshots(_discover_legacy_files(root))
     has_sanitized = any(bool(e.get("sanitized")) for e in manifest_files.values())
     live_conflicts: set[str] = set()
+    provenance_gaps: List[str] = []
     if has_sanitized:
         prov = _verify_source_provenance(
-            getattr(db, "conn", db), files, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
+            getattr(db, "conn", db), snapshots, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
         )
         live_conflicts = {item["source"] for item in prov["conflicts"]}
+        provenance_gaps = _provenance_gaps(prov)
     missing: List[str] = []
     mismatches: List[str] = []
     sanitized_verified = 0
-    for rel_path, source in files:
+    for snap in snapshots:
+        rel_path = snap.rel_path
         destination = dest_dir / rel_path
         assert_no_symlink_in_path(destination, root)
         if not destination.is_file():
@@ -421,8 +426,8 @@ def verify_legacy_agent_diary(
         entry = manifest_files.get(rel_path) or {}
         if entry.get("sanitized"):
             ok_san = verify_sanitized_entry(
-                rel_path=rel_path, source_bytes=source.read_bytes(),
-                source_sha256=sha256_file(source), destination_sha256=sha256_file(destination),
+                rel_path=rel_path, source_bytes=snap.raw_bytes,
+                source_sha256=snap.sha256, destination_sha256=sha256_file(destination),
                 entry=entry, audit=manifest_omissions.get(rel_path) or {},
                 manifest_drop=manifest_drop, manifest_omitted=manifest_omitted,
                 live_conflicts=live_conflicts,
@@ -431,16 +436,13 @@ def verify_legacy_agent_diary(
                 mismatches.append(rel_path)
                 continue
             sanitized_verified += 1
-        elif sha256_file(source) != sha256_file(destination):
+        elif snap.sha256 != sha256_file(destination):
             mismatches.append(rel_path)
     return {
-        "checked": len(files),
-        "sanitized_verified": sanitized_verified,
-        "missing": missing,
-        "mismatches": mismatches,
-        "manifest_present": existing_manifest is not None,
-        "manifest_status": manifest_status,
-        "ok": manifest_status == "complete" and not missing and not mismatches,
+        "checked": len(snapshots), "sanitized_verified": sanitized_verified,
+        "missing": missing, "mismatches": mismatches, "provenance_gaps": provenance_gaps,
+        "manifest_present": existing_manifest is not None, "manifest_status": manifest_status,
+        "ok": manifest_status == "complete" and not missing and not mismatches and not provenance_gaps,
     }
 
 
@@ -481,7 +483,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             drop_conflicting_sources=args.drop_conflicting_sources,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 1 if report["totals"]["conflict"] else 0
+        return 1 if (report["totals"]["conflict"] or report["status"] == "unverified") else 0
     finally:
         conn.close()
 
