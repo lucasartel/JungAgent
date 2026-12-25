@@ -89,6 +89,53 @@ def _status_label(status: str) -> str:
     return status
 
 
+_SAFE_INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _default_admin_user_id() -> str:
+    try:
+        from instance_config import ADMIN_USER_ID as current_admin
+
+        return str(current_admin)
+    except Exception:  # pragma: no cover - allows local one-file smoke tests
+        return str(os.getenv("ADMIN_USER_ID", ADMIN_USER_ID))
+
+
+def _default_agent_instance() -> str:
+    try:
+        from instance_config import AGENT_INSTANCE as current_instance
+
+        return str(current_instance).strip()
+    except Exception:  # pragma: no cover - allows local one-file smoke tests
+        return str(os.getenv("AGENT_INSTANCE", AGENT_INSTANCE)).strip()
+
+
+def _safe_instance_segment(agent_instance: str) -> str:
+    value = str(agent_instance or "").strip()
+    if not value or value in {".", ".."} or ".." in value or not _SAFE_INSTANCE_RE.match(value):
+        raise ValueError("invalid_agent_instance_path")
+    return value
+
+
+def resolve_agent_diary_dir(
+    base_dir: Optional[os.PathLike[str] | str] = None,
+    *,
+    agent_instance: Optional[str] = None,
+) -> Path:
+    """Resolve the diary directory for an instance without moving legacy files.
+
+    The configured default instance keeps ``<root>`` (e.g. ``/data/agent``) so
+    existing files remain in place. Any other instance gets its own isolated
+    subdirectory ``<root>/instances/<agent_instance>``.
+    """
+    root = Path(base_dir) if base_dir else DEFAULT_AGENT_DIR
+    clean_instance = str(agent_instance or "").strip()
+    default_instance = _default_agent_instance()
+    if not clean_instance or clean_instance == default_instance:
+        return root
+    return root / "instances" / _safe_instance_segment(clean_instance)
+
+
 class AgentDiaryWriter:
     """Builds daily autobiographical entries from the operational database."""
 
@@ -97,18 +144,23 @@ class AgentDiaryWriter:
         db_connection: Any,
         base_dir: Optional[os.PathLike[str] | str] = None,
         *,
-        user_id: str = ADMIN_USER_ID,
-        agent_instance: str = AGENT_INSTANCE,
+        user_id: Optional[str] = None,
+        agent_instance: Optional[str] = None,
     ) -> None:
         self.db = db_connection
         self.conn = getattr(db_connection, "conn", db_connection)
-        self.base_dir = Path(base_dir) if base_dir else DEFAULT_AGENT_DIR
+        self.user_id = str(user_id).strip() if user_id is not None else _default_admin_user_id()
+        explicit_instance = str(agent_instance).strip() if agent_instance is not None else ""
+        if explicit_instance:
+            self.agent_instance = explicit_instance
+        else:
+            bound_instance = str(getattr(db_connection, "agent_instance", "") or "").strip()
+            self.agent_instance = bound_instance or _default_agent_instance()
+        self.base_dir = resolve_agent_diary_dir(base_dir, agent_instance=self.agent_instance)
         self.sessions_dir = self.base_dir / "sessions"
         self.timeline_path = self.base_dir / "timeline.json"
         self.profile_path = self.base_dir / "profile.md"
         self.profile_meta_path = self.base_dir / "profile_meta.json"
-        self.user_id = user_id
-        self.agent_instance = agent_instance
 
     def write_daily_entry(
         self,
@@ -153,7 +205,8 @@ class AgentDiaryWriter:
             except Exception as exc:
                 logger.warning("[AGENT DIARY] narrative development evaluation failed: %s", exc)
         logger.info(
-            "[AGENT DIARY] daily entry written cycle_id=%s phases=%s events=%s path=%s",
+            "[AGENT DIARY] daily entry written instance=%s cycle_id=%s phases=%s events=%s path=%s",
+            self.agent_instance,
             cycle_id,
             len(snapshot.get("loop_results") or []),
             len(timeline_events),
@@ -933,16 +986,21 @@ Evidencias:
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         if not self._table_exists("conversations"):
             return []
+        from engines.will_scope import instance_where_clause
+
+        instance_clause, instance_params = instance_where_clause(
+            self.conn.cursor(), "conversations", self.agent_instance
+        )
         return self._fetch_all(
             f"""
             SELECT id, timestamp, user_input, ai_response, tension_level,
                    affective_charge, existential_depth, platform
             FROM conversations
-            WHERE user_id = ?{clause} AND date(timestamp) = date(?)
+            WHERE user_id = ?{instance_clause}{clause} AND date(timestamp) = date(?)
             ORDER BY timestamp ASC, id ASC
             LIMIT 24
             """,
-            (self.user_id, *clause_params, cycle_id),
+            (self.user_id, *instance_params, *clause_params, cycle_id),
         )
 
     def _fetch_dreams(self, cycle_id: str) -> List[Dict[str, Any]]:
@@ -953,17 +1011,22 @@ Evidencias:
         )
         if not self._table_exists("agent_dreams"):
             return []
+        from engines.will_scope import instance_where_clause
+
+        instance_clause, instance_params = instance_where_clause(
+            self.conn.cursor(), "agent_dreams", self.agent_instance
+        )
         return self._fetch_all(
             f"""
             SELECT id, created_at, delivered_at, status, symbolic_theme, dream_mood,
                    dream_content, extracted_insight, regulatory_function,
                    compensated_attitude, image_status, image_url
             FROM agent_dreams
-            WHERE user_id = ?{clause} AND date(created_at) = date(?)
+            WHERE user_id = ?{instance_clause}{clause} AND date(created_at) = date(?)
             ORDER BY created_at ASC, id ASC
             LIMIT 10
             """,
-            (self.user_id, *clause_params, cycle_id),
+            (self.user_id, *instance_params, *clause_params, cycle_id),
         )
 
     def _will_scope_fragment(self, scope) -> Tuple[str, List[Any]]:
@@ -1048,18 +1111,23 @@ Evidencias:
         clause, clause_params = scope.sql(("id", "user_id", "relation_id"))
         if not self._table_exists("rumination_insights"):
             return []
+        from engines.will_scope import instance_where_clause
+
+        instance_clause, instance_params = instance_where_clause(
+            self.conn.cursor(), "rumination_insights", self.agent_instance
+        )
         return self._fetch_all(
             f"""
             SELECT id, source_tension_id, insight_type, symbol_content,
                    question_content, full_message, depth_score, novelty_score,
                    status, crystallized_at, delivered_at
             FROM rumination_insights
-            WHERE user_id = ?{clause}
+            WHERE user_id = ?{instance_clause}{clause}
               AND date(COALESCE(crystallized_at, delivered_at)) = date(?)
             ORDER BY COALESCE(crystallized_at, delivered_at) ASC, id ASC
             LIMIT 12
             """,
-            (self.user_id, *clause_params, cycle_id),
+            (self.user_id, *instance_params, *clause_params, cycle_id),
         )
 
     def _work_tenancy_clause(self, table: str, *, alias: str = "") -> Tuple[str, List[Any]]:
@@ -1245,12 +1313,19 @@ def write_agent_daily_diary(
     cycle_id: Optional[str] = None,
     base_dir: Optional[os.PathLike[str] | str] = None,
     *,
+    user_id: Optional[str] = None,
+    agent_instance: Optional[str] = None,
     regenerate_profile: bool = True,
     profile_use_llm: bool = True,
     evaluate_development: bool = True,
     development_use_llm: bool = True,
 ) -> Dict[str, Any]:
-    return AgentDiaryWriter(db_connection, base_dir=base_dir).write_daily_entry(
+    return AgentDiaryWriter(
+        db_connection,
+        base_dir=base_dir,
+        user_id=user_id,
+        agent_instance=agent_instance,
+    ).write_daily_entry(
         cycle_id=cycle_id,
         regenerate_profile=regenerate_profile,
         profile_use_llm=profile_use_llm,
@@ -1264,11 +1339,18 @@ def write_agent_weekly_profile(
     cycle_id: Optional[str] = None,
     base_dir: Optional[os.PathLike[str] | str] = None,
     *,
+    user_id: Optional[str] = None,
+    agent_instance: Optional[str] = None,
     force: bool = False,
     days: int = 7,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
-    return AgentDiaryWriter(db_connection, base_dir=base_dir).write_weekly_profile(
+    return AgentDiaryWriter(
+        db_connection,
+        base_dir=base_dir,
+        user_id=user_id,
+        agent_instance=agent_instance,
+    ).write_weekly_profile(
         cycle_id=cycle_id,
         force=force,
         days=days,

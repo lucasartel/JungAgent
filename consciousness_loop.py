@@ -3172,16 +3172,27 @@ class ConsciousnessLoopManager:
         try:
             from agent_diary import write_agent_daily_diary
 
-            result = write_agent_daily_diary(self.db, cycle_id=cycle_id)
+            result = write_agent_daily_diary(
+                self.db,
+                cycle_id=cycle_id,
+                user_id=self.admin_user_id,
+                agent_instance=self.agent_instance,
+            )
             logger.info(
-                "LOOP DIARY cycle_id=%s session_path=%s timeline_events_added=%s",
+                "LOOP DIARY instance=%s cycle_id=%s session_path=%s timeline_events_added=%s",
+                self.agent_instance,
                 cycle_id,
                 result.get("session_path"),
                 result.get("timeline_events_added"),
             )
             return result
         except Exception as exc:
-            logger.warning("LOOP DIARY failed cycle_id=%s error=%s", cycle_id, exc)
+            logger.warning(
+                "LOOP DIARY failed instance=%s cycle_id=%s error=%s",
+                self.agent_instance,
+                cycle_id,
+                exc,
+            )
             return None
 
     def _claim_will_phase_satisfaction(
