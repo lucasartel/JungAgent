@@ -779,7 +779,7 @@ class UserDatabaseMixin:
             }
 
         except Exception as e:
-            logger.error("Erro ao deletar usuário %s: %s", user_id, type(e).__name__, exc_info=True)
+            logger.error("Erro ao deletar usuário %s: %s", user_id, type(e).__name__)
             return {
                 "sqlite_deleted": False,
                 "sqlite_clean": False,

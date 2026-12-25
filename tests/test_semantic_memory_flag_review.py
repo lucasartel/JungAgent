@@ -1236,3 +1236,40 @@ def test_memory_flush_blocks_unscoped_read_and_write_methods(monkeypatch):
     assert calls["existing_facts"] == []
     assert calls["save"] == 0
     assert calls["gap"] == 0
+
+
+def test_delete_user_exception_log_omits_message_and_traceback(
+    monkeypatch, tmp_path, caplog
+):
+    """When delete_user_with_report catches an exception, it must log only the
+    exception class name without exc_info/traceback or sensitive exception text."""
+    _ensure_stub_modules(monkeypatch)
+    secret_msg = "SUPER_SECRET_USER_PII_TOKEN_98765"
+
+    conn = _make_full_scoped_erase_conn(tmp_path / "delete_exc_log.sqlite")
+    db = _EraseDB(conn, agent_instance="jung_v1", mem0=None)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError(secret_msg)
+
+    monkeypatch.setattr(db, "_erase_user_vectors", _boom)
+
+    with caplog.at_level(logging.ERROR):
+        report = db.delete_user_with_report(
+            "u1", users_root=tmp_path / "users_exc_log"
+        )
+
+    assert report["clean"] is False
+    assert report["sqlite_deleted"] is False
+    assert report["reason"] == "sqlite_delete_failed"
+
+    assert secret_msg not in caplog.text
+    assert "Traceback" not in caplog.text
+
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert error_records, "Expected at least one ERROR log record"
+    for rec in error_records:
+        assert rec.exc_info is None
+        assert rec.exc_text is None
+    assert any("RuntimeError" in r.getMessage() for r in error_records)
+    conn.close()
