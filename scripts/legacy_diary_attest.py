@@ -2,12 +2,16 @@
 
 When an operator explicitly passes ``--attest-pre-multiinstance-owner`` together
 with ``--confirm-legacy-owner``, unlabeled legacy rows created strictly BEFORE
-the earliest ``agent_relations`` row of any non-canonical instance may be
-attested as belonging to the canonical root instance.
+the earliest non-canonical instance creation timestamp across
+``agent_instances`` and ``agent_relations`` may be attested as belonging to the
+canonical root instance.
 
 Guards:
-- The cutoff is ALWAYS derived from ``agent_relations`` (never hardcoded).
-- If the cutoff cannot be derived unambiguously, attestation aborts fail-closed.
+- Both ``agent_instances`` and ``agent_relations`` must exist with valid
+  timestamps (never hardcoded); every non-canonical instance referenced in
+  ``agent_relations`` must also have a valid record in ``agent_instances``.
+- If either source is missing, incomplete, or ambiguous, attestation aborts
+  fail-closed.
 - Rows with another user, another instance, another Relation, missing/invalid
   timestamp, or timestamp ``>=`` the derived cutoff are never attested.
 - Only specific pre-multiinstance gaps are eligible: ``instance_empty`` on the
@@ -39,6 +43,7 @@ _LOOP_ATTESTABLE_GAPS = frozenset(
     {"loop_source_refs_missing", "loop_source_refs_empty", "instance_empty"}
 )
 _DREAM_ATTESTABLE_GAPS = frozenset({"instance_empty"})
+VALID_CUTOFF_SOURCE_TABLES = frozenset({"agent_instances", "agent_relations"})
 
 
 def parse_utc_timestamp(raw: Any) -> Optional[datetime]:
@@ -81,33 +86,65 @@ def derive_pre_multiinstance_cutoff(
     conn: sqlite3.Connection,
     *,
     canonical_instance: str,
-) -> Tuple[str, datetime, str]:
-    """Derive earliest non-canonical ``agent_relations.created_at`` as UTC cutoff.
+) -> Tuple[str, datetime, str, str]:
+    """Derive earliest non-canonical timestamp from ``agent_instances`` and ``agent_relations``.
 
-    Returns ``(cutoff_iso, cutoff_dt, source_relation_id)``. Raises ``ValueError``
-    whenever the schema, rows, or timestamps cannot establish a single unambiguous
-    cutoff instant.
+    Returns ``(cutoff_iso, cutoff_dt, source_table, source_id)``. Raises
+    ``ValueError`` whenever either table is missing, incomplete, inconsistent,
+    or contains invalid timestamps that prevent proving when multi-instance
+    operation began.
     """
     clean_canonical = str(canonical_instance or "").strip()
     if not clean_canonical:
         raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:canonical_empty")
-    exists = conn.execute(
+    inst_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_instances' LIMIT 1"
+    ).fetchone()
+    if inst_exists is None:
+        raise ValueError(
+            "legacy_diary_multiinstance_cutoff_unavailable:agent_instances_table_missing"
+        )
+    inst_cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_instances)").fetchall()}
+    if not {"instance_id", "created_at"} <= inst_cols:
+        raise ValueError(
+            "legacy_diary_multiinstance_cutoff_unavailable:agent_instances_column_missing"
+        )
+    rel_exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_relations' LIMIT 1"
     ).fetchone()
-    if exists is None:
+    if rel_exists is None:
         raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:table_missing")
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_relations)").fetchall()}
-    if not {"relation_id", "agent_instance", "created_at"} <= cols:
+    rel_cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_relations)").fetchall()}
+    if not {"relation_id", "agent_instance", "created_at"} <= rel_cols:
         raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:column_missing")
 
-    rows = conn.execute(
+    candidates: List[Tuple[datetime, str, str]] = []
+    registered_noncanonical: set[str] = set()
+    inst_rows = conn.execute(
+        "SELECT instance_id, created_at FROM agent_instances"
+    ).fetchall()
+    for raw in inst_rows:
+        inst = str(raw[0] or "").strip() if raw[0] is not None else ""
+        if not inst:
+            raise ValueError(
+                "legacy_diary_multiinstance_cutoff_unavailable:blank_agent_instance"
+            )
+        if inst == clean_canonical:
+            continue
+        dt = parse_utc_timestamp(raw[1])
+        if dt is None:
+            raise ValueError(
+                f"legacy_diary_multiinstance_cutoff_unavailable:invalid_instance_created_at:{inst}"
+            )
+        registered_noncanonical.add(inst)
+        candidates.append((dt, "agent_instances", inst))
+
+    rel_rows = conn.execute(
         "SELECT relation_id, agent_instance, created_at FROM agent_relations"
     ).fetchall()
-    candidates: List[Tuple[datetime, str]] = []
-    for raw in rows:
-        rel_id = str(raw[0] or "").strip()
+    for raw in rel_rows:
+        rel_id = str(raw[0] or "").strip() if raw[0] is not None else ""
         inst = str(raw[1] or "").strip() if raw[1] is not None else ""
-        created_at = raw[2]
         if not inst:
             raise ValueError(
                 f"legacy_diary_multiinstance_cutoff_unavailable:blank_instance:{rel_id or 'unknown'}"
@@ -118,19 +155,26 @@ def derive_pre_multiinstance_cutoff(
             raise ValueError(
                 f"legacy_diary_multiinstance_cutoff_unavailable:blank_relation_id:{inst}"
             )
-        dt = parse_utc_timestamp(created_at)
+        dt = parse_utc_timestamp(raw[2])
         if dt is None:
             raise ValueError(
-                f"legacy_diary_multiinstance_cutoff_unavailable:invalid_created_at:{rel_id or 'unknown'}"
+                f"legacy_diary_multiinstance_cutoff_unavailable:invalid_created_at:{rel_id}"
             )
-        candidates.append((dt, rel_id))
+        if inst not in registered_noncanonical:
+            raise ValueError(
+                f"legacy_diary_multiinstance_cutoff_unavailable:missing_instance_record:{inst}"
+            )
+        candidates.append((dt, "agent_relations", rel_id))
 
     if not candidates:
         raise ValueError(
-            "legacy_diary_multiinstance_cutoff_unavailable:no_other_instance_relation"
+            "legacy_diary_multiinstance_cutoff_unavailable:no_other_instance"
         )
-    earliest_dt, earliest_rel_id = min(candidates, key=lambda item: (item[0], item[1]))
-    return earliest_dt.isoformat(), earliest_dt, earliest_rel_id
+    earliest_dt, earliest_table, earliest_id = min(
+        candidates,
+        key=lambda item: (item[0], 0 if item[1] == "agent_instances" else 1, item[2]),
+    )
+    return earliest_dt.isoformat(), earliest_dt, earliest_table, earliest_id
 
 
 def apply_attestation_to_row_gaps(
@@ -180,13 +224,17 @@ def summarize_attestation(
     *,
     canonical_instance: str,
     cutoff_iso: str,
-    cutoff_source_relation_id: str,
+    cutoff_source_table: str,
+    cutoff_source_id: str,
     attested_map: Dict[str, str],
 ) -> Dict[str, Any]:
     """Build manifest-safe attestation metadata (counts only, no content)."""
-    clean_rel = str(cutoff_source_relation_id or "").strip()
-    if not clean_rel:
-        raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:blank_relation_id")
+    clean_table = str(cutoff_source_table or "").strip()
+    clean_id = str(cutoff_source_id or "").strip()
+    if clean_table not in VALID_CUTOFF_SOURCE_TABLES:
+        raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:invalid_source_table")
+    if not clean_id:
+        raise ValueError("legacy_diary_multiinstance_cutoff_unavailable:blank_source_id")
     counts: Dict[str, int] = {}
     for table in attested_map.values():
         counts[table] = counts.get(table, 0) + 1
@@ -195,7 +243,8 @@ def summarize_attestation(
         "attested_by_operator": True,
         "canonical_instance": canonical_instance,
         "cutoff_created_at": cutoff_iso,
-        "cutoff_source_relation_id": clean_rel,
+        "cutoff_source_table": clean_table,
+        "cutoff_source_id": clean_id,
         "attested_total": sum(by_table.values()),
         "attested_by_table": by_table,
     }
@@ -220,9 +269,12 @@ def validate_attestation_record(
     cutoff_raw = record.get("cutoff_created_at")
     if parse_utc_timestamp(cutoff_raw) is None:
         errors.append("manifest_attestation_cutoff_invalid")
-    rel_id = record.get("cutoff_source_relation_id")
-    if not isinstance(rel_id, str) or not rel_id.strip():
-        errors.append("manifest_attestation_source_relation_invalid")
+    source_table = record.get("cutoff_source_table")
+    if not isinstance(source_table, str) or source_table.strip() not in VALID_CUTOFF_SOURCE_TABLES:
+        errors.append("manifest_attestation_source_table_invalid")
+    source_id = record.get("cutoff_source_id")
+    if not isinstance(source_id, str) or not source_id.strip():
+        errors.append("manifest_attestation_source_id_invalid")
     total = record.get("attested_total")
     by_table = record.get("attested_by_table")
     if isinstance(total, bool) or not isinstance(total, int) or total < 0:
@@ -254,7 +306,8 @@ def compare_live_attestation(
     canonical_instance: str,
     live_iso: str,
     live_dt: datetime,
-    live_rel_id: str,
+    live_source_table: str,
+    live_source_id: str,
     live_attested_map: Dict[str, str],
 ) -> List[str]:
     """Compare live-derived cutoff and attested counts against manifest record."""
@@ -264,12 +317,15 @@ def compare_live_attestation(
         errors.append(
             f"attestation_cutoff_mismatch:{manifest_attestation.get('cutoff_created_at')}!={live_iso}"
         )
-    if str(manifest_attestation.get("cutoff_source_relation_id") or "").strip() != live_rel_id:
-        errors.append("attestation_source_relation_mismatch")
+    if str(manifest_attestation.get("cutoff_source_table") or "").strip() != live_source_table:
+        errors.append("attestation_source_table_mismatch")
+    if str(manifest_attestation.get("cutoff_source_id") or "").strip() != live_source_id:
+        errors.append("attestation_source_id_mismatch")
     live_summary = summarize_attestation(
         canonical_instance=canonical_instance,
         cutoff_iso=live_iso,
-        cutoff_source_relation_id=live_rel_id,
+        cutoff_source_table=live_source_table,
+        cutoff_source_id=live_source_id,
         attested_map=live_attested_map,
     )
     if live_summary["attested_total"] != manifest_attestation.get("attested_total"):
@@ -286,7 +342,7 @@ def prepare_attestation_context(
     prior_attestation: Any,
     has_prior_attestation: bool = False,
     require_match: bool,
-) -> Tuple[Optional[str], Optional[datetime], Optional[str], Optional[Dict[str, str]], List[str]]:
+) -> Tuple[Optional[str], Optional[datetime], Optional[str], Optional[str], Optional[Dict[str, str]], List[str]]:
     """Derive live cutoff and validate against an existing manifest record.
 
     When ``require_match`` is True (apply/resume), raises ``ValueError`` on any
@@ -302,19 +358,21 @@ def prepare_attestation_context(
                 "legacy_diary_attestation_manifest_invalid:" + ",".join(struct_errors)
             )
     try:
-        cutoff_iso, cutoff_dt, cutoff_rel_id = derive_pre_multiinstance_cutoff(
-            conn, canonical_instance=canonical_instance
+        cutoff_iso, cutoff_dt, cutoff_source_table, cutoff_source_id = (
+            derive_pre_multiinstance_cutoff(conn, canonical_instance=canonical_instance)
         )
     except ValueError as exc:
         if require_match:
             raise
-        return None, None, None, None, [str(exc)]
+        return None, None, None, None, None, [str(exc)]
     if require_match and has_prior_attestation:
         prior_dt = parse_utc_timestamp(prior_attestation.get("cutoff_created_at"))
         if (
-            not cutoff_rel_id
+            cutoff_source_table not in VALID_CUTOFF_SOURCE_TABLES
+            or not cutoff_source_id
             or prior_dt != cutoff_dt
-            or str(prior_attestation.get("cutoff_source_relation_id") or "").strip() != cutoff_rel_id
+            or str(prior_attestation.get("cutoff_source_table") or "").strip() != cutoff_source_table
+            or str(prior_attestation.get("cutoff_source_id") or "").strip() != cutoff_source_id
         ):
             raise ValueError("legacy_diary_attestation_cutoff_mismatch")
-    return cutoff_iso, cutoff_dt, cutoff_rel_id, {}, []
+    return cutoff_iso, cutoff_dt, cutoff_source_table, cutoff_source_id, {}, []

@@ -61,6 +61,22 @@ def _setup_partial_migration(monkeypatch, tmp_path: Path):
     conn.row_factory = sqlite3.Row
     conn.executescript(
         """
+        CREATE TABLE agent_instances (
+            instance_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            org_id TEXT,
+            host_kind TEXT NOT NULL DEFAULT 'native',
+            description TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at)
+        VALUES ('jung_v1', 'Jung v1', 'active', 1, '2026-10-01T00:00:00', '2026-10-01T00:00:00');
+        INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at)
+        VALUES ('jung_openbot', 'Jung OpenBot', 'active', 0, '2026-12-15T14:59:04', '2026-12-15T14:59:04');
         CREATE TABLE agent_dreams (
             id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
             origin_relation_id TEXT, created_at TEXT, dream_content TEXT
@@ -151,10 +167,12 @@ def test_resume_rejects_count_drift_without_overwriting_manifest_or_copying(monk
     [
         "not-a-dict",
         None,
-        {"attested_by_operator": False, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
-        {"attested_by_operator": True, "canonical_instance": "jung_other", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
-        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15", "cutoff_source_relation_id": "rel-v2", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
-        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2", "attested_total": 99, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": False, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_table": "agent_instances", "cutoff_source_id": "jung_openbot", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_other", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_table": "agent_instances", "cutoff_source_id": "jung_openbot", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15", "cutoff_source_table": "agent_instances", "cutoff_source_id": "jung_openbot", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_table": "agent_instances", "cutoff_source_id": "jung_openbot", "attested_total": 99, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_table": "other_table", "cutoff_source_id": "jung_openbot", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_table": "agent_instances", "cutoff_source_id": "", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
     ],
 )
 def test_resume_rejects_invalid_prior_attestation_record(monkeypatch, tmp_path: Path, bad_record):
@@ -185,13 +203,20 @@ def test_resume_requires_flag_and_rejects_changed_source_relation(monkeypatch, t
     assert mpath.read_bytes() == before_manifest
     assert not pending_file.exists()
 
-    # Same timestamp, different source relation_id -> rejected without writes.
+    # Same timestamp, different earlier source instance_id -> rejected without writes.
+    conn.execute(
+        """
+        INSERT INTO agent_instances (
+            instance_id, display_name, status, is_default, created_at, updated_at
+        ) VALUES ('jung_aaa', 'AAA', 'active', 0, '2026-12-15T14:59:04', '2026-12-15T14:59:04')
+        """
+    )
     conn.execute(
         """
         INSERT INTO agent_relations (
             relation_id, agent_instance, participant_user_id, relation_type,
             status, consent_status, created_at, updated_at
-        ) VALUES ('rel-aaa', 'jung_third', 'admin-main', 'operator', 'active', 'granted',
+        ) VALUES ('rel-aaa', 'jung_aaa', 'admin-main', 'operator', 'active', 'granted',
                   '2026-12-15T14:59:04', '2026-12-15T14:59:04')
         """
     )
@@ -228,8 +253,19 @@ def test_blank_other_instance_relation_id_blocks_dry_run_apply_and_verify(monkey
     db_path = tmp_path / "blank_rel.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, origin_relation_id TEXT, created_at TEXT)")
-    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00')")
+    conn.executescript(
+        """
+        CREATE TABLE agent_instances (
+            instance_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active', is_default INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+        );
+        INSERT INTO agent_instances VALUES ('jung_v1', 'Jung v1', 'active', 1, '2026-10-01T00:00:00', '2026-10-01T00:00:00');
+        INSERT INTO agent_instances VALUES ('jung_openbot', 'Jung OpenBot', 'active', 0, '2026-12-15T14:59:04', '2026-12-15T14:59:04');
+        CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, origin_relation_id TEXT, created_at TEXT);
+        INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00');
+        """
+    )
     db = _ResumeDB(conn)
     conn.execute(
         "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "
@@ -263,7 +299,8 @@ def test_blank_other_instance_relation_id_blocks_dry_run_apply_and_verify(monkey
             "confirmed_by_operator": True, "files": [],
             "pre_multiinstance_attestation": {
                 "attested_by_operator": True, "canonical_instance": "jung_v1",
-                "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2",
+                "cutoff_created_at": "2026-12-15T14:59:04+00:00",
+                "cutoff_source_table": "agent_instances", "cutoff_source_id": "jung_openbot",
                 "attested_total": 1, "attested_by_table": {"agent_dreams": 1},
             },
         }),
@@ -280,8 +317,19 @@ def test_incomplete_attestation_context_aborts_before_any_write(monkeypatch, tmp
     monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
     conn = sqlite3.connect(str(tmp_path / "ctx.sqlite"))
     conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, origin_relation_id TEXT, created_at TEXT)")
-    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00')")
+    conn.executescript(
+        """
+        CREATE TABLE agent_instances (
+            instance_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active', is_default INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+        );
+        INSERT INTO agent_instances VALUES ('jung_v1', 'Jung v1', 'active', 1, '2026-10-01T00:00:00', '2026-10-01T00:00:00');
+        INSERT INTO agent_instances VALUES ('jung_openbot', 'Jung OpenBot', 'active', 0, '2026-12-15T14:59:04', '2026-12-15T14:59:04');
+        CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, origin_relation_id TEXT, created_at TEXT);
+        INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00');
+        """
+    )
     db = _ResumeDB(conn)
     conn.execute(
         "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "
@@ -296,7 +344,7 @@ def test_incomplete_attestation_context_aborts_before_any_write(monkeypatch, tmp
     from datetime import datetime, timezone
     monkeypatch.setattr(
         mod, "prepare_attestation_context",
-        lambda *_a, **_kw: ("2026-12-15T14:59:04+00:00", datetime(2026, 12, 15, 14, 59, 4, tzinfo=timezone.utc), "", {}, []),
+        lambda *_a, **_kw: ("2026-12-15T14:59:04+00:00", datetime(2026, 12, 15, 14, 59, 4, tzinfo=timezone.utc), "agent_instances", "", {}, []),
     )
     with pytest.raises(ValueError, match="legacy_diary_attestation_context_incomplete"):
         migrate_legacy_agent_diary(

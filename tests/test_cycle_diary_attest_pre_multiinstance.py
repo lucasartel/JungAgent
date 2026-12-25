@@ -62,6 +62,13 @@ def _make_env(monkeypatch, tmp_path: Path, *, second_created_at: Optional[str] =
     conn.row_factory = sqlite3.Row
     conn.executescript(
         """
+        CREATE TABLE agent_instances (
+            instance_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, org_id TEXT,
+            host_kind TEXT NOT NULL DEFAULT 'native', description TEXT,
+            status TEXT NOT NULL DEFAULT 'active', is_default INTEGER NOT NULL DEFAULT 0,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+        );
         CREATE TABLE agent_dreams (
             id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
             origin_relation_id TEXT, created_at TEXT, dream_content TEXT
@@ -93,14 +100,19 @@ def _make_env(monkeypatch, tmp_path: Path, *, second_created_at: Optional[str] =
             ("rel-other", "jung_v1", "other-user", "2026-11-02T10:00:00", "2026-11-02T10:00:00"),
         ],
     )
+    conn.execute(
+        "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
+        "VALUES ('jung_v1', 'Jung v1', 'active', 1, '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00')"
+    )
     if second_created_at is not None:
         conn.execute(
-            """
-            INSERT INTO agent_relations (
-                relation_id, agent_instance, participant_user_id, relation_type,
-                status, consent_status, created_at, updated_at
-            ) VALUES (?, ?, ?, 'operator', 'active', 'granted', ?, ?)
-            """,
+            "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
+            "VALUES ('jung_openbot', 'Jung OpenBot', 'active', 0, ?, ?)",
+            (second_created_at, second_created_at),
+        )
+        conn.execute(
+            "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+            "status, consent_status, created_at, updated_at) VALUES (?, ?, ?, 'operator', 'active', 'granted', ?, ?)",
             ("rel-v2", "jung_openbot", "admin-main", second_created_at, second_created_at),
         )
     conn.commit()
@@ -214,7 +226,8 @@ def test_attest_pre_cutoff_with_drop_conflicts_manifest_and_verify(monkeypatch, 
         "attested_by_operator": True,
         "canonical_instance": "jung_v1",
         "cutoff_created_at": "2026-12-15T14:59:04+00:00",
-        "cutoff_source_relation_id": "rel-v2",
+        "cutoff_source_table": "agent_instances",
+        "cutoff_source_id": "jung_openbot",
         "attested_total": 5,
         "attested_by_table": {
             "agent_dreams": 2,
@@ -248,42 +261,43 @@ def test_attest_pre_cutoff_with_drop_conflicts_manifest_and_verify(monkeypatch, 
 
 def test_cutoff_derivation_and_fail_closed_cases(monkeypatch, tmp_path: Path):
     _, conn, _, _ = _make_env(monkeypatch, tmp_path, second_created_at=None)
-    with pytest.raises(ValueError, match="no_other_instance_relation"):
+    with pytest.raises(ValueError, match="no_other_instance"):
         derive_pre_multiinstance_cutoff(conn, canonical_instance="jung_v1")
 
-    conn.execute(
-        """
-        INSERT INTO agent_relations (
-            relation_id, agent_instance, participant_user_id, relation_type,
-            status, consent_status, created_at, updated_at
-        ) VALUES ('rel-v3', 'jung_third', 'u1', 'operator', 'revoked', 'revoked',
-                  '2026-12-15T10:00:00-05:00', '2026-12-15T10:00:00-05:00')
-        """
+    conn.executemany(
+        "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
+        "VALUES (?, ?, ?, 0, ?, ?)",
+        [
+            ("jung_third", "Third", "archived", "2026-12-15T10:00:00-05:00", "2026-12-15T10:00:00-05:00"),
+            ("jung_openbot", "OpenBot", "active", "2026-12-15T16:00:00Z", "2026-12-15T16:00:00Z"),
+        ],
     )
     conn.execute(
-        """
-        INSERT INTO agent_relations (
-            relation_id, agent_instance, participant_user_id, relation_type,
-            status, consent_status, created_at, updated_at
-        ) VALUES ('rel-v2', 'jung_openbot', 'u1', 'operator', 'active', 'granted',
-                  '2026-12-15T14:00:00Z', '2026-12-15T14:00:00Z')
-        """
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+        "status, consent_status, created_at, updated_at) VALUES ('rel-v3', 'jung_third', 'u1', 'operator', "
+        "'revoked', 'revoked', '2026-12-15T10:00:00-05:00', '2026-12-15T10:00:00-05:00')"
+    )
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+        "status, consent_status, created_at, updated_at) VALUES ('rel-v2', 'jung_openbot', 'u1', 'operator', "
+        "'active', 'granted', '2026-12-15T14:00:00Z', '2026-12-15T14:00:00Z')"
     )
     conn.commit()
-    iso, dt, src_rel = derive_pre_multiinstance_cutoff(conn, canonical_instance="jung_v1")
-    # 14:00:00Z is earlier than 10:00:00-05:00 (15:00:00Z), and revoked rows count.
-    assert src_rel == "rel-v2"
+    iso, dt, src_table, src_id = derive_pre_multiinstance_cutoff(conn, canonical_instance="jung_v1")
+    # 14:00:00Z is earlier than 10:00:00-05:00 (15:00:00Z) and agent_instances (16:00:00Z).
+    assert src_table == "agent_relations"
+    assert src_id == "rel-v2"
     assert iso == "2026-12-15T14:00:00+00:00"
     assert dt == parse_utc_timestamp("2026-12-15T14:00:00Z")
 
     conn.execute(
-        """
-        INSERT INTO agent_relations (
-            relation_id, agent_instance, participant_user_id, relation_type,
-            status, consent_status, created_at, updated_at
-        ) VALUES ('rel-bad-ts', 'jung_fourth', 'u1', 'operator', 'active', 'granted',
-                  '2026-12-10', '2026-12-10')
-        """
+        "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
+        "VALUES ('jung_fourth', 'Fourth', 'active', 0, '2026-12-16T00:00:00Z', '2026-12-16T00:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+        "status, consent_status, created_at, updated_at) VALUES ('rel-bad-ts', 'jung_fourth', 'u1', 'operator', "
+        "'active', 'granted', '2026-12-10', '2026-12-10')"
     )
     conn.commit()
     with pytest.raises(ValueError, match="invalid_created_at:rel-bad-ts"):
@@ -396,16 +410,16 @@ def test_verify_detects_manifest_tampering_and_live_db_drift(monkeypatch, tmp_pa
     assert ver["ok"] is False
     assert ver["provenance_gaps"]
 
-    # 5. Restore manifest, then insert an earlier second-instance relation in DB -> rejected.
+    # 5. Restore manifest, then insert an earlier second instance + relation in DB -> rejected.
     mpath.write_text(json.dumps(original_manifest), encoding="utf-8")
     conn.execute(
-        """
-        INSERT INTO agent_relations (
-            relation_id, agent_instance, participant_user_id, relation_type,
-            status, consent_status, created_at, updated_at
-        ) VALUES ('rel-earlier', 'jung_early', 'admin-main', 'operator', 'active', 'granted',
-                  '2026-12-11T00:00:00', '2026-12-11T00:00:00')
-        """
+        "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
+        "VALUES ('jung_early', 'Early', 'active', 0, '2026-12-11T00:00:00', '2026-12-11T00:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+        "status, consent_status, created_at, updated_at) VALUES ('rel-earlier', 'jung_early', 'admin-main', "
+        "'operator', 'active', 'granted', '2026-12-11T00:00:00', '2026-12-11T00:00:00')"
     )
     conn.commit()
     ver = verify_legacy_agent_diary(db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main")
@@ -438,7 +452,7 @@ def test_resume_rejects_changed_cutoff_and_succeeds_same_cutoff(monkeypatch, tmp
 
     # Changing cutoff in DB aborts resume.
     conn.execute(
-        "UPDATE agent_relations SET created_at = '2026-12-14T00:00:00' WHERE relation_id = 'rel-v2'"
+        "UPDATE agent_instances SET created_at = '2026-12-14T00:00:00' WHERE instance_id = 'jung_openbot'"
     )
     conn.commit()
     with pytest.raises(ValueError, match="legacy_diary_attestation_cutoff_mismatch"):
