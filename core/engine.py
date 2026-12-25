@@ -321,8 +321,9 @@ class JungianEngine:
         # Construir contexto semântico (mem0 prioritário, fallback SQLite)
         logger.info("🔍 Construindo contexto semântico...")
         priority_fact_context = self.db.build_priority_fact_context(user_id, message, limit=8)
-        if self.db.mem0:
-            mem0_context = self.db.mem0.get_context(user_id, message, limit=10)
+        mem0_client = self._mem0_client()
+        if mem0_client:
+            mem0_context = mem0_client.get_context(user_id, message, limit=10)
             semantic_context = "\n\n".join(
                 part for part in [priority_fact_context, mem0_context] if part
             )
@@ -826,6 +827,14 @@ class JungianEngine:
                 )
         return items
 
+    def _mem0_client(self):
+        """Return runtime mem0 client only when SEMANTIC_MEMORY_ENABLED is active."""
+        from instance_config import semantic_memory_enabled
+
+        if not semantic_memory_enabled():
+            return None
+        return getattr(self.db, "mem0", None)
+
     def _build_semantic_context(
         self,
         user_id: str,
@@ -852,14 +861,15 @@ class JungianEngine:
         semantic_context = ""
         mem0_context = ""
 
-        if self.db.mem0:
+        mem0_client = self._mem0_client()
+        if mem0_client:
             try:
                 if relation_id:
-                    mem0_context = self.db.mem0.get_context(
+                    mem0_context = mem0_client.get_context(
                         user_id, user_input, limit=10, relation_id=relation_id
                     )
                 else:
-                    mem0_context = self.db.mem0.get_context(user_id, user_input, limit=10)
+                    mem0_context = mem0_client.get_context(user_id, user_input, limit=10)
             except Exception as exc:
                 logger.warning("⚠️ [MEM0] Falha ao recuperar contexto: %s", exc)
                 mem0_context = ""
@@ -2045,14 +2055,15 @@ class JungianEngine:
         semantic_findings: List[Dict[str, Any]] = []
         semantic_count = 0
 
-        if getattr(self.db, "mem0", None):
+        mem0_client = self._mem0_client()
+        if mem0_client:
             try:
                 if relation_id:
-                    mem0_context = self.db.mem0.get_context(
+                    mem0_context = mem0_client.get_context(
                         user_id, recall_query, limit=5, relation_id=relation_id
                     )
                 else:
-                    mem0_context = self.db.mem0.get_context(user_id, recall_query, limit=5)
+                    mem0_context = mem0_client.get_context(user_id, recall_query, limit=5)
                 for line in self._extract_relevant_memory_lines(mem0_context, limit=5):
                     semantic_findings.append(
                         {
@@ -2202,9 +2213,10 @@ class JungianEngine:
 
         mem0_context = ""
         fallback_context = ""
-        if getattr(self.db, "mem0", None) and not scoped_only:
+        mem0_client = self._mem0_client()
+        if mem0_client and not scoped_only:
             try:
-                mem0_context = self.db.mem0.get_context(user_id, combined_query, limit=10)
+                mem0_context = mem0_client.get_context(user_id, combined_query, limit=10)
             except Exception as exc:
                 logger.warning("⚠️ [ACTIVE DOSSIER] Falha ao recuperar mem0: %s", exc)
                 mem0_context = ""
@@ -3029,10 +3041,16 @@ class JungianEngine:
         Agora usa apenas 1 chamada LLM.
         """
 
-        # Pre-compaction flush: apenas se mem0 não estiver ativo (mem0 não tem limite de janela)
-        if chat_history and not getattr(self.db, 'mem0', None):
+        # Pre-compaction flush: não acionar quando SEMANTIC_MEMORY_ENABLED=false
+        # (modo SQL-only mantém histórico no SQLite sem novo envio de trechos ao LLM);
+        # quando habilitado e sem cliente mem0, exigir escopo de Relation elegível.
+        from instance_config import semantic_memory_enabled
+
+        if chat_history and semantic_memory_enabled() and not self._mem0_client():
             try:
                 from memory_flush import flush_if_needed
+                flush_relation_id = self._resolve_prompt_relation(user_id)
+                flush_instance = str(getattr(self.db, "agent_instance", Config.AGENT_INSTANCE))
                 user_row = self.db.conn.execute(
                     "SELECT user_name FROM users WHERE user_id = ?", (user_id,)
                 ).fetchone()
@@ -3043,9 +3061,11 @@ class JungianEngine:
                     user_id=user_id,
                     user_name=user_name_for_flush,
                     chat_history=chat_history,
+                    agent_instance=flush_instance,
+                    relation_id=flush_relation_id,
                 )
             except Exception as e:
-                logger.warning(f"⚠️ Erro no pre-compaction flush: {e}")
+                logger.warning("⚠️ Erro no pre-compaction flush: %s", type(e).__name__)
 
         # Keep the active conversation available when its multi-stage path falls back.
         if self._active_consciousness_enabled_for_user(user_id):

@@ -329,6 +329,12 @@ class SemanticMemoryDatabaseMixin:
 
             require_eligible_relation(self, relation_id)
 
+        from instance_config import semantic_memory_enabled
+
+        if not semantic_memory_enabled():
+            logger.info("SEMANTIC_MEMORY_ENABLED=false; usando fallback SQLite textual")
+            return self._fallback_keyword_search(user_id_str, query, limit, relation_id=relation_id)
+
         if self.mem0:
             try:
                 if relation_id:

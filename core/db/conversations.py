@@ -261,7 +261,9 @@ class ConversationDatabaseMixin:
             logger.warning(f"âš ï¸ Erro no hook de log diÃ¡rio: {e}")
 
         # 9. Sincronizar com mem0 (extraÃ§Ã£o automÃ¡tica de fatos)
-        if self.mem0:
+        from instance_config import semantic_memory_enabled
+
+        if self.mem0 and semantic_memory_enabled():
             try:
                 self.mem0.add_exchange(
                     user_id, user_input, ai_response, relation_id=relation_id

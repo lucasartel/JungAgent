@@ -52,6 +52,7 @@ def run_healthcheck(json_output: bool = False, db_path: str | None = None) -> in
         INSTANCE_NAME,
         PROACTIVE_ENABLED,
         TELEGRAM_ADMIN_IDS,
+        semantic_memory_enabled,
     )
     from instance_setup import build_instance_setup_payload
     from jung_core import DatabaseManager, Config
@@ -82,6 +83,7 @@ def run_healthcheck(json_output: bool = False, db_path: str | None = None) -> in
         }
     )
 
+    mem0_enabled = semantic_memory_enabled()
     qdrant_url = os.getenv("QDRANT_URL")
     qdrant_api_key = os.getenv("QDRANT_API_KEY")
     qdrant_collection = _configured_qdrant_collection(AGENT_INSTANCE)
@@ -96,7 +98,11 @@ def run_healthcheck(json_output: bool = False, db_path: str | None = None) -> in
         }.items()
         if not value
     ]
-    if qdrant_url or qdrant_api_key:
+    if not mem0_enabled:
+        qdrant_status = "ok"
+        qdrant_detail = "disabled via SEMANTIC_MEMORY_ENABLED=false (SQL-only mode)"
+        qdrant_action = ""
+    elif qdrant_url or qdrant_api_key:
         qdrant_status = "ok" if not qdrant_missing else "error"
         qdrant_detail = f"collection={qdrant_collection}" if not qdrant_missing else f"missing: {', '.join(qdrant_missing)}"
         qdrant_action = "Complete Qdrant and mem0 environment variables before relying on semantic memory."
@@ -224,7 +230,12 @@ def run_healthcheck(json_output: bool = False, db_path: str | None = None) -> in
         "telegram_admin_count": len(TELEGRAM_ADMIN_IDS),
         "proactive_enabled": PROACTIVE_ENABLED,
         "semantic_memory": {
-            "backend": "qdrant" if qdrant_url or qdrant_api_key else "legacy_fallback",
+            "enabled": mem0_enabled,
+            "backend": (
+                "sql_only"
+                if not mem0_enabled
+                else ("qdrant" if qdrant_url or qdrant_api_key else "legacy_fallback")
+            ),
             "collection": qdrant_collection,
             "configured": qdrant_status == "ok",
         },

@@ -133,7 +133,8 @@ class _RealDB(FactExtractionDatabaseMixin):
         ).fetchone()
         return row[0] if row else None
 
-    def _get_current_facts(self, user_id: str):
+    def _get_current_facts(self, user_id: str, relation_id: Optional[str] = None):
+        self.last_get_facts_relation_id = relation_id
         return []
 
     def add_knowledge_gap(self, user_id, topic, the_gap, importance=0.5, **kwargs):
@@ -184,26 +185,6 @@ def _load_flush_module():
         emb_stub = type(sys)("core.embeddings")
         emb_stub.OpenAICompatibleEmbeddings = object
         sys.modules["core.embeddings"] = emb_stub
-    if "user_profile_writer" not in sys.modules:
-        upw = type(sys)("user_profile_writer")
-        upw.write_session_entry = lambda **kw: None
-        sys.modules["user_profile_writer"] = upw
-    if "engines.participant_files" not in sys.modules:
-        pf = type(sys)("engines.participant_files")
-        pf.relation_file_scope = lambda db, uid: ("jung_v1", "rel-1")
-        sys.modules["engines.participant_files"] = pf
-    import types as _types
-    ant = _types.ModuleType("anthropic")
-
-    class _FakeMsg:
-        content = [_types.SimpleNamespace(text="fragmento relevante")]
-
-    class _FakeMsgs:
-        def create(self, **kw):
-            return _FakeMsg()
-
-    ant.Anthropic = lambda **kw: _types.SimpleNamespace(messages=_FakeMsgs())
-    sys.modules["anthropic"] = ant
     return _load_module("memory_flush_test", REPO_ROOT / "memory_flush.py")
 
 
@@ -233,14 +214,23 @@ def _run_flush(db, extractor=None, user_id="participant-A"):
             return _FakeMsg()
 
     stub_mod.Anthropic = lambda **kw: _types.SimpleNamespace(messages=_FakeMsgs())
+    upw = type(sys)("user_profile_writer")
+    upw.write_session_entry = lambda **kw: None
+    pf = type(sys)("engines.participant_files")
+    pf.relation_file_scope = lambda db, uid: ("jung_v1", "rel-1")
+
     real_import = builtins.__import__
     def fake_import(name, *args, **kwargs):
         if name == "anthropic":
             return stub_mod
         return real_import(name, *args, **kwargs)
     old_mod = sys.modules.get("anthropic")
+    old_upw = sys.modules.get("user_profile_writer")
+    old_pf = sys.modules.get("engines.participant_files")
     old_import = builtins.__import__
     sys.modules["anthropic"] = stub_mod
+    sys.modules["user_profile_writer"] = upw
+    sys.modules["engines.participant_files"] = pf
     builtins.__import__ = fake_import
     try:
         mod._extract_and_persist(
@@ -254,6 +244,16 @@ def _run_flush(db, extractor=None, user_id="participant-A"):
         builtins.__import__ = old_import
         if old_mod is not None:
             sys.modules["anthropic"] = old_mod
+        else:
+            sys.modules.pop("anthropic", None)
+        if old_upw is not None:
+            sys.modules["user_profile_writer"] = old_upw
+        else:
+            sys.modules.pop("user_profile_writer", None)
+        if old_pf is not None:
+            sys.modules["engines.participant_files"] = old_pf
+        else:
+            sys.modules.pop("engines.participant_files", None)
 
 
 class TestFlushFix:
@@ -283,6 +283,7 @@ class TestFlushFix:
             [], [],
         )
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
         row = db.conn.execute(
             "SELECT relation_id, fact_value, extraction_method FROM user_facts_v2 WHERE is_current = 1"
@@ -345,6 +346,7 @@ class TestFlushFix:
             [],
         )
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
 
     def test_gaps_persisted(self):
@@ -357,6 +359,8 @@ class TestFlushFix:
         _run_flush(db, mock_extractor, user_id="participant-A")
         cur = db.conn.execute("SELECT COUNT(*) FROM knowledge_gaps")
         assert cur.fetchone()[0] == 1
+        assert db.last_gap_kwargs["relation_id"] == "rel-A"
+        assert db.last_gap_kwargs["agent_instance"] == "test_jung_v0"
 
     def test_llm_failure_no_facts(self):
         db = _make_db()
@@ -373,8 +377,10 @@ class TestFlushFix:
             [], [],
         )
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
 
     def test_flush_with_jungian_engine_end_to_end(self):

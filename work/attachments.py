@@ -9,7 +9,11 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import sqlite3
+import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -25,6 +29,78 @@ logger = logging.getLogger(__name__)
 # uma unidade. Fecha a fresta em que um reenvio do mesmo nome reutilizava o
 # stored_path do anexo expirado entre a consulta de sobreviventes e o apagao.
 ATTACHMENT_FILE_LOCK = threading.Lock()
+
+
+def _promote_open_transaction_to_write_lock(conn) -> None:
+    """Promove uma transacao SQLite aberta (ex.: diferida) para escrita.
+
+    Quando ``conn.in_transaction`` ja e ``True``, ``BEGIN IMMEDIATE`` nao e
+    permitido — e uma transacao diferida pode ainda nao deter o lock de
+    escrita (RESERVED). Regravar ``PRAGMA main.user_version`` com o mesmo
+    valor inteiro dentro de um ``SAVEPOINT`` adquire o lock de escrita sem
+    alterar dados/esquema nem encerrar a transacao externa; em caso de
+    conflito (ex.: ``database is locked`` ou snapshot obsoleto em WAL),
+    o savepoint e desfeito e o erro e propagado ANTES da trava de arquivo.
+    """
+    sp_name = f"_jung_wl_{threading.get_ident()}"
+    row = conn.execute("PRAGMA main.user_version").fetchone()
+    if row is None:
+        raise sqlite3.OperationalError("unable to acquire sqlite write lock")
+    version = int(row[0])
+    conn.execute(f"SAVEPOINT {sp_name}")
+    try:
+        conn.execute(f"PRAGMA main.user_version = {version}")
+        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+@contextmanager
+def immediate_sqlite_write_lock(conn):
+    """Serializa escrita de anexo entre processos garantindo lock de escrita.
+
+    Ordem unica de travas em todos os caminhos: SQLite (escrita) primeiro,
+    ``ATTACHMENT_FILE_LOCK`` depois, I/O de arquivo por ultimo.
+
+    - Sem transacao aberta: adquire ``BEGIN IMMEDIATE``, faz ROLLBACK em saida
+      sem commit/com excecao e restaura ``isolation_level``.
+    - Com transacao ja aberta (possivelmente diferida): promove a transacao
+      existente para escrita via ``_promote_open_transaction_to_write_lock``.
+      Se nao for possivel obter o lock de escrita, levanta ``OperationalError``
+      antes de o chamador tocar em trava de arquivo ou disco.
+    """
+    has_isolation_attr = (
+        conn is not None
+        and hasattr(conn, "isolation_level")
+        and hasattr(conn, "in_transaction")
+    )
+    if not has_isolation_attr:
+        yield False
+        return
+    if conn.in_transaction:
+        _promote_open_transaction_to_write_lock(conn)
+        yield False
+        return
+    original_isolation = conn.isolation_level
+    began = False
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        began = True
+        yield True
+    finally:
+        if began:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        conn.isolation_level = original_isolation
 
 
 def _attachment_ttl_days() -> int:
@@ -65,9 +141,21 @@ def _resolve_attachment_dir() -> Path:
     elif os.path.exists("/data"):
         path = Path("/data/work_attachments")
     else:
-        path = Path("./data/work_attachments")
+        path = Path(__file__).resolve().parents[1] / "data" / "work_attachments"
+    path = path.resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _allocate_backup_path(stored_path: Path) -> Path:
+    """Retorna um caminho de backup previsivel ao lado de ``stored_path``."""
+    base = stored_path.with_name(f"{stored_path.name}.bak")
+    candidate = base
+    idx = 1
+    while os.path.lexists(candidate):
+        candidate = stored_path.with_name(f"{stored_path.name}.bak.{idx}")
+        idx += 1
+    return candidate
 
 
 class WorkAttachmentMixin:
@@ -88,35 +176,122 @@ class WorkAttachmentMixin:
 
         att_dir = _resolve_attachment_dir()
         safe_name = Path(filename).name or f"attachment_project{project_id}"
-        stored_path = att_dir / f"project{project_id}_{safe_name}"
+        stored_path = (att_dir / f"project{project_id}_{safe_name}").resolve()
         size_bytes = len(content)
         mime_type = _guess_mime_type(filename)
 
         cursor = self.db.conn.cursor()
-        # Revisao da PR #113: arquivo + linha e uma unidade sob a trava
-        # compartilhada com a limpeza automatica — o unlink do job nunca
-        # acontece entre escrever os bytes e gravar a referencia.
-        with ATTACHMENT_FILE_LOCK:
-            stored_path.write_bytes(content)
-            cursor.execute(
-                f"""
-                INSERT INTO work_project_attachments (
-                    project_id, filename, stored_path, size_bytes, mime_type,
-                    uploaded_by, extraction_status, {tenancy_insert_columns()},
-                    uploaded_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', {tenancy_insert_placeholders()}, ?, ?)
-                """,
-                (project_id, safe_name, str(stored_path), size_bytes, mime_type,
-                 uploaded_by, *tenancy_insert_values(
-                     self.db,
-                     # C12f (T3-2): o anexo herda a Relation da LINHA DE ORIGEM
-                     # (o projeto) — Seção 4 da auditoria: nunca org inferida do
-                     # admin; sem Relation no projeto a origem fica NULL.
-                     origin_relation_id=(project or {}).get("origin_relation_id"),
-                 ), _now_iso(), attachment_expiry_iso()),
-            )
-            self.db.conn.commit()
-        attachment_id = cursor.lastrowid
+        # Revisao da PR #113 / #207: garante lock de escrita do SQLite ANTES
+        # da trava de arquivo e de qualquer escrita em disco (inclusive quando
+        # ja ha transacao diferida aberta). Os bytes vao para arquivo temporario
+        # no mesmo diretorio e so substituem ``stored_path`` apos o INSERT ter
+        # sucesso; qualquer erro preserva/restaura o arquivo existente.
+        sp_insert = f"_jung_att_ins_{threading.get_ident()}"
+        with immediate_sqlite_write_lock(self.db.conn):
+            with ATTACHMENT_FILE_LOCK:
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".tmp_project{project_id}_",
+                    dir=str(att_dir),
+                )
+                tmp_path = Path(tmp_name)
+                backup_path: Optional[Path] = None
+                backup_allocated = False
+                replaced = False
+                committed = False
+                restore_succeeded = False
+                savepoint_open = False
+                try:
+                    with os.fdopen(fd, "wb") as tmp_file:
+                        tmp_file.write(content)
+                        tmp_file.flush()
+                        os.fsync(tmp_file.fileno())
+                    cursor.execute(f"SAVEPOINT {sp_insert}")
+                    savepoint_open = True
+                    cursor.execute(
+                        f"""
+                        INSERT INTO work_project_attachments (
+                            project_id, filename, stored_path, size_bytes, mime_type,
+                            uploaded_by, extraction_status, {tenancy_insert_columns()},
+                            uploaded_at, expires_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', {tenancy_insert_placeholders()}, ?, ?)
+                        """,
+                        (project_id, safe_name, str(stored_path), size_bytes, mime_type,
+                         uploaded_by, *tenancy_insert_values(
+                             self.db,
+                             # C12f (T3-2): o anexo herda a Relation da LINHA DE ORIGEM
+                             # (o projeto) — Seção 4 da auditoria: nunca org inferida do
+                             # admin; sem Relation no projeto a origem fica NULL.
+                             origin_relation_id=(project or {}).get("origin_relation_id"),
+                         ), _now_iso(), attachment_expiry_iso()),
+                    )
+                    attachment_id = cursor.lastrowid
+                    if os.path.lexists(stored_path):
+                        backup_path = _allocate_backup_path(stored_path)
+                        backup_allocated = True
+                        shutil.copy2(stored_path, backup_path, follow_symlinks=False)
+                    os.replace(tmp_path, stored_path)
+                    replaced = True
+                    cursor.execute(f"RELEASE SAVEPOINT {sp_insert}")
+                    savepoint_open = False
+                    self.db.conn.commit()
+                    committed = True
+                except BaseException as exc:
+                    if savepoint_open:
+                        try:
+                            cursor.execute(f"ROLLBACK TO SAVEPOINT {sp_insert}")
+                            cursor.execute(f"RELEASE SAVEPOINT {sp_insert}")
+                        except sqlite3.Error:
+                            pass
+                    if replaced and not committed:
+                        if backup_path is not None and os.path.lexists(backup_path):
+                            try:
+                                os.replace(backup_path, stored_path)
+                                restore_succeeded = True
+                            except OSError as restore_exc:
+                                logger.error(
+                                    "save_project_attachment: falha ao restaurar backup %s apos erro (%s: %s)",
+                                    backup_path,
+                                    type(restore_exc).__name__,
+                                    restore_exc,
+                                )
+                                raise RuntimeError(
+                                    f"Falha ao salvar anexo ({exc}) e ao restaurar backup; "
+                                    f"backup preservado em {backup_path}: {restore_exc}"
+                                ) from exc
+                        elif os.path.lexists(stored_path):
+                            try:
+                                stored_path.unlink()
+                                restore_succeeded = True
+                            except OSError as cleanup_exc:
+                                logger.error(
+                                    "save_project_attachment: falha ao remover arquivo novo %s apos erro (%s: %s)",
+                                    stored_path,
+                                    type(cleanup_exc).__name__,
+                                    cleanup_exc,
+                                )
+                                raise RuntimeError(
+                                    f"Falha ao salvar anexo ({exc}) e ao remover arquivo novo "
+                                    f"{stored_path}: {cleanup_exc}"
+                                ) from exc
+                        else:
+                            restore_succeeded = True
+                    raise
+                finally:
+                    if os.path.lexists(tmp_path):
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    can_delete_backup = (
+                        backup_path is not None
+                        and backup_allocated
+                        and (committed or not replaced or restore_succeeded)
+                    )
+                    if can_delete_backup and os.path.lexists(backup_path):
+                        try:
+                            backup_path.unlink()
+                        except OSError:
+                            pass
 
         if extract_text and mime_type == "application/pdf":
             self._extract_and_store_project_pdf(attachment_id, str(stored_path))
