@@ -72,7 +72,8 @@ def read_legacy_snapshots(files: Sequence[Tuple[str, Path]]) -> List[LegacyFileS
     return snapshots
 
 
-def sha256_file(path: Path) -> str:
+def file_sha256_and_size(path: Path) -> Tuple[str, int]:
+    """Hash and measure a regular file once without following symlinks."""
     try:
         fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
     except OSError as exc:
@@ -80,13 +81,19 @@ def sha256_file(path: Path) -> str:
             raise ValueError(f"legacy_diary_symlink_rejected:{path}") from exc
         raise
     digest = hashlib.sha256()
+    size = 0
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"legacy_diary_non_regular_file:{path}")
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def sha256_file(path: Path) -> str:
+    return file_sha256_and_size(path)[0]
 
 
 def manifest_path(root_dir: Path) -> Path:
@@ -174,6 +181,100 @@ def check_manifest_claim(
         for e in (existing.get("files") or [])
         if isinstance(e, dict) and e.get("rel_path")
     }
+
+
+def _is_safe_manifest_rel_path(rel_path: Any, allowed_top_level: Sequence[str]) -> bool:
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or "\\" in rel_path:
+        return False
+    parts = rel_path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    if len(parts) == 1:
+        return parts[0] in allowed_top_level
+    return len(parts) == 2 and parts[0] == "sessions" and parts[1].endswith(".md")
+
+
+def validate_manifest_integrity(
+    existing: Dict[str, Any],
+    *,
+    allowed_top_level: Sequence[str],
+    manifest_status: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], set[str], List[str]]:
+    """Validate internal integrity of manifest files and omission audit records."""
+    errors: List[str] = []
+    raw_files = existing.get("files")
+    files_map: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw_files, list):
+        errors.append("manifest_files_not_list")
+    else:
+        for idx, item in enumerate(raw_files):
+            if not isinstance(item, dict):
+                errors.append(f"manifest_file_entry_invalid:{idx}")
+                continue
+            rel = item.get("rel_path")
+            if not _is_safe_manifest_rel_path(rel, allowed_top_level):
+                errors.append(f"manifest_file_path_invalid:{rel!r}")
+                continue
+            if rel in files_map:
+                errors.append(f"manifest_file_duplicate:{rel}")
+                continue
+            san_flag = item.get("sanitized", False)
+            if not isinstance(san_flag, bool):
+                errors.append(f"manifest_sanitized_flag_invalid:{rel}")
+                continue
+            files_map[rel] = item
+    if manifest_status == "complete" and not files_map:
+        errors.append("manifest_files_empty")
+
+    raw_drop = existing.get("drop_conflicting_sources", False)
+    if not isinstance(raw_drop, bool):
+        errors.append("manifest_drop_flag_invalid")
+        manifest_drop = False
+    else:
+        manifest_drop = raw_drop
+
+    raw_omissions = existing.get("omissions", [])
+    omissions_map: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw_omissions, list):
+        errors.append("manifest_omissions_not_list")
+    else:
+        for idx, item in enumerate(raw_omissions):
+            if not isinstance(item, dict):
+                errors.append(f"manifest_omission_entry_invalid:{idx}")
+                continue
+            rel = item.get("rel_path")
+            if not _is_safe_manifest_rel_path(rel, allowed_top_level):
+                errors.append(f"manifest_omission_path_invalid:{rel!r}")
+                continue
+            if rel in omissions_map:
+                errors.append(f"manifest_omission_duplicate:{rel}")
+                continue
+            omissions_map[rel] = item
+
+    raw_omitted = existing.get("conflicting_sources_omitted", [])
+    omitted_set: set[str] = set()
+    if not isinstance(raw_omitted, list) or any(not isinstance(h, str) or not h.strip() for h in raw_omitted):
+        errors.append("manifest_omitted_sources_invalid")
+    else:
+        omitted_set = set(raw_omitted)
+        if len(omitted_set) != len(raw_omitted):
+            errors.append("manifest_omitted_sources_duplicate")
+
+    sanitized_paths = {p for p, e in files_map.items() if e.get("sanitized") is True}
+    if set(omissions_map.keys()) != sanitized_paths:
+        errors.append("manifest_omissions_mismatch")
+    union_handles: set[str] = set()
+    for path_key in sanitized_paths:
+        handles = files_map[path_key].get("omitted_sources")
+        if not isinstance(handles, list) or not handles or any(not isinstance(h, str) or not h.strip() for h in handles):
+            errors.append(f"manifest_sanitized_sources_invalid:{path_key}")
+            continue
+        union_handles.update(handles)
+    if omitted_set != union_handles:
+        errors.append("manifest_omitted_sources_mismatch")
+    if (sanitized_paths or omissions_map or omitted_set) and not manifest_drop:
+        errors.append("manifest_sanitized_without_drop_flag")
+    return files_map, omissions_map, omitted_set, errors
 
 
 def create_manifest_exclusive(path: Path, payload: Dict[str, Any]) -> None:

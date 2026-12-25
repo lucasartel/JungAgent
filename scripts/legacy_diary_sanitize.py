@@ -260,28 +260,46 @@ def verify_sanitized_entry(
     live_conflicts: Set[str],
 ) -> bool:
     """Validate that a sanitized copy differs strictly by proven conflicting handles."""
-    entry_handles = set(entry.get("omitted_sources") or [])
+    raw_entry_handles = entry.get("omitted_sources")
+    raw_by_source = entry.get("omitted_by_source")
+    raw_count = entry.get("omitted_count")
+    if (
+        not isinstance(raw_entry_handles, list)
+        or not raw_entry_handles
+        or any(not isinstance(h, str) or not h.strip() for h in raw_entry_handles)
+        or not isinstance(raw_by_source, dict)
+        or isinstance(raw_count, bool)
+        or not isinstance(raw_count, int)
+    ):
+        return False
+    entry_handles = set(raw_entry_handles)
+    expected_kind = "timeline_entries" if rel_path == "timeline.json" else "session_lines"
     if (
         not manifest_drop
-        or not entry_handles
+        or len(entry_handles) != len(raw_entry_handles)
         or not entry_handles <= manifest_omitted
         or not entry_handles <= live_conflicts
         or source_sha256 != entry.get("source_sha256")
+        or audit.get("kind") != expected_kind
         or audit.get("source_sha256") != entry.get("source_sha256")
         or audit.get("destination_sha256") != entry.get("sha256")
-        or audit.get("omitted_count") != entry.get("omitted_count")
-        or audit.get("omitted_sources") != entry.get("omitted_sources")
-        or audit.get("omitted_by_source") != entry.get("omitted_by_source")
+        or audit.get("omitted_count") != raw_count
+        or audit.get("omitted_sources") != raw_entry_handles
+        or audit.get("omitted_by_source") != raw_by_source
     ):
         return False
     try:
+        source_text = source_bytes.decode("utf-8")
+        if not (extract_handles_from_text(rel_path, source_text) & live_conflicts) <= entry_handles:
+            return False
         expected = sanitize_legacy_file(rel_path, source_bytes, entry_handles)
-    except ValueError:
+    except (UnicodeDecodeError, ValueError):
         return False
     return (
         expected is not None
         and destination_sha256 == entry.get("sha256")
         and destination_sha256 == expected.destination_sha256
-        and expected.omitted_count == entry.get("omitted_count")
-        and expected.omitted_by_source == entry.get("omitted_by_source")
+        and expected.omitted_count == raw_count
+        and expected.omitted_sources == raw_entry_handles
+        and expected.omitted_by_source == raw_by_source
     )

@@ -69,8 +69,8 @@ from scripts.legacy_diary_sanitize import (
     SanitizedFile,
     extract_handles_from_text,
     plan_sanitized_bytes,
-    verify_sanitized_entry,
 )
+from scripts.legacy_diary_verify import verify_manifest_and_snapshots
 
 LEGACY_TOP_LEVEL_FILES = ("profile.md", "profile_meta.json", "timeline.json")
 
@@ -87,10 +87,16 @@ _SOURCE_TABLE_MAP: Dict[str, Tuple[str, Optional[str], Optional[str], Optional[s
     "hobby_artifact": ("agent_hobby_artifacts", "user_id", "agent_instance", "relation_id"),
     "agent_development": ("agent_development", "user_id", "agent_instance", "relation_id"),
     "loop": ("consciousness_loop_phase_results", None, "agent_instance", None),
-    "work_run": ("work_runs", None, "agent_instance", None),
-    "work_ticket": ("work_approval_tickets", None, "agent_instance", None),
-    "work_delivery": ("work_delivery_events", None, "agent_instance", None),
+    "work_run": ("work_runs", None, "agent_instance", "origin_relation_id"),
+    "work_ticket": ("work_approval_tickets", None, "agent_instance", "origin_relation_id"),
+    "work_delivery": ("work_delivery_events", None, "agent_instance", "origin_relation_id"),
 }
+# Legacy singleton-era jung_v1 rows predate agent_relations: SQL NULL is
+# permitted ONLY on the Relation column (when that column exists in the table
+# and all other declared scope columns — user_id when applicable, plus
+# agent_instance — exist, are non-empty, and match). Missing columns, empty or
+# whitespace strings, and NULL user_id/agent_instance are always unverified.
+_LEGACY_NULL_ALLOWED_COLS = frozenset({"relation_id", "origin_relation_id"})
 
 
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -176,6 +182,7 @@ def _verify_source_provenance(
     missing_rows: List[str] = []
     skipped_tables: List[str] = []
     unverified_rows: List[Dict[str, Any]] = []
+    legacy_null_rows: List[str] = []
     conflicts: List[Dict[str, Any]] = []
     for kind in sorted(refs):
         table, user_col, inst_col, rel_col = _SOURCE_TABLE_MAP[kind]
@@ -183,6 +190,11 @@ def _verify_source_provenance(
             skipped_tables.append(table)
             continue
         cols = _table_columns(conn, table)
+        scope_checks = (
+            (user_col, user_id, "user_mismatch", "user_column_missing", "user_id_empty"),
+            (inst_col, instance, "instance_mismatch", "instance_column_missing", "instance_empty"),
+            (rel_col, relation_id, "relation_mismatch", "relation_column_missing", "relation_id_empty"),
+        )
         select_cols = ["id"] + [c for c in (user_col, inst_col, rel_col) if c and c in cols]
         sql = f"SELECT {', '.join(select_cols)} FROM {table} WHERE id = ? LIMIT 1"
         for row_id in sorted(refs[kind]):
@@ -193,25 +205,40 @@ def _verify_source_provenance(
                 continue
             row = {col: raw[i] for i, col in enumerate(select_cols)}
             reasons: List[str] = []
-            for col, expected, tag in (
-                (user_col, user_id, "user_mismatch"),
-                (inst_col, instance, "instance_mismatch"),
-                (rel_col, relation_id, "relation_mismatch"),
-            ):
-                if col and col in row and row[col] is not None:
-                    val = str(row[col]).strip()
-                    if val and val != expected:
-                        reasons.append(f"{tag}:{val}")
+            row_gaps: List[str] = []
+            used_legacy_null = False
+            for col, expected, tag, missing_reason, empty_reason in scope_checks:
+                if not col:
+                    continue
+                if col not in row:
+                    row_gaps.append(missing_reason)
+                    continue
+                raw_val = row[col]
+                if raw_val is None:
+                    if col in _LEGACY_NULL_ALLOWED_COLS:
+                        used_legacy_null = True
+                    else:
+                        row_gaps.append(empty_reason)
+                    continue
+                val = str(raw_val).strip()
+                if not val:
+                    row_gaps.append(empty_reason)
+                elif val != expected:
+                    reasons.append(f"{tag}:{val}")
+            handle = f"{kind}#{row_id}"
             if reasons:
-                conflicts.append({"source": f"{kind}#{row_id}", "table": table, "reasons": reasons})
-            elif user_col and (user_col not in row or not str(row[user_col] or "").strip()):
-                reason = "user_column_missing" if user_col not in row else "user_id_empty"
-                unverified_rows.append({"source": f"{kind}#{row_id}", "table": table, "reason": reason})
+                conflicts.append({"source": handle, "table": table, "reasons": reasons})
+            elif row_gaps:
+                for reason in row_gaps:
+                    unverified_rows.append({"source": handle, "table": table, "reason": reason})
             else:
+                if used_legacy_null:
+                    legacy_null_rows.append(handle)
                 matched += 1
     return {
         "checked": checked, "matched": matched, "missing_rows": missing_rows,
-        "skipped_tables": skipped_tables, "unverified_rows": unverified_rows, "conflicts": conflicts,
+        "skipped_tables": skipped_tables, "unverified_rows": unverified_rows,
+        "legacy_null_rows": legacy_null_rows, "conflicts": conflicts,
     }
 
 
@@ -382,7 +409,7 @@ def verify_legacy_agent_diary(
     relation_id: str,
     user_id: str,
 ) -> Dict[str, Any]:
-    """Verify every legacy root file matches the target Relation copy and claim is complete."""
+    """Verify legacy root files match target copies and manifest integrity."""
     clean_instance = str(instance or "").strip() or _canonical_root_instance()
     _validate_target_binding(db, instance=clean_instance, relation_id=relation_id, user_id=user_id)
     clean_relation = _safe_path_segment(relation_id, "invalid_relation_id_path")
@@ -392,58 +419,23 @@ def verify_legacy_agent_diary(
         raise ValueError(f"legacy_diary_symlink_rejected:{root}")
     dest_dir = resolve_agent_diary_dir(root, agent_instance=clean_instance, relation_id=clean_relation)
     existing_manifest = load_existing_manifest(manifest_path(root))
-    manifest_files = check_manifest_claim(
+    check_manifest_claim(
         existing_manifest, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
     )
-    manifest_status = str(existing_manifest.get("status") or "in_progress") if existing_manifest else None
-    manifest_drop = bool(existing_manifest and existing_manifest.get("drop_conflicting_sources"))
-    manifest_omitted = set((existing_manifest or {}).get("conflicting_sources_omitted") or [])
-    manifest_omissions = {
-        str(item["rel_path"]): item
-        for item in ((existing_manifest or {}).get("omissions") or [])
-        if isinstance(item, dict) and item.get("rel_path")
-    }
     snapshots = read_legacy_snapshots(_discover_legacy_files(root))
-    has_sanitized = any(bool(e.get("sanitized")) for e in manifest_files.values())
-    live_conflicts: set[str] = set()
-    provenance_gaps: List[str] = []
-    if has_sanitized:
+
+    def _check_provenance() -> Tuple[set[str], List[str]]:
         prov = _verify_source_provenance(
-            getattr(db, "conn", db), snapshots, instance=clean_instance, relation_id=clean_relation, user_id=clean_user
+            getattr(db, "conn", db), snapshots,
+            instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
         )
-        live_conflicts = {item["source"] for item in prov["conflicts"]}
-        provenance_gaps = _provenance_gaps(prov)
-    missing: List[str] = []
-    mismatches: List[str] = []
-    sanitized_verified = 0
-    for snap in snapshots:
-        rel_path = snap.rel_path
-        destination = dest_dir / rel_path
-        assert_no_symlink_in_path(destination, root)
-        if not destination.is_file():
-            missing.append(rel_path)
-            continue
-        entry = manifest_files.get(rel_path) or {}
-        if entry.get("sanitized"):
-            ok_san = verify_sanitized_entry(
-                rel_path=rel_path, source_bytes=snap.raw_bytes,
-                source_sha256=snap.sha256, destination_sha256=sha256_file(destination),
-                entry=entry, audit=manifest_omissions.get(rel_path) or {},
-                manifest_drop=manifest_drop, manifest_omitted=manifest_omitted,
-                live_conflicts=live_conflicts,
-            )
-            if not ok_san:
-                mismatches.append(rel_path)
-                continue
-            sanitized_verified += 1
-        elif snap.sha256 != sha256_file(destination):
-            mismatches.append(rel_path)
-    return {
-        "checked": len(snapshots), "sanitized_verified": sanitized_verified,
-        "missing": missing, "mismatches": mismatches, "provenance_gaps": provenance_gaps,
-        "manifest_present": existing_manifest is not None, "manifest_status": manifest_status,
-        "ok": manifest_status == "complete" and not missing and not mismatches and not provenance_gaps,
-    }
+        return {item["source"] for item in prov["conflicts"]}, _provenance_gaps(prov)
+
+    return verify_manifest_and_snapshots(
+        root=root, dest_dir=dest_dir, existing_manifest=existing_manifest,
+        snapshots=snapshots, allowed_top_level=LEGACY_TOP_LEVEL_FILES,
+        check_provenance=_check_provenance,
+    )
 
 
 def _open_sqlite(db_path: str) -> sqlite3.Connection:
