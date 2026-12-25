@@ -133,7 +133,8 @@ class _RealDB(FactExtractionDatabaseMixin):
         ).fetchone()
         return row[0] if row else None
 
-    def _get_current_facts(self, user_id: str):
+    def _get_current_facts(self, user_id: str, relation_id: Optional[str] = None):
+        self.last_get_facts_relation_id = relation_id
         return []
 
     def add_knowledge_gap(self, user_id, topic, the_gap, importance=0.5, **kwargs):
@@ -283,6 +284,7 @@ class TestFlushFix:
             [], [],
         )
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
         row = db.conn.execute(
             "SELECT relation_id, fact_value, extraction_method FROM user_facts_v2 WHERE is_current = 1"
@@ -345,6 +347,7 @@ class TestFlushFix:
             [],
         )
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
 
     def test_gaps_persisted(self):
@@ -357,6 +360,8 @@ class TestFlushFix:
         _run_flush(db, mock_extractor, user_id="participant-A")
         cur = db.conn.execute("SELECT COUNT(*) FROM knowledge_gaps")
         assert cur.fetchone()[0] == 1
+        assert db.last_gap_kwargs["relation_id"] == "rel-A"
+        assert db.last_gap_kwargs["agent_instance"] == "test_jung_v0"
 
     def test_llm_failure_no_facts(self):
         db = _make_db()
@@ -373,8 +378,10 @@ class TestFlushFix:
             [], [],
         )
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
         _run_flush(db, mock_extractor, user_id="participant-A")
+        assert db.last_get_facts_relation_id == "rel-A"
         assert _count_facts(db, "rel-A") == 1
 
     def test_flush_with_jungian_engine_end_to_end(self):

@@ -25,7 +25,18 @@ class FactExtractionDatabaseMixin:
     def _stamp_fact_scope(self, cursor, table: str, row_id: int, relation_id: Optional[str]) -> None:
         if not row_id or not self._table_has_column(table, "agent_instance"):
             return
-        agent_instance = getattr(self, "agent_instance", None)
+        agent_instance = None
+        if relation_id:
+            getter = getattr(self, "get_agent_relation", None)
+            if callable(getter):
+                try:
+                    relation = getter(str(relation_id))
+                    if isinstance(relation, dict) and relation.get("agent_instance"):
+                        agent_instance = str(relation["agent_instance"])
+                except Exception:
+                    agent_instance = None
+        if not agent_instance:
+            agent_instance = getattr(self, "agent_instance", None)
         if not agent_instance:
             try:
                 from instance_config import AGENT_INSTANCE

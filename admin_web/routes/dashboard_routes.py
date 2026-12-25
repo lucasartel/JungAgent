@@ -406,8 +406,12 @@ async def delete_telegram_user(
             ok = bool(_db_manager.delete_user_completely(user_id))
             report = {
                 "sqlite_deleted": ok,
+                "sqlite_clean": ok,
+                "files_clean": ok,
                 "vectors_clean": ok,
                 "vectors_reason": None if ok else "unverified",
+                "reason": None if ok else "unverified",
+                "clean": ok,
             }
 
         if not report.get("sqlite_deleted"):
@@ -415,7 +419,8 @@ async def delete_telegram_user(
 
         from urllib.parse import quote
 
-        if report.get("vectors_clean"):
+        is_clean = bool(report["clean"]) if "clean" in report else bool(report.get("vectors_clean"))
+        if is_clean:
             logger.info(f"✅ Usuário {user_name} (ID: {user_id}) excluído por {admin['email']}")
             message = f"Usuário '{user_name}' e todo o seu histórico foram excluídos do sistema."
             return RedirectResponse(
@@ -423,17 +428,17 @@ async def delete_telegram_user(
                 status_code=303,
             )
 
-        reason = str(report.get("vectors_reason") or "unverified")
+        reason = str(report.get("reason") or report.get("vectors_reason") or "unverified")
         logger.warning(
-            "⚠️ Usuário %s (ID: %s) removido do SQLite por %s, mas vetores remotos não foram confirmados limpos (reason=%s)",
+            "⚠️ Usuário %s (ID: %s) teve exclusão parcial por %s (reason=%s)",
             user_name,
             user_id,
             admin["email"],
             reason,
         )
         warning_message = (
-            f"Dados locais de '{user_name}' foram removidos, mas a exclusão dos vetores "
-            f"remotos (Qdrant/mem0) não pôde ser concluída ou verificada ({reason})."
+            f"Exclusão de '{user_name}' ficou parcial ou não pôde ser totalmente "
+            f"verificada no escopo autorizado ({reason})."
         )
         return RedirectResponse(
             url=f"/admin/org/users?warning={quote(warning_message)}",

@@ -243,43 +243,72 @@ def _extract_and_persist(
             )
         else:
             file_instance, file_relation = verified_instance, verified_relation
-        write_session_entry(
-            user_id=user_id,
-            user_name=user_name,
-            user_input="[FRAGMENTOS RECUPERADOS ANTES DO FLUSH]",
-            ai_response=fragments,
-            tag="[FLUSH]",
-            agent_instance=file_instance,
-            relation_id=file_relation,
-        )
+        if str(file_instance) != str(verified_instance) or str(file_relation) != str(verified_relation):
+            logger.warning("⚠️ [FLUSH] log diário bloqueado: file_scope_mismatch")
+        else:
+            write_session_entry(
+                user_id=user_id,
+                user_name=user_name,
+                user_input="[FRAGMENTOS RECUPERADOS ANTES DO FLUSH]",
+                ai_response=fragments,
+                tag="[FLUSH]",
+                agent_instance=file_instance,
+                relation_id=file_relation,
+            )
     except Exception as e:
         logger.warning("⚠️ [FLUSH] Erro ao gravar log diário (%s)", type(e).__name__)
+
+    def _accepts_kwarg(fn, name: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        if name in params:
+            return True
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
 
     # Tentar salvar como fatos via extrator existente
     try:
         if hasattr(db, 'fact_extractor') and db.fact_extractor:
+            get_facts_fn = getattr(db, "_get_current_facts", None)
+            if callable(get_facts_fn) and _accepts_kwarg(get_facts_fn, "relation_id"):
+                existing_facts = get_facts_fn(user_id, relation_id=verified_relation)
+            else:
+                logger.warning(
+                    "⚠️ [FLUSH] leitura de fatos sem suporte a relation_id; usando lista vazia"
+                )
+                existing_facts = []
             extracted, corrections, gaps = db.fact_extractor.extract_facts(
                 user_input=fragments,
                 user_id=user_id,
-                existing_facts=db._get_current_facts(user_id),
+                existing_facts=existing_facts,
             )
-            save_params = inspect.signature(db._save_fact_v2).parameters
+            save_fn = getattr(db, "_save_fact_v2", None)
+            can_save_scoped = callable(save_fn) and _accepts_kwarg(save_fn, "relation_id")
+            if extracted and not can_save_scoped:
+                logger.warning(
+                    "⚠️ [FLUSH] escrita de fatos bloqueada: relation_scope_unavailable"
+                )
             # Persistir fatos novos (confiança reduzida por ser flush)
-            for fact in extracted:
-                save_kwargs = {
-                    "user_id": user_id,
-                    "category": fact.category,
-                    "fact_type": fact.fact_type,
-                    "attribute": fact.attribute,
-                    "value": fact.value,
-                    "confidence": fact.confidence * 0.8,
-                    "extraction_method": "flush",
-                    "context": fact.context,
-                    "conversation_id": None,
-                }
-                if "relation_id" in save_params:
-                    save_kwargs["relation_id"] = verified_relation
-                db._save_fact_v2(**save_kwargs)
+            saved_facts = 0
+            if can_save_scoped:
+                for fact in extracted:
+                    save_kwargs = {
+                        "user_id": user_id,
+                        "category": fact.category,
+                        "fact_type": fact.fact_type,
+                        "attribute": fact.attribute,
+                        "value": fact.value,
+                        "confidence": fact.confidence * 0.8,
+                        "extraction_method": "flush",
+                        "context": fact.context,
+                        "conversation_id": None,
+                        "relation_id": verified_relation,
+                    }
+                    save_fn(**save_kwargs)
+                    saved_facts += 1
             # Tratar correções: registrar mas não aplicar — o contexto da
             # conversa original foi descartado, então não há lastro para
             # reescrever o fato de forma segura.
@@ -290,26 +319,38 @@ def _extract_and_persist(
                     len(corrections),
                 )
             # Persistir knowledge gaps descobertos — viram exploráveis depois.
-            for gap in gaps:
-                try:
-                    db.add_knowledge_gap(
-                        user_id=user_id,
-                        topic=gap.topic,
-                        the_gap=gap.the_gap,
-                        importance=gap.importance,
-                        # R1a-4: origem declarada. Sem ancora de conversa — o
-                        # flush trabalha sobre mensagens ja descartadas, sem id
-                        # recuperavel; fica sem source_refs em vez de inventado.
-                        source_kind="conversation",
-                    )
-                except Exception as gap_exc:
-                    logger.warning(
-                        "⚠️ [FLUSH] Erro ao salvar knowledge gap (%s)",
-                        type(gap_exc).__name__,
-                    )
+            gap_fn = getattr(db, "add_knowledge_gap", None)
+            can_save_gap = callable(gap_fn) and _accepts_kwarg(gap_fn, "relation_id")
+            if gaps and not can_save_gap:
+                logger.warning(
+                    "⚠️ [FLUSH] escrita de knowledge_gap bloqueada: relation_scope_unavailable"
+                )
+            if can_save_gap:
+                pass_gap_instance = _accepts_kwarg(gap_fn, "agent_instance")
+                for gap in gaps:
+                    try:
+                        gap_kwargs = {
+                            "user_id": user_id,
+                            "topic": gap.topic,
+                            "the_gap": gap.the_gap,
+                            "importance": gap.importance,
+                            "relation_id": verified_relation,
+                            # R1a-4: origem declarada. Sem ancora de conversa — o
+                            # flush trabalha sobre mensagens ja descartadas, sem id
+                            # recuperavel; fica sem source_refs em vez de inventado.
+                            "source_kind": "conversation",
+                        }
+                        if pass_gap_instance:
+                            gap_kwargs["agent_instance"] = verified_instance
+                        gap_fn(**gap_kwargs)
+                    except Exception as gap_exc:
+                        logger.warning(
+                            "⚠️ [FLUSH] Erro ao salvar knowledge gap (%s)",
+                            type(gap_exc).__name__,
+                        )
             logger.info(
                 "🔄 [FLUSH] %d fatos salvos de %d msgs descartadas",
-                len(extracted),
+                saved_facts,
                 len(messages),
             )
     except Exception as e:
