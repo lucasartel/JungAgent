@@ -59,7 +59,11 @@ def _seed_project(db, engine) -> int:
 
 
 def _tmp_artifacts(att_dir: Path) -> list:
-    return [p.name for p in att_dir.iterdir() if p.name.startswith((".tmp_", ".bak_"))]
+    return [
+        p.name
+        for p in att_dir.iterdir()
+        if p.name.startswith((".tmp_", ".bak_")) or ".bak" in p.name
+    ]
 
 
 def test_deferred_txn_upload_vs_concurrent_purge_never_deadlocks_or_overwrites(
@@ -356,6 +360,25 @@ def test_replace_failure_rolls_back_insert_and_preserves_existing_file(
         db.conn.close()
 
 
+def _failing_commit_conn(real_conn):
+    class _FailingCommitConn:
+        def __getattr__(self, name):
+            return getattr(real_conn, name)
+
+        @property
+        def isolation_level(self):
+            return real_conn.isolation_level
+
+        @isolation_level.setter
+        def isolation_level(self, value):
+            real_conn.isolation_level = value
+
+        def commit(self):
+            raise sqlite3.OperationalError("commit_falhou")
+
+    return _FailingCommitConn()
+
+
 def test_commit_failure_restores_existing_file_and_unlinks_new_file(
     monkeypatch, tmp_path
 ):
@@ -374,23 +397,7 @@ def test_commit_failure_restores_existing_file_and_unlinks_new_file(
     )
     stored_path = Path(first["stored_path"])
     real_conn = db.conn
-
-    class _FailingCommitConn:
-        def __getattr__(self, name):
-            return getattr(real_conn, name)
-
-        @property
-        def isolation_level(self):
-            return real_conn.isolation_level
-
-        @isolation_level.setter
-        def isolation_level(self, value):
-            real_conn.isolation_level = value
-
-        def commit(self):
-            raise sqlite3.OperationalError("commit_falhou")
-
-    db.conn = _FailingCommitConn()
+    db.conn = _failing_commit_conn(real_conn)
     try:
         # Existing file restored on commit failure.
         with pytest.raises(sqlite3.OperationalError, match="commit_falhou"):
@@ -416,6 +423,66 @@ def test_commit_failure_restores_existing_file_and_unlinks_new_file(
             )
         assert not new_path.exists()
         assert _tmp_artifacts(stored_path.parent) == []
+    finally:
+        db.conn = real_conn
+        real_conn.close()
+
+
+def test_commit_failure_and_restore_failure_preserves_backup_and_reports_path(
+    monkeypatch, tmp_path
+):
+    """If commit() fails AND restoring backup via os.replace also fails, the
+    backup MUST stay intact next to stored_path with a predictable name and the
+    raised error MUST explicitly report the restore failure and backup path."""
+    volume = tmp_path / "volume"
+    monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", str(volume))
+    db, engine = _make_engine_db(tmp_path / "double_fail.sqlite", timeout=0.2)
+    project_id = _seed_project(db, engine)
+    first = engine.save_project_attachment(
+        project_id=project_id,
+        filename="dupla_falha.pdf",
+        content=b"copia-unica-original",
+        uploaded_by="admin",
+        extract_text=False,
+    )
+    stored_path = Path(first["stored_path"])
+    expected_backup = stored_path.with_name(f"{stored_path.name}.bak")
+    real_conn = db.conn
+    real_replace = os.replace
+
+    def _fail_restore_replace(src, dst):
+        if Path(src).resolve() == expected_backup.resolve():
+            raise OSError("restore_negado")
+        return real_replace(src, dst)
+
+    db.conn = _failing_commit_conn(real_conn)
+    monkeypatch.setattr(os, "replace", _fail_restore_replace)
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            engine.save_project_attachment(
+                project_id=project_id,
+                filename="dupla_falha.pdf",
+                content=b"nova-sem-commit",
+                uploaded_by="admin",
+                extract_text=False,
+            )
+        msg = str(exc_info.value)
+        assert "commit_falhou" in msg and "restore_negado" in msg and str(expected_backup) in msg
+        assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+        assert expected_backup.read_bytes() == b"copia-unica-original"
+        # Normal overwrite after restoring cleans its own backup without clobbering the preserved one.
+        monkeypatch.setattr(os, "replace", real_replace)
+        db.conn = real_conn
+        updated = engine.save_project_attachment(
+            project_id=project_id,
+            filename="dupla_falha.pdf",
+            content=b"atualizado-ok",
+            uploaded_by="admin",
+            extract_text=False,
+        )
+        assert Path(updated["stored_path"]).read_bytes() == b"atualizado-ok"
+        assert expected_backup.read_bytes() == b"copia-unica-original"
+        assert not stored_path.with_name(f"{stored_path.name}.bak.1").exists()
     finally:
         db.conn = real_conn
         real_conn.close()

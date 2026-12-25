@@ -147,6 +147,17 @@ def _resolve_attachment_dir() -> Path:
     return path
 
 
+def _allocate_backup_path(stored_path: Path) -> Path:
+    """Retorna um caminho de backup previsivel ao lado de ``stored_path``."""
+    base = stored_path.with_name(f"{stored_path.name}.bak")
+    candidate = base
+    idx = 1
+    while os.path.lexists(candidate):
+        candidate = stored_path.with_name(f"{stored_path.name}.bak.{idx}")
+        idx += 1
+    return candidate
+
+
 class WorkAttachmentMixin:
     """Mixin for work_projects file attachments."""
 
@@ -184,7 +195,10 @@ class WorkAttachmentMixin:
                 )
                 tmp_path = Path(tmp_name)
                 backup_path: Optional[Path] = None
+                backup_allocated = False
                 replaced = False
+                committed = False
+                restore_succeeded = False
                 savepoint_open = False
                 try:
                     with os.fdopen(fd, "wb") as tmp_file:
@@ -212,33 +226,55 @@ class WorkAttachmentMixin:
                     )
                     attachment_id = cursor.lastrowid
                     if os.path.lexists(stored_path):
-                        bfd, bname = tempfile.mkstemp(
-                            prefix=f".bak_project{project_id}_",
-                            dir=str(att_dir),
-                        )
-                        os.close(bfd)
-                        backup_path = Path(bname)
+                        backup_path = _allocate_backup_path(stored_path)
+                        backup_allocated = True
                         shutil.copy2(stored_path, backup_path, follow_symlinks=False)
                     os.replace(tmp_path, stored_path)
                     replaced = True
                     cursor.execute(f"RELEASE SAVEPOINT {sp_insert}")
                     savepoint_open = False
                     self.db.conn.commit()
-                except BaseException:
-                    if replaced:
-                        try:
-                            if backup_path is not None and os.path.lexists(backup_path):
-                                os.replace(backup_path, stored_path)
-                            elif os.path.lexists(stored_path):
-                                stored_path.unlink()
-                        except OSError:
-                            pass
+                    committed = True
+                except BaseException as exc:
                     if savepoint_open:
                         try:
                             cursor.execute(f"ROLLBACK TO SAVEPOINT {sp_insert}")
                             cursor.execute(f"RELEASE SAVEPOINT {sp_insert}")
                         except sqlite3.Error:
                             pass
+                    if replaced and not committed:
+                        if backup_path is not None and os.path.lexists(backup_path):
+                            try:
+                                os.replace(backup_path, stored_path)
+                                restore_succeeded = True
+                            except OSError as restore_exc:
+                                logger.error(
+                                    "save_project_attachment: falha ao restaurar backup %s apos erro (%s: %s)",
+                                    backup_path,
+                                    type(restore_exc).__name__,
+                                    restore_exc,
+                                )
+                                raise RuntimeError(
+                                    f"Falha ao salvar anexo ({exc}) e ao restaurar backup; "
+                                    f"backup preservado em {backup_path}: {restore_exc}"
+                                ) from exc
+                        elif os.path.lexists(stored_path):
+                            try:
+                                stored_path.unlink()
+                                restore_succeeded = True
+                            except OSError as cleanup_exc:
+                                logger.error(
+                                    "save_project_attachment: falha ao remover arquivo novo %s apos erro (%s: %s)",
+                                    stored_path,
+                                    type(cleanup_exc).__name__,
+                                    cleanup_exc,
+                                )
+                                raise RuntimeError(
+                                    f"Falha ao salvar anexo ({exc}) e ao remover arquivo novo "
+                                    f"{stored_path}: {cleanup_exc}"
+                                ) from exc
+                        else:
+                            restore_succeeded = True
                     raise
                 finally:
                     if os.path.lexists(tmp_path):
@@ -246,7 +282,12 @@ class WorkAttachmentMixin:
                             tmp_path.unlink()
                         except OSError:
                             pass
-                    if backup_path is not None and os.path.lexists(backup_path):
+                    can_delete_backup = (
+                        backup_path is not None
+                        and backup_allocated
+                        and (committed or not replaced or restore_succeeded)
+                    )
+                    if can_delete_backup and os.path.lexists(backup_path):
                         try:
                             backup_path.unlink()
                         except OSError:
