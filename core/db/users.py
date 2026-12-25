@@ -668,6 +668,7 @@ class UserDatabaseMixin:
                                 "files_outside_root": int(work_report.get("files_outside_root") or 0),
                                 "files_symlink_refused": int(work_report.get("files_symlink_refused") or 0),
                                 "files_relative_path": int(work_report.get("files_relative_path") or 0),
+                                "files_ambiguous_live_ref": int(work_report.get("files_ambiguous_live_ref") or 0),
                                 "files_unverified": int(work_report.get("files_unverified") or 0),
                                 "files": [
                                     item

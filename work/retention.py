@@ -115,19 +115,43 @@ def _allowed_file_roots() -> list:
     return resolved
 
 
-def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = None) -> set:
-    """Caminhos apontados por linhas vivas de ``work_project_attachments``.
+def _is_comparable_stored_path(raw_str: str) -> Tuple[Optional[Path], Optional[str]]:
+    """Valida se ``stored_path`` pode ser comparado com seguranca sem cwd.
 
-    Consulta fresca, chamada dentro da trava de upload — serve de recheque
-    imediatamente antes do unlink (revisao da PR #113). Quando
-    ``exclude_row_ids`` e informado, exclui apenas as linhas especificas
-    em expurgo para que referencias de outras Relations, master (origin NULL)
-    ou uploads concorrentes preservem o arquivo fisico.
+    Retorna ``(resolved_path, None)`` somente quando o caminho e nao vazio,
+    sem bytes nulos, absoluto, sem segmentos ``..`` e resolvivel para um
+    caminho absoluto canonico. Caso contrario retorna ``(None, reason)``.
+    """
+    if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+        return None, "invalid_live_reference"
+    try:
+        raw_path = Path(raw_str)
+        if not raw_path.is_absolute() or ".." in raw_path.parts:
+            return None, "relative_or_traversal_live_reference"
+        resolved = raw_path.resolve()
+        if not resolved.is_absolute():
+            return None, "non_absolute_resolved_reference"
+    except (OSError, RuntimeError, ValueError):
+        return None, "unresolvable_live_reference"
+    return resolved, None
+
+
+def _inspect_live_references(
+    conn, *, exclude_row_ids: Optional[Iterable[int]] = None
+) -> Tuple[set, List[str]]:
+    """Classifica referencias vivas de ``work_project_attachments``.
+
+    Consulta fresca, executada dentro da trava de upload e sob lock de escrita
+    SQLite. Retorna ``(comparable_resolved_paths, uncomparable_raw_refs)``.
+    Referencias relativas, com ``..``, vazias/nulas ou que falham ao resolver
+    NUNCA sao resolvidas contra o ``cwd`` atual: entram em
+    ``uncomparable_raw_refs`` para bloquear a remocao fisica (falha fechada).
     """
     live = set()
+    uncomparable: List[str] = []
     cursor = conn.cursor()
     if not _table_exists(cursor, "work_project_attachments"):
-        return live
+        return live, uncomparable
     excluded = [int(rid) for rid in (exclude_row_ids or ()) if rid is not None]
     if excluded:
         placeholders = ", ".join("?" for _ in excluded)
@@ -143,21 +167,31 @@ def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = N
             " WHERE stored_path IS NOT NULL AND stored_path <> ''"
         ).fetchall()
     for (raw,) in rows:
+        if raw is None:
+            continue
         raw_str = str(raw)
-        try:
-            live.add(Path(raw_str).resolve())
-        except (OSError, RuntimeError, ValueError):
-            live.add(os.path.abspath(raw_str))
+        resolved, reason = _is_comparable_stored_path(raw_str)
+        if reason is not None or resolved is None:
+            uncomparable.append(raw_str)
+            continue
+        live.add(resolved)
+    return live, uncomparable
+
+
+def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = None) -> set:
+    """Wrapper compativel que retorna apenas caminhos comparaveis (absolutos)."""
+    live, _ = _inspect_live_references(conn, exclude_row_ids=exclude_row_ids)
     return live
 
 
 # Unicos status que comprovam que o anexo da Relation foi tratado com seguranca:
 # - removed: arquivo regular sob raiz permitida, sem symlinks, removido e
 #   confirmado ausente apos unlink;
-# - retained_live_ref: outra linha viva (fora das linhas em expurgo) ainda
-#   referencia o mesmo arquivo, entao o arquivo fisico permanece intacto.
+# - retained_live_ref: outra linha viva comparavel (fora das linhas em expurgo)
+#   ainda referencia exatamente o mesmo arquivo, mantendo o arquivo intacto.
 # Qualquer outro status (outside_root, relative_path, symlink_refused, missing,
-# failed) e pendencia NAO verificavel => clean=False e stored_path preservado.
+# ambiguous_live_ref, failed) e pendencia NAO verificavel => clean=False e
+# stored_path / linha / conta preservados.
 _CLEAN_FILE_STATUSES = frozenset({"removed", "retained_live_ref"})
 
 
@@ -248,7 +282,7 @@ def _remove_attached_files_with_report(
     resulta em ``clean=False`` para que o chamador preserve ``stored_path`` e
     a conta ate tratamento seguro ou nova tentativa.
     """
-    from work.attachments import ATTACHMENT_FILE_LOCK
+    from work.attachments import ATTACHMENT_FILE_LOCK, immediate_sqlite_write_lock
 
     removed = 0
     failed = 0
@@ -257,157 +291,54 @@ def _remove_attached_files_with_report(
     outside_root = 0
     symlink_refused = 0
     relative_path = 0
+    ambiguous_live_ref = 0
     files = []
     status_by_raw: Dict[str, Dict[str, Any]] = {}
     outcome_by_resolved: Dict[Path, Dict[str, Any]] = {}
     resolved_roots = _allowed_file_roots()
     root_candidates = _allowed_root_candidates()
 
-    with ATTACHMENT_FILE_LOCK:
-        live = (
-            _live_referenced_paths(conn, exclude_row_ids=exclude_row_ids)
-            if conn is not None
-            else set()
-        )
-        for raw in paths:
-            if not raw:
-                continue
-            raw_str = str(raw)
-            if raw_str in status_by_raw:
-                continue
+    # Identifica caminhos nao comparaveis no proprio lote (ex.: mesma Relation
+    # ou mesma limpeza contendo um absoluto e um relativo) para evitar apagar
+    # o arquivo absoluto quando o relativo pendente poderia apontar para ele.
+    batch_uncomparable_count = 0
+    seen_batch_raw = set()
+    for raw in paths:
+        if not raw:
+            continue
+        raw_str = str(raw)
+        if raw_str in seen_batch_raw:
+            continue
+        seen_batch_raw.add(raw_str)
+        _, batch_reason = _is_comparable_stored_path(raw_str)
+        if batch_reason is not None:
+            batch_uncomparable_count += 1
 
-            try:
-                raw_path = Path(raw_str)
-                is_abs = raw_path.is_absolute()
-                has_dotdot = ".." in raw_path.parts
-                if "\x00" in raw_str:
-                    raise ValueError("null_byte_in_path")
-            except (OSError, RuntimeError, ValueError) as exc:
-                logger.warning(
-                    "work_retention: caminho de anexo invalido (%s)",
-                    type(exc).__name__,
+    with immediate_sqlite_write_lock(conn):
+        with ATTACHMENT_FILE_LOCK:
+            if conn is not None:
+                live, uncomparable_live = _inspect_live_references(
+                    conn, exclude_row_ids=exclude_row_ids
                 )
-                entry = {
-                    "path": raw_str,
-                    "status": "failed",
-                    "error": type(exc).__name__,
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                failed += 1
-                continue
-
-            if not is_abs or has_dotdot:
-                entry = {
-                    "path": raw_str,
-                    "status": "relative_path",
-                    "error": "relative_or_traversal_path",
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                relative_path += 1
-                continue
-
-            matched_root = _match_allowed_root(raw_path, root_candidates)
-            if matched_root is None:
-                entry = {
-                    "path": raw_str,
-                    "status": "outside_root",
-                    "error": "outside_allowed_roots",
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                outside_root += 1
-                continue
-
-            inspect_parts = raw_path.relative_to(matched_root).parts
-            inspection_issue = _inspect_path_under_root(matched_root, inspect_parts)
-            if inspection_issue is not None:
-                issue_status, issue_error = inspection_issue
-                if issue_status == "failed":
-                    logger.warning(
-                        "work_retention: falha ao inspecionar anexo (%s)",
-                        issue_error,
-                    )
-                    failed += 1
-                elif issue_status == "symlink_refused":
-                    symlink_refused += 1
-                elif issue_status == "missing":
-                    missing += 1
-                entry = {
-                    "path": raw_str,
-                    "status": issue_status,
-                    "error": issue_error,
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                continue
-
-            try:
-                candidate = raw_path.resolve()
-            except (OSError, RuntimeError, ValueError) as exc:
-                logger.warning(
-                    "work_retention: falha ao resolver caminho de anexo (%s)",
-                    type(exc).__name__,
-                )
-                entry = {
-                    "path": raw_str,
-                    "status": "failed",
-                    "error": type(exc).__name__,
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                failed += 1
-                continue
-
-            if not any(
-                candidate == root or root in candidate.parents
-                for root in resolved_roots
-            ):
-                entry = {
-                    "path": raw_str,
-                    "status": "outside_root",
-                    "error": "outside_allowed_roots",
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                outside_root += 1
-                continue
-
-            if candidate in outcome_by_resolved:
-                prior = outcome_by_resolved[candidate]
-                entry = dict(prior, path=raw_str)
-                status_by_raw[raw_str] = entry
-                continue
-
-            if candidate in live or os.path.abspath(raw_str) in live:
-                entry = {"path": raw_str, "status": "retained_live_ref"}
-                retained += 1
             else:
+                live, uncomparable_live = set(), []
+            live_uncomparable_count = len(uncomparable_live)
+            for raw in paths:
+                if not raw:
+                    continue
+                raw_str = str(raw)
+                if raw_str in status_by_raw:
+                    continue
+
                 try:
-                    raw_path.unlink()
-                    try:
-                        os.lstat(raw_path)
-                    except FileNotFoundError:
-                        entry = {"path": raw_str, "status": "removed"}
-                        removed += 1
-                    except OSError as post_exc:
-                        entry = {
-                            "path": raw_str,
-                            "status": "failed",
-                            "error": type(post_exc).__name__,
-                        }
-                        failed += 1
-                    else:
-                        entry = {
-                            "path": raw_str,
-                            "status": "failed",
-                            "error": "still_exists",
-                        }
-                        failed += 1
-                except OSError as exc:
+                    raw_path = Path(raw_str)
+                    is_abs = raw_path.is_absolute()
+                    has_dotdot = ".." in raw_path.parts
+                    if "\x00" in raw_str:
+                        raise ValueError("null_byte_in_path")
+                except (OSError, RuntimeError, ValueError) as exc:
                     logger.warning(
-                        "work_retention: falha ao remover anexo (%s)",
+                        "work_retention: caminho de anexo invalido (%s)",
                         type(exc).__name__,
                     )
                     entry = {
@@ -415,11 +346,148 @@ def _remove_attached_files_with_report(
                         "status": "failed",
                         "error": type(exc).__name__,
                     }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
                     failed += 1
+                    continue
 
-            outcome_by_resolved[candidate] = entry
-            status_by_raw[raw_str] = entry
-            files.append(entry)
+                if not is_abs or has_dotdot:
+                    entry = {
+                        "path": raw_str,
+                        "status": "relative_path",
+                        "error": "relative_or_traversal_path",
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    relative_path += 1
+                    continue
+
+                matched_root = _match_allowed_root(raw_path, root_candidates)
+                if matched_root is None:
+                    entry = {
+                        "path": raw_str,
+                        "status": "outside_root",
+                        "error": "outside_allowed_roots",
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    outside_root += 1
+                    continue
+
+                inspect_parts = raw_path.relative_to(matched_root).parts
+                inspection_issue = _inspect_path_under_root(matched_root, inspect_parts)
+                if inspection_issue is not None:
+                    issue_status, issue_error = inspection_issue
+                    if issue_status == "failed":
+                        logger.warning(
+                            "work_retention: falha ao inspecionar anexo (%s)",
+                            issue_error,
+                        )
+                        failed += 1
+                    elif issue_status == "symlink_refused":
+                        symlink_refused += 1
+                    elif issue_status == "missing":
+                        missing += 1
+                    entry = {
+                        "path": raw_str,
+                        "status": issue_status,
+                        "error": issue_error,
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    continue
+
+                try:
+                    candidate = raw_path.resolve()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.warning(
+                        "work_retention: falha ao resolver caminho de anexo (%s)",
+                        type(exc).__name__,
+                    )
+                    entry = {
+                        "path": raw_str,
+                        "status": "failed",
+                        "error": type(exc).__name__,
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    failed += 1
+                    continue
+
+                if not any(
+                    candidate == root or root in candidate.parents
+                    for root in resolved_roots
+                ):
+                    entry = {
+                        "path": raw_str,
+                        "status": "outside_root",
+                        "error": "outside_allowed_roots",
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    outside_root += 1
+                    continue
+
+                if candidate in outcome_by_resolved:
+                    prior = outcome_by_resolved[candidate]
+                    entry = dict(prior, path=raw_str)
+                    status_by_raw[raw_str] = entry
+                    continue
+
+                if candidate in live or os.path.abspath(raw_str) in live:
+                    entry = {"path": raw_str, "status": "retained_live_ref"}
+                    retained += 1
+                elif live_uncomparable_count > 0 or batch_uncomparable_count > 0:
+                    entry = {
+                        "path": raw_str,
+                        "status": "ambiguous_live_ref",
+                        "error": (
+                            "uncomparable_live_reference"
+                            if live_uncomparable_count > 0
+                            else "uncomparable_batch_reference"
+                        ),
+                        "ambiguous_live_ref_count": (
+                            live_uncomparable_count + batch_uncomparable_count
+                        ),
+                    }
+                    ambiguous_live_ref += 1
+                else:
+                    try:
+                        raw_path.unlink()
+                        try:
+                            os.lstat(raw_path)
+                        except FileNotFoundError:
+                            entry = {"path": raw_str, "status": "removed"}
+                            removed += 1
+                        except OSError as post_exc:
+                            entry = {
+                                "path": raw_str,
+                                "status": "failed",
+                                "error": type(post_exc).__name__,
+                            }
+                            failed += 1
+                        else:
+                            entry = {
+                                "path": raw_str,
+                                "status": "failed",
+                                "error": "still_exists",
+                            }
+                            failed += 1
+                    except OSError as exc:
+                        logger.warning(
+                            "work_retention: falha ao remover anexo (%s)",
+                            type(exc).__name__,
+                        )
+                        entry = {
+                            "path": raw_str,
+                            "status": "failed",
+                            "error": type(exc).__name__,
+                        }
+                        failed += 1
+
+                outcome_by_resolved[candidate] = entry
+                status_by_raw[raw_str] = entry
+                files.append(entry)
 
     unverified = sum(
         1 for item in files if item.get("status") not in _CLEAN_FILE_STATUSES
@@ -432,6 +500,7 @@ def _remove_attached_files_with_report(
         "outside_root": outside_root,
         "symlink_refused": symlink_refused,
         "relative_path": relative_path,
+        "ambiguous_live_ref": ambiguous_live_ref,
         "unverified": unverified,
         "files": files,
         "status_by_raw": status_by_raw,
@@ -462,120 +531,124 @@ def purge_work_for_relation_with_report(
     ``missing``, ``failed``) mantem ``stored_path`` gravado para que
     ``verify_work_purge`` acuse pendencia e permita tratamento seguro ou retry.
     """
+    from work.attachments import immediate_sqlite_write_lock
+
     relation_id = str(relation_id).strip()
     if not relation_id:
         raise ValueError("relation_id obrigatorio para expurgo")
 
-    cursor = conn.cursor()
-    counts: Dict[str, int] = {}
+    with immediate_sqlite_write_lock(conn):
+        cursor = conn.cursor()
+        counts: Dict[str, int] = {}
 
-    # Arquivos fisicos: capturar (rowid, stored_path) ANTES de redigir stored_path.
-    attachment_rows = []
-    if remove_files and _table_exists(cursor, "work_project_attachments"):
-        columns = _table_columns(cursor, "work_project_attachments")
-        if PURGE_RELATION_COLUMN in columns and "stored_path" in columns:
-            attachment_rows = [
-                (int(row[0]), row[1])
-                for row in cursor.execute(
-                    f"SELECT rowid, stored_path FROM work_project_attachments "
-                    f"WHERE {PURGE_RELATION_COLUMN} = ? "
-                    f"AND stored_path IS NOT NULL AND stored_path <> ''",
+        # Arquivos fisicos: capturar (rowid, stored_path) ANTES de redigir stored_path.
+        attachment_rows = []
+        if remove_files and _table_exists(cursor, "work_project_attachments"):
+            columns = _table_columns(cursor, "work_project_attachments")
+            if PURGE_RELATION_COLUMN in columns and "stored_path" in columns:
+                attachment_rows = [
+                    (int(row[0]), row[1])
+                    for row in cursor.execute(
+                        f"SELECT rowid, stored_path FROM work_project_attachments "
+                        f"WHERE {PURGE_RELATION_COLUMN} = ? "
+                        f"AND stored_path IS NOT NULL AND stored_path <> ''",
+                        (relation_id,),
+                    ).fetchall()
+                ]
+        defer_stored_path = bool(remove_files and attachment_rows)
+
+        for table, fields in _PURGE_FIELDS.items():
+            if not _table_exists(cursor, table):
+                continue
+            columns = _table_columns(cursor, table)
+            if PURGE_RELATION_COLUMN not in columns:
+                continue
+            notnull = _notnull_columns(cursor, table)
+            table_changes = 0
+            for field in fields:
+                if field not in columns:
+                    continue
+                if (
+                    defer_stored_path
+                    and table == "work_project_attachments"
+                    and field == "stored_path"
+                ):
+                    continue
+                replacement = _replacement_for(field, notnull)
+                if replacement == "NULL":
+                    predicate = f"{field} IS NOT NULL"
+                else:
+                    predicate = f"{field} IS NOT NULL AND {field} <> {replacement}"
+                cursor.execute(
+                    f"UPDATE {table} SET {field} = {replacement} "
+                    f"WHERE {PURGE_RELATION_COLUMN} = ? AND {predicate}",
                     (relation_id,),
-                ).fetchall()
-            ]
-    defer_stored_path = bool(remove_files and attachment_rows)
+                )
+                table_changes += cursor.rowcount if cursor.rowcount > 0 else 0
+            if table_changes:
+                counts[table] = counts.get(table, 0) + table_changes
 
-    for table, fields in _PURGE_FIELDS.items():
-        if not _table_exists(cursor, table):
-            continue
-        columns = _table_columns(cursor, table)
-        if PURGE_RELATION_COLUMN not in columns:
-            continue
-        notnull = _notnull_columns(cursor, table)
-        table_changes = 0
-        for field in fields:
-            if field not in columns:
-                continue
-            if (
-                defer_stored_path
-                and table == "work_project_attachments"
-                and field == "stored_path"
-            ):
-                continue
-            replacement = _replacement_for(field, notnull)
-            if replacement == "NULL":
-                predicate = f"{field} IS NOT NULL"
-            else:
-                predicate = f"{field} IS NOT NULL AND {field} <> {replacement}"
-            cursor.execute(
-                f"UPDATE {table} SET {field} = {replacement} "
-                f"WHERE {PURGE_RELATION_COLUMN} = ? AND {predicate}",
-                (relation_id,),
+        # Fragmentos ruminares derivados das experiences expurgadas: o
+        # record_work_experience copia o summary para rumination_fragments —
+        # redigir so a experience deixaria o conteudo vivo em outra tabela.
+        fragment_changes = _purge_linked_fragments(cursor, relation_id)
+        if fragment_changes:
+            counts["rumination_fragments"] = fragment_changes
+
+        if remove_files and attachment_rows:
+            target_row_ids = [row_id for row_id, _ in attachment_rows]
+            file_paths = [raw_path for _, raw_path in attachment_rows]
+            file_report = _remove_attached_files_with_report(
+                file_paths,
+                conn=conn,
+                exclude_row_ids=target_row_ids,
             )
-            table_changes += cursor.rowcount if cursor.rowcount > 0 else 0
-        if table_changes:
-            counts[table] = counts.get(table, 0) + table_changes
+            status_by_raw = file_report["status_by_raw"]
+            notnull = _notnull_columns(cursor, "work_project_attachments")
+            replacement = _replacement_for("stored_path", notnull)
+            stored_path_changes = 0
+            for row_id, raw_path in attachment_rows:
+                entry = status_by_raw.get(str(raw_path))
+                if entry is None or entry.get("status") not in _CLEAN_FILE_STATUSES:
+                    continue
+                cursor.execute(
+                    f"UPDATE work_project_attachments SET stored_path = {replacement} "
+                    f"WHERE rowid = ? AND {PURGE_RELATION_COLUMN} = ? "
+                    f"AND stored_path IS NOT NULL"
+                    + ("" if replacement == "NULL" else f" AND stored_path <> {replacement}"),
+                    (row_id, relation_id),
+                )
+                stored_path_changes += cursor.rowcount if cursor.rowcount > 0 else 0
+            if stored_path_changes:
+                counts["work_project_attachments"] = (
+                    counts.get("work_project_attachments", 0) + stored_path_changes
+                )
+        else:
+            file_report = {
+                "removed": 0,
+                "failed": 0,
+                "retained": 0,
+                "missing": 0,
+                "outside_root": 0,
+                "symlink_refused": 0,
+                "relative_path": 0,
+                "ambiguous_live_ref": 0,
+                "unverified": 0,
+                "files": [],
+                "clean": True,
+            }
 
-    # Fragmentos ruminares derivados das experiences expurgadas: o
-    # record_work_experience copia o summary para rumination_fragments —
-    # redigir so a experience deixaria o conteudo vivo em outra tabela.
-    fragment_changes = _purge_linked_fragments(cursor, relation_id)
-    if fragment_changes:
-        counts["rumination_fragments"] = fragment_changes
+        if file_report["removed"]:
+            counts["files_removed"] = file_report["removed"]
+        if file_report["failed"]:
+            counts["files_failed"] = file_report["failed"]
+        if file_report["retained"]:
+            counts["files_retained"] = file_report["retained"]
+        if file_report["unverified"]:
+            counts["files_unverified"] = file_report["unverified"]
 
-    if remove_files and attachment_rows:
-        target_row_ids = [row_id for row_id, _ in attachment_rows]
-        file_paths = [raw_path for _, raw_path in attachment_rows]
-        file_report = _remove_attached_files_with_report(
-            file_paths,
-            conn=conn,
-            exclude_row_ids=target_row_ids,
-        )
-        status_by_raw = file_report["status_by_raw"]
-        notnull = _notnull_columns(cursor, "work_project_attachments")
-        replacement = _replacement_for("stored_path", notnull)
-        stored_path_changes = 0
-        for row_id, raw_path in attachment_rows:
-            entry = status_by_raw.get(str(raw_path))
-            if entry is None or entry.get("status") not in _CLEAN_FILE_STATUSES:
-                continue
-            cursor.execute(
-                f"UPDATE work_project_attachments SET stored_path = {replacement} "
-                f"WHERE rowid = ? AND {PURGE_RELATION_COLUMN} = ? "
-                f"AND stored_path IS NOT NULL"
-                + ("" if replacement == "NULL" else f" AND stored_path <> {replacement}"),
-                (row_id, relation_id),
-            )
-            stored_path_changes += cursor.rowcount if cursor.rowcount > 0 else 0
-        if stored_path_changes:
-            counts["work_project_attachments"] = (
-                counts.get("work_project_attachments", 0) + stored_path_changes
-            )
-    else:
-        file_report = {
-            "removed": 0,
-            "failed": 0,
-            "retained": 0,
-            "missing": 0,
-            "outside_root": 0,
-            "symlink_refused": 0,
-            "relative_path": 0,
-            "unverified": 0,
-            "files": [],
-            "clean": True,
-        }
-
-    if file_report["removed"]:
-        counts["files_removed"] = file_report["removed"]
-    if file_report["failed"]:
-        counts["files_failed"] = file_report["failed"]
-    if file_report["retained"]:
-        counts["files_retained"] = file_report["retained"]
-    if file_report["unverified"]:
-        counts["files_unverified"] = file_report["unverified"]
-
-    _audit_purge(conn, relation_id, counts)
-    conn.commit()
+        _audit_purge(conn, relation_id, counts)
+        conn.commit()
     return {
         "counts": counts,
         "files": file_report["files"],
@@ -586,6 +659,7 @@ def purge_work_for_relation_with_report(
         "files_outside_root": file_report["outside_root"],
         "files_symlink_refused": file_report["symlink_refused"],
         "files_relative_path": file_report["relative_path"],
+        "files_ambiguous_live_ref": file_report["ambiguous_live_ref"],
         "files_unverified": file_report["unverified"],
         "files_clean": bool(file_report["clean"]),
     }
@@ -780,55 +854,74 @@ def cleanup_expired_attachments(db, *, apply: bool = False) -> Dict:
     if "expires_at" not in _table_columns(cursor, "work_project_attachments"):
         return result
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-    rows = list(
-        cursor.execute(
-            "SELECT id, stored_path FROM work_project_attachments"
-            " WHERE expires_at IS NOT NULL AND expires_at <> ''"
-            "   AND expires_at <= ?",
-            (now,),
-        ).fetchall()
-    )
-    result["expired"] = [
-        {"id": row[0], "stored_path": row[1]} for row in rows
-    ]
-    if not apply or not rows:
-        return result
-    expired_ids = [row[0] for row in rows]
-    # P1 (r1): reenviar o mesmo nome no mesmo projeto REUSA o stored_path —
-    # P2 (revisão PR #113): o recheque das referencias vivas acontece dentro
-    # da trava compartilhada com o upload, imediatamente antes do unlink.
-    # Falha fechada (PR #207): a linha expirada SO e apagada depois de o
-    # removedor confirmar removed ou retained_live_ref; em qualquer falha ou
-    # pendencia nao verificavel a referencia permanece gravada para retry.
-    paths_to_remove = []
-    for row in rows:
-        path = row[1]
-        if path and path not in paths_to_remove:
-            paths_to_remove.append(path)
-    file_report = _remove_attached_files_with_report(
-        paths_to_remove,
-        conn=conn,
-        exclude_row_ids=expired_ids,
-    )
-    status_by_raw = file_report["status_by_raw"]
-    deletable_ids = []
-    for row_id, raw_path in rows:
-        if not raw_path:
-            deletable_ids.append(row_id)
-            continue
-        entry = status_by_raw.get(str(raw_path))
-        if entry is not None and entry.get("status") in _CLEAN_FILE_STATUSES:
-            deletable_ids.append(row_id)
-    if deletable_ids:
-        cursor.executemany(
-            "DELETE FROM work_project_attachments WHERE id = ?",
-            [(expired_id,) for expired_id in deletable_ids],
+    if not apply:
+        rows = list(
+            cursor.execute(
+                "SELECT id, stored_path FROM work_project_attachments"
+                " WHERE expires_at IS NOT NULL AND expires_at <> ''"
+                "   AND expires_at <= ?",
+                (now,),
+            ).fetchall()
         )
-        conn.commit()
+        result["expired"] = [
+            {"id": row[0], "stored_path": row[1]} for row in rows
+        ]
+        return result
+
+    from work.attachments import immediate_sqlite_write_lock
+
+    with immediate_sqlite_write_lock(conn):
+        rows = list(
+            cursor.execute(
+                "SELECT id, stored_path FROM work_project_attachments"
+                " WHERE expires_at IS NOT NULL AND expires_at <> ''"
+                "   AND expires_at <= ?",
+                (now,),
+            ).fetchall()
+        )
+        result["expired"] = [
+            {"id": row[0], "stored_path": row[1]} for row in rows
+        ]
+        if not rows:
+            return result
+        expired_ids = [row[0] for row in rows]
+        # P1 (r1): reenviar o mesmo nome no mesmo projeto REUSA o stored_path —
+        # P2 (revisão PR #113): o recheque das referencias vivas acontece dentro
+        # da trava compartilhada com o upload, imediatamente antes do unlink.
+        # Falha fechada (PR #207): a linha expirada SO e apagada depois de o
+        # removedor confirmar removed ou retained_live_ref; em qualquer falha ou
+        # pendencia nao verificavel (inclusive referencia viva relativa/nao
+        # comparavel) a referencia permanece gravada para retry.
+        paths_to_remove = []
+        for row in rows:
+            path = row[1]
+            if path and path not in paths_to_remove:
+                paths_to_remove.append(path)
+        file_report = _remove_attached_files_with_report(
+            paths_to_remove,
+            conn=conn,
+            exclude_row_ids=expired_ids,
+        )
+        status_by_raw = file_report["status_by_raw"]
+        deletable_ids = []
+        for row_id, raw_path in rows:
+            if not raw_path:
+                deletable_ids.append(row_id)
+                continue
+            entry = status_by_raw.get(str(raw_path))
+            if entry is not None and entry.get("status") in _CLEAN_FILE_STATUSES:
+                deletable_ids.append(row_id)
+        if deletable_ids:
+            cursor.executemany(
+                "DELETE FROM work_project_attachments WHERE id = ?",
+                [(expired_id,) for expired_id in deletable_ids],
+            )
+            conn.commit()
     result["removed_files"] = int(file_report["removed"])
     result["deleted_rows"] = len(deletable_ids)
     result["preserved_rows"] = len(expired_ids) - len(deletable_ids)
     result["files_failed"] = int(file_report["failed"])
+    result["files_ambiguous_live_ref"] = int(file_report["ambiguous_live_ref"])
     result["files_unverified"] = int(file_report["unverified"])
     result["files"] = file_report["files"]
     result["files_clean"] = bool(file_report["clean"])
@@ -856,19 +949,27 @@ def reconcile_attachment_files(db, *, apply: bool = False) -> Dict:
     if not _table_exists(cursor, "work_project_attachments"):
         return result
     referenced = set()
+    uncomparable_count = 0
     for row in cursor.execute(
         "SELECT id, stored_path FROM work_project_attachments"
         " WHERE stored_path IS NOT NULL AND stored_path <> ''"
     ).fetchall():
-        path = Path(row[1])
-        try:
-            referenced.add(path.resolve())
-        except OSError:
-            continue
-        if not path.is_file():
+        raw_str = str(row[1])
+        resolved, reason = _is_comparable_stored_path(raw_str)
+        if reason is not None or resolved is None:
+            uncomparable_count += 1
             result["missing_files"].append(
                 {"id": row[0], "stored_path": row[1]}
             )
+            continue
+        referenced.add(resolved)
+        if not resolved.is_file():
+            result["missing_files"].append(
+                {"id": row[0], "stored_path": row[1]}
+            )
+
+    if uncomparable_count:
+        result["ambiguous_live_refs"] = uncomparable_count
 
     att_dir = _resolve_attachment_dir()
     for entry in sorted(att_dir.iterdir()):
@@ -881,7 +982,7 @@ def reconcile_attachment_files(db, *, apply: bool = False) -> Dict:
             continue
         result["orphan_files"].append(str(entry))
 
-    if apply and result["orphan_files"]:
+    if apply and result["orphan_files"] and not uncomparable_count:
         removed = 0
         for raw in result["orphan_files"]:
             try:
