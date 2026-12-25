@@ -1269,6 +1269,12 @@ class ConsciousnessLoopManager:
                     artifact_table="agent_philosophical_essays",
                     summary=essay_res.get("title") or "ensaio filosofico autoral",
                 )
+            else:
+                logger.warning(
+                    "LOOP Phase VII Ensaio filosofico nao concluido cycle_id=%s status=%s",
+                    cycle_id,
+                    essay_res.get("status") if isinstance(essay_res, dict) else "invalid",
+                )
             return essay_res
         except Exception as exc:
             logger.debug("LOOP Phase VII Ensaio filosofico nao gerado neste ciclo: %s", exc)
