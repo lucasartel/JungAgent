@@ -71,6 +71,28 @@ _NON_ACTIVITY_TS_COLS = frozenset(
     }
 )
 
+# Discovered child tables without their own timestamp column, mapped to
+# (fk_col, parent_table, parent_pk_col, parent_ts_cols). Orphan FKs, missing
+# parent tables/columns, incompatible types, or invalid/pre-cutoff parent
+# timestamps still abort fail-closed.
+PARENT_TIMESTAMP_JOINS: Dict[str, Tuple[str, str, str, Tuple[str, ...]]] = {
+    "interiority_experience_anchor_refs": (
+        "experience_id", "interiority_experiences", "id", ("created_at", "updated_at"),
+    ),
+    "interiority_experience_tokens": (
+        "experience_id", "interiority_experiences", "id", ("created_at", "updated_at"),
+    ),
+}
+
+# Non-attestable telemetry tables with NO timestamp column and NO parent FK
+# carrying a timestamp; never referenced by legacy diary handles. Any other
+# timestamp-less table continues to abort fail-closed.
+EXEMPT_NO_ACTIVITY_TIMESTAMP = frozenset({
+    # engines/interiority_mcp_adapter.py: metrics only (operation, duration_ms,
+    # status, error_code, tokens, cost), no date column and no parent FK.
+    "interiority_mcp_events",
+})
+
 
 def _quote_ident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
@@ -227,6 +249,27 @@ def _validate_spec_scope_cols(
     return findings, False
 
 
+def _resolve_parent_ts_plan(
+    conn: sqlite3.Connection, table: str, col_set: set[str]
+) -> Tuple[Optional[Tuple[str, str, str, List[str]]], Optional[str]]:
+    fk_col, parent_table, parent_pk, parent_ts_candidates = PARENT_TIMESTAMP_JOINS[table]
+    if fk_col not in col_set:
+        return None, f"{table}:parent_fk_column_missing"
+    if not _table_exists(conn, parent_table):
+        return None, f"{table}:parent_table_missing"
+    p_cols, p_types = _table_schema(conn, parent_table)
+    p_set = set(p_cols)
+    if parent_pk not in p_set:
+        return None, f"{table}:parent_pk_column_missing"
+    required_ts = parent_ts_candidates[0]
+    if required_ts not in p_set:
+        return None, f"{table}:parent_timestamp_column_missing"
+    p_ts_cols = [c for c in parent_ts_candidates if c in p_set]
+    if any(p_types[c] not in _COMPATIBLE_TS_TYPES for c in p_ts_cols):
+        return None, f"{table}:parent_timestamp_column_type_incompatible"
+    return (fk_col, parent_table, parent_pk, p_ts_cols), None
+
+
 def _scan_one_table(
     conn: sqlite3.Connection,
     table: str,
@@ -271,12 +314,31 @@ def _scan_one_table(
     if primary_ts_col is not None and primary_ts_col not in activity_ts_cols:
         activity_ts_cols.append(primary_ts_col)
 
-    select_cols: List[str] = []
-    if has_inst_col:
-        select_cols.append("agent_instance")
-    select_cols.extend(rel_cols)
-    select_cols.extend(activity_ts_cols)
-    sql = f"SELECT {', '.join(_quote_ident(c) for c in select_cols)} FROM {_quote_ident(table)}"
+    parent_plan: Optional[Tuple[str, str, str, List[str]]] = None
+    exempt_timeless = False
+    if spec is None and not activity_ts_cols:
+        if table in PARENT_TIMESTAMP_JOINS:
+            parent_plan, plan_err = _resolve_parent_ts_plan(conn, table, col_set)
+            if plan_err is not None or parent_plan is None:
+                return [plan_err or f"{table}:parent_table_missing"]
+            activity_ts_cols = list(parent_plan[3])
+            primary_ts_col = activity_ts_cols[0]
+        elif table in EXEMPT_NO_ACTIVITY_TIMESTAMP:
+            exempt_timeless = True
+
+    if parent_plan is not None:
+        fk_col, parent_table, parent_pk, p_ts_cols = parent_plan
+        sel = ([f"c.{_quote_ident('agent_instance')}"] if has_inst_col else []) + [
+            f"c.{_quote_ident(c)}" for c in rel_cols
+        ] + [f"p.{_quote_ident(c)}" for c in p_ts_cols]
+        sql = (
+            f"SELECT {', '.join(sel)} FROM {_quote_ident(table)} AS c "
+            f"LEFT JOIN {_quote_ident(parent_table)} AS p "
+            f"ON c.{_quote_ident(fk_col)} = p.{_quote_ident(parent_pk)}"
+        )
+    else:
+        select_cols = (["agent_instance"] if has_inst_col else []) + rel_cols + activity_ts_cols
+        sql = f"SELECT {', '.join(_quote_ident(c) for c in select_cols)} FROM {_quote_ident(table)}"
 
     pre_cutoff = 0
     invalid_ts = 0
@@ -304,6 +366,8 @@ def _scan_one_table(
             rv and rv not in canonical_rel_ids for rv in rel_vals
         )
         if not is_foreign:
+            continue
+        if exempt_timeless:
             continue
         if missing_required_primary or not activity_ts_cols:
             missing_ts_col_foreign += 1
@@ -400,6 +464,8 @@ def scan_pre_cutoff_foreign_activity(
 
 
 __all__ = [
+    "EXEMPT_NO_ACTIVITY_TIMESTAMP",
+    "PARENT_TIMESTAMP_JOINS",
     "REQUIRED_HISTORY_SPECS",
     "REQUIRED_HISTORY_TABLES",
     "OPTIONAL_HISTORY_SPECS",

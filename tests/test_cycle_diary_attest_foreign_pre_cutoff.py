@@ -521,9 +521,9 @@ def test_unattested_table_missing_or_incompatible_schema_blocks_all_modes(
             "unesco_pilot_data:pre_cutoff=1",
         ),
         (
-            "CREATE TABLE interiority_mcp_events (id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL, operation TEXT);"
-            "INSERT INTO interiority_mcp_events VALUES (1, 'jung_openbot', 'rel-v2', 'SECRET_NOTS')",
-            "interiority_mcp_events:timestamp_column_missing=1",
+            "CREATE TABLE unlisted_timeless_foreign_events (id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL, operation TEXT);"
+            "INSERT INTO unlisted_timeless_foreign_events VALUES (1, 'jung_openbot', 'rel-v2', 'SECRET_NOTS')",
+            "unlisted_timeless_foreign_events:timestamp_column_missing=1",
         ),
     ],
 )
