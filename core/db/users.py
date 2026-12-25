@@ -143,6 +143,169 @@ class UserDatabaseMixin:
                 return candidate
         return None
 
+    def _scan_other_instance_rows(
+        self,
+        cursor,
+        uid: str,
+        instance: str,
+        rel_set: set,
+        inventory_tables: List[str],
+        account_tables: tuple,
+    ) -> bool:
+        """Return True if any scoped table holds rows from another instance or Relation."""
+        other_found = False
+        for table in (*inventory_tables, *account_tables):
+            exists, cols = self._table_exists_and_columns(cursor, table)
+            if not exists or "user_id" not in cols:
+                continue
+            if "agent_instance" in cols:
+                cnt = int(
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM {table} "
+                        "WHERE user_id = ? AND agent_instance IS NOT NULL "
+                        "AND agent_instance != '' AND agent_instance != ?",
+                        (uid, instance),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if cnt > 0:
+                    other_found = True
+            rel_col = self._table_relation_column(cols)
+            if rel_col:
+                if rel_set:
+                    placeholders = ", ".join("?" for _ in rel_set)
+                    cnt = int(
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {table} "
+                            f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
+                            f"AND {rel_col} != '' AND {rel_col} NOT IN ({placeholders})",
+                            (uid, *sorted(rel_set)),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                else:
+                    cnt = int(
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {table} "
+                            f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
+                            f"AND {rel_col} != ''",
+                            (uid,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                if cnt > 0:
+                    other_found = True
+        return other_found
+
+    def _scan_inventory_survivors(
+        self,
+        cursor,
+        uid: str,
+        instance: str,
+        rel_set: set,
+        inventory_tables: List[str],
+        *,
+        delete_same_instance: bool = False,
+        include_same_instance: bool = False,
+    ):
+        """Scan inventory tables for legacy, other-instance, and optional same-instance rows."""
+        legacy_remaining: Dict[str, int] = {}
+        other_remaining: Dict[str, int] = {}
+        same_remaining: Dict[str, int] = {}
+        for table in inventory_tables:
+            exists, cols = self._table_exists_and_columns(cursor, table)
+            if not exists or "user_id" not in cols:
+                continue
+            rel_col = self._table_relation_column(cols)
+            if rel_col:
+                legacy_cnt = int(
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM {table} "
+                        f"WHERE user_id = ? AND ({rel_col} IS NULL OR {rel_col} = '')",
+                        (uid,),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if legacy_cnt > 0:
+                    legacy_remaining[table] = legacy_cnt
+                if rel_set:
+                    placeholders = ", ".join("?" for _ in rel_set)
+                    other_cnt = int(
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {table} "
+                            f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
+                            f"AND {rel_col} != '' AND {rel_col} NOT IN ({placeholders})",
+                            (uid, *sorted(rel_set)),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                else:
+                    other_cnt = int(
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {table} "
+                            f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
+                            f"AND {rel_col} != ''",
+                            (uid,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                if other_cnt > 0:
+                    other_remaining[table] = other_cnt
+                continue
+
+            if "agent_instance" in cols:
+                if delete_same_instance:
+                    cursor.execute(
+                        f"DELETE FROM {table} WHERE user_id = ? AND agent_instance = ?",
+                        (uid, instance),
+                    )
+                leg_cnt = int(
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM {table} "
+                        "WHERE user_id = ? AND (agent_instance IS NULL OR agent_instance = '')",
+                        (uid,),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if leg_cnt > 0:
+                    legacy_remaining[table] = leg_cnt
+                oth_cnt = int(
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM {table} "
+                        "WHERE user_id = ? AND agent_instance IS NOT NULL "
+                        "AND agent_instance != '' AND agent_instance != ?",
+                        (uid, instance),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if oth_cnt > 0:
+                    other_remaining[table] = oth_cnt
+                if include_same_instance:
+                    same_cnt = int(
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {table} "
+                            "WHERE user_id = ? AND agent_instance = ?",
+                            (uid, instance),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if same_cnt > 0:
+                        same_remaining[table] = same_cnt
+                continue
+
+            # Tabela sem relation_id e sem agent_instance: propriedade
+            # nao pode ser comprovada; preservar linhas legadas.
+            cnt = int(
+                cursor.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()[0]
+                or 0
+            )
+            if cnt > 0:
+                legacy_remaining[table] = cnt
+        return legacy_remaining, other_remaining, same_remaining
+
     def _erase_user_vectors(
         self,
         user_id: str,
@@ -428,26 +591,6 @@ class UserDatabaseMixin:
                 verify_work_purge,
             )
 
-            instance, relation_ids, other_count = self._user_relation_scope_for_erase(user_id)
-            if not instance:
-                return {
-                    "sqlite_deleted": False,
-                    "sqlite_clean": False,
-                    "files_clean": False,
-                    "vectors_clean": False,
-                    "vectors_state": "skipped",
-                    "vectors_reason": "instance_scope_missing",
-                    "reason": "instance_scope_missing",
-                    "sqlite_remaining": {},
-                    "legacy_sqlite_remaining": {},
-                    "other_instance_sqlite_remaining": {},
-                    "files_remaining": [],
-                    "legacy_files": [],
-                    "relations": [],
-                    "legacy": None,
-                    "clean": False,
-                }
-
             account_tables = (
                 "user_subscriptions",
                 "user_daily_usage",
@@ -456,7 +599,6 @@ class UserDatabaseMixin:
             )
             inventory_tables = self._erase_inventory_tables()
             uid = str(user_id)
-            rel_set = set(relation_ids)
 
             sqlite_remaining: Dict[str, Any] = {}
             legacy_sqlite_remaining: Dict[str, int] = {}
@@ -468,53 +610,37 @@ class UserDatabaseMixin:
             all_relation_files_clean = True
 
             with self._lock:
+                instance, relation_ids, other_count = self._user_relation_scope_for_erase(user_id)
+                if not instance:
+                    return {
+                        "sqlite_deleted": False,
+                        "sqlite_clean": False,
+                        "files_clean": False,
+                        "vectors_clean": False,
+                        "vectors_state": "skipped",
+                        "vectors_reason": "instance_scope_missing",
+                        "reason": "instance_scope_missing",
+                        "sqlite_remaining": {},
+                        "legacy_sqlite_remaining": {},
+                        "other_instance_sqlite_remaining": {},
+                        "files_remaining": [],
+                        "legacy_files": [],
+                        "relations": [],
+                        "legacy": None,
+                        "clean": False,
+                    }
+                rel_set = set(relation_ids)
                 cursor = self.conn.cursor()
                 has_relations_table = self._relation_registry_present(cursor)
 
                 # Detectar linhas em outras instancias antes de qualquer DELETE
                 # em tabelas globais ou sem coluna de escopo.
-                other_instance_rows_exist = bool(other_count > 0)
-                for table in (*inventory_tables, *account_tables):
-                    exists, cols = self._table_exists_and_columns(cursor, table)
-                    if not exists or "user_id" not in cols:
-                        continue
-                    if "agent_instance" in cols:
-                        cnt = int(
-                            cursor.execute(
-                                f"SELECT COUNT(*) FROM {table} "
-                                "WHERE user_id = ? AND agent_instance IS NOT NULL "
-                                "AND agent_instance != '' AND agent_instance != ?",
-                                (uid, instance),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        if cnt > 0:
-                            other_instance_rows_exist = True
-                    rel_col = self._table_relation_column(cols)
-                    if rel_col:
-                        if rel_set:
-                            placeholders = ", ".join("?" for _ in rel_set)
-                            cnt = int(
-                                cursor.execute(
-                                    f"SELECT COUNT(*) FROM {table} "
-                                    f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
-                                    f"AND {rel_col} != '' AND {rel_col} NOT IN ({placeholders})",
-                                    (uid, *sorted(rel_set)),
-                                ).fetchone()[0]
-                                or 0
-                            )
-                        else:
-                            cnt = int(
-                                cursor.execute(
-                                    f"SELECT COUNT(*) FROM {table} "
-                                    f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
-                                    f"AND {rel_col} != ''",
-                                    (uid,),
-                                ).fetchone()[0]
-                                or 0
-                            )
-                        if cnt > 0:
-                            other_instance_rows_exist = True
+                other_instance_rows_exist = bool(
+                    other_count > 0
+                    or self._scan_other_instance_rows(
+                        cursor, uid, instance, rel_set, inventory_tables, account_tables
+                    )
+                )
 
                 # 1) Expurgo verificavel apenas das Relations autorizadas desta instancia.
                 for rel_id in relation_ids:
@@ -584,86 +710,16 @@ class UserDatabaseMixin:
                 # 2) Tabelas do inventario sem coluna relation_id (apenas escopo autorizado)
                 # e verificacao de sobreviventes legados / outras instancias.
                 cursor = self.conn.cursor()
-                for table in inventory_tables:
-                    exists, cols = self._table_exists_and_columns(cursor, table)
-                    if not exists or "user_id" not in cols:
-                        continue
-                    rel_col = self._table_relation_column(cols)
-                    if rel_col:
-                        legacy_cnt = int(
-                            cursor.execute(
-                                f"SELECT COUNT(*) FROM {table} "
-                                f"WHERE user_id = ? AND ({rel_col} IS NULL OR {rel_col} = '')",
-                                (uid,),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        if legacy_cnt > 0:
-                            legacy_sqlite_remaining[table] = legacy_cnt
-                        if rel_set:
-                            placeholders = ", ".join("?" for _ in rel_set)
-                            other_cnt = int(
-                                cursor.execute(
-                                    f"SELECT COUNT(*) FROM {table} "
-                                    f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
-                                    f"AND {rel_col} != '' AND {rel_col} NOT IN ({placeholders})",
-                                    (uid, *sorted(rel_set)),
-                                ).fetchone()[0]
-                                or 0
-                            )
-                        else:
-                            other_cnt = int(
-                                cursor.execute(
-                                    f"SELECT COUNT(*) FROM {table} "
-                                    f"WHERE user_id = ? AND {rel_col} IS NOT NULL "
-                                    f"AND {rel_col} != ''",
-                                    (uid,),
-                                ).fetchone()[0]
-                                or 0
-                            )
-                        if other_cnt > 0:
-                            other_instance_sqlite_remaining[table] = other_cnt
-                        continue
-
-                    if "agent_instance" in cols:
-                        cursor.execute(
-                            f"DELETE FROM {table} WHERE user_id = ? AND agent_instance = ?",
-                            (uid, instance),
-                        )
-                        leg_cnt = int(
-                            cursor.execute(
-                                f"SELECT COUNT(*) FROM {table} "
-                                "WHERE user_id = ? AND (agent_instance IS NULL OR agent_instance = '')",
-                                (uid,),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        if leg_cnt > 0:
-                            legacy_sqlite_remaining[table] = leg_cnt
-                        oth_cnt = int(
-                            cursor.execute(
-                                f"SELECT COUNT(*) FROM {table} "
-                                "WHERE user_id = ? AND agent_instance IS NOT NULL "
-                                "AND agent_instance != '' AND agent_instance != ?",
-                                (uid, instance),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        if oth_cnt > 0:
-                            other_instance_sqlite_remaining[table] = oth_cnt
-                        continue
-
-                    # Tabela sem relation_id e sem agent_instance: propriedade
-                    # nao pode ser comprovada; preservar linhas legadas.
-                    cnt = int(
-                        cursor.execute(
-                            f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
-                            (uid,),
-                        ).fetchone()[0]
-                        or 0
+                legacy_sqlite_remaining, other_instance_sqlite_remaining, _ = (
+                    self._scan_inventory_survivors(
+                        cursor,
+                        uid,
+                        instance,
+                        rel_set,
+                        inventory_tables,
+                        delete_same_instance=True,
                     )
-                    if cnt > 0:
-                        legacy_sqlite_remaining[table] = cnt
+                )
 
                 self.conn.commit()
 
@@ -688,37 +744,115 @@ class UserDatabaseMixin:
             )
             vectors_clean = bool(vector_report["clean"])
 
-            # 3) Tabelas de conta (globais por user_id): preservadas enquanto
-            # houver outra instancia, legado pendente, registro indisponivel,
-            # arquivos pendentes/falha de leitura ou vetores nao verificados.
-            can_delete_account = bool(
-                has_relations_table
-                and sqlite_relations_clean
-                and not other_instance_rows_exist
-                and not other_instance_sqlite_remaining
-                and not legacy_sqlite_remaining
-                and files_clean
-                and vectors_clean
-            )
+            # 3) Revalidar vinculos e dados SQLite sob BEGIN IMMEDIATE antes de
+            # apagar tabelas de conta globais, fechando a janela em que o lock
+            # foi liberado para remover vetores remotos.
             with self._lock:
-                cursor = self.conn.cursor()
-                for table in account_tables:
-                    exists, cols = self._table_exists_and_columns(cursor, table)
-                    if not exists or "user_id" not in cols:
-                        continue
-                    if can_delete_account:
-                        cursor.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
-                    rem_cnt = int(
-                        cursor.execute(
-                            f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
-                            (uid,),
-                        ).fetchone()[0]
-                        or 0
+                has_isolation_attr = hasattr(self.conn, "isolation_level") and hasattr(
+                    self.conn, "in_transaction"
+                )
+                original_isolation = (
+                    self.conn.isolation_level if has_isolation_attr else None
+                )
+                began_immediate = False
+                tx_finished = False
+                try:
+                    if has_isolation_attr and not self.conn.in_transaction:
+                        self.conn.isolation_level = None
+                        self.conn.execute("BEGIN IMMEDIATE")
+                        began_immediate = True
+
+                    cursor = self.conn.cursor()
+                    has_relations_table = self._relation_registry_present(cursor)
+                    if has_relations_table:
+                        _, latest_relation_ids, latest_other_count = (
+                            self._user_relation_scope_for_erase(user_id)
+                        )
+                        if latest_other_count > 0:
+                            other_instance_rows_exist = True
+                        new_same_instance_relations = [
+                            rid for rid in latest_relation_ids if rid not in rel_set
+                        ]
+                        if new_same_instance_relations:
+                            sqlite_relations_clean = False
+                            sqlite_remaining["agent_relations"] = (
+                                new_same_instance_relations
+                            )
+
+                    if self._scan_other_instance_rows(
+                        cursor,
+                        uid,
+                        instance,
+                        rel_set,
+                        inventory_tables,
+                        account_tables,
+                    ):
+                        other_instance_rows_exist = True
+
+                    for rel_id in relation_ids:
+                        rem = verify_relation_erase(self.conn, rel_id)
+                        if not erase_is_clean(rem):
+                            sqlite_relations_clean = False
+                            sqlite_remaining[rel_id] = rem
+
+                        work_rem = verify_work_purge(self.conn, rel_id)
+                        if not purge_is_clean(work_rem):
+                            sqlite_relations_clean = False
+                            sqlite_remaining[f"{rel_id}:work"] = work_rem
+
+                    re_legacy, re_other, re_same = self._scan_inventory_survivors(
+                        cursor,
+                        uid,
+                        instance,
+                        rel_set,
+                        inventory_tables,
+                        delete_same_instance=False,
+                        include_same_instance=True,
                     )
-                    if rem_cnt > 0:
-                        account_rows_remaining[table] = rem_cnt
-                if can_delete_account:
-                    self.conn.commit()
+                    legacy_sqlite_remaining.update(re_legacy)
+                    other_instance_sqlite_remaining.update(re_other)
+                    for table, cnt in re_same.items():
+                        sqlite_relations_clean = False
+                        sqlite_remaining[f"inventory:{table}"] = cnt
+
+                    can_delete_account = bool(
+                        has_relations_table
+                        and sqlite_relations_clean
+                        and not other_instance_rows_exist
+                        and not other_instance_sqlite_remaining
+                        and not legacy_sqlite_remaining
+                        and files_clean
+                        and vectors_clean
+                    )
+                    for table in account_tables:
+                        exists, cols = self._table_exists_and_columns(cursor, table)
+                        if not exists or "user_id" not in cols:
+                            continue
+                        if can_delete_account:
+                            cursor.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
+                        rem_cnt = int(
+                            cursor.execute(
+                                f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
+                                (uid,),
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        if rem_cnt > 0:
+                            account_rows_remaining[table] = rem_cnt
+                    if began_immediate:
+                        self.conn.execute("COMMIT" if can_delete_account else "ROLLBACK")
+                        tx_finished = True
+                    elif can_delete_account:
+                        self.conn.commit()
+                finally:
+                    if began_immediate and not tx_finished:
+                        try:
+                            if self.conn.in_transaction:
+                                self.conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                    if has_isolation_attr:
+                        self.conn.isolation_level = original_isolation
 
             sqlite_clean = bool(
                 has_relations_table
