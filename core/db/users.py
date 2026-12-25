@@ -664,10 +664,15 @@ class UserDatabaseMixin:
                                 "files_removed": int(work_report.get("files_removed") or 0),
                                 "files_failed": int(work_report.get("files_failed") or 0),
                                 "files_retained": int(work_report.get("files_retained") or 0),
+                                "files_missing": int(work_report.get("files_missing") or 0),
+                                "files_outside_root": int(work_report.get("files_outside_root") or 0),
+                                "files_symlink_refused": int(work_report.get("files_symlink_refused") or 0),
+                                "files_relative_path": int(work_report.get("files_relative_path") or 0),
+                                "files_unverified": int(work_report.get("files_unverified") or 0),
                                 "files": [
                                     item
                                     for item in (work_report.get("files") or [])
-                                    if item.get("status") == "failed"
+                                    if item.get("status") not in ("removed", "retained_live_ref")
                                 ],
                             }
                         )

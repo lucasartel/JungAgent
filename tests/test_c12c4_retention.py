@@ -49,7 +49,7 @@ def _schema(conn: sqlite3.Connection) -> None:
     apply_work_tenancy(conn)
 
 
-def _seed(conn: sqlite3.Connection) -> None:
+def _seed(conn: sqlite3.Connection, attachment_path: str = "/tmp/fora-da-data.txt") -> None:
     conn.executescript(
         """
         INSERT INTO work_briefs (id, origin_relation_id, objective, raw_input,
@@ -74,28 +74,38 @@ def _seed(conn: sqlite3.Connection) -> None:
         INSERT INTO work_projects (id, origin_relation_id, description, directive,
             editorial_policy, seo_policy)
         VALUES (1, 'rel-1', 'desc', 'directive', 'pol', 'seo');
-        INSERT INTO work_project_attachments (id, origin_relation_id, filename,
-            stored_path, extracted_text)
-        VALUES (1, 'rel-1', 'contrato.pdf',
-            '/tmp/fora-da-data.txt', 'texto extraido');
         """
+    )
+    conn.execute(
+        "INSERT INTO work_project_attachments (id, origin_relation_id, filename,"
+        " stored_path, extracted_text) VALUES (1, 'rel-1', 'contrato.pdf', ?, 'texto extraido')",
+        (attachment_path,),
     )
     conn.commit()
 
 
-def _conn() -> sqlite3.Connection:
+def _conn(attachment_path: str = "/tmp/fora-da-data.txt") -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     _schema(conn)
-    _seed(conn)
+    _seed(conn, attachment_path=attachment_path)
     return conn
 
 
-def test_purge_redacts_only_the_target_relation_and_verifies_clean():
-    conn = _conn()
+def test_purge_redacts_only_the_target_relation_and_verifies_clean(monkeypatch, tmp_path):
+    volume = tmp_path / "volume"
+    monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", str(volume))
+    att_dir = volume / "work_attachments"
+    att_dir.mkdir(parents=True)
+    pdf = att_dir / "contrato.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+
+    conn = _conn(attachment_path=str(pdf))
     counts = purge_work_for_relation(conn, "rel-1")
 
     assert counts["work_artifacts"] >= 1
+    assert counts["files_removed"] == 1
+    assert not pdf.exists()
     artifact = conn.execute("SELECT * FROM work_artifacts WHERE id = 1").fetchone()
     assert artifact["body"] is None
     assert artifact["excerpt"] is None

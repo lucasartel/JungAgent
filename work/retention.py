@@ -16,9 +16,10 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,86 @@ def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = N
     return live
 
 
+# Unicos status que comprovam que o anexo da Relation foi tratado com seguranca:
+# - removed: arquivo regular sob raiz permitida, sem symlinks, removido e
+#   confirmado ausente apos unlink;
+# - retained_live_ref: outra linha viva (fora das linhas em expurgo) ainda
+#   referencia o mesmo arquivo, entao o arquivo fisico permanece intacto.
+# Qualquer outro status (outside_root, relative_path, symlink_refused, missing,
+# failed) e pendencia NAO verificavel => clean=False e stored_path preservado.
+_CLEAN_FILE_STATUSES = frozenset({"removed", "retained_live_ref"})
+
+
+def _allowed_root_candidates() -> List[Path]:
+    """Raizes permitidas (forma absoluta lexical e resolvida, sem duplicatas)."""
+    raw_roots = [_data_root()]
+    volume = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    if volume:
+        raw_roots.append(Path(volume) / "work_attachments")
+    if Path("/data").exists():
+        raw_roots.append(Path("/data/work_attachments"))
+    candidates: List[Path] = []
+    seen = set()
+    for root in raw_roots:
+        for variant in (Path(os.path.abspath(str(root))),):
+            key = str(variant)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(variant)
+        try:
+            resolved = root.resolve()
+        except (OSError, RuntimeError):
+            continue
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(resolved)
+    return candidates
+
+
+def _match_allowed_root(raw_path: Path, roots: List[Path]) -> Optional[Path]:
+    """Retorna a raiz permitida que contem ``raw_path`` estritamente abaixo."""
+    for root in roots:
+        try:
+            rel = raw_path.relative_to(root)
+        except ValueError:
+            continue
+        if rel.parts:
+            return root
+    return None
+
+
+def _inspect_path_under_root(
+    root: Path, rel_parts: Tuple[str, ...]
+) -> Optional[Tuple[str, str]]:
+    """Valida todos os componentes sob ``root`` sem seguir symlinks.
+
+    Retorna ``None`` somente quando todos os ancestrais sao diretorios reais e
+    o destino final e um arquivo regular existente. Caso contrario, retorna
+    ``(status, error)`` para falha fechada.
+    """
+    current = root
+    last_idx = len(rel_parts) - 1
+    for idx, part in enumerate(rel_parts):
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return (
+                "missing",
+                "file_not_found" if idx == last_idx else "parent_not_found",
+            )
+        except OSError as exc:
+            return ("failed", type(exc).__name__)
+        if stat.S_ISLNK(st.st_mode):
+            return ("symlink_refused", "symlink_component")
+        if idx < last_idx and not stat.S_ISDIR(st.st_mode):
+            return ("failed", "parent_not_directory")
+        if idx == last_idx and not stat.S_ISREG(st.st_mode):
+            return ("failed", "not_a_file")
+    return None
+
+
 def _remove_attached_files_with_report(
     paths,
     *,
@@ -156,15 +237,15 @@ def _remove_attached_files_with_report(
     exclude_row_ids: Optional[Iterable[int]] = None,
 ) -> Dict[str, Any]:
     """Remove arquivos fisicos sob raizes conhecidas do Work com resultado
-    verificavel por arquivo (guarda contra path arbitrario mantida: nada fora
-    de data/ ou do volume de anexos).
+    verificavel por arquivo (falha fechada).
 
-    Com ``conn``, as referencias vivas sao recalculadas DENTRO da trava
-    compartilhada com o upload, imediatamente antes do unlink: outra
-    Relation ou um upload concorrente que reutilize o caminho preserva o
-    arquivo. Falhas de filesystem nunca sao engolidas: viram ``status='failed'``
-    e ``failed > 0`` para que o chamador preserve ``stored_path`` e permita
-    nova tentativa.
+    Somente ``removed`` (arquivo regular sem symlinks removido e confirmado
+    ausente) e ``retained_live_ref`` (preservado por outra referencia viva
+    conferida sob trava compartilhada) resultam em ``clean=True``. Qualquer
+    pendencia — ``outside_root``, ``relative_path``, ``symlink_refused``,
+    ``missing`` ou ``failed`` (ex.: ``PermissionError``/diretorio ilegivel) —
+    resulta em ``clean=False`` para que o chamador preserve ``stored_path`` e
+    a conta ate tratamento seguro ou nova tentativa.
     """
     from work.attachments import ATTACHMENT_FILE_LOCK
 
@@ -173,10 +254,13 @@ def _remove_attached_files_with_report(
     retained = 0
     missing = 0
     outside_root = 0
+    symlink_refused = 0
+    relative_path = 0
     files = []
     status_by_raw: Dict[str, Dict[str, Any]] = {}
     outcome_by_resolved: Dict[Path, Dict[str, Any]] = {}
-    roots = _allowed_file_roots()
+    resolved_roots = _allowed_file_roots()
+    root_candidates = _allowed_root_candidates()
 
     with ATTACHMENT_FILE_LOCK:
         live = (
@@ -190,9 +274,78 @@ def _remove_attached_files_with_report(
             raw_str = str(raw)
             if raw_str in status_by_raw:
                 continue
+
             try:
-                candidate = Path(raw_str).resolve()
-            except OSError as exc:
+                raw_path = Path(raw_str)
+                is_abs = raw_path.is_absolute()
+                has_dotdot = ".." in raw_path.parts
+                if "\x00" in raw_str:
+                    raise ValueError("null_byte_in_path")
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning(
+                    "work_retention: caminho de anexo invalido (%s)",
+                    type(exc).__name__,
+                )
+                entry = {
+                    "path": raw_str,
+                    "status": "failed",
+                    "error": type(exc).__name__,
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                failed += 1
+                continue
+
+            if not is_abs or has_dotdot:
+                entry = {
+                    "path": raw_str,
+                    "status": "relative_path",
+                    "error": "relative_or_traversal_path",
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                relative_path += 1
+                continue
+
+            matched_root = _match_allowed_root(raw_path, root_candidates)
+            if matched_root is None:
+                entry = {
+                    "path": raw_str,
+                    "status": "outside_root",
+                    "error": "outside_allowed_roots",
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                outside_root += 1
+                continue
+
+            inspection_issue = _inspect_path_under_root(
+                matched_root, raw_path.relative_to(matched_root).parts
+            )
+            if inspection_issue is not None:
+                issue_status, issue_error = inspection_issue
+                if issue_status == "failed":
+                    logger.warning(
+                        "work_retention: falha ao inspecionar anexo (%s)",
+                        issue_error,
+                    )
+                    failed += 1
+                elif issue_status == "symlink_refused":
+                    symlink_refused += 1
+                elif issue_status == "missing":
+                    missing += 1
+                entry = {
+                    "path": raw_str,
+                    "status": issue_status,
+                    "error": issue_error,
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                continue
+
+            try:
+                candidate = raw_path.resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning(
                     "work_retention: falha ao resolver caminho de anexo (%s)",
                     type(exc).__name__,
@@ -207,44 +360,51 @@ def _remove_attached_files_with_report(
                 failed += 1
                 continue
 
+            if not any(
+                candidate == root or root in candidate.parents
+                for root in resolved_roots
+            ):
+                entry = {
+                    "path": raw_str,
+                    "status": "outside_root",
+                    "error": "outside_allowed_roots",
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                outside_root += 1
+                continue
+
             if candidate in outcome_by_resolved:
                 prior = outcome_by_resolved[candidate]
                 entry = dict(prior, path=raw_str)
                 status_by_raw[raw_str] = entry
                 continue
 
-            if not any(
-                candidate == root or root in candidate.parents for root in roots
-            ):
-                entry = {"path": raw_str, "status": "outside_root"}
-                outside_root += 1
-            elif candidate in live or os.path.abspath(raw_str) in live:
+            if candidate in live or os.path.abspath(raw_str) in live:
                 entry = {"path": raw_str, "status": "retained_live_ref"}
                 retained += 1
             else:
                 try:
-                    if candidate.is_file() or candidate.is_symlink():
-                        candidate.unlink()
-                        if candidate.exists() or candidate.is_symlink():
-                            entry = {
-                                "path": raw_str,
-                                "status": "failed",
-                                "error": "still_exists",
-                            }
-                            failed += 1
-                        else:
-                            entry = {"path": raw_str, "status": "removed"}
-                            removed += 1
-                    elif candidate.exists():
+                    raw_path.unlink()
+                    try:
+                        os.lstat(raw_path)
+                    except FileNotFoundError:
+                        entry = {"path": raw_str, "status": "removed"}
+                        removed += 1
+                    except OSError as post_exc:
                         entry = {
                             "path": raw_str,
                             "status": "failed",
-                            "error": "not_a_file",
+                            "error": type(post_exc).__name__,
                         }
                         failed += 1
                     else:
-                        entry = {"path": raw_str, "status": "missing"}
-                        missing += 1
+                        entry = {
+                            "path": raw_str,
+                            "status": "failed",
+                            "error": "still_exists",
+                        }
+                        failed += 1
                 except OSError as exc:
                     logger.warning(
                         "work_retention: falha ao remover anexo (%s)",
@@ -261,15 +421,21 @@ def _remove_attached_files_with_report(
             status_by_raw[raw_str] = entry
             files.append(entry)
 
+    unverified = sum(
+        1 for item in files if item.get("status") not in _CLEAN_FILE_STATUSES
+    )
     return {
         "removed": removed,
         "failed": failed,
         "retained": retained,
         "missing": missing,
         "outside_root": outside_root,
+        "symlink_refused": symlink_refused,
+        "relative_path": relative_path,
+        "unverified": unverified,
         "files": files,
         "status_by_raw": status_by_raw,
-        "clean": failed == 0,
+        "clean": unverified == 0,
     }
 
 
@@ -290,10 +456,11 @@ def purge_work_for_relation_with_report(
     arquivos fisicos.
 
     Quando ``remove_files=True``, ``stored_path`` so e redigido para linhas
-    cujo arquivo foi removido, ja estava ausente, fora das raizes permitidas
-    ou preservado por referencia viva de outra linha. Se a remocao fisica
-    falhar, ``stored_path`` permanece gravado para que ``verify_work_purge``
-    acuse pendencia e permita nova tentativa.
+    cujo arquivo foi comprovadamente removido (``removed``) ou preservado por
+    referencia viva de outra linha (``retained_live_ref``). Qualquer outro
+    status (``outside_root``, ``relative_path``, ``symlink_refused``,
+    ``missing``, ``failed``) mantem ``stored_path`` gravado para que
+    ``verify_work_purge`` acuse pendencia e permita tratamento seguro ou retry.
     """
     relation_id = str(relation_id).strip()
     if not relation_id:
@@ -370,7 +537,7 @@ def purge_work_for_relation_with_report(
         stored_path_changes = 0
         for row_id, raw_path in attachment_rows:
             entry = status_by_raw.get(str(raw_path))
-            if entry is not None and entry.get("status") == "failed":
+            if entry is None or entry.get("status") not in _CLEAN_FILE_STATUSES:
                 continue
             cursor.execute(
                 f"UPDATE work_project_attachments SET stored_path = {replacement} "
@@ -391,6 +558,9 @@ def purge_work_for_relation_with_report(
             "retained": 0,
             "missing": 0,
             "outside_root": 0,
+            "symlink_refused": 0,
+            "relative_path": 0,
+            "unverified": 0,
             "files": [],
             "clean": True,
         }
@@ -401,6 +571,8 @@ def purge_work_for_relation_with_report(
         counts["files_failed"] = file_report["failed"]
     if file_report["retained"]:
         counts["files_retained"] = file_report["retained"]
+    if file_report["unverified"]:
+        counts["files_unverified"] = file_report["unverified"]
 
     _audit_purge(conn, relation_id, counts)
     conn.commit()
@@ -412,7 +584,10 @@ def purge_work_for_relation_with_report(
         "files_retained": file_report["retained"],
         "files_missing": file_report["missing"],
         "files_outside_root": file_report["outside_root"],
-        "files_clean": bool(file_report["failed"] == 0),
+        "files_symlink_refused": file_report["symlink_refused"],
+        "files_relative_path": file_report["relative_path"],
+        "files_unverified": file_report["unverified"],
+        "files_clean": bool(file_report["clean"]),
     }
 
 
