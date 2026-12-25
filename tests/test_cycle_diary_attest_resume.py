@@ -1,0 +1,222 @@
+"""Regression tests for strict resume validation of pre-multiinstance attestation (PR #211)."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import types
+from pathlib import Path
+from typing import Optional
+
+import pytest
+
+if not hasattr(sys.modules.get("openai"), "OpenAI"):
+    _openai = types.ModuleType("openai")
+    _openai.OpenAI = object
+    sys.modules["openai"] = _openai
+if not hasattr(sys.modules.get("anthropic"), "Anthropic"):
+    _anthropic = types.ModuleType("anthropic")
+    _anthropic.Anthropic = object
+    sys.modules["anthropic"] = _anthropic
+
+import instance_config
+from agent_diary import resolve_agent_diary_dir
+from core.db.relations import RelationsDatabaseMixin
+from scripts.legacy_diary_fs import MANIFEST_FILENAME
+from scripts.migrate_legacy_agent_diary import (
+    migrate_legacy_agent_diary,
+    verify_legacy_agent_diary,
+)
+
+
+class _ResumeDB(RelationsDatabaseMixin):
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.agent_instance = "jung_v1"
+        self._init_relations_schema()
+
+    def resolve_relation_id(
+        self,
+        *,
+        agent_instance: Optional[str] = None,
+        participant_user_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+    ) -> Optional[str]:
+        if relation_id:
+            rel = self.get_agent_relation(relation_id)
+            if not rel:
+                return None
+            if participant_user_id and str(rel["participant_user_id"]) != str(participant_user_id):
+                raise ValueError("relation_participant_mismatch")
+            if agent_instance and str(rel["agent_instance"]) != str(agent_instance):
+                return None
+            return str(relation_id)
+        return None
+
+
+def _setup_partial_migration(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    db_path = tmp_path / "resume.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE agent_dreams (
+            id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
+            origin_relation_id TEXT, created_at TEXT, dream_content TEXT
+        );
+        CREATE TABLE agent_meta_consciousness (
+            id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
+            created_at TEXT, dominant_form TEXT
+        );
+        CREATE TABLE consciousness_loop_phase_results (
+            id INTEGER PRIMARY KEY, agent_instance TEXT, source_refs TEXT,
+            created_at TEXT, output_summary TEXT
+        );
+        INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00', 'd1');
+        INSERT INTO agent_dreams VALUES (2, 'admin-main', NULL, 'rel-owner', '2026-12-11 08:00:00', 'd2');
+        INSERT INTO agent_meta_consciousness VALUES (1, 'admin-main', 'jung_v1', '2026-12-12 08:00:00', 'm1');
+        INSERT INTO consciousness_loop_phase_results VALUES (1, 'jung_v1', NULL, '2026-12-13 08:00:00', 'l1');
+        INSERT INTO consciousness_loop_phase_results VALUES (2, 'jung_v1', '[]', '2026-12-14 08:00:00', 'l2');
+        """
+    )
+    db = _ResumeDB(conn)
+    conn.executemany(
+        """
+        INSERT INTO agent_relations (
+            relation_id, agent_instance, participant_user_id, relation_type,
+            status, consent_status, created_at, updated_at
+        ) VALUES (?, ?, ?, 'operator', 'active', 'granted', ?, ?)
+        """,
+        [
+            ("rel-owner", "jung_v1", "admin-main", "2026-11-01T10:00:00", "2026-11-01T10:00:00"),
+            ("rel-v2", "jung_openbot", "admin-main", "2026-12-15T14:59:04", "2026-12-15T14:59:04"),
+        ],
+    )
+    conn.commit()
+    root = tmp_path / "agent"
+    (root / "sessions").mkdir(parents=True, exist_ok=True)
+    (root / "timeline.json").write_text(
+        json.dumps([
+            {"kind": "dream", "source": "dream#1"},
+            {"kind": "dream", "source": "dream#2"},
+            {"kind": "meta", "source": "meta#1"},
+            {"kind": "loop", "source": "loop#1"},
+            {"kind": "loop", "source": "loop#2"},
+        ]),
+        encoding="utf-8",
+    )
+    (root / "sessions" / "2026-12-14.md").write_text("- dream#1\n- meta#1\n- loop#1\n", encoding="utf-8")
+
+    # Initial complete migration, then simulate interruption with one file missing.
+    res = migrate_legacy_agent_diary(
+        db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+        apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+    )
+    assert res["status"] == "complete"
+    dest_dir = resolve_agent_diary_dir(root, agent_instance="jung_v1", relation_id="rel-owner")
+    pending_file = dest_dir / "sessions" / "2026-12-14.md"
+    pending_file.unlink()
+    mpath = root / MANIFEST_FILENAME
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["status"] = "in_progress"
+    mpath.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return conn, db, root, mpath, pending_file
+
+
+def test_resume_rejects_count_drift_without_overwriting_manifest_or_copying(monkeypatch, tmp_path: Path):
+    conn, db, root, mpath, pending_file = _setup_partial_migration(monkeypatch, tmp_path)
+    before_manifest = mpath.read_bytes()
+
+    # Reproduce Gestor de código's exact scenario: 5 -> 4 attested rows.
+    conn.execute("UPDATE agent_dreams SET agent_instance = 'jung_v1' WHERE id = 1")
+    conn.commit()
+
+    with pytest.raises(ValueError, match="legacy_diary_attestation_mismatch"):
+        migrate_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+            apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+        )
+    assert mpath.read_bytes() == before_manifest
+    assert not pending_file.exists()
+
+    ver = verify_legacy_agent_diary(
+        db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main"
+    )
+    assert ver["ok"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        "not-a-dict",
+        None,
+        {"attested_by_operator": False, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_other", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15", "cutoff_source_relation_id": "rel-v2", "attested_total": 5, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+        {"attested_by_operator": True, "canonical_instance": "jung_v1", "cutoff_created_at": "2026-12-15T14:59:04+00:00", "cutoff_source_relation_id": "rel-v2", "attested_total": 99, "attested_by_table": {"agent_dreams": 2, "agent_meta_consciousness": 1, "consciousness_loop_phase_results": 2}},
+    ],
+)
+def test_resume_rejects_invalid_prior_attestation_record(monkeypatch, tmp_path: Path, bad_record):
+    _, db, root, mpath, pending_file = _setup_partial_migration(monkeypatch, tmp_path)
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["pre_multiinstance_attestation"] = bad_record
+    mpath.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    before_manifest = mpath.read_bytes()
+
+    with pytest.raises(ValueError, match="legacy_diary_attestation_manifest_invalid"):
+        migrate_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+            apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+        )
+    assert mpath.read_bytes() == before_manifest
+    assert not pending_file.exists()
+
+
+def test_resume_requires_flag_and_rejects_changed_source_relation(monkeypatch, tmp_path: Path):
+    conn, db, root, mpath, pending_file = _setup_partial_migration(monkeypatch, tmp_path)
+    before_manifest = mpath.read_bytes()
+
+    with pytest.raises(ValueError, match="legacy_diary_attestation_flag_required_on_resume"):
+        migrate_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+            apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=False,
+        )
+    assert mpath.read_bytes() == before_manifest
+    assert not pending_file.exists()
+
+    # Same timestamp, different source relation_id -> rejected without writes.
+    conn.execute(
+        """
+        INSERT INTO agent_relations (
+            relation_id, agent_instance, participant_user_id, relation_type,
+            status, consent_status, created_at, updated_at
+        ) VALUES ('rel-aaa', 'jung_third', 'admin-main', 'operator', 'active', 'granted',
+                  '2026-12-15T14:59:04', '2026-12-15T14:59:04')
+        """
+    )
+    conn.commit()
+    with pytest.raises(ValueError, match="legacy_diary_attestation_cutoff_mismatch"):
+        migrate_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+            apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+        )
+    assert mpath.read_bytes() == before_manifest
+    assert not pending_file.exists()
+
+
+def test_resume_idempotent_when_cutoff_origin_and_counts_match(monkeypatch, tmp_path: Path):
+    _, db, root, mpath, pending_file = _setup_partial_migration(monkeypatch, tmp_path)
+    resumed = migrate_legacy_agent_diary(
+        db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+        apply=True, confirm_legacy_owner=True, attest_pre_multiinstance_owner=True,
+    )
+    assert resumed["status"] == "complete"
+    assert resumed["totals"]["copied"] == 1
+    assert resumed["totals"]["identical"] == 1
+    assert pending_file.is_file()
+    ver = verify_legacy_agent_diary(
+        db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main"
+    )
+    assert ver["ok"] is True
+    assert json.loads(mpath.read_text(encoding="utf-8"))["pre_multiinstance_attestation"]["attested_total"] == 5

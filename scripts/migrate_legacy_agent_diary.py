@@ -262,14 +262,18 @@ def _execute_migration(
         existing_manifest, instance=instance, relation_id=relation_id, user_id=user_id
     )
     conn = getattr(db, "conn", db)
+    has_prior_att = bool(existing_manifest is not None and "pre_multiinstance_attestation" in existing_manifest)
+    prior_att = existing_manifest.get("pre_multiinstance_attestation") if has_prior_att else None
+    if apply and has_prior_att and not attest_pre_multiinstance_owner:
+        raise ValueError("legacy_diary_attestation_flag_required_on_resume")
     cutoff_iso: Optional[str] = None
     cutoff_dt: Optional[datetime] = None
     cutoff_rel_id: Optional[str] = None
     attested_map: Optional[Dict[str, str]] = None
     if attest_pre_multiinstance_owner:
-        prior_att = existing_manifest.get("pre_multiinstance_attestation") if existing_manifest else None
         cutoff_iso, cutoff_dt, cutoff_rel_id, attested_map, _ = prepare_attestation_context(
-            conn, canonical_instance=instance, prior_attestation=prior_att, require_match=True,
+            conn, canonical_instance=instance, prior_attestation=prior_att,
+            has_prior_attestation=has_prior_att, require_match=True,
         )
     snapshots = read_legacy_snapshots(_discover_legacy_files(root))
     provenance = _verify_source_provenance(
@@ -277,7 +281,15 @@ def _execute_migration(
         attestation_cutoff_dt=cutoff_dt, attested_map=attested_map,
     )
     attestation_record: Optional[Dict[str, Any]] = None
-    if attest_pre_multiinstance_owner and cutoff_iso and cutoff_rel_id and attested_map is not None:
+    if attest_pre_multiinstance_owner and cutoff_iso and cutoff_dt and cutoff_rel_id and attested_map is not None:
+        if has_prior_att:
+            mismatch_errors = compare_live_attestation(
+                manifest_attestation=prior_att, canonical_instance=instance,
+                live_iso=cutoff_iso, live_dt=cutoff_dt, live_rel_id=cutoff_rel_id,
+                live_attested_map=attested_map,
+            )
+            if mismatch_errors:
+                raise ValueError("legacy_diary_attestation_mismatch:" + ",".join(mismatch_errors))
         attestation_record = summarize_attestation(
             canonical_instance=instance,
             cutoff_iso=cutoff_iso,
@@ -465,7 +477,8 @@ def verify_legacy_agent_diary(
         if manifest_att is not None:
             if isinstance(manifest_att, dict):
                 live_iso, live_dt, live_rel_id, live_attested_map, att_errors = prepare_attestation_context(
-                    conn, canonical_instance=clean_instance, prior_attestation=manifest_att, require_match=False,
+                    conn, canonical_instance=clean_instance, prior_attestation=manifest_att,
+                    has_prior_attestation=True, require_match=False,
                 )
             else:
                 att_errors = ["manifest_attestation_invalid"]

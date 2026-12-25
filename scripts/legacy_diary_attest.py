@@ -277,6 +277,7 @@ def prepare_attestation_context(
     *,
     canonical_instance: str,
     prior_attestation: Any,
+    has_prior_attestation: bool = False,
     require_match: bool,
 ) -> Tuple[Optional[str], Optional[datetime], Optional[str], Optional[Dict[str, str]], List[str]]:
     """Derive live cutoff and validate against an existing manifest record.
@@ -285,6 +286,14 @@ def prepare_attestation_context(
     error; otherwise (verify) returns the error list so verification fails
     closed with ``ok: false``.
     """
+    if require_match and has_prior_attestation:
+        struct_errors = validate_attestation_record(
+            prior_attestation, expected_instance=canonical_instance
+        )
+        if struct_errors:
+            raise ValueError(
+                "legacy_diary_attestation_manifest_invalid:" + ",".join(struct_errors)
+            )
     try:
         cutoff_iso, cutoff_dt, cutoff_rel_id = derive_pre_multiinstance_cutoff(
             conn, canonical_instance=canonical_instance
@@ -293,9 +302,11 @@ def prepare_attestation_context(
         if require_match:
             raise
         return None, None, None, None, [str(exc)]
-    if require_match and isinstance(prior_attestation, dict) and (
-        prior_attestation.get("cutoff_created_at") != cutoff_iso
-        or prior_attestation.get("cutoff_source_relation_id") != cutoff_rel_id
-    ):
-        raise ValueError("legacy_diary_attestation_cutoff_mismatch")
+    if require_match and has_prior_attestation:
+        prior_dt = parse_utc_timestamp(prior_attestation.get("cutoff_created_at"))
+        if (
+            prior_dt != cutoff_dt
+            or str(prior_attestation.get("cutoff_source_relation_id") or "").strip() != cutoff_rel_id
+        ):
+            raise ValueError("legacy_diary_attestation_cutoff_mismatch")
     return cutoff_iso, cutoff_dt, cutoff_rel_id, {}, []
