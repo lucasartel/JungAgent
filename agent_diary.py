@@ -146,6 +146,11 @@ def resolve_agent_diary_dir(
     the canonical root instance (``instance_config.DEFAULT_AGENT_INSTANCE``, i.e.
     ``jung_v1``) preserves ``<root>``; every other instance maps to
     ``<root>/instances/<agent_instance>``.
+
+    Historical root files are never attributed to a Relation by inference; use
+    ``scripts/migrate_legacy_agent_diary.py`` (dry-run by default, explicit
+    owner attestation, DB provenance verification, and single-claim manifest)
+    to copy proven legacy ``jung_v1`` history into an authorized Relation.
     """
     root = Path(base_dir) if base_dir else DEFAULT_AGENT_DIR
     clean_instance = str(agent_instance or "").strip() or _default_agent_instance()
