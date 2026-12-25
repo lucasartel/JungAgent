@@ -9,6 +9,9 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import sqlite3
+import tempfile
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -28,21 +31,59 @@ logger = logging.getLogger(__name__)
 ATTACHMENT_FILE_LOCK = threading.Lock()
 
 
+def _promote_open_transaction_to_write_lock(conn) -> None:
+    """Promove uma transacao SQLite aberta (ex.: diferida) para escrita.
+
+    Quando ``conn.in_transaction`` ja e ``True``, ``BEGIN IMMEDIATE`` nao e
+    permitido — e uma transacao diferida pode ainda nao deter o lock de
+    escrita (RESERVED). Regravar ``PRAGMA main.user_version`` com o mesmo
+    valor inteiro dentro de um ``SAVEPOINT`` adquire o lock de escrita sem
+    alterar dados/esquema nem encerrar a transacao externa; em caso de
+    conflito (ex.: ``database is locked`` ou snapshot obsoleto em WAL),
+    o savepoint e desfeito e o erro e propagado ANTES da trava de arquivo.
+    """
+    sp_name = f"_jung_wl_{threading.get_ident()}"
+    row = conn.execute("PRAGMA main.user_version").fetchone()
+    if row is None:
+        raise sqlite3.OperationalError("unable to acquire sqlite write lock")
+    version = int(row[0])
+    conn.execute(f"SAVEPOINT {sp_name}")
+    try:
+        conn.execute(f"PRAGMA main.user_version = {version}")
+        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except sqlite3.Error:
+            pass
+        raise
+
+
 @contextmanager
 def immediate_sqlite_write_lock(conn):
-    """Serializa escrita de anexo entre processos via ``BEGIN IMMEDIATE``.
+    """Serializa escrita de anexo entre processos garantindo lock de escrita.
 
-    Mantem transacoes ja abertas pelo chamador (nao interfere com callers
-    ou testes que reutilizam a mesma conexao). Se nao houver transacao ativa,
-    adquire o lock de escrita do SQLite imediatamente, faz ROLLBACK em saida
-    sem commit/com excecao e restaura ``isolation_level``.
+    Ordem unica de travas em todos os caminhos: SQLite (escrita) primeiro,
+    ``ATTACHMENT_FILE_LOCK`` depois, I/O de arquivo por ultimo.
+
+    - Sem transacao aberta: adquire ``BEGIN IMMEDIATE``, faz ROLLBACK em saida
+      sem commit/com excecao e restaura ``isolation_level``.
+    - Com transacao ja aberta (possivelmente diferida): promove a transacao
+      existente para escrita via ``_promote_open_transaction_to_write_lock``.
+      Se nao for possivel obter o lock de escrita, levanta ``OperationalError``
+      antes de o chamador tocar em trava de arquivo ou disco.
     """
     has_isolation_attr = (
         conn is not None
         and hasattr(conn, "isolation_level")
         and hasattr(conn, "in_transaction")
     )
-    if not has_isolation_attr or conn.in_transaction:
+    if not has_isolation_attr:
+        yield False
+        return
+    if conn.in_transaction:
+        _promote_open_transaction_to_write_lock(conn)
         yield False
         return
     original_isolation = conn.isolation_level
@@ -129,31 +170,87 @@ class WorkAttachmentMixin:
         mime_type = _guess_mime_type(filename)
 
         cursor = self.db.conn.cursor()
-        # Revisao da PR #113 / #207: BEGIN IMMEDIATE antes da trava em memoria
-        # serializa upload + registro contra expurgo/limpeza entre processos
-        # sem ordem oposta de travas (zero deadlock).
+        # Revisao da PR #113 / #207: garante lock de escrita do SQLite ANTES
+        # da trava de arquivo e de qualquer escrita em disco (inclusive quando
+        # ja ha transacao diferida aberta). Os bytes vao para arquivo temporario
+        # no mesmo diretorio e so substituem ``stored_path`` apos o INSERT ter
+        # sucesso; qualquer erro preserva/restaura o arquivo existente.
+        sp_insert = f"_jung_att_ins_{threading.get_ident()}"
         with immediate_sqlite_write_lock(self.db.conn):
             with ATTACHMENT_FILE_LOCK:
-                stored_path.write_bytes(content)
-                cursor.execute(
-                    f"""
-                    INSERT INTO work_project_attachments (
-                        project_id, filename, stored_path, size_bytes, mime_type,
-                        uploaded_by, extraction_status, {tenancy_insert_columns()},
-                        uploaded_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', {tenancy_insert_placeholders()}, ?, ?)
-                    """,
-                    (project_id, safe_name, str(stored_path), size_bytes, mime_type,
-                     uploaded_by, *tenancy_insert_values(
-                         self.db,
-                         # C12f (T3-2): o anexo herda a Relation da LINHA DE ORIGEM
-                         # (o projeto) — Seção 4 da auditoria: nunca org inferida do
-                         # admin; sem Relation no projeto a origem fica NULL.
-                         origin_relation_id=(project or {}).get("origin_relation_id"),
-                     ), _now_iso(), attachment_expiry_iso()),
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".tmp_project{project_id}_",
+                    dir=str(att_dir),
                 )
-                self.db.conn.commit()
-        attachment_id = cursor.lastrowid
+                tmp_path = Path(tmp_name)
+                backup_path: Optional[Path] = None
+                replaced = False
+                savepoint_open = False
+                try:
+                    with os.fdopen(fd, "wb") as tmp_file:
+                        tmp_file.write(content)
+                        tmp_file.flush()
+                        os.fsync(tmp_file.fileno())
+                    cursor.execute(f"SAVEPOINT {sp_insert}")
+                    savepoint_open = True
+                    cursor.execute(
+                        f"""
+                        INSERT INTO work_project_attachments (
+                            project_id, filename, stored_path, size_bytes, mime_type,
+                            uploaded_by, extraction_status, {tenancy_insert_columns()},
+                            uploaded_at, expires_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', {tenancy_insert_placeholders()}, ?, ?)
+                        """,
+                        (project_id, safe_name, str(stored_path), size_bytes, mime_type,
+                         uploaded_by, *tenancy_insert_values(
+                             self.db,
+                             # C12f (T3-2): o anexo herda a Relation da LINHA DE ORIGEM
+                             # (o projeto) — Seção 4 da auditoria: nunca org inferida do
+                             # admin; sem Relation no projeto a origem fica NULL.
+                             origin_relation_id=(project or {}).get("origin_relation_id"),
+                         ), _now_iso(), attachment_expiry_iso()),
+                    )
+                    attachment_id = cursor.lastrowid
+                    if os.path.lexists(stored_path):
+                        bfd, bname = tempfile.mkstemp(
+                            prefix=f".bak_project{project_id}_",
+                            dir=str(att_dir),
+                        )
+                        os.close(bfd)
+                        backup_path = Path(bname)
+                        shutil.copy2(stored_path, backup_path, follow_symlinks=False)
+                    os.replace(tmp_path, stored_path)
+                    replaced = True
+                    cursor.execute(f"RELEASE SAVEPOINT {sp_insert}")
+                    savepoint_open = False
+                    self.db.conn.commit()
+                except BaseException:
+                    if replaced:
+                        try:
+                            if backup_path is not None and os.path.lexists(backup_path):
+                                os.replace(backup_path, stored_path)
+                            elif os.path.lexists(stored_path):
+                                stored_path.unlink()
+                        except OSError:
+                            pass
+                    if savepoint_open:
+                        try:
+                            cursor.execute(f"ROLLBACK TO SAVEPOINT {sp_insert}")
+                            cursor.execute(f"RELEASE SAVEPOINT {sp_insert}")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                finally:
+                    if os.path.lexists(tmp_path):
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    if backup_path is not None and os.path.lexists(backup_path):
+                        try:
+                            backup_path.unlink()
+                        except OSError:
+                            pass
 
         if extract_text and mime_type == "application/pdf":
             self._extract_and_store_project_pdf(attachment_id, str(stored_path))
