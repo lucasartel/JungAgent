@@ -18,7 +18,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -114,72 +114,186 @@ def _allowed_file_roots() -> list:
     return resolved
 
 
-def _live_referenced_paths(conn) -> set:
+def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = None) -> set:
     """Caminhos apontados por linhas vivas de ``work_project_attachments``.
 
     Consulta fresca, chamada dentro da trava de upload — serve de recheque
-    imediatamente antes do unlink (revisao da PR #113).
+    imediatamente antes do unlink (revisao da PR #113). Quando
+    ``exclude_row_ids`` e informado, exclui apenas as linhas especificas
+    em expurgo para que referencias de outras Relations, master (origin NULL)
+    ou uploads concorrentes preservem o arquivo fisico.
     """
     live = set()
     cursor = conn.cursor()
     if not _table_exists(cursor, "work_project_attachments"):
         return live
-    for (raw,) in cursor.execute(
-        "SELECT DISTINCT stored_path FROM work_project_attachments"
-        " WHERE stored_path IS NOT NULL AND stored_path <> ''"
-    ).fetchall():
+    excluded = [int(rid) for rid in (exclude_row_ids or ()) if rid is not None]
+    if excluded:
+        placeholders = ", ".join("?" for _ in excluded)
+        query = (
+            "SELECT DISTINCT stored_path FROM work_project_attachments"
+            " WHERE stored_path IS NOT NULL AND stored_path <> ''"
+            f" AND rowid NOT IN ({placeholders})"
+        )
+        rows = cursor.execute(query, tuple(excluded)).fetchall()
+    else:
+        rows = cursor.execute(
+            "SELECT DISTINCT stored_path FROM work_project_attachments"
+            " WHERE stored_path IS NOT NULL AND stored_path <> ''"
+        ).fetchall()
+    for (raw,) in rows:
         try:
             live.add(Path(raw).resolve())
         except OSError:
-            continue
+            live.add(os.path.abspath(str(raw)))
     return live
 
 
-def _remove_attached_files(paths, *, conn=None) -> int:
-    """Remove arquivos fisicos sob raizes conhecidas do Work (guarda contra
-    path arbitrario mantida: nada fora de data/ ou do volume de anexos).
+def _remove_attached_files_with_report(
+    paths,
+    *,
+    conn=None,
+    exclude_row_ids: Optional[Iterable[int]] = None,
+) -> Dict[str, Any]:
+    """Remove arquivos fisicos sob raizes conhecidas do Work com resultado
+    verificavel por arquivo (guarda contra path arbitrario mantida: nada fora
+    de data/ ou do volume de anexos).
 
-    Com ``conn`` (limpeza automatica), as referencias vivas sao recalculadas
-    DENTRO da trava compartilhada com o upload, imediatamente antes do
-    unlink: um upload concorrente que reutilize o caminho depois da consulta
-    de sobreviventes preserva o arquivo recem-enviado. Sem ``conn``
-    (expurgo manual) o comportamento e o de antes.
+    Com ``conn``, as referencias vivas sao recalculadas DENTRO da trava
+    compartilhada com o upload, imediatamente antes do unlink: outra
+    Relation ou um upload concorrente que reutilize o caminho preserva o
+    arquivo. Falhas de filesystem nunca sao engolidas: viram ``status='failed'``
+    e ``failed > 0`` para que o chamador preserve ``stored_path`` e permita
+    nova tentativa.
     """
     from work.attachments import ATTACHMENT_FILE_LOCK
 
     removed = 0
+    failed = 0
+    retained = 0
+    missing = 0
+    outside_root = 0
+    files = []
+    status_by_raw: Dict[str, Dict[str, Any]] = {}
+    outcome_by_resolved: Dict[Path, Dict[str, Any]] = {}
     roots = _allowed_file_roots()
+
     with ATTACHMENT_FILE_LOCK:
-        live = _live_referenced_paths(conn) if conn is not None else set()
+        live = (
+            _live_referenced_paths(conn, exclude_row_ids=exclude_row_ids)
+            if conn is not None
+            else set()
+        )
         for raw in paths:
             if not raw:
                 continue
-            try:
-                candidate = Path(raw).resolve()
-                if not any(
-                    candidate == root or root in candidate.parents for root in roots
-                ):
-                    continue
-                if candidate in live:
-                    continue
-                if candidate.is_file():
-                    candidate.unlink()
-                    removed += 1
-            except OSError:
+            raw_str = str(raw)
+            if raw_str in status_by_raw:
                 continue
-    return removed
+            try:
+                candidate = Path(raw_str).resolve()
+            except OSError as exc:
+                logger.warning(
+                    "work_retention: falha ao resolver caminho de anexo (%s)",
+                    type(exc).__name__,
+                )
+                entry = {
+                    "path": raw_str,
+                    "status": "failed",
+                    "error": type(exc).__name__,
+                }
+                status_by_raw[raw_str] = entry
+                files.append(entry)
+                failed += 1
+                continue
+
+            if candidate in outcome_by_resolved:
+                prior = outcome_by_resolved[candidate]
+                entry = dict(prior, path=raw_str)
+                status_by_raw[raw_str] = entry
+                continue
+
+            if not any(
+                candidate == root or root in candidate.parents for root in roots
+            ):
+                entry = {"path": raw_str, "status": "outside_root"}
+                outside_root += 1
+            elif candidate in live or os.path.abspath(raw_str) in live:
+                entry = {"path": raw_str, "status": "retained_live_ref"}
+                retained += 1
+            else:
+                try:
+                    if candidate.is_file() or candidate.is_symlink():
+                        candidate.unlink()
+                        if candidate.exists() or candidate.is_symlink():
+                            entry = {
+                                "path": raw_str,
+                                "status": "failed",
+                                "error": "still_exists",
+                            }
+                            failed += 1
+                        else:
+                            entry = {"path": raw_str, "status": "removed"}
+                            removed += 1
+                    elif candidate.exists():
+                        entry = {
+                            "path": raw_str,
+                            "status": "failed",
+                            "error": "not_a_file",
+                        }
+                        failed += 1
+                    else:
+                        entry = {"path": raw_str, "status": "missing"}
+                        missing += 1
+                except OSError as exc:
+                    logger.warning(
+                        "work_retention: falha ao remover anexo (%s)",
+                        type(exc).__name__,
+                    )
+                    entry = {
+                        "path": raw_str,
+                        "status": "failed",
+                        "error": type(exc).__name__,
+                    }
+                    failed += 1
+
+            outcome_by_resolved[candidate] = entry
+            status_by_raw[raw_str] = entry
+            files.append(entry)
+
+    return {
+        "removed": removed,
+        "failed": failed,
+        "retained": retained,
+        "missing": missing,
+        "outside_root": outside_root,
+        "files": files,
+        "status_by_raw": status_by_raw,
+        "clean": failed == 0,
+    }
 
 
-def purge_work_for_relation(
+def _remove_attached_files(paths, *, conn=None) -> int:
+    """Wrapper compativel que retorna apenas a contagem de arquivos removidos."""
+    return int(
+        _remove_attached_files_with_report(paths, conn=conn)["removed"]
+    )
+
+
+def purge_work_for_relation_with_report(
     conn: sqlite3.Connection,
     relation_id: str,
     *,
     remove_files: bool = True,
-) -> Dict[str, int]:
-    """Expurga conteudo Work de uma Relation e audita a operacao.
+) -> Dict[str, Any]:
+    """Expurga conteudo Work de uma Relation com relatorio verificavel de
+    arquivos fisicos.
 
-    Retorna contagem de células redigidas por tabela (mais
-    ``files_removed`` quando arquivos fisicos forem apagados).
+    Quando ``remove_files=True``, ``stored_path`` so e redigido para linhas
+    cujo arquivo foi removido, ja estava ausente, fora das raizes permitidas
+    ou preservado por referencia viva de outra linha. Se a remocao fisica
+    falhar, ``stored_path`` permanece gravado para que ``verify_work_purge``
+    acuse pendencia e permita nova tentativa.
     """
     relation_id = str(relation_id).strip()
     if not relation_id:
@@ -188,19 +302,21 @@ def purge_work_for_relation(
     cursor = conn.cursor()
     counts: Dict[str, int] = {}
 
-    # Arquivos fisicos: capturar ANTES de redigir stored_path.
-    file_paths = []
+    # Arquivos fisicos: capturar (rowid, stored_path) ANTES de redigir stored_path.
+    attachment_rows = []
     if remove_files and _table_exists(cursor, "work_project_attachments"):
         columns = _table_columns(cursor, "work_project_attachments")
         if PURGE_RELATION_COLUMN in columns and "stored_path" in columns:
-            file_paths = [
-                row[0]
+            attachment_rows = [
+                (int(row[0]), row[1])
                 for row in cursor.execute(
-                    f"SELECT stored_path FROM work_project_attachments "
-                    f"WHERE {PURGE_RELATION_COLUMN} = ? AND stored_path <> ''",
+                    f"SELECT rowid, stored_path FROM work_project_attachments "
+                    f"WHERE {PURGE_RELATION_COLUMN} = ? "
+                    f"AND stored_path IS NOT NULL AND stored_path <> ''",
                     (relation_id,),
-                )
+                ).fetchall()
             ]
+    defer_stored_path = bool(remove_files and attachment_rows)
 
     for table, fields in _PURGE_FIELDS.items():
         if not _table_exists(cursor, table):
@@ -212,6 +328,12 @@ def purge_work_for_relation(
         table_changes = 0
         for field in fields:
             if field not in columns:
+                continue
+            if (
+                defer_stored_path
+                and table == "work_project_attachments"
+                and field == "stored_path"
+            ):
                 continue
             replacement = _replacement_for(field, notnull)
             if replacement == "NULL":
@@ -234,13 +356,80 @@ def purge_work_for_relation(
     if fragment_changes:
         counts["rumination_fragments"] = fragment_changes
 
-    files_removed = _remove_attached_files(file_paths) if remove_files else 0
-    if files_removed:
-        counts["files_removed"] = files_removed
+    if remove_files and attachment_rows:
+        target_row_ids = [row_id for row_id, _ in attachment_rows]
+        file_paths = [raw_path for _, raw_path in attachment_rows]
+        file_report = _remove_attached_files_with_report(
+            file_paths,
+            conn=conn,
+            exclude_row_ids=target_row_ids,
+        )
+        status_by_raw = file_report["status_by_raw"]
+        notnull = _notnull_columns(cursor, "work_project_attachments")
+        replacement = _replacement_for("stored_path", notnull)
+        stored_path_changes = 0
+        for row_id, raw_path in attachment_rows:
+            entry = status_by_raw.get(str(raw_path))
+            if entry is not None and entry.get("status") == "failed":
+                continue
+            cursor.execute(
+                f"UPDATE work_project_attachments SET stored_path = {replacement} "
+                f"WHERE rowid = ? AND {PURGE_RELATION_COLUMN} = ? "
+                f"AND stored_path IS NOT NULL"
+                + ("" if replacement == "NULL" else f" AND stored_path <> {replacement}"),
+                (row_id, relation_id),
+            )
+            stored_path_changes += cursor.rowcount if cursor.rowcount > 0 else 0
+        if stored_path_changes:
+            counts["work_project_attachments"] = (
+                counts.get("work_project_attachments", 0) + stored_path_changes
+            )
+    else:
+        file_report = {
+            "removed": 0,
+            "failed": 0,
+            "retained": 0,
+            "missing": 0,
+            "outside_root": 0,
+            "files": [],
+            "clean": True,
+        }
+
+    if file_report["removed"]:
+        counts["files_removed"] = file_report["removed"]
+    if file_report["failed"]:
+        counts["files_failed"] = file_report["failed"]
+    if file_report["retained"]:
+        counts["files_retained"] = file_report["retained"]
 
     _audit_purge(conn, relation_id, counts)
     conn.commit()
-    return counts
+    return {
+        "counts": counts,
+        "files": file_report["files"],
+        "files_removed": file_report["removed"],
+        "files_failed": file_report["failed"],
+        "files_retained": file_report["retained"],
+        "files_missing": file_report["missing"],
+        "files_outside_root": file_report["outside_root"],
+        "files_clean": bool(file_report["failed"] == 0),
+    }
+
+
+def purge_work_for_relation(
+    conn: sqlite3.Connection,
+    relation_id: str,
+    *,
+    remove_files: bool = True,
+) -> Dict[str, int]:
+    """Expurga conteudo Work de uma Relation e audita a operacao.
+
+    Retorna contagem de células redigidas por tabela (mais
+    ``files_removed``/``files_failed``/``files_retained`` quando aplicavel).
+    """
+    return purge_work_for_relation_with_report(
+        conn, relation_id, remove_files=remove_files
+    )["counts"]
 
 
 # Campos de conteudo do fragmento ruminal ligado a experiences expurgadas.

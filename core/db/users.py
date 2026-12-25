@@ -587,7 +587,7 @@ class UserDatabaseMixin:
             )
             from work.retention import (
                 purge_is_clean,
-                purge_work_for_relation,
+                purge_work_for_relation_with_report,
                 verify_work_purge,
             )
 
@@ -650,11 +650,27 @@ class UserDatabaseMixin:
                         sqlite_relations_clean = False
                         sqlite_remaining[rel_id] = rem
 
-                    purge_work_for_relation(self.conn, rel_id)
+                    work_report = purge_work_for_relation_with_report(self.conn, rel_id)
                     work_rem = verify_work_purge(self.conn, rel_id)
                     if not purge_is_clean(work_rem):
                         sqlite_relations_clean = False
                         sqlite_remaining[f"{rel_id}:work"] = work_rem
+                    if not work_report.get("files_clean", False):
+                        all_relation_files_clean = False
+                        files_remaining.append(
+                            {
+                                "scope": "work_attachments",
+                                "relation_id": rel_id,
+                                "files_removed": int(work_report.get("files_removed") or 0),
+                                "files_failed": int(work_report.get("files_failed") or 0),
+                                "files_retained": int(work_report.get("files_retained") or 0),
+                                "files": [
+                                    item
+                                    for item in (work_report.get("files") or [])
+                                    if item.get("status") == "failed"
+                                ],
+                            }
+                        )
 
                     try:
                         erase_relation_files(self.conn, rel_id, users_root=users_root)

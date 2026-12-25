@@ -18,7 +18,7 @@ import pytest
 from tests.semantic_memory_flag_review_support import _ensure_stub_modules
 
 
-def _long_history(count: int = 25, secret: str = "SEGREDO_RETENCAO_456"):
+def _long_history(count: int = 25, secret: str = "texto de teste retencao"):
     return [
         {
             "role": "user" if i % 2 == 0 else "assistant",
@@ -134,7 +134,7 @@ def test_engine_semantic_enabled_preserves_long_history_when_flush_not_persisted
     """With SEMANTIC_MEMORY_ENABLED=true and a long history, any blocked or
     failed flush must keep all original messages intact and avoid unauthorized
     LLM calls or intimate log leaks."""
-    secret = "SEGREDO_PRIVADO_RETENCAO_77"
+    secret = "texto privado de teste"
     history = _long_history(25, secret=secret)
     llm_calls = []
     file_writes = []
@@ -193,7 +193,7 @@ def test_engine_semantic_enabled_trims_long_history_on_flush_success(monkeypatch
     persists fragments, core/engine.py receives only the last KEEP_RECENT msgs."""
     import memory_flush
 
-    secret = "SEGREDO_SUCESSO_991"
+    secret = "texto sucesso de teste"
     history = _long_history(25, secret=secret)
     llm_calls = []
     file_writes = []
