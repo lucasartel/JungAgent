@@ -27,6 +27,7 @@ from scripts.migrate_legacy_agent_diary import (
     migrate_legacy_agent_diary,
     verify_legacy_agent_diary,
 )
+from tests.diary_attest_schema_helper import create_required_history_tables
 
 
 class _ResumeDB(RelationsDatabaseMixin):
@@ -114,6 +115,7 @@ def _setup_partial_migration(monkeypatch, tmp_path: Path):
         INSERT INTO consciousness_loop_phase_results VALUES (2, 'jung_v1', '[]', '2026-12-14 08:00:00', 'l2');
         """
     )
+    create_required_history_tables(conn)
     db = _ResumeDB(conn)
     conn.executemany(
         """
@@ -284,6 +286,7 @@ def test_blank_other_instance_relation_id_blocks_dry_run_apply_and_verify(monkey
         INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00');
         """
     )
+    create_required_history_tables(conn)
     db = _ResumeDB(conn)
     conn.execute(
         "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "
@@ -348,6 +351,7 @@ def test_incomplete_attestation_context_aborts_before_any_write(monkeypatch, tmp
         INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00');
         """
     )
+    create_required_history_tables(conn)
     db = _ResumeDB(conn)
     conn.execute(
         "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, status, consent_status, created_at, updated_at) "

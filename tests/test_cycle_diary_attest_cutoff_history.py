@@ -27,6 +27,7 @@ from scripts.migrate_legacy_agent_diary import (
     migrate_legacy_agent_diary,
     verify_legacy_agent_diary,
 )
+from tests.diary_attest_schema_helper import create_required_history_tables
 
 
 class _HistoryDB(RelationsDatabaseMixin):
@@ -87,6 +88,7 @@ def _base_env(
             created_at TEXT, updated_at TEXT);
         """
     )
+    create_required_history_tables(conn)
     conn.execute(
         "INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, ?)", (dream_ts,)
     )

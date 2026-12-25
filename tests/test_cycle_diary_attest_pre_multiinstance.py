@@ -28,6 +28,7 @@ from scripts.migrate_legacy_agent_diary import (
     migrate_legacy_agent_diary,
     verify_legacy_agent_diary,
 )
+from tests.diary_attest_schema_helper import create_required_history_tables
 
 
 class _AttestDB(RelationsDatabaseMixin):
@@ -101,10 +102,11 @@ def _make_env(monkeypatch, tmp_path: Path, *, second_created_at: Optional[str] =
         );
         CREATE TABLE agent_development (
             id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
-            relation_id TEXT, created_at TEXT
+            relation_id TEXT, last_updated DATETIME
         );
         """
     )
+    create_required_history_tables(conn)
     db = _AttestDB(conn)
     conn.executemany(
         """

@@ -28,6 +28,7 @@ from scripts.migrate_legacy_agent_diary import (
     migrate_legacy_agent_diary,
     verify_legacy_agent_diary,
 )
+from tests.diary_attest_schema_helper import create_required_history_tables
 
 
 class _GuardDB(RelationsDatabaseMixin):
@@ -100,6 +101,7 @@ def _setup(monkeypatch, tmp_path: Path):
         );
         """
     )
+    create_required_history_tables(conn)
     db = _GuardDB(conn)
     conn.executemany(
         """
@@ -496,22 +498,25 @@ def test_unattested_table_missing_or_incompatible_schema_blocks_all_modes(
             "consciousness_phase_pulses:pre_cutoff=1",
         ),
         (
-            "CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, timestamp TEXT, content TEXT);"
+            "DROP TABLE IF EXISTS conversations; CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, timestamp TEXT, content TEXT);"
             "INSERT INTO conversations VALUES (1, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-10T09:00:00+00:00', 'SECRET_CONV')",
             "conversations:pre_cutoff=1",
         ),
         (
-            "CREATE TABLE agent_development (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, last_updated TEXT);"
+            "DROP TABLE IF EXISTS agent_development; CREATE TABLE agent_development (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, last_updated TEXT);"
             "INSERT INTO agent_development VALUES (31, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-10 08:00:00')",
             "agent_development:pre_cutoff=1",
         ),
         (
+            "CREATE TABLE rumination_fragments (id INTEGER PRIMARY KEY, agent_instance TEXT, relation_id TEXT, created_at DATETIME);"
+            "CREATE TABLE rumination_tensions (id INTEGER PRIMARY KEY, agent_instance TEXT, relation_id TEXT, first_detected_at DATETIME);"
+            "CREATE TABLE rumination_insights (id INTEGER PRIMARY KEY, agent_instance TEXT, relation_id TEXT, crystallized_at DATETIME);"
             "CREATE TABLE rumination_log (id INTEGER PRIMARY KEY, agent_instance TEXT, relation_id TEXT, timestamp TEXT, note TEXT);"
             "INSERT INTO rumination_log VALUES (1, 'jung_openbot', 'rel-v2', '2026-12-10T08:00:00+00:00', 'SECRET_RUM')",
             "rumination_log:pre_cutoff=1",
         ),
         (
-            "CREATE TABLE unesco_pilot_data (user_id TEXT PRIMARY KEY, origin_relation_id TEXT, created_at TEXT, completed_at TEXT, qualitative_feedback TEXT);"
+            "DROP TABLE IF EXISTS unesco_pilot_data; CREATE TABLE unesco_pilot_data (user_id TEXT PRIMARY KEY, origin_relation_id TEXT, created_at TEXT, completed_at TEXT, qualitative_feedback TEXT);"
             "INSERT INTO unesco_pilot_data VALUES ('u1', 'rel-v2', '2026-12-10T08:00:00+00:00', NULL, 'SECRET_UNESCO')",
             "unesco_pilot_data:pre_cutoff=1",
         ),
@@ -631,6 +636,8 @@ def test_post_cutoff_loop_and_auxiliary_rows_and_empty_timeless_table_pass(
     conn, db, root = _setup_single_table_timeline(monkeypatch, tmp_path, "dream#1")
     conn.executescript(
         """
+        DROP TABLE IF EXISTS conversations;
+        DROP TABLE IF EXISTS unesco_pilot_data;
         CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, timestamp TEXT);
         CREATE TABLE unesco_pilot_data (user_id TEXT PRIMARY KEY, origin_relation_id TEXT, created_at TEXT, completed_at TEXT);
         CREATE TABLE interiority_mcp_events (id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL, operation TEXT);

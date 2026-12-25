@@ -1,58 +1,42 @@
 """Fail-closed SQLite scan for pre-cutoff foreign-instance activity.
 
 Before accepting any unlabeled legacy row under
-``--attest-pre-multiinstance-owner``, scans both the required core history
-tables and every other SQLite table carrying ``agent_instance``,
-``relation_id``, or ``origin_relation_id`` (except ``agent_instances`` and
-``agent_relations``, which ``derive_pre_multiinstance_cutoff`` validates in
-full).
+``--attest-pre-multiinstance-owner``, validates and scans:
+1. All 60 canonical scoped tables created unconditionally by
+   ``HybridDatabaseManager`` (``REQUIRED_HISTORY_SPECS``), requiring each
+   table's presence, expected identification columns, primary timestamp column,
+   and compatible SQLite declared types.
+2. Known lazy/migration-managed history tables (``OPTIONAL_HISTORY_SPECS``):
+   enforced in full whenever present, and co-required as complete groups when
+   any sibling table exists or ``schema_migrations`` records
+   ``006_agent_identity_nuclear.sql`` as applied.
+3. Any additional SQLite table carrying ``agent_instance``, ``relation_id``, or
+   ``origin_relation_id`` (excluding ``agent_instances`` and
+   ``agent_relations``, which ``derive_pre_multiinstance_cutoff`` validates in
+   full).
 
-Returns count-only findings (never row content) whenever:
-- a required table is missing or lacks ``agent_instance``, its required
-  timestamp column, or (for ``agent_dreams``) ``origin_relation_id``;
-- a non-attestable required loop table contains a row with blank
-  ``agent_instance``;
-- any foreign-instance row (different ``agent_instance`` or Relation not owned
-  by ``canonical_instance``) has an activity timestamp strictly before
-  ``cutoff_dt``, has a missing/invalid/ambiguous timestamp, or sits in a table
-  without any activity timestamp column.
+Returns count-only findings (never row content).
 """
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-REQUIRED_HISTORY_TABLES = frozenset(
-    {
-        "agent_dreams",
-        "agent_meta_consciousness",
-        "consciousness_loop_phase_results",
-        "consciousness_loop_events",
-        "consciousness_loop_artifacts",
-        "consciousness_loop_state",
-        "consciousness_phase_pulses",
-    }
+from scripts.legacy_diary_history_specs import (
+    IDENTITY_NUCLEAR_HISTORY_TABLES,
+    IDENTITY_NUCLEAR_MIGRATION_FILE,
+    OPTIONAL_HISTORY_SPECS,
+    REQUIRED_HISTORY_SPECS,
+    REQUIRED_HISTORY_TABLES,
+    RUMINATION_HISTORY_TABLES,
+    HistoryTableSpec,
 )
-_NON_ATTESTABLE_REQUIRED_LOOP_TABLES = frozenset(
-    {
-        "consciousness_loop_events",
-        "consciousness_loop_artifacts",
-        "consciousness_loop_state",
-        "consciousness_phase_pulses",
-    }
-)
-_REQUIRED_PRIMARY_TS_COL: Dict[str, str] = {
-    "agent_dreams": "created_at",
-    "agent_meta_consciousness": "created_at",
-    "consciousness_loop_phase_results": "created_at",
-    "consciousness_loop_events": "created_at",
-    "consciousness_loop_artifacts": "created_at",
-    "consciousness_loop_state": "updated_at",
-    "consciousness_phase_pulses": "created_at",
-}
+
 _EXCLUDED_DISCOVERY_TABLES = frozenset({"agent_instances", "agent_relations"})
 _SCOPE_RELATION_COLS = ("relation_id", "origin_relation_id")
+_COMPATIBLE_SCOPE_TYPES = frozenset({"TEXT", "VARCHAR", "NVARCHAR", "CHAR", "CLOB"})
+_COMPATIBLE_TS_TYPES = frozenset({"TEXT", "DATETIME", "TIMESTAMP", "VARCHAR", "NVARCHAR"})
 _PREFERRED_PRIMARY_TS_COLS = (
     "created_at",
     "timestamp",
@@ -92,6 +76,21 @@ def _quote_ident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
+def _normalize_sql_type(raw_type: Any) -> str:
+    text = str(raw_type or "").strip().upper()
+    if "(" in text:
+        text = text.split("(", 1)[0].strip()
+    return text
+
+
+def _list_user_tables(conn: sqlite3.Connection) -> List[str]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return (
         conn.execute(
@@ -102,11 +101,11 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     )
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> List[str]:
-    return [
-        str(row[1])
-        for row in conn.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
-    ]
+def _table_schema(conn: sqlite3.Connection, table: str) -> Tuple[List[str], Dict[str, str]]:
+    rows = conn.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
+    cols = [str(row[1]) for row in rows]
+    col_types = {str(row[1]): _normalize_sql_type(row[2]) for row in rows}
+    return cols, col_types
 
 
 def _is_activity_ts_col(col: str) -> bool:
@@ -115,30 +114,77 @@ def _is_activity_ts_col(col: str) -> bool:
     return col in ("timestamp", "last_updated") or col.endswith("_at")
 
 
-def _discover_scoped_tables(conn: sqlite3.Connection) -> List[str]:
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master "
-        "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-    ).fetchall()
+def _discover_scoped_tables(conn: sqlite3.Connection, exclude: Set[str]) -> List[str]:
     discovered: List[str] = []
-    for (raw_name,) in rows:
-        name = str(raw_name)
-        if name in _EXCLUDED_DISCOVERY_TABLES or name in REQUIRED_HISTORY_TABLES:
+    for name in _list_user_tables(conn):
+        if name in _EXCLUDED_DISCOVERY_TABLES or name in exclude:
             continue
-        col_set = set(_table_columns(conn, name))
+        cols, _ = _table_schema(conn, name)
+        col_set = set(cols)
         if "agent_instance" in col_set or any(c in col_set for c in _SCOPE_RELATION_COLS):
             discovered.append(name)
     return discovered
 
 
+def _identity_migration_applied(conn: sqlite3.Connection) -> Tuple[bool, Optional[str]]:
+    if not _table_exists(conn, "schema_migrations"):
+        return False, None
+    cols, _ = _table_schema(conn, "schema_migrations")
+    if not {"migration_file", "success"} <= set(cols):
+        return False, "schema_migrations:column_missing"
+    rows = conn.execute(
+        "SELECT success FROM schema_migrations WHERE migration_file = ?",
+        (IDENTITY_NUCLEAR_MIGRATION_FILE,),
+    ).fetchall()
+    applied = False
+    for (raw_success,) in rows:
+        if raw_success in (1, True):
+            applied = True
+        elif raw_success not in (0, False):
+            return False, "schema_migrations:invalid_success"
+    return applied, None
+
+
+def _resolve_target_specs(
+    conn: sqlite3.Connection,
+) -> Tuple[Dict[str, Optional[HistoryTableSpec]], List[str]]:
+    specs: Dict[str, Optional[HistoryTableSpec]] = dict(REQUIRED_HISTORY_SPECS)
+    errors: List[str] = []
+    existing = set(_list_user_tables(conn))
+
+    if any(t in existing for t in RUMINATION_HISTORY_TABLES):
+        for name in RUMINATION_HISTORY_TABLES:
+            specs[name] = OPTIONAL_HISTORY_SPECS[name]
+
+    identity_applied, mig_err = _identity_migration_applied(conn)
+    if mig_err is not None:
+        errors.append(mig_err)
+    if identity_applied or any(t in existing for t in IDENTITY_NUCLEAR_HISTORY_TABLES):
+        for name in IDENTITY_NUCLEAR_HISTORY_TABLES:
+            specs[name] = OPTIONAL_HISTORY_SPECS[name]
+
+    for name, spec in OPTIONAL_HISTORY_SPECS.items():
+        if name in existing and name not in specs:
+            specs[name] = spec
+
+    for name in _discover_scoped_tables(conn, exclude=set(specs)):
+        specs[name] = None
+    return specs, errors
+
+
 def _load_canonical_relations(
     conn: sqlite3.Connection, canonical_instance: str
-) -> tuple[Optional[set[str]], Optional[str]]:
+) -> Tuple[Optional[set[str]], Optional[str]]:
     if not _table_exists(conn, "agent_relations"):
         return None, "agent_relations:table_missing"
-    rel_cols = set(_table_columns(conn, "agent_relations"))
-    if not {"relation_id", "agent_instance"} <= rel_cols:
+    cols, col_types = _table_schema(conn, "agent_relations")
+    if not {"relation_id", "agent_instance"} <= set(cols):
         return None, "agent_relations:column_missing"
+    if (
+        col_types["relation_id"] not in _COMPATIBLE_SCOPE_TYPES
+        or col_types["agent_instance"] not in _COMPATIBLE_SCOPE_TYPES
+    ):
+        return None, "agent_relations:column_type_incompatible"
     canonical_rel_ids: set[str] = set()
     for raw_rel_id, raw_inst in conn.execute(
         "SELECT relation_id, agent_instance FROM agent_relations"
@@ -151,49 +197,76 @@ def _load_canonical_relations(
 
 
 def _select_primary_ts_col(
-    table: str, col_set: set[str], activity_ts_cols: List[str]
+    spec: Optional[HistoryTableSpec], col_set: set[str], activity_ts_cols: List[str]
 ) -> Optional[str]:
-    required = _REQUIRED_PRIMARY_TS_COL.get(table)
-    if required is not None:
-        return required if required in col_set else None
+    if spec is not None:
+        return spec.primary_ts_col if spec.primary_ts_col in col_set else None
     for candidate in _PREFERRED_PRIMARY_TS_COLS:
         if candidate in activity_ts_cols:
             return candidate
     return activity_ts_cols[0] if activity_ts_cols else None
 
 
+def _validate_spec_scope_cols(
+    table: str, spec: HistoryTableSpec, col_types: Dict[str, str]
+) -> Tuple[List[str], bool]:
+    """Validate required scope columns and their SQLite declared types."""
+    findings: List[str] = []
+    if "agent_instance" in spec.scope_cols:
+        if "agent_instance" not in col_types:
+            return [f"{table}:instance_column_missing"], True
+        if col_types["agent_instance"] not in _COMPATIBLE_SCOPE_TYPES:
+            return [f"{table}:instance_column_type_incompatible"], True
+    for rel_col in spec.scope_cols:
+        if rel_col not in _SCOPE_RELATION_COLS:
+            continue
+        if rel_col not in col_types:
+            findings.append(f"{table}:relation_column_missing")
+        elif col_types[rel_col] not in _COMPATIBLE_SCOPE_TYPES:
+            return findings + [f"{table}:relation_column_type_incompatible"], True
+    return findings, False
+
+
 def _scan_one_table(
     conn: sqlite3.Connection,
     table: str,
     *,
+    spec: Optional[HistoryTableSpec],
     canonical_instance: str,
     canonical_rel_ids: set[str],
     cutoff_dt: datetime,
-    is_required: bool,
     parse_ts: Callable[[Any], Optional[datetime]],
 ) -> List[str]:
     if not _table_exists(conn, table):
         return [f"{table}:table_missing"]
-    cols = _table_columns(conn, table)
+    cols, col_types = _table_schema(conn, table)
     col_set = set(cols)
     has_inst_col = "agent_instance" in col_set
     rel_cols = [c for c in _SCOPE_RELATION_COLS if c in col_set]
-    if is_required and not has_inst_col:
-        return [f"{table}:instance_column_missing"]
-    if not has_inst_col and not rel_cols:
-        return [f"{table}:scope_column_missing"]
 
     findings: List[str] = []
-    if table == "agent_dreams" and "origin_relation_id" not in col_set:
-        findings.append(f"{table}:relation_column_missing")
+    if spec is not None:
+        scope_findings, fatal = _validate_spec_scope_cols(table, spec, col_types)
+        findings.extend(scope_findings)
+        if fatal:
+            return findings
+    elif not has_inst_col and not rel_cols:
+        return [f"{table}:scope_column_missing"]
 
     activity_ts_cols = [c for c in cols if _is_activity_ts_col(c)]
-    required_primary = _REQUIRED_PRIMARY_TS_COL.get(table)
-    if required_primary is not None and required_primary not in col_set:
-        primary_ts_col: Optional[str] = None
-        missing_required_primary = True
+    ts_type_incompatible = False
+    if spec is not None:
+        if spec.primary_ts_col not in col_set:
+            primary_ts_col: Optional[str] = None
+            missing_required_primary = True
+        else:
+            primary_ts_col = spec.primary_ts_col
+            missing_required_primary = False
+            if col_types[primary_ts_col] not in _COMPATIBLE_TS_TYPES:
+                ts_type_incompatible = True
+                findings.append(f"{table}:timestamp_column_type_incompatible")
     else:
-        primary_ts_col = _select_primary_ts_col(table, col_set, activity_ts_cols)
+        primary_ts_col = _select_primary_ts_col(None, col_set, activity_ts_cols)
         missing_required_primary = False
     if primary_ts_col is not None and primary_ts_col not in activity_ts_cols:
         activity_ts_cols.append(primary_ts_col)
@@ -209,7 +282,7 @@ def _scan_one_table(
     invalid_ts = 0
     missing_ts_col_foreign = 0
     blank_inst = 0
-    require_non_blank_inst = table in _NON_ATTESTABLE_REQUIRED_LOOP_TABLES
+    require_non_blank_inst = bool(spec and spec.require_non_blank_inst)
 
     for raw in conn.execute(sql).fetchall():
         idx = 0
@@ -234,6 +307,8 @@ def _scan_one_table(
             continue
         if missing_required_primary or not activity_ts_cols:
             missing_ts_col_foreign += 1
+            continue
+        if ts_type_incompatible:
             continue
 
         row_pre_cutoff = False
@@ -274,7 +349,7 @@ def _scan_one_table(
         parts.append(f"invalid_timestamp={invalid_ts}")
     if missing_ts_col_foreign:
         parts.append(f"timestamp_column_missing={missing_ts_col_foreign}")
-    elif is_required and (missing_required_primary or not activity_ts_cols):
+    elif spec is not None and (missing_required_primary or not activity_ts_cols):
         parts.append("timestamp_column_missing")
     if parts:
         findings.append(f"{table}:" + ":".join(parts))
@@ -289,7 +364,7 @@ def scan_pre_cutoff_foreign_activity(
     parse_ts: Callable[[Any], Optional[datetime]],
     tables: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Scan required and dynamically discovered scoped tables fail-closed."""
+    """Scan required, co-required optional, and discovered scoped tables fail-closed."""
     clean_canonical = str(canonical_instance or "").strip()
     if not clean_canonical:
         return ["canonical_instance_empty"]
@@ -297,24 +372,36 @@ def scan_pre_cutoff_foreign_activity(
     if rel_err is not None or canonical_rel_ids is None:
         return [rel_err or "agent_relations:table_missing"]
 
-    if tables is None:
-        target_tables = sorted(REQUIRED_HISTORY_TABLES | set(_discover_scoped_tables(conn)))
-    else:
-        target_tables = sorted(dict.fromkeys(tables))
-    if not target_tables:
-        return []
-
     findings: List[str] = []
-    for table in target_tables:
+    if tables is None:
+        target_specs, group_errors = _resolve_target_specs(conn)
+        findings.extend(group_errors)
+    else:
+        target_specs = {
+            name: (REQUIRED_HISTORY_SPECS.get(name) or OPTIONAL_HISTORY_SPECS.get(name))
+            for name in dict.fromkeys(tables)
+        }
+    if not target_specs:
+        return findings
+
+    for table in sorted(target_specs):
         findings.extend(
             _scan_one_table(
                 conn,
                 table,
+                spec=target_specs[table],
                 canonical_instance=clean_canonical,
                 canonical_rel_ids=canonical_rel_ids,
                 cutoff_dt=cutoff_dt,
-                is_required=(table in REQUIRED_HISTORY_TABLES),
                 parse_ts=parse_ts,
             )
         )
     return findings
+
+
+__all__ = [
+    "REQUIRED_HISTORY_SPECS",
+    "REQUIRED_HISTORY_TABLES",
+    "OPTIONAL_HISTORY_SPECS",
+    "scan_pre_cutoff_foreign_activity",
+]

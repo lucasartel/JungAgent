@@ -194,14 +194,16 @@ def find_pre_cutoff_foreign_activity(
     cutoff_dt: datetime,
     tables: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Fail-closed scan for foreign-instance rows pre-cutoff or with bad timestamps.
+    """Fail-closed scan for foreign-instance rows pre-cutoff or with bad schemas/timestamps.
 
-    When ``tables`` is ``None``, scans every table in ``REQUIRED_HISTORY_TABLES``
-    (including consciousness-loop events, artifacts, state, and pulses) plus
-    every other SQLite table carrying ``agent_instance``, ``relation_id``, or
-    ``origin_relation_id`` (excluding ``agent_instances`` and
-    ``agent_relations``, which ``derive_pre_multiinstance_cutoff`` validates).
-    Returns count-only findings (no content).
+    When ``tables`` is ``None``, validates and scans every table in
+    ``REQUIRED_HISTORY_SPECS`` (all 60 canonical scoped tables of
+    ``HybridDatabaseManager``), enforces full specs on present/co-required
+    optional history tables (``OPTIONAL_HISTORY_SPECS``), and dynamically
+    discovers any other SQLite table carrying ``agent_instance``,
+    ``relation_id``, or ``origin_relation_id`` (excluding ``agent_instances``
+    and ``agent_relations``, which ``derive_pre_multiinstance_cutoff``
+    validates). Returns count-only findings (no content).
     """
     return scan_pre_cutoff_foreign_activity(
         conn,
