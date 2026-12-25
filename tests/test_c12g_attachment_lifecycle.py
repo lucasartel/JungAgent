@@ -144,7 +144,7 @@ def test_lifecycle_keeps_a_path_reused_by_a_concurrent_upload(monkeypatch, tmp_p
     overdue = _attach(engine, project_id, "contrato_vencido.pdf", content=b"antigo")
     _expire(db, overdue["id"])
 
-    original_remove = retention._remove_attached_files
+    original_remove = retention._remove_attached_files_with_report
     fresh_box = {}
 
     def remove_after_a_concurrent_upload(paths, **kwargs):
@@ -163,7 +163,7 @@ def test_lifecycle_keeps_a_path_reused_by_a_concurrent_upload(monkeypatch, tmp_p
         return original_remove(paths, **kwargs)
 
     monkeypatch.setattr(
-        retention, "_remove_attached_files", remove_after_a_concurrent_upload
+        retention, "_remove_attached_files_with_report", remove_after_a_concurrent_upload
     )
 
     report = run_attachment_lifecycle(db)

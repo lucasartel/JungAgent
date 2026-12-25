@@ -143,11 +143,42 @@ def _live_referenced_paths(conn, *, exclude_row_ids: Optional[Iterable[int]] = N
             " WHERE stored_path IS NOT NULL AND stored_path <> ''"
         ).fetchall()
     for (raw,) in rows:
+        raw_str = str(raw)
+        fallback = _resolve_app_fallback_relative_path(raw_str)
+        target = fallback[1] if fallback is not None else Path(raw_str)
         try:
-            live.add(Path(raw).resolve())
-        except OSError:
-            live.add(os.path.abspath(str(raw)))
+            live.add(target.resolve())
+        except (OSError, RuntimeError, ValueError):
+            live.add(os.path.abspath(str(target)))
     return live
+
+
+def _resolve_app_fallback_relative_path(
+    raw_str: str,
+) -> Optional[Tuple[Path, Path, Tuple[str, ...]]]:
+    """Resolve apenas caminhos relativos gerados pelo fallback do Work
+    (``data/work_attachments/<...>`` ou ``./data/work_attachments/<...>``),
+    sem ``..``, contra a raiz de fallback da aplicacao.
+
+    Retorna ``(app_root, target_path, rel_parts)`` onde ``rel_parts`` comeca
+    em ``("data", "work_attachments", ...)`` para que todos os niveis sejam
+    inspecionados sem seguir symlinks. Qualquer outro caminho relativo
+    retorna ``None`` (permanece recusado como ``relative_path``).
+    """
+    raw_path = Path(raw_str)
+    if raw_path.is_absolute() or ".." in raw_path.parts:
+        return None
+    parts = raw_path.parts
+    if len(parts) < 3 or parts[0] != "data" or parts[1] != "work_attachments":
+        return None
+    app_root = Path(os.path.abspath(str(_data_root().parent)))
+    target_path = app_root.joinpath(*parts)
+    fallback_root = app_root / "data" / "work_attachments"
+    try:
+        target_path.relative_to(fallback_root)
+    except ValueError:
+        return None
+    return app_root, target_path, parts
 
 
 # Unicos status que comprovam que o anexo da Relation foi tratado com seguranca:
@@ -296,7 +327,24 @@ def _remove_attached_files_with_report(
                 failed += 1
                 continue
 
-            if not is_abs or has_dotdot:
+            matched_root: Optional[Path] = None
+            inspect_parts: Optional[Tuple[str, ...]] = None
+            target_path = raw_path
+
+            if not is_abs:
+                fallback = _resolve_app_fallback_relative_path(raw_str)
+                if fallback is None:
+                    entry = {
+                        "path": raw_str,
+                        "status": "relative_path",
+                        "error": "relative_or_traversal_path",
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    relative_path += 1
+                    continue
+                matched_root, target_path, inspect_parts = fallback
+            elif has_dotdot:
                 entry = {
                     "path": raw_str,
                     "status": "relative_path",
@@ -306,22 +354,21 @@ def _remove_attached_files_with_report(
                 files.append(entry)
                 relative_path += 1
                 continue
+            else:
+                matched_root = _match_allowed_root(raw_path, root_candidates)
+                if matched_root is None:
+                    entry = {
+                        "path": raw_str,
+                        "status": "outside_root",
+                        "error": "outside_allowed_roots",
+                    }
+                    status_by_raw[raw_str] = entry
+                    files.append(entry)
+                    outside_root += 1
+                    continue
+                inspect_parts = raw_path.relative_to(matched_root).parts
 
-            matched_root = _match_allowed_root(raw_path, root_candidates)
-            if matched_root is None:
-                entry = {
-                    "path": raw_str,
-                    "status": "outside_root",
-                    "error": "outside_allowed_roots",
-                }
-                status_by_raw[raw_str] = entry
-                files.append(entry)
-                outside_root += 1
-                continue
-
-            inspection_issue = _inspect_path_under_root(
-                matched_root, raw_path.relative_to(matched_root).parts
-            )
+            inspection_issue = _inspect_path_under_root(matched_root, inspect_parts)
             if inspection_issue is not None:
                 issue_status, issue_error = inspection_issue
                 if issue_status == "failed":
@@ -344,7 +391,7 @@ def _remove_attached_files_with_report(
                 continue
 
             try:
-                candidate = raw_path.resolve()
+                candidate = target_path.resolve()
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning(
                     "work_retention: falha ao resolver caminho de anexo (%s)",
@@ -380,14 +427,14 @@ def _remove_attached_files_with_report(
                 status_by_raw[raw_str] = entry
                 continue
 
-            if candidate in live or os.path.abspath(raw_str) in live:
+            if candidate in live or os.path.abspath(str(target_path)) in live:
                 entry = {"path": raw_str, "status": "retained_live_ref"}
                 retained += 1
             else:
                 try:
-                    raw_path.unlink()
+                    target_path.unlink()
                     try:
-                        os.lstat(raw_path)
+                        os.lstat(target_path)
                     except FileNotFoundError:
                         entry = {"path": raw_str, "status": "removed"}
                         removed += 1
@@ -795,32 +842,43 @@ def cleanup_expired_attachments(db, *, apply: bool = False) -> Dict:
         return result
     expired_ids = [row[0] for row in rows]
     # P1 (r1): reenviar o mesmo nome no mesmo projeto REUSA o stored_path —
-    # capturar as referências que SOBREVIVEM à limpeza antes de apagar; o
-    # arquivo de uma linha vigente nunca sai junto com o registro expirado.
-    # P2 (revisão PR #113): esse conjunto é um instante — entre ele e o
-    # unlink um upload novo pode reutilizar o caminho. Por isso o recheque
-    # das referências acontece de novo dentro da trava, em
-    # _remove_attached_files(conn=...), logo abaixo.
-    survivor_paths = {
-        row[0]
-        for row in cursor.execute(
-            "SELECT DISTINCT stored_path FROM work_project_attachments"
-            f" WHERE id NOT IN ({', '.join('?' * len(expired_ids))})"
-            "   AND stored_path IS NOT NULL AND stored_path <> ''",
-            expired_ids,
-        ).fetchall()
-    }
+    # P2 (revisão PR #113): o recheque das referencias vivas acontece dentro
+    # da trava compartilhada com o upload, imediatamente antes do unlink.
+    # Falha fechada (PR #207): a linha expirada SO e apagada depois de o
+    # removedor confirmar removed ou retained_live_ref; em qualquer falha ou
+    # pendencia nao verificavel a referencia permanece gravada para retry.
     paths_to_remove = []
     for row in rows:
         path = row[1]
-        if path and path not in survivor_paths and path not in paths_to_remove:
+        if path and path not in paths_to_remove:
             paths_to_remove.append(path)
-    cursor.executemany(
-        "DELETE FROM work_project_attachments WHERE id = ?",
-        [(expired_id,) for expired_id in expired_ids],
+    file_report = _remove_attached_files_with_report(
+        paths_to_remove,
+        conn=conn,
+        exclude_row_ids=expired_ids,
     )
-    conn.commit()
-    result["removed_files"] = _remove_attached_files(paths_to_remove, conn=conn)
+    status_by_raw = file_report["status_by_raw"]
+    deletable_ids = []
+    for row_id, raw_path in rows:
+        if not raw_path:
+            deletable_ids.append(row_id)
+            continue
+        entry = status_by_raw.get(str(raw_path))
+        if entry is not None and entry.get("status") in _CLEAN_FILE_STATUSES:
+            deletable_ids.append(row_id)
+    if deletable_ids:
+        cursor.executemany(
+            "DELETE FROM work_project_attachments WHERE id = ?",
+            [(expired_id,) for expired_id in deletable_ids],
+        )
+        conn.commit()
+    result["removed_files"] = int(file_report["removed"])
+    result["deleted_rows"] = len(deletable_ids)
+    result["preserved_rows"] = len(expired_ids) - len(deletable_ids)
+    result["files_failed"] = int(file_report["failed"])
+    result["files_unverified"] = int(file_report["unverified"])
+    result["files"] = file_report["files"]
+    result["files_clean"] = bool(file_report["clean"])
     return result
 
 
