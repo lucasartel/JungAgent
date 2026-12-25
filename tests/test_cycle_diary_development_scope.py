@@ -242,8 +242,13 @@ def test_diary_isolates_development_state_across_two_relations_same_instance(tmp
         resolved_by_scope={("jung_v1", "u1"): "rel-b"},
     )
 
-    writer_a = AgentDiaryWriter(db_a, tmp_path / "a", user_id="u1", agent_instance="jung_v1")
-    writer_b = AgentDiaryWriter(db_b, tmp_path / "b", user_id="u1", agent_instance="jung_v1")
+    shared_root = tmp_path / "agent"
+    writer_a = AgentDiaryWriter(db_a, shared_root, user_id="u1", agent_instance="jung_v1")
+    writer_b = AgentDiaryWriter(db_b, shared_root, user_id="u1", agent_instance="jung_v1")
+
+    assert writer_a.base_dir == shared_root / "instances" / "jung_v1" / "relations" / "rel-a"
+    assert writer_b.base_dir == shared_root / "instances" / "jung_v1" / "relations" / "rel-b"
+    assert writer_a.base_dir != writer_b.base_dir
 
     state_a = writer_a._fetch_development_state()
     state_b = writer_b._fetch_development_state()
@@ -265,12 +270,20 @@ def test_diary_isolates_development_state_across_two_relations_same_instance(tmp
         development_use_llm=False,
     )
 
+    assert not (shared_root / "sessions" / "2026-12-25.md").exists()
+    assert not (shared_root / "timeline.json").exists()
     md_a = (writer_a.sessions_dir / "2026-12-25.md").read_text(encoding="utf-8")
     md_b = (writer_b.sessions_dir / "2026-12-25.md").read_text(encoding="utf-8")
+    tl_a = writer_a.timeline_path.read_text(encoding="utf-8")
+    tl_b = writer_b.timeline_path.read_text(encoding="utf-8")
     assert f"agent_development#{id_a}" in md_a
     assert f"agent_development#{id_b}" not in md_a
     assert f"agent_development#{id_b}" in md_b
     assert f"agent_development#{id_a}" not in md_b
+    assert f"agent_development#{id_a}" in tl_a
+    assert f"agent_development#{id_b}" not in tl_a
+    assert f"agent_development#{id_b}" in tl_b
+    assert f"agent_development#{id_a}" not in tl_b
     conn.close()
 
 
@@ -364,4 +377,50 @@ def test_diary_development_state_prefers_exact_instance_over_null_instance(tmp_p
     writer = AgentDiaryWriter(db, tmp_path / "exact", user_id="u1", agent_instance="jung_v1")
     state = writer._fetch_development_state()
     assert state is not None and state["id"] == id_exact and state["total_interactions"] == 60
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "extra_cols",
+    ["", ", agent_instance TEXT", ", relation_id TEXT"],
+)
+def test_diary_development_state_fails_closed_without_scope_columns(tmp_path: Path, extra_cols: str):
+    """Legacy agent_development schemas missing agent_instance and/or relation_id
+    must NOT allow unscoped reads through _fetch_development_state."""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        f"""
+        CREATE TABLE agent_development (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL
+            {extra_cols},
+            phase INTEGER DEFAULT 0,
+            total_interactions INTEGER DEFAULT 0,
+            self_awareness_score REAL DEFAULT 0.0,
+            moral_complexity_score REAL DEFAULT 0.0,
+            emotional_depth_score REAL DEFAULT 0.0,
+            autonomy_score REAL DEFAULT 0.0,
+            depth_level REAL DEFAULT 0.0,
+            autonomy_level REAL DEFAULT 0.0,
+            last_updated DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO agent_development (user_id, phase, total_interactions) VALUES ('u1', 4, 42)"
+    )
+    conn.commit()
+    relations = {
+        "rel-v1": {
+            "relation_id": "rel-v1",
+            "agent_instance": "jung_v1",
+            "participant_user_id": "u1",
+            "status": "active",
+            "consent_status": "granted",
+        }
+    }
+    db = _ScopedDiaryDB(conn, relations, db_instance="jung_v1")
+    writer = AgentDiaryWriter(db, tmp_path / "agent", user_id="u1", agent_instance="jung_v1")
+    assert writer._fetch_development_state() is None
     conn.close()

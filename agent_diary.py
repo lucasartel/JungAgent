@@ -110,11 +110,15 @@ def _default_agent_instance() -> str:
         return str(os.getenv("AGENT_INSTANCE", AGENT_INSTANCE)).strip()
 
 
+def _safe_path_segment(value: str, error_code: str) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean in {".", ".."} or ".." in clean or not _SAFE_INSTANCE_RE.match(clean):
+        raise ValueError(error_code)
+    return clean
+
+
 def _safe_instance_segment(agent_instance: str) -> str:
-    value = str(agent_instance or "").strip()
-    if not value or value in {".", ".."} or ".." in value or not _SAFE_INSTANCE_RE.match(value):
-        raise ValueError("invalid_agent_instance_path")
-    return value
+    return _safe_path_segment(agent_instance, "invalid_agent_instance_path")
 
 
 def _canonical_root_instance() -> str:
@@ -131,20 +135,29 @@ def resolve_agent_diary_dir(
     base_dir: Optional[os.PathLike[str] | str] = None,
     *,
     agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
 ) -> Path:
-    """Resolve the diary directory for an instance with a process-stable mapping.
+    """Resolve the diary directory for an instance and optional authorized Relation.
 
-    Only the canonical root instance (``instance_config.DEFAULT_AGENT_INSTANCE``,
-    i.e. ``jung_v1``) keeps ``<root>`` (e.g. ``/data/agent``) regardless of each
-    process's ``AGENT_INSTANCE`` env var so existing files remain in place. Every
-    other instance maps deterministically to ``<root>/instances/<agent_instance>``.
+    When ``relation_id`` is provided, files are always isolated under
+    ``<root>/instances/<agent_instance>/relations/<relation_id>`` (including for
+    the canonical root instance) so two Relations never share sessions, timeline,
+    or profile files. Only legacy unscoped access (``relation_id`` absent) for
+    the canonical root instance (``instance_config.DEFAULT_AGENT_INSTANCE``, i.e.
+    ``jung_v1``) preserves ``<root>``; every other instance maps to
+    ``<root>/instances/<agent_instance>``.
     """
     root = Path(base_dir) if base_dir else DEFAULT_AGENT_DIR
     clean_instance = str(agent_instance or "").strip() or _default_agent_instance()
+    safe_instance = _safe_instance_segment(clean_instance)
+    clean_relation = str(relation_id or "").strip() if relation_id is not None else ""
+    if clean_relation:
+        safe_relation = _safe_path_segment(clean_relation, "invalid_relation_id_path")
+        return root / "instances" / safe_instance / "relations" / safe_relation
     root_instance = _canonical_root_instance()
     if root_instance and clean_instance == root_instance:
         return root
-    return root / "instances" / _safe_instance_segment(clean_instance)
+    return root / "instances" / safe_instance
 
 
 class AgentDiaryWriter:
@@ -157,6 +170,7 @@ class AgentDiaryWriter:
         *,
         user_id: Optional[str] = None,
         agent_instance: Optional[str] = None,
+        relation_id: Optional[str] = None,
     ) -> None:
         self.db = db_connection
         self.conn = getattr(db_connection, "conn", db_connection)
@@ -167,11 +181,36 @@ class AgentDiaryWriter:
         else:
             bound_instance = str(getattr(db_connection, "agent_instance", "") or "").strip()
             self.agent_instance = bound_instance or _default_agent_instance()
-        self.base_dir = resolve_agent_diary_dir(base_dir, agent_instance=self.agent_instance)
+        self._root_dir = Path(base_dir) if base_dir else DEFAULT_AGENT_DIR
+        self._explicit_relation_id = (
+            str(relation_id).strip()
+            if relation_id is not None and str(relation_id).strip()
+            else None
+        )
+        self._set_paths(self._explicit_relation_id)
+        try:
+            scope = self._query_scope()
+        except Exception:
+            scope = None
+        if scope is not None and scope.allowed:
+            self._set_paths(scope.relation_id)
+
+    def _set_paths(self, relation_id: Optional[str]) -> None:
+        self.relation_id = str(relation_id).strip() if relation_id else None
+        self.base_dir = resolve_agent_diary_dir(
+            self._root_dir,
+            agent_instance=self.agent_instance,
+            relation_id=self.relation_id,
+        )
         self.sessions_dir = self.base_dir / "sessions"
         self.timeline_path = self.base_dir / "timeline.json"
         self.profile_path = self.base_dir / "profile.md"
         self.profile_meta_path = self.base_dir / "profile_meta.json"
+
+    def _require_scoped_paths(self):
+        scope = self._query_scope().require_production()
+        self._set_paths(scope.relation_id)
+        return scope
 
     def write_daily_entry(
         self,
@@ -182,7 +221,7 @@ class AgentDiaryWriter:
         evaluate_development: bool = True,
         development_use_llm: bool = True,
     ) -> Dict[str, Any]:
-        self._query_scope().require_production()
+        self._require_scoped_paths()
         cycle_id = self._normalize_cycle_id(cycle_id)
         snapshot = self.build_snapshot(cycle_id)
         markdown = self.render_markdown(snapshot)
@@ -243,7 +282,7 @@ class AgentDiaryWriter:
         days: int = 7,
         use_llm: bool = True,
     ) -> Dict[str, Any]:
-        self._query_scope().require_production()
+        self._require_scoped_paths()
         cycle_id = self._normalize_cycle_id(cycle_id)
         if not force and not self._profile_due(cycle_id, days):
             return {
@@ -602,6 +641,7 @@ class AgentDiaryWriter:
         return "\n".join(lines).rstrip() + "\n"
 
     def update_timeline(self, snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
+        self._require_scoped_paths()
         events = self.build_timeline_events(snapshot)
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1258,9 +1298,14 @@ Evidencias:
             conn=self.conn,
             agent_instance=self.agent_instance,
         )
-        _instance, _relation, clause, clause_params, _has_columns = _development_scope(
+        _instance, _relation, clause, clause_params, has_columns = _development_scope(
             scoped_manager, self.user_id, scope.relation_id
         )
+        if not has_columns or not clause:
+            logger.warning(
+                "[AGENT DIARY] agent_development sem colunas de escopo; leitura bloqueada"
+            )
+            return None
         if self._has_column("agent_development", "agent_instance"):
             order_by = "ORDER BY CASE WHEN agent_instance = ? THEN 0 ELSE 1 END, id DESC"
             order_params: Tuple[Any, ...] = (self.agent_instance,)
@@ -1284,7 +1329,10 @@ Evidencias:
         from core.db.relation_scope import resolve_relation_query_scope
 
         return resolve_relation_query_scope(
-            self.db, self.user_id, agent_instance=self.agent_instance
+            self.db,
+            self.user_id,
+            relation_id=self._explicit_relation_id,
+            agent_instance=self.agent_instance,
         )
 
     def _collect_sources(self, *groups: Tuple[str, Iterable[Dict[str, Any]]]) -> List[str]:
@@ -1346,6 +1394,7 @@ def write_agent_daily_diary(
     *,
     user_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
     regenerate_profile: bool = True,
     profile_use_llm: bool = True,
     evaluate_development: bool = True,
@@ -1356,6 +1405,7 @@ def write_agent_daily_diary(
         base_dir=base_dir,
         user_id=user_id,
         agent_instance=agent_instance,
+        relation_id=relation_id,
     ).write_daily_entry(
         cycle_id=cycle_id,
         regenerate_profile=regenerate_profile,
@@ -1372,6 +1422,7 @@ def write_agent_weekly_profile(
     *,
     user_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
     force: bool = False,
     days: int = 7,
     use_llm: bool = True,
@@ -1381,6 +1432,7 @@ def write_agent_weekly_profile(
         base_dir=base_dir,
         user_id=user_id,
         agent_instance=agent_instance,
+        relation_id=relation_id,
     ).write_weekly_profile(
         cycle_id=cycle_id,
         force=force,
