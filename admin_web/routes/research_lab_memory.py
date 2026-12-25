@@ -236,11 +236,16 @@ def _fetch_user_memory_detail(db, user_id: str, *, agent_instance: Optional[str]
             for row in cursor.fetchall()
         ]
 
+    from instance_config import semantic_memory_enabled
+
+    mem0_runtime_enabled = semantic_memory_enabled()
     mem0_memories = []
     mem0_error = None
     # The unscoped admin/history namespace has no provable Relation owner.
     # Only an eligible, resolved Relation can be passed to the exact reader.
-    if getattr(scoped_db, "mem0", None) and conv_relation:
+    if not mem0_runtime_enabled:
+        mem0_error = "semantic_memory_disabled"
+    elif getattr(scoped_db, "mem0", None) and conv_relation:
         try:
             mem0_memories = scoped_db.mem0.get_all_memories(user_id, relation_id=conv_relation)
         except Exception as exc:
@@ -270,7 +275,7 @@ def _fetch_user_memory_detail(db, user_id: str, *, agent_instance: Optional[str]
         "sqlite": sqlite_facts,
         "knowledge_gaps": knowledge_gaps,
         "mem0": {
-            "enabled": bool(getattr(db, "mem0", None)),
+            "enabled": mem0_runtime_enabled and bool(getattr(db, "mem0", None)),
             "error": mem0_error,
             "memories": mem0_memories,
         },
@@ -365,10 +370,15 @@ def _build_memory_metrics_payload(db, admin=None, *, agent_instance: Optional[st
         "total_chroma_links": sum(u["chroma_linked_conversations"] for u in users),
         "users_with_facts": sum(1 for u in users if u["sqlite_current_facts"] > 0),
     }
-    mem0_enabled = bool(getattr(db, "mem0", None))
+    from instance_config import semantic_memory_enabled
+
+    mem0_runtime_enabled = semantic_memory_enabled()
+    mem0_enabled = mem0_runtime_enabled and bool(getattr(db, "mem0", None))
     mem0_healthy = False
     mem0_error = None
-    if mem0_enabled:
+    if not mem0_runtime_enabled:
+        mem0_error = "semantic_memory_disabled"
+    elif mem0_enabled:
         try:
             mem0_healthy = bool(db.mem0.health_check())
         except Exception:

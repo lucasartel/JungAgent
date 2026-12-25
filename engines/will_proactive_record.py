@@ -137,7 +137,9 @@ def _invoke(db, effect, conversation):
             tag=f"[conversation#{conversation['id']}]", raise_on_error=True,
             agent_instance=file_instance, relation_id=file_relation)
     elif effect == "semantic_memory":
-        if not getattr(db, "mem0", None):
+        from instance_config import semantic_memory_enabled
+
+        if not semantic_memory_enabled() or not getattr(db, "mem0", None):
             return "blocked", "semantic_memory_unavailable"
         db.mem0.add_exchange(user_id, conversation["user_input"], conversation["ai_response"])
     else:

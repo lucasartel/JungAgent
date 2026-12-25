@@ -117,33 +117,45 @@ class HybridDatabaseManager(
         self._lock = db_guard(self)
         self._init_sqlite_schema()
         
-        # ===== mem0/Qdrant: produÃ§Ã£o =====
-        try:
-            from mem0_memory_adapter import create_mem0_adapter
-            self.mem0 = create_mem0_adapter()
-            if self.mem0 and hasattr(self.mem0, "set_relation_resolver"):
-                self.mem0.set_relation_resolver(
-                    lambda user_id, relation_id=None: self.resolve_relation_id(
-                        agent_instance=getattr(self, "agent_instance", None),
-                        participant_user_id=str(user_id), relation_id=relation_id,
-                    )
-                )
-                from core.db.relations import is_relation_eligible
+        # ===== mem0/Qdrant: producao (desligavel via SEMANTIC_MEMORY_ENABLED=false) =====
+        from instance_config import semantic_memory_enabled
 
-                self.mem0.set_relation_eligibility_checker(
-                    lambda relation_id: is_relation_eligible(
-                        self.get_agent_relation(relation_id)
-                    )
-                )
-        except Exception as e:
+        if not semantic_memory_enabled():
             self.mem0 = None
-            logger.warning(f"âš ï¸ [MEM0] Erro ao inicializar: {e}")
+            logger.info(
+                "ℹ️ [MEM0] Memoria semantica desativada por SEMANTIC_MEMORY_ENABLED=false "
+                "(operando apenas com SQLite/fallback textual)."
+            )
+        else:
+            try:
+                from mem0_memory_adapter import create_mem0_adapter
+                self.mem0 = create_mem0_adapter()
+                if self.mem0 and hasattr(self.mem0, "set_relation_resolver"):
+                    self.mem0.set_relation_resolver(
+                        lambda user_id, relation_id=None: self.resolve_relation_id(
+                            agent_instance=getattr(self, "agent_instance", None),
+                            participant_user_id=str(user_id), relation_id=relation_id,
+                        )
+                    )
+                    from core.db.relations import is_relation_eligible
+
+                    self.mem0.set_relation_eligibility_checker(
+                        lambda relation_id: is_relation_eligible(
+                            self.get_agent_relation(relation_id)
+                        )
+                    )
+            except Exception as e:
+                self.mem0 = None
+                logger.warning(f"⚠️ [MEM0] Erro ao inicializar: {e}")
 
         # ===== ChromaDB: removido do runtime =====
         self.chroma_enabled = False
         self.vectorstore = None
         self.embeddings = None
-        logger.info("â„¹ï¸ ChromaDB legado removido; mem0/Qdrant Ã© a memÃ³ria semÃ¢ntica principal.")
+        if self.mem0:
+            logger.info("ℹ️ ChromaDB legado removido; mem0/Qdrant ativo como memoria semantica principal.")
+        else:
+            logger.info("ℹ️ ChromaDB legado removido; operando com SQLite/fallback textual (mem0/Qdrant inativo).")
             
         self.openai_client = None # Removido dependÃªncia direta da OpenAI
 

@@ -89,6 +89,19 @@ PROACTIVE_ENABLED = env_flag("PROACTIVE_ENABLED", default=True)
 IMAGE_GENERATION_ENABLED = env_flag("IMAGE_GENERATION_ENABLED", default=False)
 
 
+def semantic_memory_enabled() -> bool:
+    """Return True when runtime mem0/Qdrant semantic memory is enabled.
+
+    Default is True to preserve existing production behavior until the
+    maintainer explicitly sets SEMANTIC_MEMORY_ENABLED=false to run on
+    SQLite/textual fallback only (without deleting Qdrant data).
+    """
+    return env_flag("SEMANTIC_MEMORY_ENABLED", default=True)
+
+
+SEMANTIC_MEMORY_ENABLED = semantic_memory_enabled()
+
+
 def instance_summary() -> dict:
     """Return a non-secret summary useful for diagnostics and admin UI."""
     return {
@@ -101,4 +114,5 @@ def instance_summary() -> dict:
         "telegram_admin_count": len(TELEGRAM_ADMIN_IDS),
         "proactive_enabled": PROACTIVE_ENABLED,
         "image_generation_enabled": IMAGE_GENERATION_ENABLED,
+        "semantic_memory_enabled": semantic_memory_enabled(),
     }
