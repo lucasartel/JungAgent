@@ -1262,8 +1262,9 @@ class JungianEngine:
         from agent_diary import _default_agent_dir, resolve_agent_diary_dir
         from engines.will_scope import resolve_instance
 
-        bound_instance = getattr(getattr(self, "db", None), "agent_instance", None)
-        if agent_instance is not None and bound_instance is not None:
+        db = getattr(self, "db", None)
+        bound_instance = getattr(db, "agent_instance", None)
+        if agent_instance is not None and bound_instance is not None and hasattr(db, "_db"):
             if str(agent_instance).strip() != str(bound_instance).strip():
                 raise ValueError("agent_instance_authentication_mismatch")
         effective_instance = resolve_instance(
