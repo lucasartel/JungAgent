@@ -167,7 +167,11 @@ Responda ESTRITAMENTE em JSON valido:
                     philosophical_framework=framework,
                 )
             except Exception as exc:
-                logger.warning("EssayEngine: save error: %s", exc)
+                logger.warning(
+                    "EssayEngine: save error cycle_id=%s error_type=%s",
+                    cycle_id,
+                    type(exc).__name__,
+                )
 
         if essay_id == 0:
             logger.warning(
