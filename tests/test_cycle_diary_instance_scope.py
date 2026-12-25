@@ -326,3 +326,124 @@ def test_resolve_agent_diary_dir_rejects_path_traversal(monkeypatch, tmp_path, b
     monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
     with pytest.raises(ValueError, match="invalid_agent_instance_path"):
         resolve_agent_diary_dir(tmp_path, agent_instance=bad_instance)
+
+
+def test_autobiographical_profile_block_isolates_instances_and_rejects_mismatch(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    if "openai" not in sys.modules or not hasattr(sys.modules["openai"], "OpenAI"):
+        stub = types.ModuleType("openai")
+        stub.OpenAI = object
+        monkeypatch.setitem(sys.modules, "openai", stub)
+
+    from core.engine import JungianEngine
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", "admin-main")
+    monkeypatch.setenv("AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setenv("AGENT_DIARY_DIR", str(tmp_path / "agent"))
+
+    root_dir = tmp_path / "agent"
+    openbot_dir = root_dir / "instances" / "jung_openbot"
+    root_dir.mkdir(parents=True)
+    openbot_dir.mkdir(parents=True)
+
+    (root_dir / "profile.md").write_text(
+        "## Quem eu era\nPROFILE-V1-UNIQUE memoria consolidada suficientemente longa para leitura autobiografica.\n",
+        encoding="utf-8",
+    )
+    (openbot_dir / "profile.md").write_text(
+        "## Quem eu era\nPROFILE-OPENBOT-UNIQUE memoria consolidada suficientemente longa para leitura autobiografica.\n",
+        encoding="utf-8",
+    )
+
+    db = _create_diary_db(tmp_path / "profile_iso.sqlite")
+    engine_v1 = JungianEngine.__new__(JungianEngine)
+    engine_v1.db = _InstanceDatabaseView(db, "jung_v1")
+    engine_openbot = JungianEngine.__new__(JungianEngine)
+    engine_openbot.db = _InstanceDatabaseView(db, "jung_openbot")
+
+    block_v1 = engine_v1._build_autobiographical_profile_block()
+    block_openbot = engine_openbot._build_autobiographical_profile_block()
+    assert "PROFILE-V1-UNIQUE" in block_v1
+    assert "PROFILE-OPENBOT-UNIQUE" not in block_v1
+    assert "PROFILE-OPENBOT-UNIQUE" in block_openbot
+    assert "PROFILE-V1-UNIQUE" not in block_openbot
+
+    with pytest.raises(ValueError, match="agent_instance_authentication_mismatch"):
+        engine_openbot._build_autobiographical_profile_block(agent_instance="jung_v1")
+
+    (openbot_dir / "profile.md").unlink()
+    assert engine_openbot._build_autobiographical_profile_block() == ""
+    db.conn.close()
+
+
+def test_compose_essay_draft_reads_only_authorized_instance_dir(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from engines.expressive_action import handle_compose_essay_draft
+
+    monkeypatch.setattr(instance_config, "AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setattr(instance_config, "ADMIN_USER_ID", "admin-main")
+    monkeypatch.setenv("AGENT_INSTANCE", "jung_v1")
+    monkeypatch.setenv("AGENT_DIARY_DIR", str(tmp_path / "agent"))
+
+    db = _create_diary_db(tmp_path / "essay_iso.sqlite")
+    db.conn.execute(
+        """
+        CREATE TABLE work_artifacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            status TEXT, title TEXT, excerpt TEXT, body TEXT,
+            content_type TEXT, voice_mode TEXT, editorial_note TEXT,
+            org_id TEXT, agent_instance TEXT, origin_class TEXT,
+            origin_relation_id TEXT, created_at DATETIME, updated_at DATETIME
+        )
+        """
+    )
+    db.conn.commit()
+
+    root_dir = tmp_path / "agent"
+    openbot_dir = root_dir / "instances" / "jung_openbot"
+    (root_dir / "sessions").mkdir(parents=True)
+    (openbot_dir / "sessions").mkdir(parents=True)
+
+    (root_dir / "profile.md").write_text("V1-PROFILE-MARKER", encoding="utf-8")
+    (root_dir / "timeline.json").write_text('[{"event": "V1-TIMELINE-MARKER"}]', encoding="utf-8")
+    (root_dir / "sessions" / "2026-12-25.md").write_text("V1-DIARY-MARKER", encoding="utf-8")
+
+    (openbot_dir / "profile.md").write_text("OPENBOT-PROFILE-MARKER", encoding="utf-8")
+    (openbot_dir / "timeline.json").write_text('[{"event": "OPENBOT-TIMELINE-MARKER"}]', encoding="utf-8")
+    (openbot_dir / "sessions" / "2026-12-25.md").write_text("OPENBOT-DIARY-MARKER", encoding="utf-8")
+
+    prompts = {}
+    llm_stub = types.ModuleType("llm_providers")
+
+    def _capture_llm(prompt, temperature=0.6, max_tokens=1500):
+        prompts["last"] = prompt
+        return "Ensaio de teste."
+
+    llm_stub.get_llm_response = _capture_llm
+    monkeypatch.setitem(sys.modules, "llm_providers", llm_stub)
+
+    res_v1 = handle_compose_essay_draft(_InstanceDatabaseView(db, "jung_v1"), {}, "admin-main")
+    prompt_v1 = prompts["last"]
+    res_openbot = handle_compose_essay_draft(_InstanceDatabaseView(db, "jung_openbot"), {}, "admin-main")
+    prompt_openbot = prompts["last"]
+    res_empty = handle_compose_essay_draft(_InstanceDatabaseView(db, "jung_empty"), {}, "admin-main")
+    prompt_empty = prompts["last"]
+
+    assert res_v1["status"] == "composed"
+    assert res_openbot["status"] == "composed"
+    assert res_empty["status"] == "composed"
+
+    for marker in ("V1-PROFILE-MARKER", "V1-TIMELINE-MARKER", "V1-DIARY-MARKER"):
+        assert marker in prompt_v1
+        assert marker not in prompt_openbot
+        assert marker not in prompt_empty
+    for marker in ("OPENBOT-PROFILE-MARKER", "OPENBOT-TIMELINE-MARKER", "OPENBOT-DIARY-MARKER"):
+        assert marker in prompt_openbot
+        assert marker not in prompt_v1
+        assert marker not in prompt_empty
+    db.conn.close()
