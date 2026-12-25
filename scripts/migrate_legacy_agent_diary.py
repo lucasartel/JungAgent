@@ -70,7 +70,10 @@ from scripts.legacy_diary_sanitize import (
     extract_handles_from_text,
     plan_sanitized_bytes,
 )
-from scripts.legacy_diary_verify import verify_manifest_and_snapshots
+from scripts.legacy_diary_verify import (
+    check_source_handle_provenance,
+    verify_manifest_and_snapshots,
+)
 
 LEGACY_TOP_LEVEL_FILES = ("profile.md", "profile_meta.json", "timeline.json")
 
@@ -184,54 +187,43 @@ def _verify_source_provenance(
     unverified_rows: List[Dict[str, Any]] = []
     legacy_null_rows: List[str] = []
     conflicts: List[Dict[str, Any]] = []
+    table_cache: Dict[str, Optional[set[str]]] = {}
+    result_cache: Dict[Tuple[str, int], Tuple[str, List[str], List[str], bool]] = {}
+    visiting: set[str] = set()
     for kind in sorted(refs):
-        table, user_col, inst_col, rel_col = _SOURCE_TABLE_MAP[kind]
+        table = _SOURCE_TABLE_MAP[kind][0]
         if not _table_exists(conn, table):
             skipped_tables.append(table)
             continue
-        cols = _table_columns(conn, table)
-        scope_checks = (
-            (user_col, user_id, "user_mismatch", "user_column_missing", "user_id_empty"),
-            (inst_col, instance, "instance_mismatch", "instance_column_missing", "instance_empty"),
-            (rel_col, relation_id, "relation_mismatch", "relation_column_missing", "relation_id_empty"),
-        )
-        select_cols = ["id"] + [c for c in (user_col, inst_col, rel_col) if c and c in cols]
-        sql = f"SELECT {', '.join(select_cols)} FROM {table} WHERE id = ? LIMIT 1"
         for row_id in sorted(refs[kind]):
             checked += 1
-            raw = conn.execute(sql, (row_id,)).fetchone()
-            if raw is None:
-                missing_rows.append(f"{kind}#{row_id}")
-                continue
-            row = {col: raw[i] for i, col in enumerate(select_cols)}
-            reasons: List[str] = []
-            row_gaps: List[str] = []
-            used_legacy_null = False
-            for col, expected, tag, missing_reason, empty_reason in scope_checks:
-                if not col:
-                    continue
-                if col not in row:
-                    row_gaps.append(missing_reason)
-                    continue
-                raw_val = row[col]
-                if raw_val is None:
-                    if col in _LEGACY_NULL_ALLOWED_COLS:
-                        used_legacy_null = True
-                    else:
-                        row_gaps.append(empty_reason)
-                    continue
-                val = str(raw_val).strip()
-                if not val:
-                    row_gaps.append(empty_reason)
-                elif val != expected:
-                    reasons.append(f"{tag}:{val}")
             handle = f"{kind}#{row_id}"
+            status, reasons, row_gaps, used_legacy_null = check_source_handle_provenance(
+                conn,
+                kind,
+                row_id,
+                source_table_map=_SOURCE_TABLE_MAP,
+                legacy_null_allowed_cols=_LEGACY_NULL_ALLOWED_COLS,
+                handle_re=_SOURCE_REF_PARSE_RE,
+                instance=instance,
+                relation_id=relation_id,
+                user_id=user_id,
+                table_cache=table_cache,
+                result_cache=result_cache,
+                visiting=visiting,
+            )
+            if status == "missing_row":
+                missing_rows.append(handle)
+                continue
             if reasons:
                 conflicts.append({"source": handle, "table": table, "reasons": reasons})
-            elif row_gaps:
+            if kind == "loop" and row_gaps:
                 for reason in row_gaps:
                     unverified_rows.append({"source": handle, "table": table, "reason": reason})
-            else:
+            elif not reasons and row_gaps:
+                for reason in row_gaps:
+                    unverified_rows.append({"source": handle, "table": table, "reason": reason})
+            elif not reasons:
                 if used_legacy_null:
                     legacy_null_rows.append(handle)
                 matched += 1

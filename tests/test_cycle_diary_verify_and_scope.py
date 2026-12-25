@@ -287,10 +287,21 @@ def _run_prov(conn: sqlite3.Connection, handle: str) -> dict:
 def _create_source_table(
     conn: sqlite3.Connection, table: str, cols: list[tuple[str, str]], row: dict
 ) -> None:
-    col_defs = ", ".join(["id INTEGER PRIMARY KEY"] + [f"{c} TEXT" for c, _ in cols])
+    extra_cols = list(cols)
+    insert_row = dict(row)
+    if table == "consciousness_loop_phase_results":
+        extra_cols.append(("source_refs", '["conversation#1"]'))
+        insert_row["source_refs"] = '["conversation#1"]'
+        conn.execute(
+            "CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO conversations VALUES (1, 'admin-main', 'jung_v1', 'rel-owner')"
+        )
+    col_defs = ", ".join(["id INTEGER PRIMARY KEY"] + [f"{c} TEXT" for c, _ in extra_cols])
     conn.execute(f"CREATE TABLE {table} ({col_defs})")
-    names = ["id"] + list(row.keys())
-    vals = [1] + [row[k] for k in row]
+    names = ["id"] + list(insert_row.keys())
+    vals = [1] + [insert_row[k] for k in insert_row]
     placeholders = ", ".join("?" for _ in names)
     conn.execute(f"INSERT INTO {table} ({', '.join(names)}) VALUES ({placeholders})", vals)
     conn.commit()
