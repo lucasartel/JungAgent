@@ -10,8 +10,9 @@ Uso:
     chat_history = flush_if_needed(db, anthropic_client, user_id, user_name, chat_history)
 """
 
+import inspect
 import logging
-from typing import List, Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,9 @@ def flush_if_needed(
     user_id: str,
     user_name: str,
     chat_history: List[Dict],
+    *,
+    agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
 ) -> List[Dict]:
     """
     Se chat_history tiver mais de FLUSH_THRESHOLD mensagens, extrai fragmentos
@@ -39,11 +43,21 @@ def flush_if_needed(
     keep = chat_history[-KEEP_RECENT:]
 
     logger.info(
-        f"🔄 [FLUSH] chat_history={len(chat_history)} msgs → "
-        f"flushing {len(to_flush)}, mantendo {len(keep)}"
+        "🔄 [FLUSH] chat_history=%d msgs → flushing %d, mantendo %d",
+        len(chat_history),
+        len(to_flush),
+        len(keep),
     )
 
-    _extract_and_persist(db, anthropic_client, user_id, user_name, to_flush)
+    _extract_and_persist(
+        db,
+        anthropic_client,
+        user_id,
+        user_name,
+        to_flush,
+        agent_instance=agent_instance,
+        relation_id=relation_id,
+    )
 
     return keep
 
@@ -63,12 +77,98 @@ def _resolve_db_manager(db):
     return db
 
 
+def _verified_flush_scope(
+    db,
+    user_id: str,
+    *,
+    agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
+) -> Optional[Tuple[str, str]]:
+    """Valida vínculo e consentimento antes de qualquer envio ao LLM.
+
+    Fail-closed: sem resolvedor, sem vínculo resolvido, com divergência de
+    instância/participante ou sem ``status='active'`` + ``consent_status='granted'``,
+    retorna ``None`` para bloquear chamada externa, log de arquivo e escrita.
+    """
+    resolver = getattr(db, "resolve_relation_id", None)
+    getter = getattr(db, "get_agent_relation", None)
+    if not callable(resolver) or not callable(getter):
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_scope_unavailable")
+        return None
+
+    instance = str(
+        (agent_instance or "").strip()
+        or (getattr(db, "agent_instance", None) or "").strip()
+    ).strip()
+
+    try:
+        params = inspect.signature(resolver).parameters
+        kwargs: Dict[str, Optional[str]] = {
+            "agent_instance": instance or None,
+            "participant_user_id": str(user_id),
+        }
+        if "relation_id" in params and relation_id:
+            kwargs["relation_id"] = str(relation_id)
+        resolved = resolver(**kwargs)
+    except Exception as exc:
+        logger.warning(
+            "⚠️ [FLUSH] bloqueado: relation_resolution_failed (%s)",
+            type(exc).__name__,
+        )
+        return None
+
+    if not resolved:
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_scope_required")
+        return None
+    if relation_id and str(resolved) != str(relation_id):
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_scope_mismatch")
+        return None
+
+    try:
+        relation = getter(str(resolved))
+    except Exception as exc:
+        logger.warning(
+            "⚠️ [FLUSH] bloqueado: relation_lookup_failed (%s)",
+            type(exc).__name__,
+        )
+        return None
+
+    if not isinstance(relation, dict):
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_not_found")
+        return None
+
+    owner = relation.get("participant_user_id")
+    if owner is not None and str(owner) != str(user_id):
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_participant_mismatch")
+        return None
+
+    rel_instance = str(relation.get("agent_instance") or "").strip()
+    if instance and rel_instance and rel_instance != instance:
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_instance_mismatch")
+        return None
+
+    from core.db.relations import is_relation_eligible
+
+    if not is_relation_eligible(relation):
+        logger.warning("⚠️ [FLUSH] bloqueado: relation_not_eligible")
+        return None
+
+    final_instance = instance or rel_instance
+    if not final_instance:
+        logger.warning("⚠️ [FLUSH] bloqueado: instance_scope_missing")
+        return None
+    return final_instance, str(resolved)
+
+
 def _extract_and_persist(
     db,
     anthropic_client,
     user_id: str,
     user_name: str,
     messages: List[Dict],
+    *,
+    agent_instance: Optional[str] = None,
+    relation_id: Optional[str] = None,
 ) -> None:
     """
     Usa o LLM interno para extrair fragmentos importantes das mensagens e
@@ -76,6 +176,21 @@ def _extract_and_persist(
     """
     # Resolver o HybridDatabaseManager real (defensivo).
     db = _resolve_db_manager(db)
+
+    # Gate fail-closed de escopo e consentimento ANTES de enviar trechos ao LLM.
+    scope = _verified_flush_scope(
+        db,
+        user_id,
+        agent_instance=agent_instance,
+        relation_id=relation_id,
+    )
+    if scope is None:
+        return
+    verified_instance, verified_relation = scope
+
+    if anthropic_client is None:
+        logger.warning("⚠️ [FLUSH] cliente LLM indisponível; flush ignorado")
+        return
 
     # Montar texto das mensagens para o LLM analisar
     text_block = "\n".join(
@@ -95,7 +210,6 @@ def _extract_and_persist(
 
     fragments: Optional[str] = None
     try:
-        from anthropic import Anthropic
         msg = anthropic_client.messages.create(
             model="claude-haiku-4-5-20251001",
             max_tokens=400,
@@ -104,20 +218,31 @@ def _extract_and_persist(
         )
         fragments = msg.content[0].text.strip()
     except Exception as e:
-        logger.warning(f"⚠️ [FLUSH] LLM indisponível, salvando raw: {e}")
+        logger.warning("⚠️ [FLUSH] LLM indisponível (%s)", type(e).__name__)
         fragments = None
 
     if not fragments or fragments.lower().startswith("nenhum"):
         logger.info("🔄 [FLUSH] Nenhum fragmento relevante encontrado")
         return
 
-    logger.info(f"🔄 [FLUSH] Fragmentos extraídos:\n{fragments[:300]}")
+    # Nunca registrar conteúdo potencialmente íntimo no log; apenas metadados.
+    logger.info(
+        "🔄 [FLUSH] Fragmentos extraídos (chars=%d, msgs=%d)",
+        len(fragments),
+        len(messages),
+    )
 
     # Persistir como entrada especial no log diário
     try:
         from engines.participant_files import relation_file_scope
         from user_profile_writer import write_session_entry
-        file_instance, file_relation = relation_file_scope(db, user_id)
+        scope_params = inspect.signature(relation_file_scope).parameters
+        if len(scope_params) >= 4:
+            file_instance, file_relation = relation_file_scope(
+                db, user_id, verified_relation, verified_instance
+            )
+        else:
+            file_instance, file_relation = verified_instance, verified_relation
         write_session_entry(
             user_id=user_id,
             user_name=user_name,
@@ -128,7 +253,7 @@ def _extract_and_persist(
             relation_id=file_relation,
         )
     except Exception as e:
-        logger.warning(f"⚠️ [FLUSH] Erro ao gravar log diário: {e}")
+        logger.warning("⚠️ [FLUSH] Erro ao gravar log diário (%s)", type(e).__name__)
 
     # Tentar salvar como fatos via extrator existente
     try:
@@ -138,26 +263,31 @@ def _extract_and_persist(
                 user_id=user_id,
                 existing_facts=db._get_current_facts(user_id),
             )
+            save_params = inspect.signature(db._save_fact_v2).parameters
             # Persistir fatos novos (confiança reduzida por ser flush)
             for fact in extracted:
-                db._save_fact_v2(
-                    user_id=user_id,
-                    category=fact.category,
-                    fact_type=fact.fact_type,
-                    attribute=fact.attribute,
-                    value=fact.value,
-                    confidence=fact.confidence * 0.8,
-                    extraction_method="flush",
-                    context=fact.context,
-                    conversation_id=None,
-                )
+                save_kwargs = {
+                    "user_id": user_id,
+                    "category": fact.category,
+                    "fact_type": fact.fact_type,
+                    "attribute": fact.attribute,
+                    "value": fact.value,
+                    "confidence": fact.confidence * 0.8,
+                    "extraction_method": "flush",
+                    "context": fact.context,
+                    "conversation_id": None,
+                }
+                if "relation_id" in save_params:
+                    save_kwargs["relation_id"] = verified_relation
+                db._save_fact_v2(**save_kwargs)
             # Tratar correções: registrar mas não aplicar — o contexto da
             # conversa original foi descartado, então não há lastro para
             # reescrever o fato de forma segura.
             if corrections:
                 logger.info(
-                    f"🔄 [FLUSH] {len(corrections)} correções detectadas mas não aplicadas "
-                    f"(contexto de conversa descartado); fatos originais preservados"
+                    "🔄 [FLUSH] %d correções detectadas mas não aplicadas "
+                    "(contexto de conversa descartado); fatos originais preservados",
+                    len(corrections),
                 )
             # Persistir knowledge gaps descobertos — viram exploráveis depois.
             for gap in gaps:
@@ -173,9 +303,14 @@ def _extract_and_persist(
                         source_kind="conversation",
                     )
                 except Exception as gap_exc:
-                    logger.warning(f"⚠️ [FLUSH] Erro ao salvar knowledge gap: {gap_exc}")
+                    logger.warning(
+                        "⚠️ [FLUSH] Erro ao salvar knowledge gap (%s)",
+                        type(gap_exc).__name__,
+                    )
             logger.info(
-                f"🔄 [FLUSH] {len(extracted)} fatos salvos de {len(messages)} msgs descartadas"
+                "🔄 [FLUSH] %d fatos salvos de %d msgs descartadas",
+                len(extracted),
+                len(messages),
             )
     except Exception as e:
-        logger.error(f"⚠️ [FLUSH] Erro ao salvar fatos: {e}", exc_info=True)
+        logger.error("⚠️ [FLUSH] Erro ao salvar fatos (%s)", type(e).__name__)

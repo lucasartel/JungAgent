@@ -398,17 +398,47 @@ async def delete_telegram_user(
             
         user_name = user.get('user_name', 'Usuário')
         
-        # Deletar de fato
-        success = _db_manager.delete_user_completely(user_id)
-        
-        if success:
-            logger.info(f"✅ Usuário {user_name} (ID: {user_id}) excluído por {admin['email']}")
-            return RedirectResponse(
-                url=f"/admin/org/users?success=Usuário '{user_name}' e todo o seu histórico foram excluídos do sistema.",
-                status_code=303
-            )
+        # Deletar de fato (relatorio estruturado evita sucesso falso quando
+        # vetores remotos nao puderam ser verificados/excluidos)
+        if callable(getattr(_db_manager, "delete_user_with_report", None)):
+            report = _db_manager.delete_user_with_report(user_id)
         else:
+            ok = bool(_db_manager.delete_user_completely(user_id))
+            report = {
+                "sqlite_deleted": ok,
+                "vectors_clean": ok,
+                "vectors_reason": None if ok else "unverified",
+            }
+
+        if not report.get("sqlite_deleted"):
             raise HTTPException(500, "Falha ao excluir o usuário do banco de dados (erro interno).")
+
+        from urllib.parse import quote
+
+        if report.get("vectors_clean"):
+            logger.info(f"✅ Usuário {user_name} (ID: {user_id}) excluído por {admin['email']}")
+            message = f"Usuário '{user_name}' e todo o seu histórico foram excluídos do sistema."
+            return RedirectResponse(
+                url=f"/admin/org/users?success={quote(message)}",
+                status_code=303,
+            )
+
+        reason = str(report.get("vectors_reason") or "unverified")
+        logger.warning(
+            "⚠️ Usuário %s (ID: %s) removido do SQLite por %s, mas vetores remotos não foram confirmados limpos (reason=%s)",
+            user_name,
+            user_id,
+            admin["email"],
+            reason,
+        )
+        warning_message = (
+            f"Dados locais de '{user_name}' foram removidos, mas a exclusão dos vetores "
+            f"remotos (Qdrant/mem0) não pôde ser concluída ou verificada ({reason})."
+        )
+        return RedirectResponse(
+            url=f"/admin/org/users?warning={quote(warning_message)}",
+            status_code=303,
+        )
             
     except HTTPException:
         raise

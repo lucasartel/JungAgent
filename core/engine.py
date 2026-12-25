@@ -3041,10 +3041,16 @@ class JungianEngine:
         Agora usa apenas 1 chamada LLM.
         """
 
-        # Pre-compaction flush: apenas se mem0 não estiver ativo (mem0 não tem limite de janela)
-        if chat_history and not self._mem0_client():
+        # Pre-compaction flush: não acionar quando SEMANTIC_MEMORY_ENABLED=false
+        # (modo SQL-only mantém histórico no SQLite sem novo envio de trechos ao LLM);
+        # quando habilitado e sem cliente mem0, exigir escopo de Relation elegível.
+        from instance_config import semantic_memory_enabled
+
+        if chat_history and semantic_memory_enabled() and not self._mem0_client():
             try:
                 from memory_flush import flush_if_needed
+                flush_relation_id = self._resolve_prompt_relation(user_id)
+                flush_instance = str(getattr(self.db, "agent_instance", Config.AGENT_INSTANCE))
                 user_row = self.db.conn.execute(
                     "SELECT user_name FROM users WHERE user_id = ?", (user_id,)
                 ).fetchone()
@@ -3055,9 +3061,11 @@ class JungianEngine:
                     user_id=user_id,
                     user_name=user_name_for_flush,
                     chat_history=chat_history,
+                    agent_instance=flush_instance,
+                    relation_id=flush_relation_id,
                 )
             except Exception as e:
-                logger.warning(f"⚠️ Erro no pre-compaction flush: {e}")
+                logger.warning("⚠️ Erro no pre-compaction flush: %s", type(e).__name__)
 
         # Keep the active conversation available when its multi-stage path falls back.
         if self._active_consciousness_enabled_for_user(user_id):
