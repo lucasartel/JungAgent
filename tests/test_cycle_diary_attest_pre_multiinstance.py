@@ -81,6 +81,24 @@ def _make_env(monkeypatch, tmp_path: Path, *, second_created_at: Optional[str] =
             id INTEGER PRIMARY KEY, agent_instance TEXT, source_refs TEXT,
             created_at TEXT, output_summary TEXT
         );
+        CREATE TABLE consciousness_loop_events (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            started_at TEXT, completed_at TEXT, created_at TEXT, output_summary TEXT
+        );
+        CREATE TABLE consciousness_loop_artifacts (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            created_at TEXT, summary TEXT
+        );
+        CREATE TABLE consciousness_loop_state (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL UNIQUE,
+            phase_started_at TEXT, phase_deadline_at TEXT,
+            last_cycle_completed_at TEXT, updated_at TEXT, notes TEXT
+        );
+        CREATE TABLE consciousness_phase_pulses (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            scheduled_at TEXT, executed_at TEXT, created_at TEXT,
+            updated_at TEXT, last_error TEXT
+        );
         CREATE TABLE agent_development (
             id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
             relation_id TEXT, created_at TEXT
@@ -351,7 +369,7 @@ def test_rejects_post_cutoff_missing_ts_and_foreign_scope(
 def test_loop_pointing_to_conflicting_source_is_never_attested(monkeypatch, tmp_path: Path):
     _, conn, db, root = _make_env(monkeypatch, tmp_path)
     conn.execute(
-        "INSERT INTO agent_development VALUES (31, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-10 08:00:00')"
+        "INSERT INTO agent_development VALUES (31, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-20 08:00:00')"
     )
     conn.execute(
         "INSERT INTO consciousness_loop_phase_results VALUES (1, 'jung_v1', '[\"agent_development#31\"]', '2026-12-10 08:00:00', 'x')"

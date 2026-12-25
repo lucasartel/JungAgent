@@ -75,6 +75,16 @@ def _base_env(
             agent_instance TEXT, created_at TEXT);
         CREATE TABLE consciousness_loop_phase_results (id INTEGER PRIMARY KEY,
             agent_instance TEXT, source_refs TEXT, created_at TEXT);
+        CREATE TABLE consciousness_loop_events (id INTEGER PRIMARY KEY,
+            agent_instance TEXT NOT NULL, started_at TEXT, completed_at TEXT, created_at TEXT);
+        CREATE TABLE consciousness_loop_artifacts (id INTEGER PRIMARY KEY,
+            agent_instance TEXT NOT NULL, created_at TEXT);
+        CREATE TABLE consciousness_loop_state (id INTEGER PRIMARY KEY,
+            agent_instance TEXT NOT NULL UNIQUE, phase_started_at TEXT,
+            phase_deadline_at TEXT, last_cycle_completed_at TEXT, updated_at TEXT);
+        CREATE TABLE consciousness_phase_pulses (id INTEGER PRIMARY KEY,
+            agent_instance TEXT NOT NULL, scheduled_at TEXT, executed_at TEXT,
+            created_at TEXT, updated_at TEXT);
         """
     )
     conn.execute(

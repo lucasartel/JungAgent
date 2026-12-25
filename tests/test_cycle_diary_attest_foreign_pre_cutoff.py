@@ -80,6 +80,24 @@ def _setup(monkeypatch, tmp_path: Path):
             id INTEGER PRIMARY KEY, agent_instance TEXT, source_refs TEXT,
             created_at TEXT, output_summary TEXT
         );
+        CREATE TABLE consciousness_loop_events (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            started_at TEXT, completed_at TEXT, created_at TEXT, output_summary TEXT
+        );
+        CREATE TABLE consciousness_loop_artifacts (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            created_at TEXT, summary TEXT
+        );
+        CREATE TABLE consciousness_loop_state (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL UNIQUE,
+            phase_started_at TEXT, phase_deadline_at TEXT,
+            last_cycle_completed_at TEXT, updated_at TEXT, notes TEXT
+        );
+        CREATE TABLE consciousness_phase_pulses (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            scheduled_at TEXT, executed_at TEXT, created_at TEXT,
+            updated_at TEXT, last_error TEXT
+        );
         """
     )
     db = _GuardDB(conn)
@@ -432,3 +450,213 @@ def test_unattested_table_missing_or_incompatible_schema_blocks_all_modes(
     ver = _verify(db, root)
     assert ver["ok"] is False
     assert any(expected_finding in g for g in ver["provenance_gaps"])
+
+
+@pytest.mark.parametrize(
+    "setup_sql,expected_finding",
+    [
+        (
+            "INSERT INTO consciousness_loop_events VALUES (10, 'jung_openbot', '2026-12-10T09:00:00+00:00', '2026-12-10T09:05:00+00:00', '2026-12-10T09:05:00+00:00', 'SECRET_EVT')",
+            "consciousness_loop_events:pre_cutoff=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_events VALUES (11, 'jung_openbot', '2026-12-10T09:00:00+00:00', '2026-12-20T09:05:00+00:00', '2026-12-20T09:05:00+00:00', 'SECRET_EVT_START')",
+            "consciousness_loop_events:pre_cutoff=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_events VALUES (12, 'jung_openbot', NULL, NULL, '2026-12-10', 'SECRET_EVT_BAD')",
+            "consciousness_loop_events:invalid_timestamp=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_events VALUES (13, '', '2026-12-20T09:00:00+00:00', '2026-12-20T09:05:00+00:00', '2026-12-20T09:05:00+00:00', 'SECRET_EVT_BLANK')",
+            "consciousness_loop_events:blank_instance=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_artifacts VALUES (20, 'jung_openbot', '2026-12-10T09:00:00+00:00', 'SECRET_ART')",
+            "consciousness_loop_artifacts:pre_cutoff=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_artifacts VALUES (21, 'jung_openbot', NULL, 'SECRET_ART_NULL')",
+            "consciousness_loop_artifacts:invalid_timestamp=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_artifacts VALUES (22, '   ', '2026-12-20T09:00:00+00:00', 'SECRET_ART_BLANK')",
+            "consciousness_loop_artifacts:blank_instance=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_state VALUES (30, 'jung_openbot', '2026-12-10T09:00:00+00:00', '2026-12-20T12:00:00+00:00', NULL, '2026-12-20T10:00:00+00:00', 'SECRET_STATE')",
+            "consciousness_loop_state:pre_cutoff=1",
+        ),
+        (
+            "INSERT INTO consciousness_loop_state VALUES (31, 'jung_openbot', NULL, NULL, NULL, '2026-12-10T09:00:00+00:00', 'SECRET_STATE_UPD')",
+            "consciousness_loop_state:pre_cutoff=1",
+        ),
+        (
+            "INSERT INTO consciousness_phase_pulses VALUES (40, 'jung_openbot', '2026-12-10T09:00:00+00:00', NULL, '2026-12-20T10:00:00+00:00', '2026-12-20T10:00:00+00:00', 'SECRET_PULSE')",
+            "consciousness_phase_pulses:pre_cutoff=1",
+        ),
+        (
+            "CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, timestamp TEXT, content TEXT);"
+            "INSERT INTO conversations VALUES (1, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-10T09:00:00+00:00', 'SECRET_CONV')",
+            "conversations:pre_cutoff=1",
+        ),
+        (
+            "CREATE TABLE agent_development (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, last_updated TEXT);"
+            "INSERT INTO agent_development VALUES (31, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-10 08:00:00')",
+            "agent_development:pre_cutoff=1",
+        ),
+        (
+            "CREATE TABLE rumination_log (id INTEGER PRIMARY KEY, agent_instance TEXT, relation_id TEXT, timestamp TEXT, note TEXT);"
+            "INSERT INTO rumination_log VALUES (1, 'jung_openbot', 'rel-v2', '2026-12-10T08:00:00+00:00', 'SECRET_RUM')",
+            "rumination_log:pre_cutoff=1",
+        ),
+        (
+            "CREATE TABLE unesco_pilot_data (user_id TEXT PRIMARY KEY, origin_relation_id TEXT, created_at TEXT, completed_at TEXT, qualitative_feedback TEXT);"
+            "INSERT INTO unesco_pilot_data VALUES ('u1', 'rel-v2', '2026-12-10T08:00:00+00:00', NULL, 'SECRET_UNESCO')",
+            "unesco_pilot_data:pre_cutoff=1",
+        ),
+        (
+            "CREATE TABLE interiority_mcp_events (id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL, operation TEXT);"
+            "INSERT INTO interiority_mcp_events VALUES (1, 'jung_openbot', 'rel-v2', 'SECRET_NOTS')",
+            "interiority_mcp_events:timestamp_column_missing=1",
+        ),
+    ],
+)
+def test_cross_table_cycle_and_discovered_tables_block_all_modes(
+    monkeypatch, tmp_path: Path, setup_sql: str, expected_finding: str
+):
+    conn, db, root = _setup_single_table_timeline(monkeypatch, tmp_path, "dream#1")
+    assert _migrate(db, root, apply=True)["status"] == "complete"
+    manifest_complete = (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    interrupted = json.loads(manifest_complete)
+    interrupted["status"] = "in_progress"
+    interrupted_text = json.dumps(interrupted)
+
+    conn.executescript(setup_sql)
+    conn.commit()
+
+    # dry-run and fresh --apply abort without writing manifest.
+    (root / MANIFEST_FILENAME).unlink()
+    for apply_flag in (False, True):
+        with pytest.raises(ValueError) as exc_info:
+            _migrate(db, root, apply=apply_flag)
+        msg = str(exc_info.value)
+        assert "legacy_diary_attestation_foreign_pre_cutoff" in msg
+        assert expected_finding in msg
+        assert "SECRET_" not in msg
+    assert not (root / MANIFEST_FILENAME).exists()
+
+    # Resume aborts without rewriting manifest.
+    (root / MANIFEST_FILENAME).write_text(interrupted_text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True)
+    msg = str(exc_info.value)
+    assert expected_finding in msg
+    assert "SECRET_" not in msg
+    assert (root / MANIFEST_FILENAME).read_text(encoding="utf-8") == interrupted_text
+
+    # --verify fails closed too.
+    (root / MANIFEST_FILENAME).write_text(manifest_complete, encoding="utf-8")
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    joined = " ".join(ver["provenance_gaps"])
+    assert expected_finding in joined
+    assert "SECRET_" not in joined
+
+
+@pytest.mark.parametrize(
+    "schema_sql,expected_finding",
+    [
+        ("DROP TABLE consciousness_loop_events", "consciousness_loop_events:table_missing"),
+        (
+            "DROP TABLE consciousness_loop_events; CREATE TABLE consciousness_loop_events (id INTEGER PRIMARY KEY, created_at TEXT)",
+            "consciousness_loop_events:instance_column_missing",
+        ),
+        (
+            "DROP TABLE consciousness_loop_events; CREATE TABLE consciousness_loop_events (id INTEGER PRIMARY KEY, agent_instance TEXT)",
+            "consciousness_loop_events:timestamp_column_missing",
+        ),
+        ("DROP TABLE consciousness_loop_artifacts", "consciousness_loop_artifacts:table_missing"),
+        (
+            "DROP TABLE consciousness_loop_artifacts; CREATE TABLE consciousness_loop_artifacts (id INTEGER PRIMARY KEY, agent_instance TEXT)",
+            "consciousness_loop_artifacts:timestamp_column_missing",
+        ),
+        ("DROP TABLE consciousness_loop_state", "consciousness_loop_state:table_missing"),
+        (
+            "DROP TABLE consciousness_loop_state; CREATE TABLE consciousness_loop_state (id INTEGER PRIMARY KEY, agent_instance TEXT, phase_deadline_at TEXT)",
+            "consciousness_loop_state:timestamp_column_missing",
+        ),
+        ("DROP TABLE consciousness_phase_pulses", "consciousness_phase_pulses:table_missing"),
+        (
+            "DROP TABLE consciousness_phase_pulses; CREATE TABLE consciousness_phase_pulses (id INTEGER PRIMARY KEY, created_at TEXT)",
+            "consciousness_phase_pulses:instance_column_missing",
+        ),
+    ],
+)
+def test_missing_or_incompatible_loop_history_tables_block_all_modes(
+    monkeypatch, tmp_path: Path, schema_sql: str, expected_finding: str
+):
+    conn, db, root = _setup_single_table_timeline(monkeypatch, tmp_path, "dream#1")
+    assert _migrate(db, root, apply=True)["status"] == "complete"
+    manifest_complete = (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    interrupted = json.loads(manifest_complete)
+    interrupted["status"] = "in_progress"
+    interrupted_text = json.dumps(interrupted)
+
+    conn.executescript(schema_sql)
+    conn.commit()
+
+    (root / MANIFEST_FILENAME).unlink()
+    for apply_flag in (False, True):
+        with pytest.raises(ValueError) as exc_info:
+            _migrate(db, root, apply=apply_flag)
+        assert expected_finding in str(exc_info.value)
+    assert not (root / MANIFEST_FILENAME).exists()
+
+    (root / MANIFEST_FILENAME).write_text(interrupted_text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True)
+    assert expected_finding in str(exc_info.value)
+    assert (root / MANIFEST_FILENAME).read_text(encoding="utf-8") == interrupted_text
+
+    (root / MANIFEST_FILENAME).write_text(manifest_complete, encoding="utf-8")
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    assert any(expected_finding in g for g in ver["provenance_gaps"])
+
+
+def test_post_cutoff_loop_and_auxiliary_rows_and_empty_timeless_table_pass(
+    monkeypatch, tmp_path: Path
+):
+    conn, db, root = _setup_single_table_timeline(monkeypatch, tmp_path, "dream#1")
+    conn.executescript(
+        """
+        CREATE TABLE conversations (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, relation_id TEXT, timestamp TEXT);
+        CREATE TABLE unesco_pilot_data (user_id TEXT PRIMARY KEY, origin_relation_id TEXT, created_at TEXT, completed_at TEXT);
+        CREATE TABLE interiority_mcp_events (id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL, relation_id TEXT NOT NULL, operation TEXT);
+        CREATE TABLE "odd""table" (id INTEGER PRIMARY KEY, agent_instance TEXT, created_at TEXT);
+        INSERT INTO consciousness_loop_events VALUES (1, 'jung_openbot', '2026-12-15T14:59:04+00:00', NULL, '2026-12-15T14:59:04+00:00', 'ok');
+        INSERT INTO consciousness_loop_artifacts VALUES (1, 'jung_openbot', '2026-12-16T00:00:00+00:00', 'ok');
+        INSERT INTO consciousness_loop_state VALUES (1, 'jung_openbot', NULL, '2026-12-20T00:00:00+00:00', NULL, '2026-12-16T00:00:00+00:00', 'idle');
+        INSERT INTO consciousness_phase_pulses VALUES (1, 'jung_openbot', '2026-12-16T00:00:00+00:00', NULL, '2026-12-16T00:00:00+00:00', '2026-12-16T00:00:00+00:00', NULL);
+        INSERT INTO conversations VALUES (1, 'other-user', 'jung_v1', 'rel-other', '2026-12-01T00:00:00+00:00');
+        INSERT INTO conversations VALUES (2, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-16T00:00:00+00:00');
+        INSERT INTO unesco_pilot_data VALUES ('u-canon', 'rel-other', '2026-12-01T00:00:00+00:00', NULL);
+        INSERT INTO unesco_pilot_data VALUES ('u-foreign', 'rel-v2', '2026-12-16T00:00:00+00:00', NULL);
+        INSERT INTO "odd""table" VALUES (1, 'jung_openbot', '2026-12-16T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+
+    dry = _migrate(db, root, apply=False)
+    assert dry["status"] == "dry_run"
+    applied = _migrate(db, root, apply=True)
+    assert applied["status"] == "complete"
+    assert _verify(db, root)["ok"] is True
+
+    # Adding a pre-cutoff row to a quoted table name is still detected safely.
+    conn.execute("""INSERT INTO "odd""table" VALUES (2, 'jung_openbot', '2026-12-10T00:00:00+00:00')""")
+    conn.commit()
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    assert any('odd"table:pre_cutoff=1' in g for g in ver["provenance_gaps"])

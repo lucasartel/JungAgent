@@ -89,6 +89,24 @@ def _setup_partial_migration(monkeypatch, tmp_path: Path):
             id INTEGER PRIMARY KEY, agent_instance TEXT, source_refs TEXT,
             created_at TEXT, output_summary TEXT
         );
+        CREATE TABLE consciousness_loop_events (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            started_at TEXT, completed_at TEXT, created_at TEXT, output_summary TEXT
+        );
+        CREATE TABLE consciousness_loop_artifacts (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            created_at TEXT, summary TEXT
+        );
+        CREATE TABLE consciousness_loop_state (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL UNIQUE,
+            phase_started_at TEXT, phase_deadline_at TEXT,
+            last_cycle_completed_at TEXT, updated_at TEXT, notes TEXT
+        );
+        CREATE TABLE consciousness_phase_pulses (
+            id INTEGER PRIMARY KEY, agent_instance TEXT NOT NULL,
+            scheduled_at TEXT, executed_at TEXT, created_at TEXT,
+            updated_at TEXT, last_error TEXT
+        );
         INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00', 'd1');
         INSERT INTO agent_dreams VALUES (2, 'admin-main', NULL, 'rel-owner', '2026-12-11 08:00:00', 'd2');
         INSERT INTO agent_meta_consciousness VALUES (1, 'admin-main', 'jung_v1', '2026-12-12 08:00:00', 'm1');
