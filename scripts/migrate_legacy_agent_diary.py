@@ -47,6 +47,7 @@ from agent_diary import (
 from core.db.relation_scope import relations_api
 from core.db.relations import assert_relation_eligible
 from scripts.legacy_diary_attest import (
+    ATTESTABLE_TABLES,
     VALID_CUTOFF_SOURCE_TABLES,
     compare_live_attestation,
     find_pre_cutoff_foreign_activity,
@@ -299,7 +300,7 @@ def _execute_migration(
             conn,
             canonical_instance=instance,
             cutoff_dt=cutoff_dt,
-            tables=sorted(set(attested_map.values())),
+            tables=sorted(ATTESTABLE_TABLES),
         )
         if foreign_errors:
             raise ValueError(
@@ -526,7 +527,7 @@ def verify_legacy_agent_diary(
                     conn,
                     canonical_instance=clean_instance,
                     cutoff_dt=live_dt,
-                    tables=sorted(set(live_attested_map.values())),
+                    tables=sorted(ATTESTABLE_TABLES),
                 )
                 att_errors.extend(
                     f"legacy_diary_attestation_foreign_pre_cutoff:{err}"

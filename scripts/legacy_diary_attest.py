@@ -191,12 +191,12 @@ def find_pre_cutoff_foreign_activity(
 ) -> List[str]:
     """Fail-closed scan for foreign-instance rows pre-cutoff or with bad timestamps.
 
-    Before accepting any unlabeled row from a table under attestation, checks
-    every row in that table whose ``agent_instance`` differs from
+    Before accepting any unlabeled row under attestation, checks every row in
+    each requested attestable table whose ``agent_instance`` differs from
     ``canonical_instance`` or whose relation column references a Relation not
     owned by ``canonical_instance``. Returns count-only findings (no content)
-    for rows created strictly before ``cutoff_dt`` or with missing/invalid
-    timestamps.
+    for rows created strictly before ``cutoff_dt``, rows with missing/invalid
+    timestamps, or missing/incompatible table schemas.
     """
     clean_canonical = str(canonical_instance or "").strip()
     if not clean_canonical:
@@ -241,6 +241,8 @@ def find_pre_cutoff_foreign_activity(
         has_rel_col = bool(rel_col and rel_col in cols)
         ts_col = timestamp_column_for_table(table)
         has_ts_col = bool(ts_col and ts_col in cols)
+        if table == "agent_dreams" and not has_rel_col:
+            findings.append(f"{table}:relation_column_missing")
         select_cols = ["agent_instance"]
         if has_rel_col and rel_col:
             select_cols.append(rel_col)
@@ -280,6 +282,8 @@ def find_pre_cutoff_foreign_activity(
             parts.append(f"invalid_timestamp={invalid_ts}")
         if missing_ts_col_foreign:
             parts.append(f"timestamp_column_missing={missing_ts_col_foreign}")
+        elif not has_ts_col:
+            parts.append("timestamp_column_missing")
         if parts:
             findings.append(f"{table}:" + ":".join(parts))
     return findings

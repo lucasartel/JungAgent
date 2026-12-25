@@ -67,9 +67,15 @@ def _base_env(
     monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
     conn = sqlite3.connect(str(tmp_path / "history.sqlite"))
     conn.row_factory = sqlite3.Row
-    conn.execute(
-        "CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, "
-        "agent_instance TEXT, origin_relation_id TEXT, created_at TEXT)"
+    conn.executescript(
+        """
+        CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT,
+            agent_instance TEXT, origin_relation_id TEXT, created_at TEXT);
+        CREATE TABLE agent_meta_consciousness (id INTEGER PRIMARY KEY, user_id TEXT,
+            agent_instance TEXT, created_at TEXT);
+        CREATE TABLE consciousness_loop_phase_results (id INTEGER PRIMARY KEY,
+            agent_instance TEXT, source_refs TEXT, created_at TEXT);
+        """
     )
     conn.execute(
         "INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, ?)", (dream_ts,)

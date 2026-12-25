@@ -306,6 +306,7 @@ def test_cutoff_derivation_and_fail_closed_cases(monkeypatch, tmp_path: Path):
 
 _UNVERIFIED = "legacy_diary_source_provenance_unverified"
 _CONFLICT = "legacy_diary_source_provenance_conflict"
+_FOREIGN_PRE_CUTOFF = "legacy_diary_attestation_foreign_pre_cutoff"
 
 
 @pytest.mark.parametrize(
@@ -316,17 +317,17 @@ _CONFLICT = "legacy_diary_source_provenance_conflict"
         ("INSERT INTO agent_dreams VALUES (1,'admin-main',NULL,NULL,NULL,'x')", "dream#1", _UNVERIFIED),
         ("INSERT INTO agent_dreams VALUES (1,'admin-main',NULL,NULL,'2026-12-10','x')", "dream#1", _UNVERIFIED),
         ("INSERT INTO agent_dreams VALUES (1,'other-user',NULL,NULL,'2026-12-10 08:00:00','x')", "dream#1", _CONFLICT),
-        ("INSERT INTO agent_dreams VALUES (1,'admin-main','jung_openbot',NULL,'2026-12-10 08:00:00','x')", "dream#1", _CONFLICT),
+        ("INSERT INTO agent_dreams VALUES (1,'admin-main','jung_openbot',NULL,'2026-12-10 08:00:00','x')", "dream#1", _FOREIGN_PRE_CUTOFF),
         ("INSERT INTO agent_dreams VALUES (1,'admin-main',NULL,'rel-other','2026-12-10 08:00:00','x')", "dream#1", _CONFLICT),
         ("INSERT INTO agent_dreams VALUES (1,'',NULL,NULL,'2026-12-10 08:00:00','x')", "dream#1", _UNVERIFIED),
         ("INSERT INTO agent_meta_consciousness VALUES (1,'admin-main','jung_v1','2026-12-15T14:59:04Z','x')", "meta#1", _UNVERIFIED),
         ("INSERT INTO agent_meta_consciousness VALUES (1,'admin-main','jung_v1',NULL,'x')", "meta#1", _UNVERIFIED),
         ("INSERT INTO agent_meta_consciousness VALUES (1,'other-user','jung_v1','2026-12-10 08:00:00','x')", "meta#1", _CONFLICT),
-        ("INSERT INTO agent_meta_consciousness VALUES (1,'admin-main','jung_openbot','2026-12-10 08:00:00','x')", "meta#1", _CONFLICT),
+        ("INSERT INTO agent_meta_consciousness VALUES (1,'admin-main','jung_openbot','2026-12-10 08:00:00','x')", "meta#1", _FOREIGN_PRE_CUTOFF),
         ("INSERT INTO agent_meta_consciousness VALUES (1,NULL,'jung_v1','2026-12-10 08:00:00','x')", "meta#1", _UNVERIFIED),
         ("INSERT INTO consciousness_loop_phase_results VALUES (1,'jung_v1',NULL,'2026-12-15T15:00:00','x')", "loop#1", _UNVERIFIED),
         ("INSERT INTO consciousness_loop_phase_results VALUES (1,'jung_v1',NULL,'','x')", "loop#1", _UNVERIFIED),
-        ("INSERT INTO consciousness_loop_phase_results VALUES (1,'jung_openbot',NULL,'2026-12-10 08:00:00','x')", "loop#1", _CONFLICT),
+        ("INSERT INTO consciousness_loop_phase_results VALUES (1,'jung_openbot',NULL,'2026-12-10 08:00:00','x')", "loop#1", _FOREIGN_PRE_CUTOFF),
         ("INSERT INTO consciousness_loop_phase_results VALUES (1,'jung_v1','{bad','2026-12-10 08:00:00','x')", "loop#1", _UNVERIFIED),
         ("INSERT INTO consciousness_loop_phase_results VALUES (1,'jung_v1','[\"dream#99\"]','2026-12-10 08:00:00','x')", "loop#1", _UNVERIFIED),
     ],

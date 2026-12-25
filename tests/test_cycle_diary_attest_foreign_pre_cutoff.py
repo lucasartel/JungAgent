@@ -286,4 +286,149 @@ def test_direct_helper_fails_closed_on_missing_schema():
     conn.execute("INSERT INTO agent_dreams VALUES (1, 'jung_openbot')")
     assert find_pre_cutoff_foreign_activity(
         conn, canonical_instance="jung_v1", cutoff_dt=cutoff_dt, tables=["agent_dreams"]
-    ) == ["agent_dreams:timestamp_column_missing=1"]
+    ) == ["agent_dreams:relation_column_missing", "agent_dreams:timestamp_column_missing=1"]
+
+    conn2 = sqlite3.connect(":memory:")
+    conn2.execute("CREATE TABLE agent_relations (relation_id TEXT, agent_instance TEXT)")
+    conn2.execute("CREATE TABLE agent_meta_consciousness (id INTEGER, agent_instance TEXT)")
+    assert find_pre_cutoff_foreign_activity(
+        conn2, canonical_instance="jung_v1", cutoff_dt=cutoff_dt, tables=["agent_meta_consciousness"]
+    ) == ["agent_meta_consciousness:timestamp_column_missing"]
+
+
+def _setup_single_table_timeline(
+    monkeypatch, tmp_path: Path, attested_source: str = "dream#1"
+):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    (root / "timeline.json").write_text(
+        json.dumps([{"source": attested_source}]), encoding="utf-8"
+    )
+    return conn, db, root
+
+
+@pytest.mark.parametrize(
+    "attested_source,foreign_sql,expected_table",
+    [
+        (
+            "dream#1",
+            "INSERT INTO agent_meta_consciousness VALUES (99, 'admin-main', 'jung_openbot', '2026-12-10T09:00:00+00:00', 'SECRET_CROSS_META')",
+            "agent_meta_consciousness",
+        ),
+        (
+            "dream#1",
+            "INSERT INTO consciousness_loop_phase_results VALUES (99, 'jung_openbot', NULL, '2026-12-10T09:00:00+00:00', 'SECRET_CROSS_LOOP')",
+            "consciousness_loop_phase_results",
+        ),
+        (
+            "meta#1",
+            "INSERT INTO agent_dreams VALUES (99, 'admin-main', 'jung_openbot', NULL, '2026-12-10T09:00:00+00:00', 'SECRET_CROSS_DREAM')",
+            "agent_dreams",
+        ),
+        (
+            "meta#1",
+            "INSERT INTO agent_dreams VALUES (99, 'admin-main', NULL, 'rel-v2', '2026-12-10T09:00:00+00:00', 'SECRET_CROSS_REL')",
+            "agent_dreams",
+        ),
+    ],
+)
+def test_cross_table_foreign_pre_cutoff_blocks_all_modes(
+    monkeypatch, tmp_path: Path, attested_source: str, foreign_sql: str, expected_table: str
+):
+    conn, db, root = _setup_single_table_timeline(monkeypatch, tmp_path, attested_source)
+    dest = resolve_agent_diary_dir(root, agent_instance="jung_v1", relation_id="rel-owner")
+
+    # First complete a valid migration so resume and verify can be exercised.
+    assert _migrate(db, root, apply=True)["status"] == "complete"
+    manifest_complete = (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    interrupted = json.loads(manifest_complete)
+    interrupted["status"] = "in_progress"
+    interrupted_text = json.dumps(interrupted)
+
+    conn.execute(foreign_sql)
+    conn.commit()
+
+    # dry-run and fresh --apply (without manifest) abort before writing anything.
+    (root / MANIFEST_FILENAME).unlink()
+    for apply_flag in (False, True):
+        with pytest.raises(ValueError) as exc_info:
+            _migrate(db, root, apply=apply_flag)
+        msg = str(exc_info.value)
+        assert "legacy_diary_attestation_foreign_pre_cutoff" in msg
+        assert f"{expected_table}:pre_cutoff=1" in msg
+        assert "SECRET_CROSS_" not in msg
+    assert not (root / MANIFEST_FILENAME).exists()
+
+    # Resume aborts without rewriting the manifest.
+    (root / MANIFEST_FILENAME).write_text(interrupted_text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True)
+    assert f"{expected_table}:pre_cutoff=1" in str(exc_info.value)
+    assert "SECRET_CROSS_" not in str(exc_info.value)
+    assert (root / MANIFEST_FILENAME).read_text(encoding="utf-8") == interrupted_text
+
+    # --verify fails closed too.
+    (root / MANIFEST_FILENAME).write_text(manifest_complete, encoding="utf-8")
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    joined = " ".join(ver["provenance_gaps"])
+    assert f"{expected_table}:pre_cutoff=1" in joined
+    assert "SECRET_CROSS_" not in joined
+    assert dest.exists()
+
+
+@pytest.mark.parametrize(
+    "attested_source,schema_sql,expected_finding",
+    [
+        ("dream#1", "DROP TABLE agent_meta_consciousness", "agent_meta_consciousness:table_missing"),
+        (
+            "dream#1",
+            "DROP TABLE agent_meta_consciousness; CREATE TABLE agent_meta_consciousness (id INTEGER PRIMARY KEY, created_at TEXT)",
+            "agent_meta_consciousness:instance_column_missing",
+        ),
+        (
+            "dream#1",
+            "DROP TABLE agent_meta_consciousness; CREATE TABLE agent_meta_consciousness (id INTEGER PRIMARY KEY, agent_instance TEXT)",
+            "agent_meta_consciousness:timestamp_column_missing",
+        ),
+        (
+            "dream#1",
+            "DROP TABLE consciousness_loop_phase_results",
+            "consciousness_loop_phase_results:table_missing",
+        ),
+        (
+            "meta#1",
+            "DROP TABLE agent_dreams; CREATE TABLE agent_dreams (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, created_at TEXT)",
+            "agent_dreams:relation_column_missing",
+        ),
+    ],
+)
+def test_unattested_table_missing_or_incompatible_schema_blocks_all_modes(
+    monkeypatch, tmp_path: Path, attested_source: str, schema_sql: str, expected_finding: str
+):
+    conn, db, root = _setup_single_table_timeline(monkeypatch, tmp_path, attested_source)
+    assert _migrate(db, root, apply=True)["status"] == "complete"
+    manifest_complete = (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    interrupted = json.loads(manifest_complete)
+    interrupted["status"] = "in_progress"
+    interrupted_text = json.dumps(interrupted)
+
+    conn.executescript(schema_sql)
+    conn.commit()
+
+    (root / MANIFEST_FILENAME).unlink()
+    for apply_flag in (False, True):
+        with pytest.raises(ValueError) as exc_info:
+            _migrate(db, root, apply=apply_flag)
+        assert expected_finding in str(exc_info.value)
+    assert not (root / MANIFEST_FILENAME).exists()
+
+    (root / MANIFEST_FILENAME).write_text(interrupted_text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True)
+    assert expected_finding in str(exc_info.value)
+    assert (root / MANIFEST_FILENAME).read_text(encoding="utf-8") == interrupted_text
+
+    (root / MANIFEST_FILENAME).write_text(manifest_complete, encoding="utf-8")
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    assert any(expected_finding in g for g in ver["provenance_gaps"])
