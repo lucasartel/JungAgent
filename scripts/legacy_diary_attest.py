@@ -38,6 +38,11 @@ _TABLE_TIMESTAMP_COL: Dict[str, str] = {
     "agent_meta_consciousness": "created_at",
     "consciousness_loop_phase_results": "created_at",
 }
+_TABLE_RELATION_COL: Dict[str, str] = {
+    "agent_dreams": "origin_relation_id",
+    "agent_meta_consciousness": "relation_id",
+    "consciousness_loop_phase_results": "relation_id",
+}
 _META_ATTESTABLE_GAPS = frozenset({"relation_column_missing", "instance_empty"})
 _LOOP_ATTESTABLE_GAPS = frozenset(
     {"loop_source_refs_missing", "loop_source_refs_empty", "instance_empty"}
@@ -175,6 +180,109 @@ def derive_pre_multiinstance_cutoff(
         key=lambda item: (item[0], 0 if item[1] == "agent_instances" else 1, item[2]),
     )
     return earliest_dt.isoformat(), earliest_dt, earliest_table, earliest_id
+
+
+def find_pre_cutoff_foreign_activity(
+    conn: sqlite3.Connection,
+    *,
+    canonical_instance: str,
+    cutoff_dt: datetime,
+    tables: List[str],
+) -> List[str]:
+    """Fail-closed scan for foreign-instance rows pre-cutoff or with bad timestamps.
+
+    Before accepting any unlabeled row from a table under attestation, checks
+    every row in that table whose ``agent_instance`` differs from
+    ``canonical_instance`` or whose relation column references a Relation not
+    owned by ``canonical_instance``. Returns count-only findings (no content)
+    for rows created strictly before ``cutoff_dt`` or with missing/invalid
+    timestamps.
+    """
+    clean_canonical = str(canonical_instance or "").strip()
+    if not clean_canonical:
+        return ["canonical_instance_empty"]
+    target_tables = sorted(dict.fromkeys(tables))
+    if not target_tables:
+        return []
+    rel_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_relations' LIMIT 1"
+    ).fetchone()
+    if rel_exists is None:
+        return ["agent_relations:table_missing"]
+    rel_cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_relations)").fetchall()}
+    if not {"relation_id", "agent_instance"} <= rel_cols:
+        return ["agent_relations:column_missing"]
+    canonical_rel_ids: set[str] = set()
+    for raw_rel_id, raw_inst in conn.execute(
+        "SELECT relation_id, agent_instance FROM agent_relations"
+    ).fetchall():
+        rid = str(raw_rel_id or "").strip() if raw_rel_id is not None else ""
+        inst = str(raw_inst or "").strip() if raw_inst is not None else ""
+        if rid and inst == clean_canonical:
+            canonical_rel_ids.add(rid)
+
+    findings: List[str] = []
+    for table in target_tables:
+        if table not in ATTESTABLE_TABLES:
+            findings.append(f"{table}:invalid_table")
+            continue
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
+            (table,),
+        ).fetchone()
+        if exists is None:
+            findings.append(f"{table}:table_missing")
+            continue
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "agent_instance" not in cols:
+            findings.append(f"{table}:instance_column_missing")
+            continue
+        rel_col = _TABLE_RELATION_COL.get(table)
+        has_rel_col = bool(rel_col and rel_col in cols)
+        ts_col = timestamp_column_for_table(table)
+        has_ts_col = bool(ts_col and ts_col in cols)
+        select_cols = ["agent_instance"]
+        if has_rel_col and rel_col:
+            select_cols.append(rel_col)
+        if has_ts_col and ts_col:
+            select_cols.append(ts_col)
+
+        pre_cutoff = 0
+        invalid_ts = 0
+        missing_ts_col_foreign = 0
+        for raw in conn.execute(f"SELECT {', '.join(select_cols)} FROM {table}").fetchall():
+            idx = 0
+            raw_inst = raw[idx]
+            idx += 1
+            inst_val = str(raw_inst or "").strip() if raw_inst is not None else ""
+            rel_val = ""
+            if has_rel_col:
+                raw_rel = raw[idx]
+                idx += 1
+                rel_val = str(raw_rel or "").strip() if raw_rel is not None else ""
+            is_foreign = bool(inst_val and inst_val != clean_canonical) or bool(
+                rel_val and rel_val not in canonical_rel_ids
+            )
+            if not is_foreign:
+                continue
+            if not has_ts_col:
+                missing_ts_col_foreign += 1
+                continue
+            row_dt = parse_utc_timestamp(raw[idx])
+            if row_dt is None:
+                invalid_ts += 1
+            elif row_dt < cutoff_dt:
+                pre_cutoff += 1
+        parts: List[str] = []
+        if pre_cutoff:
+            parts.append(f"pre_cutoff={pre_cutoff}")
+        if invalid_ts:
+            parts.append(f"invalid_timestamp={invalid_ts}")
+        if missing_ts_col_foreign:
+            parts.append(f"timestamp_column_missing={missing_ts_col_foreign}")
+        if parts:
+            findings.append(f"{table}:" + ":".join(parts))
+    return findings
 
 
 def apply_attestation_to_row_gaps(

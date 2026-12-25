@@ -49,6 +49,7 @@ from core.db.relations import assert_relation_eligible
 from scripts.legacy_diary_attest import (
     VALID_CUTOFF_SOURCE_TABLES,
     compare_live_attestation,
+    find_pre_cutoff_foreign_activity,
     prepare_attestation_context,
     summarize_attestation,
 )
@@ -294,6 +295,16 @@ def _execute_migration(
             or attested_map is None
         ):
             raise ValueError("legacy_diary_attestation_context_incomplete")
+        foreign_errors = find_pre_cutoff_foreign_activity(
+            conn,
+            canonical_instance=instance,
+            cutoff_dt=cutoff_dt,
+            tables=sorted(set(attested_map.values())),
+        )
+        if foreign_errors:
+            raise ValueError(
+                "legacy_diary_attestation_foreign_pre_cutoff:" + ",".join(foreign_errors)
+            )
         if has_prior_att:
             mismatch_errors = compare_live_attestation(
                 manifest_attestation=prior_att, canonical_instance=instance,
@@ -511,6 +522,16 @@ def verify_legacy_agent_diary(
             ):
                 att_errors.append("legacy_diary_attestation_context_incomplete")
             else:
+                foreign_errors = find_pre_cutoff_foreign_activity(
+                    conn,
+                    canonical_instance=clean_instance,
+                    cutoff_dt=live_dt,
+                    tables=sorted(set(live_attested_map.values())),
+                )
+                att_errors.extend(
+                    f"legacy_diary_attestation_foreign_pre_cutoff:{err}"
+                    for err in foreign_errors
+                )
                 att_errors.extend(compare_live_attestation(
                     manifest_attestation=manifest_att, canonical_instance=clean_instance,
                     live_iso=live_iso, live_dt=live_dt,

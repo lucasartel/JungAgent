@@ -1,0 +1,289 @@
+"""Regression tests for fail-closed pre-cutoff foreign-instance guard (PR #211)."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import types
+from pathlib import Path
+from typing import Optional
+
+import pytest
+
+if not hasattr(sys.modules.get("openai"), "OpenAI"):
+    _openai = types.ModuleType("openai")
+    _openai.OpenAI = object
+    sys.modules["openai"] = _openai
+if not hasattr(sys.modules.get("anthropic"), "Anthropic"):
+    _anthropic = types.ModuleType("anthropic")
+    _anthropic.Anthropic = object
+    sys.modules["anthropic"] = _anthropic
+
+import instance_config
+from agent_diary import resolve_agent_diary_dir
+from core.db.relations import RelationsDatabaseMixin
+from scripts.legacy_diary_attest import find_pre_cutoff_foreign_activity, parse_utc_timestamp
+from scripts.legacy_diary_fs import MANIFEST_FILENAME
+from scripts.migrate_legacy_agent_diary import (
+    migrate_legacy_agent_diary,
+    verify_legacy_agent_diary,
+)
+
+
+class _GuardDB(RelationsDatabaseMixin):
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.agent_instance = "jung_v1"
+        self._init_relations_schema()
+
+    def resolve_relation_id(
+        self,
+        *,
+        agent_instance: Optional[str] = None,
+        participant_user_id: Optional[str] = None,
+        relation_id: Optional[str] = None,
+    ) -> Optional[str]:
+        if relation_id:
+            rel = self.get_agent_relation(relation_id)
+            if not rel:
+                return None
+            if participant_user_id and str(rel["participant_user_id"]) != str(participant_user_id):
+                raise ValueError("relation_participant_mismatch")
+            if agent_instance and str(rel["agent_instance"]) != str(agent_instance):
+                return None
+            return str(relation_id)
+        return None
+
+
+def _setup(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(instance_config, "DEFAULT_AGENT_INSTANCE", "jung_v1")
+    conn = sqlite3.connect(str(tmp_path / "guard.sqlite"))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE agent_instances (
+            instance_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, org_id TEXT,
+            host_kind TEXT NOT NULL DEFAULT 'native', description TEXT,
+            status TEXT NOT NULL DEFAULT 'active', is_default INTEGER NOT NULL DEFAULT 0,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+        );
+        CREATE TABLE agent_dreams (
+            id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
+            origin_relation_id TEXT, created_at TEXT, dream_content TEXT
+        );
+        CREATE TABLE agent_meta_consciousness (
+            id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
+            created_at TEXT, dominant_form TEXT
+        );
+        CREATE TABLE consciousness_loop_phase_results (
+            id INTEGER PRIMARY KEY, agent_instance TEXT, source_refs TEXT,
+            created_at TEXT, output_summary TEXT
+        );
+        """
+    )
+    db = _GuardDB(conn)
+    conn.executemany(
+        """
+        INSERT INTO agent_relations (
+            relation_id, agent_instance, participant_user_id, relation_type,
+            status, consent_status, created_at, updated_at
+        ) VALUES (?, ?, ?, 'operator', 'active', 'granted', ?, ?)
+        """,
+        [
+            ("rel-owner", "jung_v1", "admin-main", "2026-11-01T10:00:00", "2026-11-01T10:00:00"),
+            ("rel-other", "jung_v1", "other-user", "2026-11-02T10:00:00", "2026-11-02T10:00:00"),
+            ("rel-v2", "jung_openbot", "admin-main", "2026-12-15T14:59:04+00:00", "2026-12-15T14:59:04+00:00"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
+        "VALUES (?, ?, 'active', ?, ?, ?)",
+        [
+            ("jung_v1", "Jung v1", 1, "2026-10-01T00:00:00+00:00", "2026-10-01T00:00:00+00:00"),
+            ("jung_openbot", "Jung OpenBot", 0, "2026-12-15T14:59:04+00:00", "2026-12-15T14:59:04+00:00"),
+        ],
+    )
+    # Valid pre-cutoff unlabeled rows (one per table)
+    conn.execute(
+        "INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10T08:00:00+00:00', 'legit dream')"
+    )
+    conn.execute(
+        "INSERT INTO agent_meta_consciousness VALUES (1, 'admin-main', 'jung_v1', '2026-12-11T08:00:00+00:00', 'legit meta')"
+    )
+    conn.execute(
+        "INSERT INTO consciousness_loop_phase_results VALUES (1, 'jung_v1', NULL, '2026-12-12T08:00:00+00:00', 'legit loop')"
+    )
+    conn.commit()
+    root = tmp_path / "agent"
+    (root / "sessions").mkdir(parents=True, exist_ok=True)
+    (root / "timeline.json").write_text(
+        json.dumps([{"source": "dream#1"}, {"source": "meta#1"}, {"source": "loop#1"}]),
+        encoding="utf-8",
+    )
+    return conn, db, root
+
+
+def _migrate(db, root: Path, *, apply: bool, attest: bool = True):
+    return migrate_legacy_agent_diary(
+        db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+        apply=apply, confirm_legacy_owner=(apply or attest), attest_pre_multiinstance_owner=attest,
+    )
+
+
+def _verify(db, root: Path):
+    return verify_legacy_agent_diary(
+        db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+    )
+
+
+@pytest.mark.parametrize(
+    "insert_sql,expected_table",
+    [
+        (
+            "INSERT INTO agent_dreams VALUES (99, 'admin-main', 'jung_openbot', NULL, '2026-12-10T09:00:00+00:00', 'SECRET_FOREIGN_CONTENT')",
+            "agent_dreams",
+        ),
+        (
+            "INSERT INTO agent_dreams VALUES (99, 'admin-main', NULL, 'rel-v2', '2026-12-10T09:00:00+00:00', 'SECRET_FOREIGN_CONTENT')",
+            "agent_dreams",
+        ),
+        (
+            "INSERT INTO agent_dreams VALUES (99, 'admin-main', NULL, 'rel-deleted', '2026-12-10T09:00:00+00:00', 'SECRET_FOREIGN_CONTENT')",
+            "agent_dreams",
+        ),
+        (
+            "INSERT INTO agent_meta_consciousness VALUES (99, 'admin-main', 'jung_openbot', '2026-12-10T09:00:00+00:00', 'SECRET_FOREIGN_CONTENT')",
+            "agent_meta_consciousness",
+        ),
+        (
+            "INSERT INTO consciousness_loop_phase_results VALUES (99, 'jung_openbot', NULL, '2026-12-10T09:00:00+00:00', 'SECRET_FOREIGN_CONTENT')",
+            "consciousness_loop_phase_results",
+        ),
+    ],
+)
+def test_aborts_dry_run_and_apply_on_foreign_pre_cutoff_row(
+    monkeypatch, tmp_path: Path, insert_sql: str, expected_table: str
+):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    conn.execute(insert_sql)
+    conn.commit()
+    dest = resolve_agent_diary_dir(root, agent_instance="jung_v1", relation_id="rel-owner")
+
+    for apply_flag in (False, True):
+        with pytest.raises(ValueError) as exc_info:
+            _migrate(db, root, apply=apply_flag)
+        msg = str(exc_info.value)
+        assert "legacy_diary_attestation_foreign_pre_cutoff" in msg
+        assert f"{expected_table}:pre_cutoff=1" in msg
+        assert "SECRET_FOREIGN_CONTENT" not in msg
+    assert not (root / MANIFEST_FILENAME).exists()
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("bad_ts", [None, "", "   ", "2026-12-10", "not-a-date"])
+def test_aborts_on_missing_or_unreadable_foreign_timestamp(
+    monkeypatch, tmp_path: Path, bad_ts: Optional[str]
+):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    conn.execute(
+        "INSERT INTO agent_dreams VALUES (99, 'admin-main', 'jung_openbot', NULL, ?, 'SECRET_BAD_TS')",
+        (bad_ts,),
+    )
+    conn.commit()
+
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True)
+    msg = str(exc_info.value)
+    assert "legacy_diary_attestation_foreign_pre_cutoff" in msg
+    assert "agent_dreams:invalid_timestamp=1" in msg
+    assert "SECRET_BAD_TS" not in msg
+    assert not (root / MANIFEST_FILENAME).exists()
+
+
+def test_passes_when_foreign_rows_are_only_at_or_after_cutoff(monkeypatch, tmp_path: Path):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    conn.execute(
+        "INSERT INTO agent_dreams VALUES (99, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-15T14:59:04+00:00', 'post dream')"
+    )
+    conn.execute(
+        "INSERT INTO agent_dreams VALUES (100, 'admin-main', 'jung_v1', 'rel-other', '2026-12-09T00:00:00+00:00', 'same instance other user')"
+    )
+    conn.execute(
+        "INSERT INTO agent_meta_consciousness VALUES (99, 'admin-main', 'jung_openbot', '2026-12-16T00:00:00+00:00', 'post meta')"
+    )
+    conn.execute(
+        "INSERT INTO consciousness_loop_phase_results VALUES (99, 'jung_openbot', NULL, '2026-12-17T00:00:00+00:00', 'post loop')"
+    )
+    conn.commit()
+
+    dry = _migrate(db, root, apply=False)
+    assert dry["status"] == "dry_run"
+    applied = _migrate(db, root, apply=True)
+    assert applied["status"] == "complete"
+    assert _verify(db, root)["ok"] is True
+
+
+def test_resume_and_verify_abort_when_foreign_pre_cutoff_row_appears(monkeypatch, tmp_path: Path):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    assert _migrate(db, root, apply=True)["status"] == "complete"
+    manifest_before = (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
+
+    # Simulate interrupted manifest for resume check
+    data = json.loads(manifest_before)
+    data["status"] = "in_progress"
+    (root / MANIFEST_FILENAME).write_text(json.dumps(data), encoding="utf-8")
+    conn.execute(
+        "INSERT INTO agent_meta_consciousness VALUES (99, 'admin-main', 'jung_openbot', '2026-12-10T01:00:00+00:00', 'SECRET_LATE')"
+    )
+    conn.commit()
+    interrupted_text = (root / MANIFEST_FILENAME).read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True)
+    assert "agent_meta_consciousness:pre_cutoff=1" in str(exc_info.value)
+    assert "SECRET_LATE" not in str(exc_info.value)
+    assert (root / MANIFEST_FILENAME).read_text(encoding="utf-8") == interrupted_text
+
+    # Restore completed manifest and verify --verify catches it too
+    (root / MANIFEST_FILENAME).write_text(manifest_before, encoding="utf-8")
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    joined = " ".join(ver["provenance_gaps"])
+    assert "legacy_diary_attestation_foreign_pre_cutoff" in joined
+    assert "agent_meta_consciousness:pre_cutoff=1" in joined
+    assert "SECRET_LATE" not in joined
+
+
+def test_behavior_without_attestation_flag_preserved(monkeypatch, tmp_path: Path):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    conn.execute(
+        "INSERT INTO agent_dreams VALUES (99, 'admin-main', 'jung_openbot', NULL, '2026-12-10T09:00:00+00:00', 'foreign')"
+    )
+    conn.commit()
+
+    dry = _migrate(db, root, apply=False, attest=False)
+    assert dry["status"] == "unverified"
+    assert dry["db_provenance"]["unverified_rows"]
+    with pytest.raises(ValueError) as exc_info:
+        _migrate(db, root, apply=True, attest=False)
+    assert "legacy_diary_source_provenance_unverified" in str(exc_info.value)
+    assert "foreign_pre_cutoff" not in str(exc_info.value)
+
+
+def test_direct_helper_fails_closed_on_missing_schema():
+    cutoff_dt = parse_utc_timestamp("2026-12-15T14:59:04+00:00")
+    assert cutoff_dt is not None
+
+    empty_conn = sqlite3.connect(":memory:")
+    assert find_pre_cutoff_foreign_activity(
+        empty_conn, canonical_instance="jung_v1", cutoff_dt=cutoff_dt, tables=["agent_dreams"]
+    ) == ["agent_relations:table_missing"]
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE agent_relations (relation_id TEXT, agent_instance TEXT)")
+    conn.execute("CREATE TABLE agent_dreams (id INTEGER, agent_instance TEXT)")
+    conn.execute("INSERT INTO agent_dreams VALUES (1, 'jung_openbot')")
+    assert find_pre_cutoff_foreign_activity(
+        conn, canonical_instance="jung_v1", cutoff_dt=cutoff_dt, tables=["agent_dreams"]
+    ) == ["agent_dreams:timestamp_column_missing=1"]
