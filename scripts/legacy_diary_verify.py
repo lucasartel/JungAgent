@@ -9,8 +9,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from scripts.legacy_diary_attest import (
+    apply_attestation_to_row_gaps,
+    timestamp_column_for_table,
+)
 
 from scripts.legacy_diary_fs import (
     ORIGIN_CLASS_MIGRATED_LEGACY,
@@ -98,6 +104,8 @@ def check_source_handle_provenance(
     result_cache: Dict[Tuple[str, int], Tuple[str, List[str], List[str], bool]],
     visiting: set[str],
     depth: int = 0,
+    attestation_cutoff_dt: Optional[datetime] = None,
+    attested_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, List[str], List[str], bool]:
     """Verify one source handle (recursively checking ``loop`` ``source_refs``).
 
@@ -123,6 +131,9 @@ def check_source_handle_provenance(
     select_cols = ["id"] + [c for c in (user_col, inst_col, rel_col) if c and c in cols]
     if kind == "loop" and "source_refs" in cols:
         select_cols.append("source_refs")
+    ts_col = timestamp_column_for_table(table)
+    if attestation_cutoff_dt is not None and ts_col and ts_col in cols and ts_col not in select_cols:
+        select_cols.append(ts_col)
     sql = f"SELECT {', '.join(select_cols)} FROM {table} WHERE id = ? LIMIT 1"
     raw = conn.execute(sql, (row_id,)).fetchone()
     if raw is None:
@@ -189,6 +200,8 @@ def check_source_handle_provenance(
                             result_cache=result_cache,
                             visiting=visiting,
                             depth=depth + 1,
+                            attestation_cutoff_dt=attestation_cutoff_dt,
+                            attested_map=attested_map,
                         )
                         if c_legacy:
                             used_legacy_null = True
@@ -209,6 +222,15 @@ def check_source_handle_provenance(
                     visiting.discard(handle)
 
     row_gaps = list(dict.fromkeys(row_gaps))
+    row_gaps = apply_attestation_to_row_gaps(
+        table=table,
+        handle=f"{kind}#{row_id}",
+        row=row,
+        row_gaps=row_gaps,
+        reasons=reasons,
+        cutoff_dt=attestation_cutoff_dt,
+        attested_map=attested_map,
+    )
     status = "conflict" if reasons else ("unverified" if row_gaps else "matched")
     outcome = (status, reasons, row_gaps, used_legacy_null)
     if not hit_transient:
