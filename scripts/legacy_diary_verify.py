@@ -17,6 +17,10 @@ from scripts.legacy_diary_attest import (
     apply_attestation_to_row_gaps,
     timestamp_column_for_table,
 )
+from scripts.legacy_diary_sole_relation import (
+    SoleRelationContext,
+    apply_sole_relation_to_row_gaps,
+)
 
 from scripts.legacy_diary_fs import (
     ORIGIN_CLASS_MIGRATED_LEGACY,
@@ -106,6 +110,7 @@ def check_source_handle_provenance(
     depth: int = 0,
     attestation_cutoff_dt: Optional[datetime] = None,
     attested_map: Optional[Dict[str, str]] = None,
+    sole_relation_ctx: Optional[SoleRelationContext] = None,
 ) -> Tuple[str, List[str], List[str], bool]:
     """Verify one source handle (recursively checking ``loop`` ``source_refs``).
 
@@ -132,7 +137,7 @@ def check_source_handle_provenance(
     if kind == "loop" and "source_refs" in cols:
         select_cols.append("source_refs")
     ts_col = timestamp_column_for_table(table)
-    if attestation_cutoff_dt is not None and ts_col and ts_col in cols and ts_col not in select_cols:
+    if (attestation_cutoff_dt is not None or sole_relation_ctx is not None) and ts_col and ts_col in cols and ts_col not in select_cols:
         select_cols.append(ts_col)
     sql = f"SELECT {', '.join(select_cols)} FROM {table} WHERE id = ? LIMIT 1"
     raw = conn.execute(sql, (row_id,)).fetchone()
@@ -202,6 +207,7 @@ def check_source_handle_provenance(
                             depth=depth + 1,
                             attestation_cutoff_dt=attestation_cutoff_dt,
                             attested_map=attested_map,
+                            sole_relation_ctx=sole_relation_ctx,
                         )
                         if c_legacy:
                             used_legacy_null = True
@@ -230,6 +236,14 @@ def check_source_handle_provenance(
         reasons=reasons,
         cutoff_dt=attestation_cutoff_dt,
         attested_map=attested_map,
+    )
+    row_gaps = apply_sole_relation_to_row_gaps(
+        table=table,
+        handle=f"{kind}#{row_id}",
+        row=row,
+        row_gaps=row_gaps,
+        reasons=reasons,
+        ctx=sole_relation_ctx,
     )
     status = "conflict" if reasons else ("unverified" if row_gaps else "matched")
     outcome = (status, reasons, row_gaps, used_legacy_null)

@@ -53,6 +53,13 @@ from scripts.legacy_diary_attest import (
     prepare_attestation_context,
     summarize_attestation,
 )
+from scripts.legacy_diary_sole_relation import (
+    SoleRelationContext,
+    compare_live_sole_relation_attestation,
+    prepare_sole_relation_context,
+    summarize_sole_relation_attestation,
+    validate_sole_relation_record,
+)
 from scripts.legacy_diary_fs import (
     LOCK_FILENAME,
     MANIFEST_FILENAME,
@@ -178,6 +185,7 @@ def _verify_source_provenance(
     user_id: str,
     attestation_cutoff_dt: Optional[datetime] = None,
     attested_map: Optional[Dict[str, str]] = None,
+    sole_relation_ctx: Optional[SoleRelationContext] = None,
 ) -> Dict[str, Any]:
     refs: Dict[str, set[int]] = {}
     for snap in snapshots:
@@ -222,6 +230,7 @@ def _verify_source_provenance(
                 visiting=visiting,
                 attestation_cutoff_dt=attestation_cutoff_dt,
                 attested_map=attested_map,
+                sole_relation_ctx=sole_relation_ctx,
             )
             if status == "missing_row":
                 missing_rows.append(handle)
@@ -256,6 +265,7 @@ def _execute_migration(
     db: Any, root: Path, *, instance: str, relation_id: str, user_id: str,
     apply: bool, drop_conflicting_sources: bool = False,
     attest_pre_multiinstance_owner: bool = False,
+    attest_sole_relation_owner: bool = False,
 ) -> Dict[str, Any]:
     dest_dir = resolve_agent_diary_dir(root, agent_instance=instance, relation_id=relation_id)
     mpath = manifest_path(root)
@@ -266,22 +276,33 @@ def _execute_migration(
     conn = getattr(db, "conn", db)
     has_prior_att = bool(existing_manifest is not None and "pre_multiinstance_attestation" in existing_manifest)
     prior_att = existing_manifest.get("pre_multiinstance_attestation") if has_prior_att else None
+    has_prior_sole = bool(existing_manifest is not None and "sole_relation_attestation" in existing_manifest)
+    prior_sole = existing_manifest.get("sole_relation_attestation") if has_prior_sole else None
     if apply and has_prior_att and not attest_pre_multiinstance_owner:
         raise ValueError("legacy_diary_attestation_flag_required_on_resume")
+    if apply and has_prior_sole and not attest_sole_relation_owner:
+        raise ValueError("legacy_diary_sole_relation_flag_required_on_resume")
     cutoff_iso: Optional[str] = None
     cutoff_dt: Optional[datetime] = None
     cutoff_source_table: Optional[str] = None
     cutoff_source_id: Optional[str] = None
     attested_map: Optional[Dict[str, str]] = None
+    sole_ctx: Optional[SoleRelationContext] = None
     if attest_pre_multiinstance_owner:
         cutoff_iso, cutoff_dt, cutoff_source_table, cutoff_source_id, attested_map, _ = prepare_attestation_context(
             conn, canonical_instance=instance, prior_attestation=prior_att,
             has_prior_attestation=has_prior_att, require_match=True,
         )
+    if attest_sole_relation_owner:
+        sole_ctx, _ = prepare_sole_relation_context(
+            conn, canonical_instance=instance, relation_id=relation_id, user_id=user_id,
+            prior_record=prior_sole, has_prior_record=has_prior_sole, require_valid=True,
+        )
     snapshots = read_legacy_snapshots(_discover_legacy_files(root))
     provenance = _verify_source_provenance(
         conn, snapshots, instance=instance, relation_id=relation_id, user_id=user_id,
         attestation_cutoff_dt=cutoff_dt, attested_map=attested_map,
+        sole_relation_ctx=sole_ctx,
     )
     attestation_record: Optional[Dict[str, Any]] = None
     if attest_pre_multiinstance_owner:
@@ -322,6 +343,26 @@ def _execute_migration(
         )
         provenance["attested_total"] = attestation_record["attested_total"]
         provenance["attested_by_table"] = attestation_record["attested_by_table"]
+    sole_attestation_record: Optional[Dict[str, Any]] = None
+    if attest_sole_relation_owner:
+        if sole_ctx is None:
+            raise ValueError("legacy_diary_sole_relation_context_incomplete")
+        if sole_ctx.errors:
+            raise ValueError("legacy_diary_sole_relation_proof_failed:" + ",".join(sole_ctx.errors))
+        if has_prior_sole:
+            sole_mismatches = compare_live_sole_relation_attestation(
+                manifest_record=prior_sole, canonical_instance=instance,
+                relation_id=relation_id, user_id=user_id,
+                live_attested_map=sole_ctx.attested_map,
+            )
+            if sole_mismatches:
+                raise ValueError("legacy_diary_sole_relation_mismatch:" + ",".join(sole_mismatches))
+        sole_attestation_record = summarize_sole_relation_attestation(
+            canonical_instance=instance, relation_id=relation_id, user_id=user_id,
+            attested_map=sole_ctx.attested_map,
+        )
+        provenance["sole_relation_attested_total"] = sole_attestation_record["attested_total"]
+        provenance["sole_relation_attested_by_table"] = sole_attestation_record["attested_by_table"]
     conflicting_handles = {item["source"] for item in provenance["conflicts"]}
     if conflicting_handles and not drop_conflicting_sources:
         raise ValueError(
@@ -348,6 +389,7 @@ def _execute_migration(
             drop_conflicting_sources=drop_conflicting_sources,
             conflicting_sources_omitted=omitted_sources, omissions=omissions,
             pre_multiinstance_attestation=attestation_record,
+            sole_relation_attestation=sole_attestation_record,
         )
         try:
             create_manifest_exclusive(mpath, claim)
@@ -408,6 +450,7 @@ def _execute_migration(
             drop_conflicting_sources=drop_conflicting_sources,
             conflicting_sources_omitted=omitted_sources, omissions=omissions,
             pre_multiinstance_attestation=attestation_record,
+            sole_relation_attestation=sole_attestation_record,
         ))
         manifest_written = True
     return {
@@ -424,6 +467,7 @@ def _execute_migration(
         "conflicting_sources_omitted": omitted_sources,
         "omissions": omissions,
         "pre_multiinstance_attestation": attestation_record,
+        "sole_relation_attestation": sole_attestation_record,
         "totals": totals,
         "db_provenance": provenance,
         "files": entries,
@@ -441,8 +485,13 @@ def migrate_legacy_agent_diary(
     confirm_legacy_owner: bool = False,
     drop_conflicting_sources: bool = False,
     attest_pre_multiinstance_owner: bool = False,
+    attest_sole_relation_owner: bool = False,
 ) -> Dict[str, Any]:
     """Plan or execute an exclusive, proven-link copy of legacy root diary files."""
+    if attest_sole_relation_owner and not confirm_legacy_owner:
+        raise ValueError("legacy_diary_sole_relation_requires_confirmation")
+    if attest_sole_relation_owner and not attest_pre_multiinstance_owner:
+        raise ValueError("legacy_diary_sole_relation_requires_pre_multiinstance_attestation")
     if attest_pre_multiinstance_owner and not confirm_legacy_owner:
         raise ValueError("legacy_diary_attestation_requires_confirmation")
     if apply and not confirm_legacy_owner:
@@ -460,11 +509,13 @@ def migrate_legacy_agent_diary(
                 db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
                 apply=True, drop_conflicting_sources=drop_conflicting_sources,
                 attest_pre_multiinstance_owner=attest_pre_multiinstance_owner,
+                attest_sole_relation_owner=attest_sole_relation_owner,
             )
     return _execute_migration(
         db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
         apply=apply, drop_conflicting_sources=drop_conflicting_sources,
         attest_pre_multiinstance_owner=attest_pre_multiinstance_owner,
+        attest_sole_relation_owner=attest_sole_relation_owner,
     )
 
 
@@ -494,9 +545,12 @@ def verify_legacy_agent_diary(
     def _check_provenance() -> Tuple[set[str], List[str]]:
         conn = getattr(db, "conn", db)
         manifest_att = existing_manifest.get("pre_multiinstance_attestation") if existing_manifest else None
+        has_manifest_sole = bool(existing_manifest is not None and "sole_relation_attestation" in existing_manifest)
+        manifest_sole = existing_manifest.get("sole_relation_attestation") if has_manifest_sole else None
         live_iso = live_source_table = live_source_id = None
         live_dt: Optional[datetime] = None
         live_attested_map: Optional[Dict[str, str]] = None
+        sole_ctx: Optional[SoleRelationContext] = None
         att_errors: List[str] = []
         if manifest_att is not None:
             if isinstance(manifest_att, dict):
@@ -506,9 +560,29 @@ def verify_legacy_agent_diary(
                 )
             else:
                 att_errors = ["manifest_attestation_invalid"]
+        if has_manifest_sole:
+            if manifest_att is None:
+                att_errors.append("manifest_sole_relation_without_pre_multiinstance")
+            if isinstance(manifest_sole, dict):
+                sole_struct = validate_sole_relation_record(
+                    manifest_sole,
+                    expected_instance=clean_instance,
+                    expected_relation_id=clean_relation,
+                    expected_user_id=clean_user,
+                )
+                att_errors.extend(sole_struct)
+                sole_ctx, sole_init_errors = prepare_sole_relation_context(
+                    conn, canonical_instance=clean_instance, relation_id=clean_relation,
+                    user_id=clean_user, prior_record=manifest_sole,
+                    has_prior_record=True, require_valid=False,
+                )
+                att_errors.extend(sole_init_errors)
+            else:
+                att_errors.append("manifest_sole_relation_invalid")
         prov = _verify_source_provenance(
             conn, snapshots, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
             attestation_cutoff_dt=live_dt, attested_map=live_attested_map,
+            sole_relation_ctx=sole_ctx,
         )
         if isinstance(manifest_att, dict) and live_dt is not None:
             clean_table = str(live_source_table or "").strip()
@@ -536,7 +610,14 @@ def verify_legacy_agent_diary(
                     live_source_table=clean_table, live_source_id=clean_id,
                     live_attested_map=live_attested_map,
                 ))
-        return {item["source"] for item in prov["conflicts"]}, att_errors + _provenance_gaps(prov)
+        if isinstance(manifest_sole, dict) and sole_ctx is not None:
+            att_errors.extend(sole_ctx.errors)
+            att_errors.extend(compare_live_sole_relation_attestation(
+                manifest_record=manifest_sole, canonical_instance=clean_instance,
+                relation_id=clean_relation, user_id=clean_user,
+                live_attested_map=sole_ctx.attested_map,
+            ))
+        return {item["source"] for item in prov["conflicts"]}, list(dict.fromkeys(att_errors)) + _provenance_gaps(prov)
 
     return verify_manifest_and_snapshots(
         root=root, dest_dir=dest_dir, existing_manifest=existing_manifest,
@@ -562,6 +643,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--confirm-legacy-owner", action="store_true")
     parser.add_argument("--drop-conflicting-sources", action="store_true")
     parser.add_argument("--attest-pre-multiinstance-owner", action="store_true")
+    parser.add_argument("--attest-sole-relation-owner", action="store_true")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args(argv)
     db_path = args.db_path
@@ -572,7 +654,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     conn = _open_sqlite(db_path)
     try:
         if args.verify:
-            if args.attest_pre_multiinstance_owner:
+            if args.attest_pre_multiinstance_owner or args.attest_sole_relation_owner:
                 raise ValueError("legacy_diary_verify_does_not_accept_attestation_flag")
             report = verify_legacy_agent_diary(
                 conn, args.root_dir, instance=args.instance, relation_id=args.relation_id, user_id=args.user_id
@@ -584,6 +666,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             apply=args.apply, confirm_legacy_owner=args.confirm_legacy_owner,
             drop_conflicting_sources=args.drop_conflicting_sources,
             attest_pre_multiinstance_owner=args.attest_pre_multiinstance_owner,
+            attest_sole_relation_owner=args.attest_sole_relation_owner,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if (report["totals"]["conflict"] or report["status"] == "unverified") else 0
