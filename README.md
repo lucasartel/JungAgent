@@ -244,7 +244,7 @@ SQLite is the operational source of truth: conversations, dreams, rumination, id
 
 Qdrant is the recommended production backend for semantic memory through `mem0`. It stores vectorized memories that can be searched by meaning and used as long-term continuity during conversation.
 
-ChromaDB is a legacy/local fallback for older or development installations. When `QDRANT_URL` is configured, the JungAgent application does not initialize ChromaDB unless `ENABLE_LEGACY_CHROMA=true` is set explicitly.
+Legacy ChromaDB has been removed from the runtime and remains disabled (`ENABLE_LEGACY_CHROMA = False` in `core/config.py` and `self.chroma_enabled = False` in `core/database.py`). Setting `ENABLE_LEGACY_CHROMA=true` in the environment does not enable it; when `mem0`/Qdrant is unavailable, the JungAgent application operates with SQLite and textual fallback.
 
 Use one Qdrant collection per instance:
 
@@ -335,7 +335,7 @@ For Railway:
 2. Add a persistent volume and point `SQLITE_DB_PATH` to that volume, for example `/data/jung_hybrid.db`.
 3. Create or reuse a Qdrant Cloud cluster for semantic memory.
 4. Set `QDRANT_URL`, `QDRANT_API_KEY`, and `QDRANT_COLLECTION_NAME`.
-5. Keep `ENABLE_LEGACY_CHROMA=false`; set it to `true` only if you intentionally need the legacy/local fallback.
+5. Keep `ENABLE_LEGACY_CHROMA=false` (legacy ChromaDB is removed from the runtime and setting this variable to `true` has no effect).
 6. Add the same environment variables described above.
 7. Deploy the service.
 8. Create the master admin user if needed with `python setup_instance.py --master-email admin@example.com`.
@@ -348,7 +348,7 @@ For Railway:
 - Keep `QDRANT_API_KEY` out of git and treat Qdrant collections as sensitive semantic memory stores.
 - Keep `ENABLE_UNSAFE_ADMIN_ENDPOINTS=false` in production unless you are doing a short, controlled maintenance operation.
 - Use `TELEGRAM_ADMIN_IDS` to prevent non-admin Telegram users from interacting with the private instance.
-- Treat the SQLite database, Qdrant collection, and any explicitly enabled ChromaDB fallback directory as sensitive memory stores.
+- Treat the SQLite database, Qdrant collection, and any historical ChromaDB directory left over from older installations as sensitive memory stores.
 - Keep a persistent backup strategy before running migrations or manual repair scripts.
 
 ## Repository layout
