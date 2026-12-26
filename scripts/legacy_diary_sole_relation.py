@@ -63,6 +63,14 @@ class CanonicalRelationRecord:
     participant_user_id: str
 
 
+@dataclass(frozen=True)
+class ForeignRelationRecord:
+    created_at: datetime
+    relation_id: str
+    agent_instance: str
+    participant_user_id: str
+
+
 @dataclass
 class SoleRelationContext:
     canonical_instance: str
@@ -80,11 +88,11 @@ class SoleRelationContext:
             self.errors.append(code)
 
 
-def _load_canonical_relations_timeline(
+def _load_relations_timelines(
     conn: sqlite3.Connection,
     *,
     canonical_instance: str,
-) -> Tuple[CanonicalRelationRecord, ...]:
+) -> Tuple[Tuple[CanonicalRelationRecord, ...], Tuple[ForeignRelationRecord, ...]]:
     clean_canonical = str(canonical_instance or "").strip()
     if not clean_canonical:
         raise ValueError("legacy_diary_sole_relation_unavailable:canonical_empty")
@@ -103,7 +111,8 @@ def _load_canonical_relations_timeline(
     if col_types["created_at"] not in _COMPATIBLE_TS_TYPES:
         raise ValueError("legacy_diary_sole_relation_unavailable:column_type_incompatible")
 
-    records: List[CanonicalRelationRecord] = []
+    canonical_records: List[CanonicalRelationRecord] = []
+    foreign_records: List[ForeignRelationRecord] = []
     rows = conn.execute(
         "SELECT relation_id, agent_instance, participant_user_id, created_at "
         "FROM agent_relations"
@@ -112,30 +121,52 @@ def _load_canonical_relations_timeline(
         inst = str(raw_inst or "").strip() if raw_inst is not None else ""
         if not inst:
             raise ValueError("legacy_diary_sole_relation_unavailable:blank_agent_instance")
-        if inst != clean_canonical:
-            continue
         rid = str(raw_rel_id or "").strip() if raw_rel_id is not None else ""
+        rel_dt = parse_utc_timestamp(raw_created)
+        participant = str(raw_participant or "").strip() if raw_participant is not None else ""
+        if inst != clean_canonical:
+            # Only trust fully valid foreign Relations to recognize foreign-instance rows.
+            if rid and participant and rel_dt is not None:
+                foreign_records.append(
+                    ForeignRelationRecord(
+                        created_at=rel_dt,
+                        relation_id=rid,
+                        agent_instance=inst,
+                        participant_user_id=participant,
+                    )
+                )
+            continue
         if not rid:
             raise ValueError("legacy_diary_sole_relation_unavailable:blank_relation_id")
-        rel_dt = parse_utc_timestamp(raw_created)
         if rel_dt is None:
             raise ValueError(
                 "legacy_diary_sole_relation_unavailable:invalid_relation_created_at"
             )
-        participant = str(raw_participant or "").strip() if raw_participant is not None else ""
         if not participant:
             raise ValueError(
                 "legacy_diary_sole_relation_unavailable:blank_participant_user_id"
             )
-        records.append(
+        canonical_records.append(
             CanonicalRelationRecord(
                 created_at=rel_dt,
                 relation_id=rid,
                 participant_user_id=participant,
             )
         )
-    records.sort(key=lambda rec: (rec.created_at, rec.relation_id))
-    return tuple(records)
+    canonical_records.sort(key=lambda rec: (rec.created_at, rec.relation_id))
+    foreign_records.sort(key=lambda rec: (rec.created_at, rec.relation_id))
+    return tuple(canonical_records), tuple(foreign_records)
+
+
+def _load_canonical_relations_timeline(
+    conn: sqlite3.Connection,
+    *,
+    canonical_instance: str,
+) -> Tuple[CanonicalRelationRecord, ...]:
+    canonical_records, _ = _load_relations_timelines(
+        conn, canonical_instance=canonical_instance
+    )
+    return canonical_records
 
 
 def summarize_sole_relation_attestation(
@@ -270,7 +301,7 @@ def prepare_sole_relation_context(
                 "legacy_diary_sole_relation_manifest_invalid:" + ",".join(struct_errors)
             )
     try:
-        timeline = _load_canonical_relations_timeline(
+        timeline, foreign_timeline = _load_relations_timelines(
             conn, canonical_instance=clean_instance
         )
     except ValueError as exc:
@@ -283,6 +314,7 @@ def prepare_sole_relation_context(
         canonical_relation_id=clean_relation,
         canonical_user_id=clean_user,
         canonical_relations=timeline,
+        foreign_relations=foreign_timeline,
         parse_ts=parse_utc_timestamp,
     )
     blocking = history.blocking_errors

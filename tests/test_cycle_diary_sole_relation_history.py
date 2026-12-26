@@ -22,7 +22,10 @@ if not hasattr(sys.modules.get("anthropic"), "Anthropic"):
 import instance_config
 from core.db.relations import RelationsDatabaseMixin
 from scripts.legacy_diary_fs import MANIFEST_FILENAME
-from scripts.legacy_diary_sole_history import SOLE_REQUIRED_USER_COLS
+from scripts.legacy_diary_sole_history import (
+    EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP,
+    SOLE_REQUIRED_USER_COLS,
+)
 from scripts.legacy_diary_sole_relation import prepare_sole_relation_context
 from scripts.migrate_legacy_agent_diary import (
     migrate_legacy_agent_diary,
@@ -412,3 +415,283 @@ def test_sole_required_user_cols_match_real_hybrid_database_manager(monkeypatch,
         assert user_cols_map == SOLE_REQUIRED_USER_COLS
     finally:
         conn.close()
+
+
+def test_pre_relation_rows_pass_while_at_or_after_relation_creation_abort(monkeypatch, tmp_path: Path):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    # rel-owner created at 2026-11-01T10:00:00+00:00; pre-Relation rows strictly before pass.
+    # Use NULL relation_id for end-to-end migration (matching production, where
+    # find_pre_cutoff_foreign_activity flags non-canonical relation_ids pre-cutoff).
+    conn.execute("INSERT INTO agent_development VALUES (10, 'old-user', 'jung_v1', NULL, '2026-04-09 23:59:59')")
+    conn.execute("INSERT INTO conversations (agent_instance, relation_id, timestamp, user_id) VALUES ('', NULL, '2026-11-01T09:59:59+00:00', 'old-user')")
+    conn.execute("INSERT INTO unesco_pilot_data VALUES (1, NULL, '2026-04-09 10:00:00', 'old-user')")
+    conn.commit()
+    assert _run(db, root, apply=False)["status"] == "dry_run"
+    assert _run(db, root, apply=True)["status"] == "complete"
+    assert _verify(db, root)["ok"] is True
+
+    # Sole-relation history scan itself also ignores unregistered relation_id strictly pre-Relation.
+    conn.execute("INSERT INTO agent_development VALUES (11, 'old-user', 'jung_v1', 'old-rel', '2026-04-09 23:59:59')")
+    conn.commit()
+    _, errs = prepare_sole_relation_context(
+        conn, canonical_instance="jung_v1", relation_id="rel-owner",
+        user_id="admin-main", require_valid=True,
+    )
+    assert errs == []
+    conn.execute("DELETE FROM agent_development WHERE id = 11")
+    conn.commit()
+
+    # Contradictory row claiming the canonical Relation with another user BEFORE created_at still blocks.
+    _assert_blocked_all_modes(
+        conn,
+        db,
+        root,
+        "INSERT INTO agent_dreams VALUES (99, 'other-user', 'jung_v1', 'rel-owner', 'other-user', '2026-04-09 10:00:00', 'SECRET')",
+        "agent_dreams:relation_user_mismatch=1",
+    )
+
+
+@pytest.mark.parametrize(
+    "sql,expected_fragment",
+    [
+        # Exact boundary (== rel-owner.created_at) unregistered relation.
+        (
+            "INSERT INTO agent_development VALUES (50, 'admin-main', 'jung_v1', 'rel-other', '2026-11-01T10:00:00+00:00')",
+            "agent_development:unregistered_relation=1",
+        ),
+        # Exact boundary (== rel-owner.created_at) unregistered user.
+        (
+            "INSERT INTO conversations (agent_instance, relation_id, timestamp, user_id) VALUES ('jung_v1', NULL, '2026-11-01T10:00:00+00:00', 'other-user')",
+            "conversations:unregistered_user=1",
+        ),
+        # Blank agent_instance with contradictory user at exact boundary.
+        (
+            "INSERT INTO conversations (agent_instance, relation_id, timestamp, user_id) VALUES ('', NULL, '2026-11-01T10:00:00+00:00', 'other-user')",
+            "conversations:unregistered_user=1",
+        ),
+        # Explicitly canonical instance carrying a foreign-instance Relation ID still blocks.
+        (
+            "INSERT INTO agent_development VALUES (51, 'admin-main', 'jung_v1', 'rel-v2', '2026-12-16T10:00:00+00:00')",
+            "agent_development:unregistered_relation=1",
+        ),
+        # Pre-Relation created_at paired with post-Relation secondary activity timestamp blocks.
+        (
+            "CREATE TABLE legacy_dual_ts (id INTEGER PRIMARY KEY, user_id TEXT, created_at TEXT, updated_at TEXT);"
+            "INSERT INTO legacy_dual_ts VALUES (1, 'other-user', '2026-04-09 10:00:00', '2026-11-01T10:00:00+00:00');",
+            "legacy_dual_ts:unregistered_user=1",
+        ),
+        # Timeless table NOT in the explicit exemption list aborts.
+        (
+            "CREATE TABLE mystery_legacy_users (id INTEGER PRIMARY KEY, user_id TEXT);"
+            "INSERT INTO mystery_legacy_users VALUES (1, 'other-user');",
+            "mystery_legacy_users:timestamp_column_missing=1",
+        ),
+        # Foreign-instance relation referenced before that Relation's created_at aborts.
+        (
+            "CREATE TABLE interiority_experience_events (id INTEGER PRIMARY KEY, experience_id INTEGER, origin_relation_id TEXT, created_at DATETIME);"
+            "INSERT INTO interiority_experience_events VALUES (1, 1, 'rel-v2', '2026-12-15T14:59:00+00:00');",
+            "interiority_experience_events:predates_relation=1",
+        ),
+    ],
+)
+def test_boundary_foreign_and_timeless_contradictions_abort_all_modes(
+    monkeypatch, tmp_path: Path, sql: str, expected_fragment: str
+):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    _assert_blocked_all_modes(conn, db, root, sql, expected_fragment)
+
+
+def test_registered_foreign_relation_and_user_pass_without_bounding(monkeypatch, tmp_path: Path):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+        "status, consent_status, created_at, updated_at) VALUES "
+        "('rel-v2-user', 'jung_openbot', 'v2-only-user', 'participant', 'active', 'granted', "
+        "'2026-12-15T15:00:00+00:00', '2026-12-15T15:00:00+00:00')"
+    )
+    conn.executescript(
+        """
+        CREATE TABLE interiority_experience_events (
+            id INTEGER PRIMARY KEY, experience_id INTEGER, origin_relation_id TEXT,
+            from_state TEXT, to_state TEXT, created_at DATETIME NOT NULL
+        );
+        INSERT INTO interiority_experience_events VALUES (1, 10, 'rel-v2', 'a', 'b', '2026-12-15T15:01:00+00:00');
+        INSERT INTO interiority_experience_events VALUES (2, 10, 'rel-v2-user', 'b', 'c', '2026-12-15T16:00:00+00:00');
+        CREATE TABLE unscoped_foreign_user_log (id INTEGER PRIMARY KEY, user_id TEXT, created_at TEXT);
+        INSERT INTO unscoped_foreign_user_log VALUES (1, 'v2-only-user', '2026-12-15T16:00:00+00:00');
+        """
+    )
+    conn.commit()
+    dry = _run(db, root, apply=False)
+    assert dry["status"] == "dry_run"
+    assert dry["db_provenance"]["sole_relation_attested_total"] == 1
+    assert _run(db, root, apply=True)["status"] == "complete"
+    assert _verify(db, root)["ok"] is True
+
+    # Mismatched user on a foreign relation still aborts.
+    conn.execute("ALTER TABLE interiority_experience_events ADD COLUMN user_id TEXT")
+    conn.execute(
+        "INSERT INTO interiority_experience_events (id, experience_id, origin_relation_id, from_state, to_state, created_at, user_id) "
+        "VALUES (3, 10, 'rel-v2-user', 'c', 'd', '2026-12-16T00:00:00+00:00', 'other-user')"
+    )
+    conn.commit()
+    with pytest.raises(ValueError, match="interiority_experience_events:relation_user_mismatch=1"):
+        _run(db, root, apply=False)
+
+
+def test_exempt_timeless_tables_pass_only_via_exemption_list(monkeypatch, tmp_path: Path):
+    from scripts import legacy_diary_sole_history as sole_history
+
+    assert EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP == frozenset(
+        {"extracted_topics", "user_organization_mapping"}
+    )
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    conn.executescript(
+        """
+        CREATE TABLE extracted_topics (
+            id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, topic TEXT NOT NULL,
+            last_mentioned DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO extracted_topics VALUES (1, 'other-user', 'dream', '2026-12-20 10:00:00');
+        CREATE TABLE user_organization_mapping (
+            id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, org_id TEXT NOT NULL
+        );
+        INSERT INTO user_organization_mapping VALUES (1, 'other-user', 'org-1');
+        """
+    )
+    conn.commit()
+    assert _run(db, root, apply=False)["status"] == "dry_run"
+
+    # Removing the exemption list causes both tables to abort fail-closed.
+    monkeypatch.setattr(sole_history, "EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP", frozenset())
+    with pytest.raises(ValueError) as exc_info:
+        _run(db, root, apply=False)
+    msg = str(exc_info.value)
+    assert "extracted_topics:timestamp_column_missing=1" in msg
+    assert "user_organization_mapping:timestamp_column_missing=1" in msg
+
+    # When user_organization_mapping carries added_at, post-Relation rows still abort.
+    monkeypatch.setattr(
+        sole_history,
+        "EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP",
+        frozenset({"extracted_topics", "user_organization_mapping"}),
+    )
+    conn.executescript(
+        """
+        DROP TABLE user_organization_mapping;
+        CREATE TABLE user_organization_mapping (
+            id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, org_id TEXT NOT NULL, added_at TIMESTAMP
+        );
+        INSERT INTO user_organization_mapping VALUES (1, 'old-user', 'org-1', '2026-04-09 10:00:00');
+        """
+    )
+    conn.commit()
+    assert _run(db, root, apply=False)["status"] == "dry_run"
+    conn.execute("INSERT INTO user_organization_mapping VALUES (2, 'new-user', 'org-1', '2026-12-01 10:00:00')")
+    conn.commit()
+    with pytest.raises(ValueError, match="user_organization_mapping:unregistered_user=1"):
+        _run(db, root, apply=False)
+
+
+def test_full_production_shape_history_yields_71_attested_and_zero_findings(monkeypatch, tmp_path: Path):
+    conn, db, root = _setup(monkeypatch, tmp_path)
+    # Replace rel-owner timestamp with production created_at (2026-09-24T18:29:39+00:00).
+    conn.execute(
+        "UPDATE agent_relations SET created_at = '2026-09-24T18:29:39+00:00', "
+        "updated_at = '2026-09-24T18:29:39+00:00' WHERE relation_id = 'rel-owner'"
+    )
+    conn.execute("DELETE FROM consciousness_loop_phase_results")
+
+    # Pre-Relation legacy rows ending 2026-04-09 across the production tables.
+    conn.executescript(
+        """
+        INSERT INTO agent_development VALUES (1, 'pre-u1', 'jung_v1', NULL, '2026-04-09 10:00:00');
+        INSERT INTO archetype_conflicts (agent_instance, relation_id, timestamp, user_id) VALUES ('jung_v1', NULL, '2026-04-09 10:00:00', 'pre-u1');
+        INSERT INTO conversations (agent_instance, relation_id, timestamp, user_id) VALUES ('', NULL, '2026-04-09 10:00:00', 'pre-u2');
+        INSERT INTO knowledge_gaps (agent_instance, origin_relation_id, created_at, user_id, origin_participant_user_id) VALUES ('jung_v1', NULL, '2026-04-09 10:00:00', 'pre-u1', NULL);
+        INSERT INTO unesco_pilot_data VALUES (1, NULL, '2026-04-09 10:00:00', 'pre-u1');
+        INSERT INTO user_facts (agent_instance, relation_id, first_mentioned_at, user_id) VALUES ('jung_v1', NULL, '2026-04-09 10:00:00', 'pre-u1');
+        INSERT INTO user_patterns (agent_instance, relation_id, first_detected_at, user_id) VALUES ('jung_v1', NULL, '2026-04-09 10:00:00', 'pre-u1');
+        INSERT INTO user_psychometrics (agent_instance, relation_id, last_updated, user_id) VALUES ('jung_v1', NULL, '2026-04-09 10:00:00', 'pre-u1');
+
+        CREATE TABLE detected_fragments (id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT, detected_at TIMESTAMP);
+        INSERT INTO detected_fragments VALUES (1, 'pre-u1', 'jung_v1', '2026-04-09 10:00:00');
+
+        CREATE TABLE proactive_approaches (id INTEGER PRIMARY KEY, user_id TEXT, timestamp DATETIME);
+        INSERT INTO proactive_approaches VALUES (1, 'pre-u1', '2026-04-09 10:00:00');
+
+        CREATE TABLE user_daily_usage (id INTEGER PRIMARY KEY, user_id TEXT, created_at DATETIME, updated_at DATETIME);
+        INSERT INTO user_daily_usage VALUES (1, 'pre-u1', '2026-04-09 09:00:00', '2026-04-09 10:00:00');
+
+        CREATE TABLE user_facts_v2 (id INTEGER PRIMARY KEY, agent_instance TEXT, relation_id TEXT, user_id TEXT, created_at DATETIME);
+        INSERT INTO user_facts_v2 VALUES (1, 'jung_v1', NULL, 'pre-u1', '2026-04-09 10:00:00');
+
+        CREATE TABLE extracted_topics (id INTEGER PRIMARY KEY, user_id TEXT, topic TEXT, last_mentioned DATETIME);
+        INSERT INTO extracted_topics VALUES (1, 'pre-u1', 'topic', '2026-04-09 10:00:00');
+
+        CREATE TABLE user_organization_mapping (id INTEGER PRIMARY KEY, user_id TEXT, org_id TEXT);
+        INSERT INTO user_organization_mapping VALUES (1, 'pre-u1', 'org-1');
+
+        CREATE TABLE interiority_experience_events (
+            id INTEGER PRIMARY KEY, experience_id INTEGER, origin_relation_id TEXT,
+            from_state TEXT, to_state TEXT, reason TEXT, created_at DATETIME NOT NULL
+        );
+        INSERT INTO interiority_experience_events VALUES (1, 1, 'rel-v2', 'a', 'b', 'ok', '2026-12-15T15:00:00+00:00');
+        INSERT INTO interiority_experience_events VALUES (2, 2, 'rel-v2', 'b', 'c', 'ok', '2026-12-25T10:00:00+00:00');
+        """
+    )
+
+    handles = []
+    # 62 loops: 2 on 2026-12-15 post-cutoff + 60 Dec 16-24.
+    conn.execute("INSERT INTO consciousness_loop_phase_results VALUES (2239, 'jung_v1', NULL, '2026-12-15 15:30:00', 'l')")
+    conn.execute("INSERT INTO consciousness_loop_phase_results VALUES (2240, 'jung_v1', NULL, '2026-12-15 19:10:00', 'l')")
+    handles.extend(["loop#2239", "loop#2240"])
+    for idx in range(60):
+        lid = 2302 + idx
+        day = 16 + (idx % 9)
+        conn.execute(
+            "INSERT INTO consciousness_loop_phase_results VALUES (?, 'jung_v1', NULL, ?, 'l')",
+            (lid, f"2026-12-{day:02d} 10:00:00"),
+        )
+        handles.append(f"loop#{lid}")
+
+    # 9 meta rows (Dec 16-24).
+    for mid in (252, 253, 254, 255, 256, 260, 262, 264, 266):
+        day = 16 + (mid % 9)
+        conn.execute(
+            "INSERT INTO agent_meta_consciousness VALUES (?, 'admin-main', 'jung_v1', ?, 'm')",
+            (mid, f"2026-12-{day:02d} 11:00:00"),
+        )
+        handles.append(f"meta#{mid}")
+
+    conn.commit()
+    (root / "timeline.json").write_text(json.dumps([{"source": h} for h in handles]), encoding="utf-8")
+
+    dry = _run(db, root, apply=False)
+    assert dry["status"] == "dry_run"
+    assert dry["db_provenance"]["unverified_rows"] == []
+    assert dry["db_provenance"]["sole_relation_attested_total"] == 71
+    assert dry["db_provenance"]["sole_relation_attested_by_table"] == {
+        "agent_meta_consciousness": 9,
+        "consciousness_loop_phase_results": 62,
+    }
+    assert _run(db, root, apply=True)["status"] == "complete"
+    assert _verify(db, root)["ok"] is True
+
+    # A second canonical Relation created AFTER the 71 rows keeps those 71 valid,
+    # but any new row at/after that second Relation cannot be attested.
+    conn.execute(
+        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+        "status, consent_status, created_at, updated_at) VALUES "
+        "('rel-future', 'jung_v1', 'u-future', 'participant', 'active', 'granted', "
+        "'2026-12-26T00:00:00+00:00', '2026-12-26T00:00:00+00:00')"
+    )
+    conn.commit()
+    assert _verify(db, root)["ok"] is True
+
+    conn.execute("INSERT INTO consciousness_loop_phase_results VALUES (3000, 'jung_v1', NULL, '2026-12-26 00:00:00', 'post-2nd')")
+    handles.append("loop#3000")
+    (root / "timeline.json").write_text(json.dumps([{"source": h} for h in handles]), encoding="utf-8")
+    conn.commit()
+    with pytest.raises(ValueError, match="sole_relation_count_invalid:loop#3000:count=2"):
+        _run(db, root, apply=False)

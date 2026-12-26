@@ -16,10 +16,21 @@ scans:
 Any missing/incompatible history table or column blocks fail-closed. Any row
 relevant to ``canonical_instance`` (exact instance match, blank instance, or
 table without ``agent_instance``) carrying a different non-empty relation or
-user value blocks fail-closed unless fully backed by a registered canonical
-Relation in ``agent_relations`` with valid full timestamps ``>=`` that
-Relation's ``created_at`` (in which case it still bounds attestation strictly
-before the earliest contradictory timestamp).
+user value with activity timestamp ``>=`` the target canonical Relation's
+``created_at`` (or with a missing/invalid timestamp, outside the minimal
+``EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP`` list) blocks fail-closed unless:
+- For tables without ``agent_instance`` (or blank ``agent_instance``), the
+  relation/user belongs to a Relation registered in ``agent_relations`` for
+  another instance (consistent participant and ``>=`` that Relation's
+  ``created_at``).
+- For canonical ownership, the row is fully backed by a registered canonical
+  Relation in ``agent_relations`` with valid full timestamps ``>=`` that
+  Relation's ``created_at`` (in which case it still bounds attestation strictly
+  before the earliest contradictory timestamp).
+
+Contradictory rows with all valid activity timestamps strictly before the
+target canonical Relation's ``created_at`` (and not claiming a registered
+canonical Relation) are treated as pre-Relation history and do not block.
 
 Returns count-only findings (never row content, user IDs, or relation IDs).
 """
@@ -49,6 +60,19 @@ from scripts.legacy_diary_history_specs import HistoryTableSpec
 
 _USER_IDENTITY_COLS = ("user_id", "participant_user_id", "origin_participant_user_id")
 _EXCLUDED_USER_DISCOVERY_TABLES = frozenset({"agent_instances", "agent_relations", "users"})
+
+# Legacy user-level tables with NO activity timestamp column recognized by
+# ``_is_activity_ts_col`` and NO ``agent_instance`` column; never a legacy
+# diary handle source or attestable table. Any other timestamp-less table
+# continues to abort fail-closed.
+EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP = frozenset({
+    # jung_proactive_advanced.py: only has last_mentioned (no *_at / timestamp /
+    # last_updated column) and no agent_instance.
+    "extracted_topics",
+    # Legacy production schema without activity timestamp or agent_instance;
+    # when added_at is present it is still validated against sole_relation_created_at.
+    "user_organization_mapping",
+})
 
 # User-identity columns present on canonical HybridDatabaseManager tables.
 SOLE_REQUIRED_USER_COLS: Dict[str, Tuple[str, ...]] = {
@@ -148,8 +172,11 @@ def _scan_table_history(
     canonical_instance: str,
     canonical_relation_id: str,
     canonical_user_id: str,
+    sole_relation_created_at: Optional[datetime],
     canonical_relations_by_id: Dict[str, Tuple[datetime, str]],
     canonical_relations_by_user: Dict[str, datetime],
+    foreign_relations_by_id: Dict[str, Tuple[datetime, str]],
+    foreign_relations_by_user: Dict[str, datetime],
     parse_ts: Callable[[Any], Optional[datetime]],
 ) -> Tuple[List[str], List[str], Optional[datetime]]:
     if not _table_exists(conn, table):
@@ -260,6 +287,8 @@ def _scan_table_history(
 
         # Validate timestamps on this contradictory row.
         if not activity_ts_cols:
+            if not has_inst_col and table in EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP:
+                continue
             missing_ts += 1
             continue
         row_invalid = False
@@ -285,35 +314,71 @@ def _scan_table_history(
             invalid_ts += 1
             continue
         row_earliest = min(valid_dts)
+        row_latest = max(valid_dts)
 
-        # Check whether the contradictory row is fully backed by a registered
-        # canonical Relation created at or before row_earliest.
+        # Pre-Relation historical rows strictly older than the target canonical
+        # Relation's created_at do not contradict sole-Relation ownership, unless
+        # they explicitly claim a registered canonical Relation ID.
+        has_canonical_rel_ref = any(rv in canonical_relations_by_id for rv in non_empty_rels)
+        if (
+            sole_relation_created_at is not None
+            and row_latest < sole_relation_created_at
+            and not has_canonical_rel_ref
+        ):
+            continue
+
+        # Check whether the contradictory row is backed by a registered
+        # canonical Relation (bounds attestation) or, when agent_instance is
+        # absent/blank, by a registered foreign-instance Relation.
         row_unbounded = False
+        row_matched_canonical = False
+        allow_foreign_rel = not inst_val
         if non_empty_rels:
             for rv in non_empty_rels:
                 rec = canonical_relations_by_id.get(rv)
-                if rec is None:
-                    unreg_rel += 1
-                    row_unbounded = True
+                if rec is not None:
+                    row_matched_canonical = True
+                    rec_dt, rec_user = rec
+                    if any(uv != rec_user for uv in non_empty_users):
+                        rel_user_mismatch += 1
+                        row_unbounded = True
+                    if row_earliest < rec_dt:
+                        predates_rel += 1
+                        row_unbounded = True
                     continue
-                rec_dt, rec_user = rec
-                if any(uv != rec_user for uv in non_empty_users):
-                    rel_user_mismatch += 1
-                    row_unbounded = True
-                if row_earliest < rec_dt:
-                    predates_rel += 1
-                    row_unbounded = True
+                if allow_foreign_rel:
+                    frec = foreign_relations_by_id.get(rv)
+                    if frec is not None:
+                        frec_dt, frec_user = frec
+                        if any(uv != frec_user for uv in non_empty_users):
+                            rel_user_mismatch += 1
+                            row_unbounded = True
+                        if row_earliest < frec_dt:
+                            predates_rel += 1
+                            row_unbounded = True
+                        continue
+                unreg_rel += 1
+                row_unbounded = True
         else:
             for uv in bad_users:
                 earliest_user_rel_dt = canonical_relations_by_user.get(uv)
-                if earliest_user_rel_dt is None:
-                    unreg_user += 1
-                    row_unbounded = True
-                elif row_earliest < earliest_user_rel_dt:
-                    predates_rel += 1
-                    row_unbounded = True
+                if earliest_user_rel_dt is not None:
+                    row_matched_canonical = True
+                    if row_earliest < earliest_user_rel_dt:
+                        predates_rel += 1
+                        row_unbounded = True
+                    continue
+                if allow_foreign_rel:
+                    f_earliest_dt = foreign_relations_by_user.get(uv)
+                    if f_earliest_dt is not None:
+                        if row_earliest < f_earliest_dt:
+                            predates_rel += 1
+                            row_unbounded = True
+                        continue
+                unreg_user += 1
+                row_unbounded = True
 
-        if not row_unbounded:
+        if not row_unbounded and row_matched_canonical:
             if bounded_earliest is None or row_earliest < bounded_earliest:
                 bounded_earliest = row_earliest
 
@@ -342,6 +407,7 @@ def scan_sole_relation_history(
     canonical_user_id: str,
     canonical_relations: Sequence[Any],
     parse_ts: Callable[[Any], Optional[datetime]],
+    foreign_relations: Sequence[Any] = (),
 ) -> SoleRelationHistoryResult:
     """Validate history completeness and detect cross-table ownership contradictions."""
     clean_instance = str(canonical_instance or "").strip()
@@ -357,6 +423,19 @@ def scan_sole_relation_history(
         prev = canonical_relations_by_user.get(rec.participant_user_id)
         if prev is None or rec.created_at < prev:
             canonical_relations_by_user[rec.participant_user_id] = rec.created_at
+
+    target_rec = canonical_relations_by_id.get(clean_relation)
+    sole_relation_created_at = (
+        target_rec[0] if target_rec is not None and target_rec[1] == clean_user else None
+    )
+
+    foreign_relations_by_id: Dict[str, Tuple[datetime, str]] = {}
+    foreign_relations_by_user: Dict[str, datetime] = {}
+    for frec in foreign_relations:
+        foreign_relations_by_id[frec.relation_id] = (frec.created_at, frec.participant_user_id)
+        fprev = foreign_relations_by_user.get(frec.participant_user_id)
+        if fprev is None or frec.created_at < fprev:
+            foreign_relations_by_user[frec.participant_user_id] = frec.created_at
 
     target_specs, group_errors = _resolve_target_specs(conn)
     for name in _discover_user_tables(conn, exclude=set(target_specs)):
@@ -375,8 +454,11 @@ def scan_sole_relation_history(
             canonical_instance=clean_instance,
             canonical_relation_id=clean_relation,
             canonical_user_id=clean_user,
+            sole_relation_created_at=sole_relation_created_at,
             canonical_relations_by_id=canonical_relations_by_id,
             canonical_relations_by_user=canonical_relations_by_user,
+            foreign_relations_by_id=foreign_relations_by_id,
+            foreign_relations_by_user=foreign_relations_by_user,
             parse_ts=parse_ts,
         )
         schema_errors.extend(t_schema)
@@ -394,6 +476,7 @@ def scan_sole_relation_history(
 
 
 __all__ = [
+    "EXEMPT_SOLE_HISTORY_NO_ACTIVITY_TIMESTAMP",
     "SOLE_REQUIRED_USER_COLS",
     "SoleRelationHistoryResult",
     "scan_sole_relation_history",
