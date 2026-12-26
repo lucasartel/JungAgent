@@ -274,14 +274,17 @@ def find_matching_timeline_backup(
     *,
     payload_bytes: bytes,
     live_dest_hash: str,
+    require_existing: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Recover an existing pre-migration backup matching ``live_dest_hash``.
 
     Returns the reconstructed ``merge_details`` dict when a unique valid backup
     in ``dest_dir`` produces ``live_dest_hash`` when merged with ``payload_bytes``.
-    Returns ``None`` when no ``timeline.pre_migration.*.json`` files exist.
-    Raises ``ValueError`` (fail-closed) if backups exist but are corrupt,
-    mismatched, or ambiguous.
+    Returns ``None`` when no ``timeline.pre_migration.*.json`` files exist and
+    ``require_existing`` is False.
+    Raises ``ValueError`` (fail-closed) when ``require_existing`` is True and
+    no backup exists, or when backups exist but are corrupt, mismatched, or
+    ambiguous.
     """
     candidates = sorted(
         entry
@@ -289,6 +292,8 @@ def find_matching_timeline_backup(
         if _TIMELINE_BACKUP_RE.fullmatch(entry.name)
     )
     if not candidates:
+        if require_existing:
+            raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
         return None
     matches: List[Dict[str, Any]] = []
     for cand in candidates:

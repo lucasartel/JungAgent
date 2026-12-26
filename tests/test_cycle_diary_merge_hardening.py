@@ -663,3 +663,231 @@ def test_validate_manifest_rejects_invalid_pending_timeline_merge(
         assert "manifest_merge_without_flag:timeline.json" in ver2["manifest_errors"]
     finally:
         db.conn.close()
+
+
+def test_concurrent_common_migration_first_blocks_update_timeline_and_preserves_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _, root, dest_dir = _setup_env(tmp_path, monkeypatch)
+    try:
+        # Common migration without merge flag creating a fresh destination diary.
+        for name in ("profile.md", "profile_meta.json", "timeline.json"):
+            (dest_dir / name).unlink()
+        diary = _make_diary(db, root)
+        mig_in_lock = threading.Event()
+        errors: list[BaseException] = []
+        timings: dict[str, float] = {}
+        orig_write_bytes = mod._write_bytes_no_overwrite
+
+        def _paused_write_bytes(data: bytes, destination: Path) -> bool:
+            created = orig_write_bytes(data, destination)
+            if destination == dest_dir / "timeline.json":
+                mig_in_lock.set()
+                time.sleep(0.2)
+                timings["migration_releasing_lock"] = time.monotonic()
+            return created
+
+        monkeypatch.setattr(mod, "_write_bytes_no_overwrite", _paused_write_bytes)
+
+        def _run_migration() -> None:
+            try:
+                report = migrate_legacy_agent_diary(
+                    db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                    apply=True, confirm_legacy_owner=True, merge_existing_destination=False,
+                )
+                assert report["status"] == "complete"
+                assert report["totals"]["conflict"] == 0
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def _run_writer() -> None:
+            try:
+                assert mig_in_lock.wait(timeout=5)
+                diary.update_timeline(_runtime_snapshot("2026-12-26", 303, "Runtime Apos Comum"))
+                timings["writer_done"] = time.monotonic()
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        t_mig = threading.Thread(target=_run_migration)
+        t_writer = threading.Thread(target=_run_writer)
+        t_mig.start()
+        t_writer.start()
+        t_mig.join(timeout=10)
+        t_writer.join(timeout=10)
+        assert not errors, f"unexpected thread errors: {errors}"
+        assert timings["writer_done"] >= timings["migration_releasing_lock"]
+
+        final_events = json.loads((dest_dir / "timeline.json").read_text(encoding="utf-8"))
+        titles = [ev["title"] for ev in final_events]
+        assert "Legado" in titles
+        assert "Runtime Apos Comum" in titles
+    finally:
+        db.conn.close()
+
+
+def test_concurrent_update_timeline_first_blocks_common_migration_without_overwriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _, root, dest_dir = _setup_env(tmp_path, monkeypatch)
+    try:
+        # Common migration without merge flag racing against a writer creating timeline.json.
+        for name in ("profile.md", "profile_meta.json", "timeline.json"):
+            (dest_dir / name).unlink()
+        diary = _make_diary(db, root)
+        writer_in_lock = threading.Event()
+        errors: list[BaseException] = []
+        timings: dict[str, float] = {}
+        report_holder: dict[str, dict] = {}
+        orig_atomic = diary_mod._write_timeline_atomic
+
+        def _paused_writer_atomic(timeline_path: Path, payload: bytes) -> None:
+            writer_in_lock.set()
+            time.sleep(0.2)
+            timings["writer_done"] = time.monotonic()
+            orig_atomic(timeline_path, payload)
+
+        monkeypatch.setattr(diary_mod, "_write_timeline_atomic", _paused_writer_atomic)
+
+        def _run_writer() -> None:
+            try:
+                diary.update_timeline(_runtime_snapshot("2026-12-26", 404, "Runtime Antes Comum"))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def _run_migration() -> None:
+            try:
+                assert writer_in_lock.wait(timeout=5)
+                report_holder["report"] = migrate_legacy_agent_diary(
+                    db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                    apply=True, confirm_legacy_owner=True, merge_existing_destination=False,
+                )
+                timings["migration_done"] = time.monotonic()
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        t_writer = threading.Thread(target=_run_writer)
+        t_mig = threading.Thread(target=_run_migration)
+        t_writer.start()
+        t_mig.start()
+        t_writer.join(timeout=10)
+        t_mig.join(timeout=10)
+        assert not errors, f"unexpected thread errors: {errors}"
+        assert timings["migration_done"] >= timings["writer_done"]
+
+        report = report_holder["report"]
+        assert report["status"] == "conflict"
+        assert report["totals"]["conflict"] == 1
+        final_events = json.loads((dest_dir / "timeline.json").read_text(encoding="utf-8"))
+        titles = [ev["title"] for ev in final_events]
+        assert "Runtime Antes Comum" in titles
+        assert "Legado" not in titles
+    finally:
+        db.conn.close()
+
+
+def test_resume_legacy_manifest_without_pending_and_missing_backup_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _, root, dest_dir = _setup_env(tmp_path, monkeypatch)
+    try:
+        real_write_json = mod.write_json_atomic
+        calls = {"n": 0}
+
+        def _crash_after_replace(path: Path, payload: dict) -> None:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("crash_after_replace")
+            return real_write_json(path, payload)
+
+        monkeypatch.setattr(mod, "write_json_atomic", _crash_after_replace)
+        with pytest.raises(RuntimeError, match="crash_after_replace"):
+            migrate_legacy_agent_diary(
+                db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                apply=True, confirm_legacy_owner=True, merge_existing_destination=True,
+            )
+        monkeypatch.setattr(mod, "write_json_atomic", real_write_json)
+
+        # Simulate old in_progress manifest without pending_timeline_merge and missing backup.
+        mpath = root / MANIFEST_FILENAME
+        mid = json.loads(mpath.read_text(encoding="utf-8"))
+        mid.pop("pending_timeline_merge", None)
+        real_write_json(mpath, mid)
+        for backup in dest_dir.glob("timeline.pre_migration.*.json"):
+            backup.unlink()
+
+        # Dry-run must block without fabricating a backup.
+        with pytest.raises(ValueError, match=r"^legacy_diary_merge_resume_backup_unavailable:timeline\.json$"):
+            migrate_legacy_agent_diary(
+                db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                apply=False, confirm_legacy_owner=True, merge_existing_destination=True,
+            )
+        assert list(dest_dir.glob("timeline.pre_migration.*.json")) == []
+
+        # Resume apply must block without fabricating a backup or completing manifest.
+        with pytest.raises(ValueError, match=r"^legacy_diary_merge_resume_backup_unavailable:timeline\.json$"):
+            migrate_legacy_agent_diary(
+                db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                apply=True, confirm_legacy_owner=True, merge_existing_destination=True,
+            )
+        assert list(dest_dir.glob("timeline.pre_migration.*.json")) == []
+        assert json.loads(mpath.read_text(encoding="utf-8"))["status"] == "in_progress"
+
+        # Verify must fail while backup is missing and manifest is still in_progress.
+        ver = verify_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main"
+        )
+        assert ver["ok"] is False
+        assert ver["manifest_status"] == "in_progress"
+    finally:
+        db.conn.close()
+
+
+def test_apply_and_verify_block_when_completed_merge_backup_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _, root, dest_dir = _setup_env(tmp_path, monkeypatch)
+    try:
+        report = migrate_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+            apply=True, confirm_legacy_owner=True, merge_existing_destination=True,
+        )
+        assert report["status"] == "complete"
+        for backup in dest_dir.glob("timeline.pre_migration.*.json"):
+            backup.unlink()
+
+        # Verify fails when backup is missing.
+        ver = verify_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main"
+        )
+        assert ver["ok"] is False
+        assert "timeline.json" in ver["mismatches"]
+
+        # Re-apply with intact merge_details blocks without fabricating backup.
+        with pytest.raises(ValueError, match=r"^legacy_diary_merge_resume_backup_unavailable:timeline\.json$"):
+            migrate_legacy_agent_diary(
+                db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                apply=True, confirm_legacy_owner=True, merge_existing_destination=True,
+            )
+        assert list(dest_dir.glob("timeline.pre_migration.*.json")) == []
+
+        # Re-apply with missing merge_details on a timeline_union entry also blocks without fabricating backup.
+        mpath = root / MANIFEST_FILENAME
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        for entry in manifest["files"]:
+            if entry["rel_path"] == "timeline.json":
+                entry.pop("merge_details", None)
+        mpath.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"^legacy_diary_merge_resume_backup_unavailable:timeline\.json$"):
+            migrate_legacy_agent_diary(
+                db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main",
+                apply=True, confirm_legacy_owner=True, merge_existing_destination=True,
+            )
+        assert list(dest_dir.glob("timeline.pre_migration.*.json")) == []
+
+        ver_after = verify_legacy_agent_diary(
+            db, root, instance="jung_v1", relation_id="rel-owner", user_id="admin-main"
+        )
+        assert ver_after["ok"] is False
+        assert "timeline.json" in ver_after["mismatches"]
+    finally:
+        db.conn.close()
