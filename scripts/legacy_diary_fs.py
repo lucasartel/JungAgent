@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from scripts.legacy_diary_attest import validate_attestation_record
+from scripts.legacy_diary_sole_relation import validate_sole_relation_record
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +284,17 @@ def validate_manifest_integrity(
                 expected_instance=str(existing.get("agent_instance") or "").strip() or None,
             )
         )
+    if "sole_relation_attestation" in existing:
+        if "pre_multiinstance_attestation" not in existing:
+            errors.append("manifest_sole_relation_without_pre_multiinstance")
+        errors.extend(
+            validate_sole_relation_record(
+                existing.get("sole_relation_attestation"),
+                expected_instance=str(existing.get("agent_instance") or "").strip() or None,
+                expected_relation_id=str(existing.get("relation_id") or "").strip() or None,
+                expected_user_id=str(existing.get("participant_user_id") or "").strip() or None,
+            )
+        )
     return files_map, omissions_map, omitted_set, errors
 
 
@@ -370,6 +382,7 @@ def build_manifest_payload(
     conflicting_sources_omitted: Optional[List[str]] = None,
     omissions: Optional[List[Dict[str, Any]]] = None,
     pre_multiinstance_attestation: Optional[Dict[str, Any]] = None,
+    sole_relation_attestation: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "schema_version": 1,
@@ -390,4 +403,6 @@ def build_manifest_payload(
         payload["omissions"] = list(omissions or [])
     if pre_multiinstance_attestation is not None:
         payload["pre_multiinstance_attestation"] = dict(pre_multiinstance_attestation)
+    if sole_relation_attestation is not None:
+        payload["sole_relation_attestation"] = dict(sole_relation_attestation)
     return payload
