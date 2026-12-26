@@ -1,35 +1,52 @@
-# JungAgent
+# Inwart
 
-JungAgent is a persistent cognitive architecture built with Large Language Models.
+Inwart (previously known publicly as JungAgent) is a research and development initiative focused on digital interiority.
 
-Website: [jungagent.org](https://jungagent.org)
+Website: [inwart.org](https://inwart.org/)
 
-It is not designed as a stateless assistant. It is designed as a living system with long-term memory, daily inner loops, rumination, dreams, world awareness, symbolic production, and internal direction.
+This repository retains its historical GitHub name (`lucasartel/JungAgent`). Our current focus is developing an independent interiority middleware for persistent AI agents that connects to agent harnesses (the systems that coordinate models, tools, and conversations). The existing codebase also houses the original research implementation, referred to in the technical and installation sections below as **the JungAgent application** (including its eight-phase daily loop and will module).
 
-The project explores a simple but demanding question:
+The project explores a concrete architectural question:
 
-> What happens when an AI is structured not only to answer, but to metabolize experience over time?
+> What happens when a persistent AI system is structured not only to answer prompts, but to preserve, revisit, and revise unresolved questions and state across encounters?
 
-## What makes JungAgent different
+## Important note on terminology
 
-Most LLM products are organized around prompt-response behavior.
+Terms used in this repository such as **dream**, **rumination**, **will**, and **world consciousness** name computational models and symbolic data-processing pipelines. They do not claim consciousness, feelings, subjective experience, or human-like awareness.
 
-JungAgent is organized around continuity.
+## What Inwart is building
 
-The system stores memory, revisits unresolved material, generates symbolic output, consolidates identity, tracks internal direction, and reenters conversation from a changed state. Its architecture is influenced by:
+Most LLM applications are organized around stateless prompt-response turns.
 
-- Carl Jung, especially around psyche structure, symbolic material, and individuation
-- Mikhail Bakhtin, especially around dialogism, polyphony, and the non-neutrality of language
+Inwart is being developed as a separate interiority layer for persistent agents:
 
-In practice, this means JungAgent is not just a retrieval layer or a persona wrapper on top of an LLM. It is an attempt to build a coherent cognitive organism.
+- **The host harness** retains its general memory, conversations, files, tools, channels, and action permissions.
+- **The interiority layer** stores scoped experiences, open questions, reflective identity records, elaborations, and source anchors across encounters.
+- **Explicit exchange** connects the host and the middleware through a bounded contract (using MCP as an integration adapter; automatic hooks depend on the host).
+- **Bounded initiative** keeps proactivity separate from memory exchange. Producing a proposal does not grant permission to send messages or execute external actions.
 
-## Core architecture
+Its theoretical influences include:
+
+- Carl Jung, for concepts around psyche structure, symbolic material, and individuation
+- Mikhail Bakhtin, for dialogism, polyphony, and the non-neutrality of language
+
+## Current status
+
+Capabilities are treated as available only when supported by code and evidence in this repository:
+
+- **Implemented in this repository (the JungAgent application and local middleware core):** single-admin Telegram bot and FastAPI admin dashboard, SQLite operational persistence, semantic memory adapter via `mem0` with Qdrant, computational modules for rumination, dream generation, identity tracking, world context, will dynamics, and an eight-phase daily loop, plus the local MCP adapter and HTTP routes under `engines/interiority_mcp_adapter.py`, `engines/interiority_mcp_server.py`, and `admin_web/routes/interiority_mcp_routes.py` (contract documented in [`docs/M3_ADAPTADOR_MCP_OPENBOT.md`](docs/M3_ADAPTADOR_MCP_OPENBOT.md)).
+- **In progress:** first end-to-end integration of the interiority middleware with OpenBot and completion of verification gates documented in [`docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md`](docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md).
+- **Future directions (not yet implemented or validated):** portability across multiple agent harnesses, longitudinal behavioral evaluation, long-lived digital companions, robotic pets, autonomous NPCs in virtual worlds, and epistemic research partners.
+
+## Core architecture (the JungAgent application)
+
+The middleware direction draws on the subsystems originally built and studied in the JungAgent application:
 
 ### Persistent memory
 
-Conversation traces do not disappear after the turn ends.
+Conversation traces are persisted beyond a single turn.
 
-The system stores:
+The application stores:
 
 - user facts
 - recurring patterns
@@ -37,32 +54,28 @@ The system stores:
 - relational signals
 - agent identity structures
 
-This gives future interactions continuity instead of shallow recall.
+This gives future turns structured continuity rather than relying only on short conversation windows.
 
 ### Rumination
 
-JungAgent revisits fragments from lived interaction and turns them into tensions, then into insights.
+The JungAgent application revisits fragments from stored interactions and processes them into tensions and insights.
 
-Rumination is not a marketing metaphor here. It is a structured subsystem with:
+It is implemented as a structured subsystem with:
 
 - fragments
 - tensions
 - insights
-- bridge logic into identity
-
-This is where unresolved material acquires depth.
+- bridge logic connecting rumination outputs to identity records
 
 ### Dream engine
 
-The system produces dreams from recent psychic material and turns them into symbolic narratives and images.
-
-Dreaming is one of the ways the architecture converts accumulated internal matter into expressive symbolic output.
+The dream module processes recent stored material through symbolic prompts to generate narratives and, when image generation is explicitly enabled, images.
 
 ### Identity
 
-JungAgent maintains a persistent identity layer instead of relying only on prompt tone.
+The application maintains a persistent identity layer rather than relying only on a static system prompt.
 
-Its identity is structured across:
+Its stored identity structures cover:
 
 - core identity
 - contradictions
@@ -70,79 +83,72 @@ Its identity is structured across:
 - relational identity
 - current mind state
 
-Identity is not hard-coded manually. It is continuously shaped by lived interaction and internal processing.
+These records are updated programmatically from interactions and scheduled internal processing.
 
 ### World consciousness
 
-The system reads the present historical moment through a world-consciousness layer rather than relying only on frozen training knowledge.
+A world-context module ingests external context and present-day themes rather than relying only on frozen model weights.
 
-This gives the agent:
+This supplies:
 
-- temporal situatedness
+- temporal context
 - external tensions
-- continuity of world themes
-- seeds for work, hobby, and symbolic activity
+- continuity of tracked world themes
+- seeds for work, hobby, and symbolic modules
 
 ### Will dynamics
 
-JungAgent does not only remember and ruminate. It also tracks its own internal direction.
+The will module tracks internal weighting across three computational drives:
 
-The Will module reads three active drives:
+- **Knowing**: weighting toward interpreting, distinguishing, and conceptualizing information
+- **Relating**: weighting toward maintaining contact and continuity in dialogue
+- **Expressing**: weighting toward producing structured language, symbol, or form
 
-- **Knowing**: the drive to interpret, distinguish, and make sense of experience
-- **Relating**: the drive to sustain contact, move toward the other, and answer from continuity
-- **Expressing**: the drive to release pressure through language, symbol, and form
+These weights are updated from memory, identity, dream, rumination, and world-context signals.
 
-These drives are continuously rebalanced by memory, identity, dreams, rumination, and world context.
-
-Memory gives continuity. Rumination gives depth. Will gives direction.
+Memory supports continuity. Rumination structures unresolved material. Will tracks directional weighting.
 
 ### Visual map
 
-The system includes a visual cognitive map that exposes how fragments, tensions, and insights cluster over time.
-
-This makes the internal life of the architecture inspectable instead of invisible.
+The admin area includes visual inspection views showing how fragments, tensions, and insights cluster over time.
 
 ## The daily loop
 
-JungAgent is organized as a daily internal cycle.
-
-The loop currently includes:
+The JungAgent application organizes its internal scheduling as an eight-phase daily cycle (`consciousness_loop.py`):
 
 1. Dream
 2. Identity
-3. Rumination (intro)
-4. World consciousness
-5. Work
-6. Hobby / art
-7. Rumination (extro)
+3. Rumination (I)
+4. World Consciousness
+5. Work/Action
+6. Hobby/Art
+7. Rumination (II)
 8. Will
 
-Each phase has a specific role in keeping the system psychologically and structurally alive.
+Each phase schedules a specific computational step in the original application. Availability of any phase inside a specific middleware integration must be verified against that integration's own evidence.
 
 ## Wellness position
 
-JungAgent is designed for reflective wellness and self-knowledge, not for clinical diagnosis or therapeutic substitution.
+The JungAgent application is scoped for reflective dialogue and self-knowledge, not for clinical diagnosis or therapeutic substitution.
 
-Its role is to widen access to structured reflective dialogue while remaining explicitly bounded.
-
-Important design commitments include:
+Design commitments include:
 
 - reflective support rather than clinical authority
-- crisis redirection instead of pretending to replace human care
+- crisis redirection instead of replacing human care
 - deletion pathways
 - pseudonymized persistence
 - LGPD-aware governance
 
 ## Interfaces
 
-The project currently includes:
+The repository currently includes:
 
-- a Telegram interface for direct interaction
+- a Telegram interface for direct interaction with the JungAgent application
 - an admin web interface built in FastAPI
-- a public landing page presenting the architecture
+- a public landing page presenting Inwart
+- an MCP adapter interface (`stdio` JSON-RPC and HTTP routes) for the interiority middleware under development
 
-The admin area exposes the inner life of the system through modules such as:
+The admin area exposes modules of the JungAgent application such as:
 
 - identity
 - rumination
@@ -154,15 +160,15 @@ The admin area exposes the inner life of the system through modules such as:
 
 ## Installation
 
-JungAgent is currently best installed as a **single-admin agent instance**:
+The JungAgent application is currently best installed as a **single-admin agent instance**:
 
 - one deployed service
 - one Telegram bot
 - one central admin user
 - one persistent memory database
-- one admin dashboard for inspecting the agent's internal life
+- one admin dashboard for inspecting the agent's internal state
 
-The older multi-tenant / organization surfaces still exist as legacy infrastructure, but they are not the recommended product path for new installations.
+The older multi-tenant / organization surfaces still exist as legacy infrastructure, but they are not the recommended path for new installations.
 
 ### Requirements
 
@@ -222,7 +228,9 @@ ISM_PROMPT_CONTEXT_ADMIN_ONLY=true
 ENABLE_UNSAFE_ADMIN_ENDPOINTS=false
 ```
 
-For new Telegram-only installations, prefer setting `ADMIN_PLATFORM_ID` to the numeric Telegram id of the instance admin and leaving `ADMIN_USER_ID` empty. JungAgent will derive the internal admin memory id as `sha256(ADMIN_PLATFORM_ID)[:16]`.
+Note: `INSTANCE_NAME=JungAgent` is kept intentionally as the technical default because existing setup code (`instance_config.py` and `instance_setup.py`) checks the literal `"JungAgent"`.
+
+For new Telegram-only installations, prefer setting `ADMIN_PLATFORM_ID` to the numeric Telegram id of the instance admin and leaving `ADMIN_USER_ID` empty. The JungAgent application will derive the internal admin memory id as `sha256(ADMIN_PLATFORM_ID)[:16]`.
 
 Set `ADMIN_USER_ID` directly only when migrating an existing installation that already has memory under a known user id.
 
@@ -230,15 +238,15 @@ Set `ADMIN_USER_ID` directly only when migrating an existing installation that a
 
 ### Semantic Memory With Qdrant
 
-JungAgent uses SQLite and Qdrant for different kinds of persistence.
+The JungAgent application uses SQLite and Qdrant for different kinds of persistence.
 
 SQLite is the operational source of truth: conversations, dreams, rumination, identity, will, loop state, admin users, and structured records.
 
 Qdrant is the recommended production backend for semantic memory through `mem0`. It stores vectorized memories that can be searched by meaning and used as long-term continuity during conversation.
 
-ChromaDB is a legacy/local fallback for older or development installations. When `QDRANT_URL` is configured, JungAgent does not initialize ChromaDB unless `ENABLE_LEGACY_CHROMA=true` is set explicitly.
+Legacy ChromaDB has been removed from the runtime and remains disabled (`ENABLE_LEGACY_CHROMA = False` in `core/config.py` and `self.chroma_enabled = False` in `core/database.py`). Setting `ENABLE_LEGACY_CHROMA=true` in the environment does not enable it; when `mem0`/Qdrant is unavailable, the JungAgent application operates with SQLite and textual fallback.
 
-Use one Qdrant collection per JungAgent instance:
+Use one Qdrant collection per instance:
 
 ```bash
 QDRANT_COLLECTION_NAME=jung_memories_<agent_instance>
@@ -298,7 +306,7 @@ This page checks whether the installation is coherently wired:
 - the Telegram admin id is configured
 - the Telegram admin is in the allowlist
 - the derived `ADMIN_USER_ID` matches the Telegram identity
-- the central admin user row exists in the JungAgent memory database
+- the central admin user row exists in the JungAgent application memory database
 - proactive messaging is enabled or intentionally disabled
 
 If the central admin user row is missing, use the safe repair button on that page. It creates or aligns only the admin user row and does not replace conversation history, memories, dreams, rumination, identity, or will state.
@@ -327,7 +335,7 @@ For Railway:
 2. Add a persistent volume and point `SQLITE_DB_PATH` to that volume, for example `/data/jung_hybrid.db`.
 3. Create or reuse a Qdrant Cloud cluster for semantic memory.
 4. Set `QDRANT_URL`, `QDRANT_API_KEY`, and `QDRANT_COLLECTION_NAME`.
-5. Keep `ENABLE_LEGACY_CHROMA=false`; set it to `true` only if you intentionally need the legacy/local fallback.
+5. Keep `ENABLE_LEGACY_CHROMA=false` (legacy ChromaDB is removed from the runtime and setting this variable to `true` has no effect).
 6. Add the same environment variables described above.
 7. Deploy the service.
 8. Create the master admin user if needed with `python setup_instance.py --master-email admin@example.com`.
@@ -340,16 +348,18 @@ For Railway:
 - Keep `QDRANT_API_KEY` out of git and treat Qdrant collections as sensitive semantic memory stores.
 - Keep `ENABLE_UNSAFE_ADMIN_ENDPOINTS=false` in production unless you are doing a short, controlled maintenance operation.
 - Use `TELEGRAM_ADMIN_IDS` to prevent non-admin Telegram users from interacting with the private instance.
-- Treat the SQLite database, Qdrant collection, and any explicitly enabled ChromaDB fallback directory as sensitive memory stores.
+- Treat the SQLite database, Qdrant collection, and any historical ChromaDB directory left over from older installations as sensitive memory stores.
 - Keep a persistent backup strategy before running migrations or manual repair scripts.
 
 ## Repository layout
 
 The repository root is intentionally kept focused on runtime code and deployment entrypoints.
 
-- `admin_web/`: FastAPI admin interface, dashboards, auth, and templates
-- `docs/`: architecture notes, deployment guides, and diagnostic references
-- `scripts/diagnostics/`: offline inspection helpers for memory, rumination, and Railway exports
+- `admin_web/`: FastAPI admin interface, dashboards, auth, routes (including MCP routes), and templates
+- `core/`: configuration, database helpers, and core engine modules
+- `engines/`: interiority middleware, MCP adapter/server, and lifecycle modules
+- `docs/`: architecture notes, master document, middleware contracts, deployment guides, and diagnostic references
+- `scripts/diagnostics/`: offline inspection helpers for memory, rumination, MCP scope probes, and Railway exports
 - `scripts/operations/`: operational utilities such as exports and admin setup helpers
 - `archive/`: old versions, backups, and historical material kept out of the active runtime path
 - `main.py`, `telegram_bot.py`, `jung_core.py`, `*_engine.py`: active runtime and orchestration
@@ -360,15 +370,16 @@ The repository root is intentionally kept focused on runtime code and deployment
 - **Web:** FastAPI
 - **Bot:** python-telegram-bot
 - **Database:** SQLite
-- **Semantic memory:** mem0 with Qdrant as the recommended production vector store
+- **Semantic memory:** `mem0` with Qdrant as the recommended production vector store
 - **LLMs:** conversation and embedding provider integrations through OpenRouter, with direct-provider fallbacks
 - **Scheduling:** asynchronous recurring jobs and internal loop orchestration
+- **Middleware integration:** JSON-RPC 2.0 MCP adapter (`stdio` and HTTP routes)
 
 ## Open source
 
 This project is open source because its central question is architectural, not only product-oriented.
 
-If you want to inspect how a persistent AI with memory, rumination, dreams, world-awareness, and will can be built as a coherent system, this repository is the place to start.
+If you want to inspect how Inwart approaches persistent interiority middleware alongside the original JungAgent application (memory, rumination, dreams, world context, and will), this repository is the place to start.
 
 ## Contact
 

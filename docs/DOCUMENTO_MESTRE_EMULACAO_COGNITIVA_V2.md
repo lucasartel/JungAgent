@@ -1,4 +1,6 @@
-# Documento Mestre: JungAgent - Laboratorio de Emulacao Cognitiva
+# Documento Mestre: Inwart - Laboratorio de Emulacao Cognitiva
+
+Inwart (nome público; anteriormente JungAgent)
 
 **Versao 4.0 - Middleware de interioridade para agentes persistentes - Dezembro 2026**
 
