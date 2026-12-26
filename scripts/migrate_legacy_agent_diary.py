@@ -71,13 +71,23 @@ from scripts.legacy_diary_fs import (
     check_manifest_claim,
     copy_file_no_overwrite as _copy_file_no_overwrite,
     create_manifest_exclusive,
+    file_sha256_and_size,
     load_existing_manifest,
     manifest_path,
     migration_lock,
     read_legacy_snapshots,
+    read_regular_file_bytes,
     sha256_file,
     write_bytes_no_overwrite as _write_bytes_no_overwrite,
     write_json_atomic,
+)
+from scripts.legacy_diary_merge import (
+    LEGACY_SIDECAR_NAMES,
+    MERGE_MODE_PRESERVE_DEST,
+    MERGE_MODE_TIMELINE_UNION,
+    atomic_write_timeline_with_cas,
+    merge_details_from_plan,
+    plan_timeline_merge,
 )
 from scripts.legacy_diary_sanitize import (
     SanitizedFile,
@@ -261,11 +271,154 @@ def _provenance_gaps(provenance: Dict[str, Any]) -> List[str]:
     return gaps
 
 
+def _manifest_materially_equal(existing: Dict[str, Any], candidate: Dict[str, Any]) -> bool:
+    """Return True when rewriting the manifest would change no durable facts."""
+    ignore_top = {"updated_at", "files"}
+    if {k: v for k, v in existing.items() if k not in ignore_top} != {
+        k: v for k, v in candidate.items() if k not in ignore_top
+    }:
+        return False
+    old_files = existing.get("files")
+    new_files = candidate.get("files")
+    if not isinstance(old_files, list) or not isinstance(new_files, list) or len(old_files) != len(new_files):
+        return False
+    ignore_entry = {"status", "copied_at"}
+    for old_item, new_item in zip(old_files, new_files):
+        if not isinstance(old_item, dict) or not isinstance(new_item, dict):
+            return False
+        if {k: v for k, v in old_item.items() if k not in ignore_entry} != {
+            k: v for k, v in new_item.items() if k not in ignore_entry
+        }:
+            return False
+    return True
+
+
+def _handle_existing_merge(
+    *,
+    rel_path: str,
+    destination: Path,
+    dest_dir: Path,
+    root: Path,
+    dest_hash: str,
+    payload_bytes: bytes,
+    expected_hash: str,
+    previous_entry: Dict[str, Any],
+    record: Dict[str, Any],
+    apply: bool,
+    totals: Dict[str, int],
+) -> None:
+    if rel_path == "timeline.json":
+        dest_bytes = read_regular_file_bytes(destination)
+        dest_before_hash = sha256_file(destination)
+        plan = plan_timeline_merge(payload_bytes, dest_bytes)
+        if plan["dest_before_sha256"] != dest_before_hash:
+            raise ValueError("legacy_diary_merge_cas_mismatch:timeline.json")
+        details = merge_details_from_plan(plan)
+        if not plan["changed"]:
+            record["sha256"] = dest_before_hash
+            record["bytes"] = len(dest_bytes)
+            record["status"] = "identical"
+            if (
+                previous_entry.get("merge_mode") == MERGE_MODE_TIMELINE_UNION
+                and isinstance(previous_entry.get("merge_details"), dict)
+                and previous_entry["merge_details"].get("dest_after_sha256") == dest_before_hash
+            ):
+                record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
+                record["merge_details"] = dict(previous_entry["merge_details"])
+            else:
+                record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
+                record["merge_details"] = details
+                if apply:
+                    backup_path = dest_dir / plan["backup_rel_path"]
+                    assert_no_symlink_in_path(backup_path, root)
+                    assert_within(backup_path, dest_dir, "legacy_diary_destination_outside_relation")
+                    if backup_path.exists() or backup_path.is_symlink():
+                        if sha256_file(backup_path) != dest_before_hash:
+                            raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
+                    else:
+                        created = _write_bytes_no_overwrite(dest_bytes, backup_path)
+                        if not created and sha256_file(backup_path) != dest_before_hash:
+                            raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
+            totals["identical"] += 1
+            return
+        record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
+        record["merge_details"] = details
+        record["sha256"] = plan["dest_after_sha256"]
+        record["bytes"] = plan["merged_size"]
+        if apply:
+            backup_path = dest_dir / plan["backup_rel_path"]
+            atomic_write_timeline_with_cas(
+                destination,
+                plan["merged_bytes"],
+                expected_dest_sha256=plan["dest_before_sha256"],
+                backup_path=backup_path,
+                backup_bytes=dest_bytes,
+                root=root,
+                dest_dir=dest_dir,
+            )
+            record["status"] = "merged"
+            totals["merged"] += 1
+        else:
+            record["status"] = "would_merge"
+            totals["would_merge"] += 1
+        return
+
+    sidecar_rel = LEGACY_SIDECAR_NAMES.get(rel_path)
+    if sidecar_rel is None:
+        record["status"], record["destination_sha256"] = "conflict", dest_hash
+        totals["conflict"] += 1
+        return
+
+    _, dest_size = file_sha256_and_size(destination)
+    sidecar_path = dest_dir / sidecar_rel
+    assert_no_symlink_in_path(sidecar_path, root)
+    assert_within(sidecar_path, dest_dir, "legacy_diary_destination_outside_relation")
+    record.update({
+        "sha256": dest_hash,
+        "bytes": dest_size,
+        "destination_sha256": dest_hash,
+        "merge_mode": MERGE_MODE_PRESERVE_DEST,
+        "legacy_sha256": expected_hash,
+        "legacy_bytes": len(payload_bytes),
+        "legacy_sidecar_rel_path": sidecar_rel,
+        "legacy_sidecar_path": str(sidecar_path),
+        "legacy_sidecar_sha256": expected_hash,
+    })
+    if sidecar_path.exists() or sidecar_path.is_symlink():
+        sidecar_hash, _ = file_sha256_and_size(sidecar_path)
+        if sidecar_hash == expected_hash:
+            record["status"] = "identical"
+            totals["identical"] += 1
+        else:
+            record["status"] = "conflict"
+            record["legacy_sidecar_sha256"] = sidecar_hash
+            totals["conflict"] += 1
+        return
+    if apply:
+        created = _write_bytes_no_overwrite(payload_bytes, sidecar_path)
+        if created:
+            record["status"] = "preserved_dest"
+            totals["preserved_dest"] += 1
+        else:
+            sidecar_hash, _ = file_sha256_and_size(sidecar_path)
+            if sidecar_hash == expected_hash:
+                record["status"] = "identical"
+                totals["identical"] += 1
+            else:
+                record["status"] = "conflict"
+                record["legacy_sidecar_sha256"] = sidecar_hash
+                totals["conflict"] += 1
+    else:
+        record["status"] = "would_preserve_dest"
+        totals["would_preserve_dest"] += 1
+
+
 def _execute_migration(
     db: Any, root: Path, *, instance: str, relation_id: str, user_id: str,
     apply: bool, drop_conflicting_sources: bool = False,
     attest_pre_multiinstance_owner: bool = False,
     attest_sole_relation_owner: bool = False,
+    merge_existing_destination: bool = False,
 ) -> Dict[str, Any]:
     dest_dir = resolve_agent_diary_dir(root, agent_instance=instance, relation_id=relation_id)
     mpath = manifest_path(root)
@@ -278,10 +431,13 @@ def _execute_migration(
     prior_att = existing_manifest.get("pre_multiinstance_attestation") if has_prior_att else None
     has_prior_sole = bool(existing_manifest is not None and "sole_relation_attestation" in existing_manifest)
     prior_sole = existing_manifest.get("sole_relation_attestation") if has_prior_sole else None
+    has_prior_merge = bool(existing_manifest is not None and existing_manifest.get("merge_existing_destination") is True)
     if apply and has_prior_att and not attest_pre_multiinstance_owner:
         raise ValueError("legacy_diary_attestation_flag_required_on_resume")
     if apply and has_prior_sole and not attest_sole_relation_owner:
         raise ValueError("legacy_diary_sole_relation_flag_required_on_resume")
+    if apply and has_prior_merge and not merge_existing_destination:
+        raise ValueError("legacy_diary_merge_flag_required_on_resume")
     cutoff_iso: Optional[str] = None
     cutoff_dt: Optional[datetime] = None
     cutoff_source_table: Optional[str] = None
@@ -390,6 +546,7 @@ def _execute_migration(
             conflicting_sources_omitted=omitted_sources, omissions=omissions,
             pre_multiinstance_attestation=attestation_record,
             sole_relation_attestation=sole_attestation_record,
+            merge_existing_destination=merge_existing_destination,
         )
         try:
             create_manifest_exclusive(mpath, claim)
@@ -403,7 +560,9 @@ def _execute_migration(
             manifest_written = True
 
     entries: List[Dict[str, Any]] = []
-    totals = {"copied": 0, "identical": 0, "conflict": 0, "would_copy": 0}
+    totals: Dict[str, int] = {"copied": 0, "identical": 0, "conflict": 0, "would_copy": 0}
+    if merge_existing_destination:
+        totals.update({"merged": 0, "would_merge": 0, "preserved_dest": 0, "would_preserve_dest": 0})
     for snap in snapshots:
         rel_path, source = snap.rel_path, snap.source_path
         destination = dest_dir / rel_path
@@ -434,6 +593,20 @@ def _execute_migration(
             if dest_hash == expected_hash:
                 record["status"] = "identical"
                 totals["identical"] += 1
+            elif merge_existing_destination:
+                _handle_existing_merge(
+                    rel_path=rel_path,
+                    destination=destination,
+                    dest_dir=dest_dir,
+                    root=root,
+                    dest_hash=dest_hash,
+                    payload_bytes=payload_bytes,
+                    expected_hash=expected_hash,
+                    previous_entry=previous_files.get(rel_path, {}),
+                    record=record,
+                    apply=apply,
+                    totals=totals,
+                )
             else:
                 record["status"], record["destination_sha256"] = "conflict", dest_hash
                 totals["conflict"] += 1
@@ -444,15 +617,24 @@ def _execute_migration(
 
     final_status = ("unverified" if gaps else "dry_run") if not apply else ("conflict" if totals["conflict"] else "complete")
     if apply and entries:
-        write_json_atomic(mpath, build_manifest_payload(
+        final_payload = build_manifest_payload(
             instance=instance, relation_id=relation_id, user_id=user_id, status=final_status,
             migrated_at=migrated_at, updated_at=now, provenance=provenance, files=entries,
             drop_conflicting_sources=drop_conflicting_sources,
             conflicting_sources_omitted=omitted_sources, omissions=omissions,
             pre_multiinstance_attestation=attestation_record,
             sole_relation_attestation=sole_attestation_record,
-        ))
-        manifest_written = True
+            merge_existing_destination=merge_existing_destination,
+        )
+        if not (
+            existing_manifest is not None
+            and existing_manifest.get("status") == "complete"
+            and final_status == "complete"
+            and all(e.get("status") == "identical" for e in entries)
+            and _manifest_materially_equal(existing_manifest, final_payload)
+        ):
+            write_json_atomic(mpath, final_payload)
+            manifest_written = True
     return {
         "mode": "apply" if apply else "dry-run",
         "status": final_status,
@@ -464,6 +646,7 @@ def _execute_migration(
         "manifest_path": str(mpath),
         "manifest_written": manifest_written,
         "drop_conflicting_sources": bool(drop_conflicting_sources),
+        "merge_existing_destination": bool(merge_existing_destination),
         "conflicting_sources_omitted": omitted_sources,
         "omissions": omissions,
         "pre_multiinstance_attestation": attestation_record,
@@ -486,8 +669,11 @@ def migrate_legacy_agent_diary(
     drop_conflicting_sources: bool = False,
     attest_pre_multiinstance_owner: bool = False,
     attest_sole_relation_owner: bool = False,
+    merge_existing_destination: bool = False,
 ) -> Dict[str, Any]:
     """Plan or execute an exclusive, proven-link copy of legacy root diary files."""
+    if merge_existing_destination and not confirm_legacy_owner:
+        raise ValueError("legacy_diary_merge_requires_confirmation")
     if attest_sole_relation_owner and not confirm_legacy_owner:
         raise ValueError("legacy_diary_sole_relation_requires_confirmation")
     if attest_sole_relation_owner and not attest_pre_multiinstance_owner:
@@ -510,12 +696,14 @@ def migrate_legacy_agent_diary(
                 apply=True, drop_conflicting_sources=drop_conflicting_sources,
                 attest_pre_multiinstance_owner=attest_pre_multiinstance_owner,
                 attest_sole_relation_owner=attest_sole_relation_owner,
+                merge_existing_destination=merge_existing_destination,
             )
     return _execute_migration(
         db, root, instance=clean_instance, relation_id=clean_relation, user_id=clean_user,
         apply=apply, drop_conflicting_sources=drop_conflicting_sources,
         attest_pre_multiinstance_owner=attest_pre_multiinstance_owner,
         attest_sole_relation_owner=attest_sole_relation_owner,
+        merge_existing_destination=merge_existing_destination,
     )
 
 
@@ -644,6 +832,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--drop-conflicting-sources", action="store_true")
     parser.add_argument("--attest-pre-multiinstance-owner", action="store_true")
     parser.add_argument("--attest-sole-relation-owner", action="store_true")
+    parser.add_argument("--merge-existing-destination", action="store_true")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args(argv)
     db_path = args.db_path
@@ -656,6 +845,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.verify:
             if args.attest_pre_multiinstance_owner or args.attest_sole_relation_owner:
                 raise ValueError("legacy_diary_verify_does_not_accept_attestation_flag")
+            if args.merge_existing_destination:
+                raise ValueError("legacy_diary_verify_does_not_accept_merge_flag")
             report = verify_legacy_agent_diary(
                 conn, args.root_dir, instance=args.instance, relation_id=args.relation_id, user_id=args.user_id
             )
@@ -667,6 +858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             drop_conflicting_sources=args.drop_conflicting_sources,
             attest_pre_multiinstance_owner=args.attest_pre_multiinstance_owner,
             attest_sole_relation_owner=args.attest_sole_relation_owner,
+            merge_existing_destination=args.merge_existing_destination,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if (report["totals"]["conflict"] or report["status"] == "unverified") else 0

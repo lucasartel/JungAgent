@@ -277,6 +277,21 @@ def validate_manifest_integrity(
         errors.append("manifest_omitted_sources_mismatch")
     if (sanitized_paths or omissions_map or omitted_set) and not manifest_drop:
         errors.append("manifest_sanitized_without_drop_flag")
+    raw_merge = existing.get("merge_existing_destination", False)
+    if not isinstance(raw_merge, bool):
+        errors.append("manifest_merge_flag_invalid")
+        manifest_merge = False
+    else:
+        manifest_merge = raw_merge
+    if files_map:
+        from scripts.legacy_diary_merge import validate_merge_entry_metadata
+
+        for rel_key, file_entry in files_map.items():
+            errors.extend(
+                validate_merge_entry_metadata(
+                    rel_key, file_entry, manifest_merge_flag=manifest_merge
+                )
+            )
     if "pre_multiinstance_attestation" in existing:
         errors.extend(
             validate_attestation_record(
@@ -383,6 +398,7 @@ def build_manifest_payload(
     omissions: Optional[List[Dict[str, Any]]] = None,
     pre_multiinstance_attestation: Optional[Dict[str, Any]] = None,
     sole_relation_attestation: Optional[Dict[str, Any]] = None,
+    merge_existing_destination: bool = False,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "schema_version": 1,
@@ -401,6 +417,8 @@ def build_manifest_payload(
         payload["drop_conflicting_sources"] = bool(drop_conflicting_sources)
         payload["conflicting_sources_omitted"] = list(conflicting_sources_omitted or [])
         payload["omissions"] = list(omissions or [])
+    if merge_existing_destination:
+        payload["merge_existing_destination"] = True
     if pre_multiinstance_attestation is not None:
         payload["pre_multiinstance_attestation"] = dict(pre_multiinstance_attestation)
     if sole_relation_attestation is not None:
