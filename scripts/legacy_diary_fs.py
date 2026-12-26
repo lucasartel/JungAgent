@@ -292,6 +292,19 @@ def validate_manifest_integrity(
                     rel_key, file_entry, manifest_merge_flag=manifest_merge
                 )
             )
+    if "pending_timeline_merge" in existing:
+        if not manifest_merge:
+            errors.append("manifest_merge_without_flag:timeline.json")
+        if manifest_status == "complete":
+            errors.append("manifest_pending_merge_on_complete:timeline.json")
+        from scripts.legacy_diary_merge import validate_timeline_merge_details
+
+        errors.extend(
+            validate_timeline_merge_details(
+                existing.get("pending_timeline_merge"),
+                rel_path="timeline.json",
+            )
+        )
     if "pre_multiinstance_attestation" in existing:
         errors.extend(
             validate_attestation_record(
@@ -399,6 +412,7 @@ def build_manifest_payload(
     pre_multiinstance_attestation: Optional[Dict[str, Any]] = None,
     sole_relation_attestation: Optional[Dict[str, Any]] = None,
     merge_existing_destination: bool = False,
+    pending_timeline_merge: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "schema_version": 1,
@@ -419,6 +433,8 @@ def build_manifest_payload(
         payload["omissions"] = list(omissions or [])
     if merge_existing_destination:
         payload["merge_existing_destination"] = True
+    if pending_timeline_merge is not None:
+        payload["pending_timeline_merge"] = dict(pending_timeline_merge)
     if pre_multiinstance_attestation is not None:
         payload["pre_multiinstance_attestation"] = dict(pre_multiinstance_attestation)
     if sole_relation_attestation is not None:

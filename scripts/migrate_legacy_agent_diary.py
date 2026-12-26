@@ -43,6 +43,7 @@ from agent_diary import (
     _canonical_root_instance,
     _safe_path_segment,
     resolve_agent_diary_dir,
+    timeline_lock,
 )
 from core.db.relation_scope import relations_api
 from core.db.relations import assert_relation_eligible
@@ -86,8 +87,10 @@ from scripts.legacy_diary_merge import (
     MERGE_MODE_PRESERVE_DEST,
     MERGE_MODE_TIMELINE_UNION,
     atomic_write_timeline_with_cas,
+    find_matching_timeline_backup,
     merge_details_from_plan,
     plan_timeline_merge,
+    validate_timeline_merge_details,
 )
 from scripts.legacy_diary_sanitize import (
     SanitizedFile,
@@ -293,6 +296,88 @@ def _manifest_materially_equal(existing: Dict[str, Any], candidate: Dict[str, An
     return True
 
 
+def _recover_recorded_timeline_merge(
+    *,
+    dest_dir: Path,
+    root: Path,
+    payload_bytes: bytes,
+    expected_hash: str,
+    dest_bytes: bytes,
+    dest_before_hash: str,
+    recorded_details: Any,
+    is_pending: bool,
+    record: Dict[str, Any],
+    apply: bool,
+    totals: Dict[str, int],
+) -> bool:
+    """Validate and resume or recognize a previously recorded timeline merge."""
+    if validate_timeline_merge_details(recorded_details, rel_path="timeline.json"):
+        raise ValueError("legacy_diary_merge_resume_invalid_metadata:timeline.json")
+    if recorded_details["legacy_sha256"] != expected_hash:
+        raise ValueError("legacy_diary_merge_resume_state_mismatch:timeline.json")
+    backup_path = dest_dir / recorded_details["backup_rel_path"]
+    assert_no_symlink_in_path(backup_path, root)
+    assert_within(backup_path, dest_dir, "legacy_diary_destination_outside_relation")
+    if not backup_path.is_file():
+        raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
+    try:
+        backup_bytes = read_regular_file_bytes(backup_path)
+    except (OSError, ValueError) as exc:
+        raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json") from exc
+    if (
+        sha256_file(backup_path) != recorded_details["backup_sha256"]
+        or recorded_details["backup_sha256"] != recorded_details["dest_before_sha256"]
+    ):
+        raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
+    recomputed = plan_timeline_merge(payload_bytes, backup_bytes)
+    if (
+        recomputed["dest_after_sha256"] != recorded_details["dest_after_sha256"]
+        or recomputed["legacy_count"] != recorded_details["legacy_count"]
+        or recomputed["dest_count"] != recorded_details["dest_count"]
+        or recomputed["result_count"] != recorded_details["result_count"]
+        or recomputed["duplicate_count"] != recorded_details["duplicate_count"]
+    ):
+        raise ValueError("legacy_diary_merge_resume_state_mismatch:timeline.json")
+
+    if dest_before_hash == recorded_details["dest_after_sha256"]:
+        record["sha256"] = dest_before_hash
+        record["bytes"] = len(dest_bytes)
+        record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
+        record["merge_details"] = dict(recorded_details)
+        if is_pending:
+            record["status"] = "merged" if apply else "would_merge"
+            totals["merged" if apply else "would_merge"] += 1
+        else:
+            record["status"] = "identical"
+            totals["identical"] += 1
+        return True
+    if is_pending and dest_before_hash == recorded_details["dest_before_sha256"]:
+        record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
+        record["merge_details"] = dict(recorded_details)
+        record["sha256"] = recomputed["dest_after_sha256"]
+        record["bytes"] = recomputed["merged_size"]
+        if apply:
+            atomic_write_timeline_with_cas(
+                dest_dir / "timeline.json",
+                recomputed["merged_bytes"],
+                expected_dest_sha256=recomputed["dest_before_sha256"],
+                backup_path=backup_path,
+                backup_bytes=backup_bytes,
+                root=root,
+                dest_dir=dest_dir,
+                lock_held=True,
+            )
+            record["status"] = "merged"
+            totals["merged"] += 1
+        else:
+            record["status"] = "would_merge"
+            totals["would_merge"] += 1
+        return True
+    if is_pending:
+        raise ValueError("legacy_diary_merge_resume_state_mismatch:timeline.json")
+    return False
+
+
 def _handle_existing_merge(
     *,
     rel_path: str,
@@ -306,39 +391,89 @@ def _handle_existing_merge(
     record: Dict[str, Any],
     apply: bool,
     totals: Dict[str, int],
+    has_pending_timeline_merge: bool = False,
+    pending_timeline_merge: Optional[Any] = None,
+    resuming_in_progress: bool = False,
+    on_pending_timeline_merge: Optional[Any] = None,
 ) -> None:
     if rel_path == "timeline.json":
         dest_bytes = read_regular_file_bytes(destination)
         dest_before_hash = sha256_file(destination)
+        if has_pending_timeline_merge:
+            _recover_recorded_timeline_merge(
+                dest_dir=dest_dir,
+                root=root,
+                payload_bytes=payload_bytes,
+                expected_hash=expected_hash,
+                dest_bytes=dest_bytes,
+                dest_before_hash=dest_before_hash,
+                recorded_details=pending_timeline_merge,
+                is_pending=True,
+                record=record,
+                apply=apply,
+                totals=totals,
+            )
+            return
+        if (
+            previous_entry.get("merge_mode") == MERGE_MODE_TIMELINE_UNION
+            and isinstance(previous_entry.get("merge_details"), dict)
+            and previous_entry["merge_details"].get("dest_after_sha256") == dest_before_hash
+        ):
+            if _recover_recorded_timeline_merge(
+                dest_dir=dest_dir,
+                root=root,
+                payload_bytes=payload_bytes,
+                expected_hash=expected_hash,
+                dest_bytes=dest_bytes,
+                dest_before_hash=dest_before_hash,
+                recorded_details=previous_entry["merge_details"],
+                is_pending=False,
+                record=record,
+                apply=apply,
+                totals=totals,
+            ):
+                return
         plan = plan_timeline_merge(payload_bytes, dest_bytes)
         if plan["dest_before_sha256"] != dest_before_hash:
             raise ValueError("legacy_diary_merge_cas_mismatch:timeline.json")
         details = merge_details_from_plan(plan)
         if not plan["changed"]:
+            require_existing_backup = (
+                resuming_in_progress
+                or previous_entry.get("merge_mode") == MERGE_MODE_TIMELINE_UNION
+            )
+            recovered = find_matching_timeline_backup(
+                dest_dir,
+                root,
+                payload_bytes=payload_bytes,
+                live_dest_hash=dest_before_hash,
+                require_existing=require_existing_backup,
+            )
             record["sha256"] = dest_before_hash
             record["bytes"] = len(dest_bytes)
+            record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
+            if recovered is not None:
+                record["merge_details"] = recovered
+                if resuming_in_progress:
+                    record["status"] = "merged" if apply else "would_merge"
+                    totals["merged" if apply else "would_merge"] += 1
+                else:
+                    record["status"] = "identical"
+                    totals["identical"] += 1
+                return
+            record["merge_details"] = details
             record["status"] = "identical"
-            if (
-                previous_entry.get("merge_mode") == MERGE_MODE_TIMELINE_UNION
-                and isinstance(previous_entry.get("merge_details"), dict)
-                and previous_entry["merge_details"].get("dest_after_sha256") == dest_before_hash
-            ):
-                record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
-                record["merge_details"] = dict(previous_entry["merge_details"])
-            else:
-                record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
-                record["merge_details"] = details
-                if apply:
-                    backup_path = dest_dir / plan["backup_rel_path"]
-                    assert_no_symlink_in_path(backup_path, root)
-                    assert_within(backup_path, dest_dir, "legacy_diary_destination_outside_relation")
-                    if backup_path.exists() or backup_path.is_symlink():
-                        if sha256_file(backup_path) != dest_before_hash:
-                            raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
-                    else:
-                        created = _write_bytes_no_overwrite(dest_bytes, backup_path)
-                        if not created and sha256_file(backup_path) != dest_before_hash:
-                            raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
+            if apply:
+                backup_path = dest_dir / plan["backup_rel_path"]
+                assert_no_symlink_in_path(backup_path, root)
+                assert_within(backup_path, dest_dir, "legacy_diary_destination_outside_relation")
+                if backup_path.exists() or backup_path.is_symlink():
+                    if sha256_file(backup_path) != dest_before_hash:
+                        raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
+                else:
+                    created = _write_bytes_no_overwrite(dest_bytes, backup_path)
+                    if not created and sha256_file(backup_path) != dest_before_hash:
+                        raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
             totals["identical"] += 1
             return
         record["merge_mode"] = MERGE_MODE_TIMELINE_UNION
@@ -347,6 +482,11 @@ def _handle_existing_merge(
         record["bytes"] = plan["merged_size"]
         if apply:
             backup_path = dest_dir / plan["backup_rel_path"]
+            before_replace = (
+                (lambda: on_pending_timeline_merge(details))
+                if on_pending_timeline_merge is not None
+                else None
+            )
             atomic_write_timeline_with_cas(
                 destination,
                 plan["merged_bytes"],
@@ -355,6 +495,8 @@ def _handle_existing_merge(
                 backup_bytes=dest_bytes,
                 root=root,
                 dest_dir=dest_dir,
+                lock_held=True,
+                before_replace=before_replace,
             )
             record["status"] = "merged"
             totals["merged"] += 1
@@ -559,6 +701,32 @@ def _execute_migration(
             existing_manifest = claim
             manifest_written = True
 
+    has_prior_pending_timeline = bool(
+        existing_manifest is not None and "pending_timeline_merge" in existing_manifest
+    )
+    prior_pending_timeline = (
+        existing_manifest.get("pending_timeline_merge")
+        if has_prior_pending_timeline
+        else None
+    )
+    resuming_in_progress = bool(
+        existing_manifest is not None and existing_manifest.get("status") == "in_progress"
+    )
+
+    def _persist_pending_timeline(details: Dict[str, Any]) -> None:
+        prior_entries = list(existing_manifest.get("files") or []) if existing_manifest else []
+        pending_payload = build_manifest_payload(
+            instance=instance, relation_id=relation_id, user_id=user_id, status="in_progress",
+            migrated_at=migrated_at, updated_at=now, provenance=provenance, files=prior_entries,
+            drop_conflicting_sources=drop_conflicting_sources,
+            conflicting_sources_omitted=omitted_sources, omissions=omissions,
+            pre_multiinstance_attestation=attestation_record,
+            sole_relation_attestation=sole_attestation_record,
+            merge_existing_destination=merge_existing_destination,
+            pending_timeline_merge=details,
+        )
+        write_json_atomic(mpath, pending_payload)
+
     entries: List[Dict[str, Any]] = []
     totals: Dict[str, int] = {"copied": 0, "identical": 0, "conflict": 0, "would_copy": 0}
     if merge_existing_destination:
@@ -583,14 +751,79 @@ def _execute_migration(
                 "omitted_count": san.omitted_count, "omitted_sources": san.omitted_sources,
                 "omitted_by_source": san.omitted_by_source,
             })
+        if rel_path == "timeline.json" and apply:
+            with timeline_lock(dest_dir):
+                if merge_existing_destination and has_prior_pending_timeline and not destination.exists():
+                    raise ValueError("legacy_diary_merge_resume_state_mismatch:timeline.json")
+                copied_now = (
+                    _write_bytes_no_overwrite(payload_bytes, destination)
+                    if not destination.exists()
+                    else False
+                )
+                if copied_now:
+                    record["status"], record["copied_at"] = "copied", now
+                    totals["copied"] += 1
+                elif destination.is_file():
+                    dest_hash = sha256_file(destination)
+                    prev_entry = previous_files.get(rel_path, {})
+                    record["copied_at"] = prev_entry.get("copied_at") or now
+                    if (
+                        dest_hash == expected_hash
+                        and not (
+                            merge_existing_destination
+                            and (
+                                has_prior_pending_timeline
+                                or prev_entry.get("merge_mode") == MERGE_MODE_TIMELINE_UNION
+                            )
+                        )
+                    ):
+                        record["status"] = "identical"
+                        totals["identical"] += 1
+                    elif merge_existing_destination:
+                        _handle_existing_merge(
+                            rel_path=rel_path,
+                            destination=destination,
+                            dest_dir=dest_dir,
+                            root=root,
+                            dest_hash=dest_hash,
+                            payload_bytes=payload_bytes,
+                            expected_hash=expected_hash,
+                            previous_entry=prev_entry,
+                            record=record,
+                            apply=apply,
+                            totals=totals,
+                            has_pending_timeline_merge=has_prior_pending_timeline,
+                            pending_timeline_merge=prior_pending_timeline,
+                            resuming_in_progress=resuming_in_progress,
+                            on_pending_timeline_merge=_persist_pending_timeline,
+                        )
+                    else:
+                        record["status"], record["destination_sha256"] = "conflict", dest_hash
+                        totals["conflict"] += 1
+                else:
+                    record["status"], record["copied_at"] = "would_copy", now
+                    totals["would_copy"] += 1
+            entries.append(record)
+            continue
         copied_now = _write_bytes_no_overwrite(payload_bytes, destination) if (apply and not destination.exists()) else False
         if copied_now:
             record["status"], record["copied_at"] = "copied", now
             totals["copied"] += 1
         elif destination.is_file():
             dest_hash = sha256_file(destination)
-            record["copied_at"] = previous_files.get(rel_path, {}).get("copied_at") or now
-            if dest_hash == expected_hash:
+            prev_entry = previous_files.get(rel_path, {})
+            record["copied_at"] = prev_entry.get("copied_at") or now
+            if (
+                dest_hash == expected_hash
+                and not (
+                    merge_existing_destination
+                    and rel_path == "timeline.json"
+                    and (
+                        has_prior_pending_timeline
+                        or prev_entry.get("merge_mode") == MERGE_MODE_TIMELINE_UNION
+                    )
+                )
+            ):
                 record["status"] = "identical"
                 totals["identical"] += 1
             elif merge_existing_destination:
@@ -602,10 +835,14 @@ def _execute_migration(
                     dest_hash=dest_hash,
                     payload_bytes=payload_bytes,
                     expected_hash=expected_hash,
-                    previous_entry=previous_files.get(rel_path, {}),
+                    previous_entry=prev_entry,
                     record=record,
                     apply=apply,
                     totals=totals,
+                    has_pending_timeline_merge=has_prior_pending_timeline if rel_path == "timeline.json" else False,
+                    pending_timeline_merge=prior_pending_timeline if rel_path == "timeline.json" else None,
+                    resuming_in_progress=resuming_in_progress,
+                    on_pending_timeline_merge=_persist_pending_timeline if rel_path == "timeline.json" else None,
                 )
             else:
                 record["status"], record["destination_sha256"] = "conflict", dest_hash
