@@ -120,12 +120,12 @@ def _load_canonical_relations_timeline(
         rel_dt = parse_utc_timestamp(raw_created)
         if rel_dt is None:
             raise ValueError(
-                f"legacy_diary_sole_relation_unavailable:invalid_relation_created_at:{rid}"
+                "legacy_diary_sole_relation_unavailable:invalid_relation_created_at"
             )
         participant = str(raw_participant or "").strip() if raw_participant is not None else ""
         if not participant:
             raise ValueError(
-                f"legacy_diary_sole_relation_unavailable:blank_participant_user_id:{rid}"
+                "legacy_diary_sole_relation_unavailable:blank_participant_user_id"
             )
         records.append(
             CanonicalRelationRecord(

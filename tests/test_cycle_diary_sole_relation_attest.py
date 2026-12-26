@@ -265,11 +265,24 @@ def test_rejects_empty_padded_foreign_instance_wrong_user_wrong_rel_bad_ts(monke
 
 def test_invalid_agent_relations_timestamp_aborts(monkeypatch, tmp_path: Path):
     _, conn, db, root = _base_env(monkeypatch, tmp_path)
+    conn.execute("INSERT INTO consciousness_loop_phase_results VALUES (1, 'jung_v1', NULL, '2026-12-16 10:00:00', 'loop')")
+    conn.commit()
+    _write_timeline(root, ["loop#1"])
+    assert _run(db, root, apply=True)["status"] == "complete"
+
     conn.execute("UPDATE agent_relations SET created_at = '2026-11-01' WHERE relation_id = 'rel-owner'")
     conn.commit()
-    _write_timeline(root, [])
-    with pytest.raises(ValueError, match="legacy_diary_sole_relation_unavailable:invalid_relation_created_at:rel-owner"):
+    with pytest.raises(ValueError) as exc_info:
         _run(db, root, apply=False)
+    msg = str(exc_info.value)
+    assert msg == "legacy_diary_sole_relation_unavailable:invalid_relation_created_at"
+    assert "rel-owner" not in msg
+
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    ver_text = json.dumps(ver)
+    assert "legacy_diary_sole_relation_unavailable:invalid_relation_created_at" in ver["provenance_gaps"]
+    assert "rel-owner" not in ver_text
 
 
 def test_non_eligible_gaps_and_loop_recursion_never_attested(monkeypatch, tmp_path: Path):

@@ -311,19 +311,69 @@ def test_registered_later_relation_consistent_vs_predating_dream(monkeypatch, tm
     )
 
 
-def test_agent_relations_blank_participant_and_bad_type_abort(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize(
+    "sql,expected_code,secret_rel_id",
+    [
+        (
+            "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+            "status, consent_status, created_at, updated_at) VALUES "
+            "('rel-bad-ts', 'jung_v1', 'u2', 'participant', 'active', 'granted', '2026-12-20', '2026-12-20T00:00:00+00:00')",
+            "legacy_diary_sole_relation_unavailable:invalid_relation_created_at",
+            "rel-bad-ts",
+        ),
+        (
+            # Blank participant_user_id on another canonical relation bypasses target binding
+            # for rel-owner and must still abort in _load_canonical_relations_timeline.
+            "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
+            "status, consent_status, created_at, updated_at) VALUES "
+            "('rel-blank', 'jung_v1', '', 'participant', 'active', 'granted', '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00')",
+            "legacy_diary_sole_relation_unavailable:blank_participant_user_id",
+            "rel-blank",
+        ),
+    ],
+)
+def test_agent_relations_invalid_ts_and_blank_participant_hide_relation_id(
+    monkeypatch, tmp_path: Path, sql: str, expected_code: str, secret_rel_id: str
+):
     conn, db, root = _setup(monkeypatch, tmp_path)
-    # Blank participant_user_id on another canonical relation bypasses target binding
-    # for rel-owner and must still abort in _load_canonical_relations_timeline.
-    conn.execute(
-        "INSERT INTO agent_relations (relation_id, agent_instance, participant_user_id, relation_type, "
-        "status, consent_status, created_at, updated_at) VALUES "
-        "('rel-blank', 'jung_v1', '', 'participant', 'active', 'granted', '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00')"
-    )
-    conn.commit()
-    with pytest.raises(ValueError, match="legacy_diary_sole_relation_unavailable:blank_participant_user_id:rel-blank"):
-        _run(db, root, apply=False)
+    assert _run(db, root, apply=True)["status"] == "complete"
+    mpath = root / MANIFEST_FILENAME
+    manifest_complete = mpath.read_text(encoding="utf-8")
+    interrupted = json.loads(manifest_complete)
+    interrupted["status"] = "in_progress"
+    interrupted_text = json.dumps(interrupted)
 
+    conn.execute(sql)
+    conn.commit()
+
+    # Dry-run and fresh apply fail without exposing the historical relation ID.
+    mpath.unlink()
+    for apply_flag in (False, True):
+        with pytest.raises(ValueError) as exc_info:
+            _run(db, root, apply=apply_flag)
+        msg = str(exc_info.value)
+        assert msg == expected_code
+        assert secret_rel_id not in msg
+    assert not mpath.exists()
+
+    # Resume fails without exposing the historical relation ID or rewriting manifest.
+    mpath.write_text(interrupted_text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        _run(db, root, apply=True)
+    msg = str(exc_info.value)
+    assert msg == expected_code
+    assert secret_rel_id not in msg
+    assert mpath.read_text(encoding="utf-8") == interrupted_text
+
+    # --verify fails closed and never exposes the historical relation ID.
+    mpath.write_text(manifest_complete, encoding="utf-8")
+    ver = _verify(db, root)
+    assert ver["ok"] is False
+    assert expected_code in ver["provenance_gaps"]
+    assert secret_rel_id not in json.dumps(ver)
+
+
+def test_agent_relations_bad_type_aborts():
     # Incompatible column type on agent_relations fails closed.
     mem = sqlite3.connect(":memory:")
     mem.execute(
