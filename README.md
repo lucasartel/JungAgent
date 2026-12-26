@@ -215,12 +215,12 @@ For a new client-facing deployment using MCP:
 
 1. Deploy the service with persistent storage for SQLite and create a master admin account (`setup_instance.py`).
 2. Configure `TELEGRAM_BOT_TOKEN` if you expect `main.py` to start the background schedulers inside the web process (see the current startup limitation below).
-3. Register the agent instance in `/admin/instances`. New rows start with `consciousness_loop_enabled=0` and `proactivity_enabled=0` in the database; keep `proactivity_enabled` off until you explicitly opt in to outbox polling.
+3. Register the agent instance in `/admin/instances` and assign it to the correct **Organization** (`org_id`). The form defaults to `No organization` (`admin_web/templates/agent_instances.html`), and `/admin/instances/<instance_id>/cycle` only serves `org_admin` accounts whose `org_id` matches the instance's `org_id` (`core/db/instance_cycle_dashboard.py`). New rows start with `consciousness_loop_enabled=0` and `proactivity_enabled=0` in the database; keep `proactivity_enabled` off until you explicitly opt in to outbox polling.
 4. Create a Relation for `(instance, participant)` in `/admin/relations` and issue a Bearer transport credential.
 5. Connect your MCP host to `POST /mcp` using `Authorization: Bearer <token>`, following [`docs/INTEGRACAO_PRIMEIRA_CONEXAO.md`](docs/INTEGRACAO_PRIMEIRA_CONEXAO.md).
-6. **Required before delivery:** enable `consciousness_loop_enabled` for that instance in `/admin/instances` and verify its dedicated cycle dashboard at `/admin/instances/<instance_id>/cycle`.
+6. **Required before delivery:** enable `consciousness_loop_enabled` for that instance in `/admin/instances` and verify its dedicated cycle dashboard at `/admin/instances/<instance_id>/cycle` **using the client's authorized account** (confirming both visibility of their own instance and isolation from other instances/organizations).
 
-Each client-facing instance must have its own active, complete eight-phase daily cycle and an operational monitoring dashboard at `/admin/instances/<instance_id>/cycle`. Do **not** treat an instance without a functional daily cycle and working cycle dashboard as a complete delivery.
+Each client-facing instance must have its own active, complete eight-phase daily cycle and an operational monitoring dashboard at `/admin/instances/<instance_id>/cycle`. Per [`docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md`](docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md), enabling the flag alone is not acceptance: before treating an instance as delivered, observe a full eight-phase cycle in the validation environment (persisted state, restart recovery without duplication, and failure/missed-phase visibility), confirm the dashboard indicators match recorded runs, and verify isolation so each authorized client sees only their own instances and data.
 
 Authorized access to `/admin/instances/<instance_id>/cycle` (`admin_web/routes/agent_instances_routes.py`, `core/db/instance_cycle_dashboard.py`):
 
@@ -304,7 +304,7 @@ TELEGRAM_NON_REPLY_ENABLED=false
 Notes on specific variables:
 
 - `INSTANCE_NAME=JungAgent` is kept intentionally as the technical default because `instance_config.py` and `instance_setup.py` reference the literal `"JungAgent"`.
-- `PROACTIVE_ENABLED` defaults to `true` in `instance_config.py` and `.env.example`, acting as the global master switch for the will-pulse scheduler and legacy proactive sending. New instances remain non-proactive by default because `agent_instances.proactivity_enabled` defaults to `0`, and platform-initiated Telegram sends remain blocked by `TELEGRAM_NON_REPLY_ENABLED=false`. Set `PROACTIVE_ENABLED=false` to disable proactivity globally across the entire process.
+- `PROACTIVE_ENABLED` defaults to `true` in `instance_config.py` and `.env.example`, and controls the global will-pulse scheduler (`main.py`) and legacy proactive sending. It does **not** globally block `will.outbox.poll`: `poll_outbox()` in `engines/adapters/openbot_will_adapter.py` checks only the instance's `proactivity_enabled` flag and the verified Relation, not `PROACTIVE_ENABLED`. New instances start with `agent_instances.proactivity_enabled=0`, and platform-initiated Telegram sends remain blocked by `TELEGRAM_NON_REPLY_ENABLED=false`. To stop outbox polling as well, keep `agent_instances.proactivity_enabled=0` (disable it per instance in `/admin/instances`) in addition to setting `PROACTIVE_ENABLED=false`.
 - For Telegram-based admin setups, prefer setting `ADMIN_PLATFORM_ID` to the numeric Telegram id and leaving `ADMIN_USER_ID` empty so it is derived as `sha256(ADMIN_PLATFORM_ID)[:16]`. Set `ADMIN_USER_ID` directly only when migrating an existing installation with history under a known id.
 - `ISM_PROMPT_CONTEXT_ENABLED` is a feature flag for canary activation of the Integrative Self Model in the prompt; it defaults to `false`. `ISM_PROMPT_CONTEXT_ADMIN_ONLY=true` limits activation to the admin.
 - `INSTANCE_TIMEZONE` is used for instance configuration and diagnostics, but `consciousness_loop.py` currently hardcodes `America/Sao_Paulo` for phase windows.
@@ -320,18 +320,21 @@ Semantic memory is controlled by `SEMANTIC_MEMORY_ENABLED` (`instance_config.py`
 
 Legacy ChromaDB has been removed from the runtime (`ENABLE_LEGACY_CHROMA = False` in `core/config.py`, `self.chroma_enabled = False` in `core/database.py`). Setting `ENABLE_LEGACY_CHROMA=true` in the environment has no effect.
 
-Current multi-instance limitation: `_default_collection_name()` in `mem0_memory_adapter.py` selects `QDRANT_COLLECTION_NAME` **once per process** (falling back to `jung_memories_<agent_instance>` from the process's `AGENT_INSTANCE` slug), **not** per registered `agent_instances` row. Configuring `QDRANT_COLLECTION_NAME` does **not** automatically create separate Qdrant collections for multiple instances hosted inside the same process:
+Current multi-instance limitation: `_default_collection_name()` in `mem0_memory_adapter.py` selects `QDRANT_COLLECTION_NAME` **once per process** (falling back to `jung_memories_<agent_instance>` derived from the process's `AGENT_INSTANCE` slug), **not** per registered `agent_instances` row. Configuring `QDRANT_COLLECTION_NAME` does **not** automatically create separate Qdrant collections for multiple instances hosted inside the same process (synthetic example):
 
 ```bash
-QDRANT_COLLECTION_NAME=jung_memories_<process_agent_instance>
+QDRANT_COLLECTION_NAME=jung_memories_example_instance
 ```
 
 How scoping currently works when Qdrant is enabled (`mem0_memory_adapter.py`):
 
 - **Separate collections require separate processes:** to isolate unrelated instances into distinct Qdrant collections, deploy separate processes/services with distinct `AGENT_INSTANCE` and `QDRANT_COLLECTION_NAME` values.
-- **Logical scoping within a single process's collection:** when a Relation resolver is attached, `relation_namespace(relation_id)` stores and queries `mem0`/Qdrant records under the `user_id` namespace `relation:<relation_id>`. Calls with missing or mismatched Relation scope fail with `relation_scope_required_for_semantic_memory` or `relation_participant_mismatch`.
-- **Legacy admin exception:** only when `user_id == ADMIN_USER_ID`, `AGENT_INSTANCE == "jung_v1"`, and the active collection is `jung_memories_jung_v1`, reads also consult the historical bare `ADMIN_USER_ID` key for an eligible resolved Relation.
-- **Local `mem0` history cache (separate from Qdrant):** by default `mem0` keeps its shared default history database (`history.db`). Opting in via `MEM0_HISTORY_DB_PER_INSTANCE=true` switches the process to a stamped file (`mem0_history.<percent-encoded-instance>.db`) with creation-origin attestation (`cache_origin_evidence`).
+- **Logical scoping within a single process's collection:** when a Relation resolver is attached, `_memory_user_id()` (`mem0_memory_adapter.py`) stores and queries `mem0`/Qdrant records under `relation_namespace(relation_id)` (`relation:<relation_id>`). Internally it raises `ValueError` on missing scope for non-admin users (`relation_scope_required_for_semantic_memory`), mismatched participants (`relation_participant_mismatch`), or resolver failure (`relation_scope_resolution_failed`). Not every missing Relation fails, however: without a resolver it uses `str(user_id)` (or `relation:<relation_id>` if provided), and for `ADMIN_USER_ID` with no resolved Relation it falls back to bare `str(user_id)`. Moreover, methods such as `get_context()`, `add_exchange()`, `get_all_facts()`, and `get_all_memories()` catch exceptions, log a warning, and return empty fallbacks (`""`, `None`, or `[]`), so scope errors are not guaranteed to surface visibly to the caller.
+- **Legacy admin namespace exceptions (`_legacy_admin_namespace`):** the additional read against the historical bare `ADMIN_USER_ID` key is limited to `user_id == ADMIN_USER_ID`, `AGENT_INSTANCE == "jung_v1"`, active collection `jung_memories_jung_v1`, a resolved Relation matching `scoped_user_id`, and (for non-deletion checks) a truthy `_relation_eligibility_checker` result. Separately, `get_all_memories()` skips that additional historical lookup whenever an explicit `relation_id` is passed, returning only `relation:<relation_id>`.
+- **Local `mem0` history cache (separate from Qdrant):** by default `mem0` keeps its shared default history database (`history.db`). Opting in via `MEM0_HISTORY_DB_PER_INSTANCE=true` selects a stamped per-instance file (`mem0_history.<percent-encoded-instance>.db`) with creation-origin attestation (`cache_origin_evidence`), subject to these limits (`mem0_memory_adapter.py`):
+  - `MEM0_HISTORY_DB_PATH` takes precedence over the stamped per-instance path (and is treated as an operator-managed shared file without per-instance origin attestation or inventory attribution).
+  - Pre-existing files are never retroactively attested; if an existing file lacks this instance's creation marker, attestation is skipped and inventory counts are not attributed (`cache_origin_unverifiable`).
+  - If the instance name does not produce a verifiable stamped path, the runtime falls back to `mem0`'s default shared history database (`history.db`).
 
 Do not assume a single multi-instance process auto-provisions per-instance Qdrant collections. See [`docs/QDRANT_SEMANTIC_MEMORY.md`](docs/QDRANT_SEMANTIC_MEMORY.md) for setup details (note that that document still contains historical ChromaDB fallback text superseded by the runtime behavior above).
 
@@ -351,13 +354,11 @@ python main.py
 
 By default, the web server listens on `PORT` or `8000` and serves FastAPI (`/`, `/health`, `/mcp`, `/admin`). If `TELEGRAM_BOT_TOKEN` is set, it also starts the Telegram bot and the background schedulers.
 
-Create a master admin account if your SQLite database does not already have one:
+Create a master admin account if your SQLite database does not already have one. Pass the same absolute `SQLITE_DB_PATH` used by the running service (relative paths are resolved inside `DATA_DIR` by `core/config.py` and can point to a different database file) and omit `--master-password` so `setup_instance.py` prompts interactively without exposing the password on the command line:
 
 ```bash
-python setup_instance.py \
-  --db-path ./data/jung_hybrid.db \
+SQLITE_DB_PATH=/absolute/path/to/jung_hybrid.db python setup_instance.py \
   --master-email admin@example.com \
-  --master-password "change-this-password" \
   --master-name "Instance Admin"
 ```
 
@@ -372,12 +373,11 @@ After logging into the dashboard:
 - Open `/admin/instances/<instance_id>/cycle` (requires `master`, or `org_admin` matching the instance's `org_id`) to confirm the instance's own daily cycle is active and progressing before treating the instance as delivered.
 - Open `/admin/relations` to manage Relations and issue or revoke MCP Bearer transport credentials.
 
-You can also run the CLI healthcheck:
+You can also run the CLI healthcheck against the same absolute `SQLITE_DB_PATH` used by the running service (avoid relative `--db-path` values, which `core/config.py` resolves inside `DATA_DIR`):
 
 ```bash
-python instance_healthcheck.py
-python instance_healthcheck.py --json
-python instance_healthcheck.py --db-path ./data/jung_hybrid.db
+SQLITE_DB_PATH=/absolute/path/to/jung_hybrid.db python instance_healthcheck.py
+SQLITE_DB_PATH=/absolute/path/to/jung_hybrid.db python instance_healthcheck.py --json
 ```
 
 ### Railway Deploy
