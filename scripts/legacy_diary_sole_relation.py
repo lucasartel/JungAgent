@@ -29,6 +29,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from scripts.legacy_diary_attest import parse_utc_timestamp, timestamp_column_for_table
+from scripts.legacy_diary_foreign_scan import _COMPATIBLE_SCOPE_TYPES, _COMPATIBLE_TS_TYPES, _normalize_sql_type
+from scripts.legacy_diary_sole_history import scan_sole_relation_history
 
 SOLE_RELATION_ATTESTABLE_TABLES = frozenset(
     {
@@ -67,6 +69,9 @@ class SoleRelationContext:
     relation_id: str
     user_id: str
     canonical_relations: Tuple[CanonicalRelationRecord, ...]
+    bounded_conflict_dt: Optional[datetime] = None
+    bounded_conflict_table: Optional[str] = None
+    history_errors: Tuple[str, ...] = ()
     attested_map: Dict[str, str] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
 
@@ -88,10 +93,15 @@ def _load_canonical_relations_timeline(
     ).fetchone()
     if exists is None:
         raise ValueError("legacy_diary_sole_relation_unavailable:table_missing")
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_relations)").fetchall()}
-    required = {"relation_id", "agent_instance", "participant_user_id", "created_at"}
-    if not required <= cols:
+    col_info = conn.execute("PRAGMA table_info(agent_relations)").fetchall()
+    col_types = {str(row[1]): _normalize_sql_type(row[2]) for row in col_info}
+    required_scope = ("relation_id", "agent_instance", "participant_user_id")
+    if not (set(required_scope) | {"created_at"}) <= set(col_types):
         raise ValueError("legacy_diary_sole_relation_unavailable:column_missing")
+    if any(col_types[c] not in _COMPATIBLE_SCOPE_TYPES for c in required_scope):
+        raise ValueError("legacy_diary_sole_relation_unavailable:column_type_incompatible")
+    if col_types["created_at"] not in _COMPATIBLE_TS_TYPES:
+        raise ValueError("legacy_diary_sole_relation_unavailable:column_type_incompatible")
 
     records: List[CanonicalRelationRecord] = []
     rows = conn.execute(
@@ -113,6 +123,10 @@ def _load_canonical_relations_timeline(
                 f"legacy_diary_sole_relation_unavailable:invalid_relation_created_at:{rid}"
             )
         participant = str(raw_participant or "").strip() if raw_participant is not None else ""
+        if not participant:
+            raise ValueError(
+                f"legacy_diary_sole_relation_unavailable:blank_participant_user_id:{rid}"
+            )
         records.append(
             CanonicalRelationRecord(
                 created_at=rel_dt,
@@ -263,12 +277,39 @@ def prepare_sole_relation_context(
         if require_valid:
             raise
         return None, [str(exc)]
+    history = scan_sole_relation_history(
+        conn,
+        canonical_instance=clean_instance,
+        canonical_relation_id=clean_relation,
+        canonical_user_id=clean_user,
+        canonical_relations=timeline,
+        parse_ts=parse_utc_timestamp,
+    )
+    blocking = history.blocking_errors
+    if blocking:
+        code = "legacy_diary_sole_relation_history_conflict:" + ",".join(blocking)
+        if require_valid:
+            raise ValueError(code)
+        return (
+            SoleRelationContext(
+                canonical_instance=clean_instance,
+                relation_id=clean_relation,
+                user_id=clean_user,
+                canonical_relations=timeline,
+                bounded_conflict_dt=history.bounded_conflict_dt,
+                bounded_conflict_table=history.bounded_conflict_table,
+                history_errors=tuple(blocking),
+            ),
+            [code],
+        )
     return (
         SoleRelationContext(
             canonical_instance=clean_instance,
             relation_id=clean_relation,
             user_id=clean_user,
             canonical_relations=timeline,
+            bounded_conflict_dt=history.bounded_conflict_dt,
+            bounded_conflict_table=history.bounded_conflict_table,
         ),
         [],
     )
@@ -317,6 +358,17 @@ def apply_sole_relation_to_row_gaps(
     row_dt = parse_utc_timestamp(row.get(ts_col))
     if row_dt is None:
         ctx.record_error(f"sole_relation_row_timestamp_invalid:{handle}")
+        return row_gaps
+
+    if ctx.history_errors:
+        ctx.record_error(
+            "sole_relation_history_conflict:" + ",".join(ctx.history_errors)
+        )
+        return row_gaps
+    if ctx.bounded_conflict_dt is not None and row_dt >= ctx.bounded_conflict_dt:
+        ctx.record_error(
+            f"sole_relation_history_conflict_before_row:{handle}:{ctx.bounded_conflict_table or 'unknown'}"
+        )
         return row_gaps
 
     matching = [rec for rec in ctx.canonical_relations if rec.created_at <= row_dt]

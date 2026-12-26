@@ -22,6 +22,7 @@ if not hasattr(sys.modules.get("anthropic"), "Anthropic"):
 import instance_config
 from core.db.relations import RelationsDatabaseMixin
 from scripts.legacy_diary_fs import MANIFEST_FILENAME
+from scripts.legacy_diary_sole_history import SOLE_REQUIRED_USER_COLS
 from tests.diary_attest_schema_helper import create_required_history_tables
 from scripts.migrate_legacy_agent_diary import (
     main as cli_main,
@@ -71,7 +72,8 @@ def _base_env(monkeypatch, tmp_path: Path):
         );
         CREATE TABLE agent_dreams (
             id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
-            origin_relation_id TEXT, created_at TEXT, dream_content TEXT
+            origin_relation_id TEXT, origin_participant_user_id TEXT,
+            created_at TEXT, dream_content TEXT
         );
         CREATE TABLE agent_meta_consciousness (
             id INTEGER PRIMARY KEY, user_id TEXT, agent_instance TEXT,
@@ -88,6 +90,11 @@ def _base_env(monkeypatch, tmp_path: Path):
         """
     )
     create_required_history_tables(conn)
+    for tbl, user_cols in SOLE_REQUIRED_USER_COLS.items():
+        existing_cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+        for col in user_cols:
+            if col not in existing_cols:
+                conn.execute(f'ALTER TABLE "{tbl}" ADD COLUMN "{col}" TEXT')
     db = _SoleDB(conn)
     conn.executemany(
         "INSERT INTO agent_instances (instance_id, display_name, status, is_default, created_at, updated_at) "
@@ -227,12 +234,14 @@ def test_rejects_empty_padded_foreign_instance_wrong_user_wrong_rel_bad_ts(monke
     with pytest.raises(ValueError, match="legacy_diary_source_provenance_conflict:loop#3"):
         _run(db, root, apply=False)
 
-    # Divergent user_id on meta is a conflict (never attested).
+    # Divergent user_id on meta is a conflict (never attested, also caught by cross-table history scan).
+    conn.execute("DELETE FROM consciousness_loop_phase_results")
     conn.execute("INSERT INTO agent_meta_consciousness VALUES (1, 'other-user', 'jung_v1', '2026-12-16 10:00:00', 'm')")
     conn.commit()
     _write_timeline(root, ["meta#1"])
-    with pytest.raises(ValueError, match="legacy_diary_source_provenance_conflict:meta#1"):
+    with pytest.raises(ValueError, match="legacy_diary_sole_relation_history_conflict:agent_meta_consciousness:unregistered_user=1"):
         _run(db, root, apply=False)
+    conn.execute("DELETE FROM agent_meta_consciousness")
 
     # Relation passed differs from sole Relation in DB -> aborts.
     conn.execute(
@@ -266,7 +275,7 @@ def test_invalid_agent_relations_timestamp_aborts(monkeypatch, tmp_path: Path):
 def test_non_eligible_gaps_and_loop_recursion_never_attested(monkeypatch, tmp_path: Path):
     _, conn, db, root = _base_env(monkeypatch, tmp_path)
     # Post-cutoff unlabeled dream (not eligible table for sole-relation).
-    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-16 10:00:00', 'dream')")
+    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, NULL, '2026-12-16 10:00:00', 'dream')")
     # Post-cutoff loop pointing to unverified dream#1 -> child must still fail!
     conn.execute("INSERT INTO consciousness_loop_phase_results VALUES (1, 'jung_v1', '[\"dream#1\"]', '2026-12-16 10:00:00', 'loop-ref')")
     # Post-cutoff loop with invalid JSON source_refs -> not eligible!
@@ -355,12 +364,13 @@ def test_production_shape_62_loops_9_meta_plus_conflict_yields_zero_unverified(m
         handles.append(f"meta#{mid}")
 
     # Pre-cutoff unlabeled rows (handled by pre-multiinstance attestation).
-    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, '2026-12-10 08:00:00', 'd')")
+    conn.execute("INSERT INTO agent_dreams VALUES (1, 'admin-main', NULL, NULL, NULL, '2026-12-10 08:00:00', 'd')")
     conn.execute("INSERT INTO consciousness_loop_phase_results VALUES (1, 'jung_v1', NULL, '2026-12-11 08:00:00', 'l')")
     handles.extend(["dream#1", "loop#1"])
 
-    # 1 conflicting row (omitted by --drop-conflicting-sources).
-    conn.execute("INSERT INTO agent_development VALUES (31, 'other-user', 'jung_v1', 'rel-other', '2026-12-20 10:00:00')")
+    # 1 conflicting row on foreign instance (matches test_cycle_diary_drop_conflicts.py),
+    # omitted by --drop-conflicting-sources and does not contradict jung_v1 history.
+    conn.execute("INSERT INTO agent_development VALUES (31, 'admin-main', 'jung_openbot', 'rel-v2', '2026-12-20 10:00:00')")
     handles.append("agent_development#31")
     conn.commit()
     _write_timeline(root, handles)
