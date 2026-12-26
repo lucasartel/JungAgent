@@ -10,14 +10,18 @@ already exist in SQLite and attaches source handles to every claim.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import fcntl
 import json
 import logging
 import os
 import re
 import sqlite3
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 try:
     from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
@@ -41,9 +45,73 @@ def _default_agent_dir() -> Path:
 
 DEFAULT_AGENT_DIR = _default_agent_dir()
 TIMELINE_LIMIT = 500
+TIMELINE_LOCK_FILENAME = ".timeline.json.lock"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 PROFILE_SOURCE_RE = re.compile(
     r"\b(?:loop|conversation|dream|will|meta|rumination_insight|work_run|work_ticket|work_delivery|hobby_artifact|agent_development)#\d+\b"
 )
+
+
+def _canonical_timeline_event_key(event: Dict[str, Any]) -> str:
+    return json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _fsync_timeline_dir(dir_path: Path) -> None:
+    fd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def timeline_lock(base_dir: Path) -> Iterator[None]:
+    """Serialize all ``timeline.json`` writers across threads and processes."""
+    lock_path = Path(base_dir) / TIMELINE_LOCK_FILENAME
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("timeline_lock_symlink_rejected") from exc
+        raise
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            logger.warning(
+                "[AGENT DIARY] timeline unlock failed error_type=%s errno=%s",
+                type(exc).__name__,
+                exc.errno,
+            )
+        os.close(fd)
+
+
+def _write_timeline_atomic(timeline_path: Path, payload: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".timeline.", suffix=".tmp", dir=str(timeline_path.parent)
+    )
+    replaced = False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, timeline_path)
+        replaced = True
+        _fsync_timeline_dir(timeline_path.parent)
+    finally:
+        if not replaced:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "[AGENT DIARY] timeline temp cleanup failed error_type=%s errno=%s",
+                    type(exc).__name__,
+                    exc.errno,
+                )
 
 
 def _as_text(value: Any, limit: int = 320) -> str:
@@ -650,39 +718,48 @@ class AgentDiaryWriter:
         events = self.build_timeline_events(snapshot)
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
-        existing: List[Dict[str, Any]] = []
-        if self.timeline_path.exists():
-            try:
-                loaded = json.loads(self.timeline_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    existing = [item for item in loaded if isinstance(item, dict)]
-            except Exception as exc:
-                backup_path = self.timeline_path.with_suffix(".json.bak")
-                self.timeline_path.replace(backup_path)
-                logger.warning("[AGENT DIARY] invalid timeline moved to %s: %s", backup_path, exc)
+        with timeline_lock(self.base_dir):
+            existing: List[Dict[str, Any]] = []
+            if self.timeline_path.exists():
+                try:
+                    loaded = json.loads(self.timeline_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        existing = [item for item in loaded if isinstance(item, dict)]
+                except Exception as exc:
+                    backup_path = self.timeline_path.with_suffix(".json.bak")
+                    self.timeline_path.replace(backup_path)
+                    logger.warning(
+                        "[AGENT DIARY] invalid timeline moved to backup error_type=%s",
+                        type(exc).__name__,
+                    )
 
-        by_id = {event.get("event_id"): event for event in existing if event.get("event_id")}
-        added: List[Dict[str, Any]] = []
-        for event in events:
-            event_id = event["event_id"]
-            if event_id not in by_id:
+            # Preserve every existing event verbatim (including events without
+            # event_id and distinct events sharing an event_id), deduplicating
+            # incoming events strictly by canonical JSON object.
+            existing_keys = {_canonical_timeline_event_key(item) for item in existing}
+            combined: List[Dict[str, Any]] = list(existing)
+            added: List[Dict[str, Any]] = []
+            for event in events:
+                key = _canonical_timeline_event_key(event)
+                if key in existing_keys:
+                    continue
+                existing_keys.add(key)
+                combined.append(event)
                 added.append(event)
-            by_id[event_id] = event
 
-        merged = sorted(
-            by_id.values(),
-            key=lambda item: (
-                (item.get("timestamp") or item.get("date") or "").replace("T", " "),
-                item.get("event_id") or "",
-            ),
-        )
-        if len(merged) > TIMELINE_LIMIT:
-            merged = merged[-TIMELINE_LIMIT:]
+            # Keep chronological order stably without truncating existing history
+            # (TIMELINE_LIMIT is retained for module compatibility only so migrated
+            # or legacy entries are never silently evicted on subsequent cycles).
+            merged = sorted(
+                combined,
+                key=lambda item: (
+                    str(item.get("timestamp") or item.get("date") or "").replace("T", " "),
+                    str(item.get("event_id") or ""),
+                ),
+            )
 
-        self.timeline_path.write_text(
-            json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+            rendered = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            _write_timeline_atomic(self.timeline_path, rendered)
         return added
 
     def build_timeline_events(self, snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:

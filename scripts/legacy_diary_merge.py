@@ -16,14 +16,16 @@ Policies:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from agent_diary import timeline_lock
 from scripts.legacy_diary_fs import (
     _fsync_dir,
     assert_no_symlink_in_path,
@@ -195,51 +197,123 @@ def atomic_write_timeline_with_cas(
     backup_bytes: bytes,
     root: Path,
     dest_dir: Path,
+    lock_held: bool = False,
+    before_replace: Optional[Callable[[], None]] = None,
 ) -> None:
-    """Atomically replace ``timeline.json`` after backup + compare-and-swap check."""
+    """Atomically replace ``timeline.json`` after backup + compare-and-swap check.
+
+    Acquires ``timeline_lock(dest_dir)`` unless the caller already holds it
+    (``lock_held=True``). Calls ``before_replace`` (if given) after the backup
+    is durably written and verified, and before the final CAS check and
+    ``os.replace``.
+    """
     assert_no_symlink_in_path(destination, root)
     assert_within(destination, dest_dir, "legacy_diary_destination_outside_relation")
     assert_no_symlink_in_path(backup_path, root)
     assert_within(backup_path, dest_dir, "legacy_diary_destination_outside_relation")
 
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".legacy_merge.", suffix=".tmp", dir=str(destination.parent)
-    )
-    backup_created = False
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(merged_bytes)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        # First CAS check before touching the backup file.
-        _check_cas_hash(destination, expected_dest_sha256)
-
-        if backup_path.exists() or backup_path.is_symlink():
-            assert_no_symlink_in_path(backup_path, root)
-            if sha256_file(backup_path) != expected_dest_sha256:
-                raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
-        else:
-            backup_created = write_bytes_no_overwrite(backup_bytes, backup_path)
-            if not backup_created and sha256_file(backup_path) != expected_dest_sha256:
-                raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
-
-        # Final CAS check immediately before os.replace.
-        _check_cas_hash(destination, expected_dest_sha256)
-        os.replace(tmp_name, destination)
-        _fsync_dir(destination.parent)
-    except Exception:
-        if backup_created:
-            try:
-                backup_path.unlink(missing_ok=True)
-                _fsync_dir(backup_path.parent)
-            except OSError as exc:
-                logger.warning("legacy_diary_backup_cleanup_failed path=%s error=%s", backup_path, exc)
+    lock_cm = contextlib.nullcontext() if lock_held else timeline_lock(dest_dir)
+    with lock_cm:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".legacy_merge.", suffix=".tmp", dir=str(destination.parent)
+        )
+        backup_created = False
+        replaced = False
         try:
-            Path(tmp_name).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("legacy_diary_temp_cleanup_failed path=%s error=%s", tmp_name, exc)
-        raise
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(merged_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            # First CAS check before touching the backup file.
+            _check_cas_hash(destination, expected_dest_sha256)
+
+            if backup_path.exists() or backup_path.is_symlink():
+                assert_no_symlink_in_path(backup_path, root)
+                if sha256_file(backup_path) != expected_dest_sha256:
+                    raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
+            else:
+                backup_created = write_bytes_no_overwrite(backup_bytes, backup_path)
+                if not backup_created and sha256_file(backup_path) != expected_dest_sha256:
+                    raise ValueError("legacy_diary_merge_backup_conflict:timeline.json")
+
+            if before_replace is not None:
+                before_replace()
+
+            # Final CAS check immediately before os.replace.
+            _check_cas_hash(destination, expected_dest_sha256)
+            os.replace(tmp_name, destination)
+            replaced = True
+            _fsync_dir(destination.parent)
+        except Exception:
+            if backup_created and not replaced:
+                try:
+                    backup_path.unlink(missing_ok=True)
+                    _fsync_dir(backup_path.parent)
+                except OSError as exc:
+                    logger.warning(
+                        "legacy_diary_backup_cleanup_failed error_type=%s errno=%s",
+                        type(exc).__name__,
+                        exc.errno,
+                    )
+            if not replaced:
+                try:
+                    Path(tmp_name).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "legacy_diary_temp_cleanup_failed error_type=%s errno=%s",
+                        type(exc).__name__,
+                        exc.errno,
+                    )
+            raise
+
+
+def find_matching_timeline_backup(
+    dest_dir: Path,
+    root: Path,
+    *,
+    payload_bytes: bytes,
+    live_dest_hash: str,
+) -> Optional[Dict[str, Any]]:
+    """Recover an existing pre-migration backup matching ``live_dest_hash``.
+
+    Returns the reconstructed ``merge_details`` dict when a unique valid backup
+    in ``dest_dir`` produces ``live_dest_hash`` when merged with ``payload_bytes``.
+    Returns ``None`` when no ``timeline.pre_migration.*.json`` files exist.
+    Raises ``ValueError`` (fail-closed) if backups exist but are corrupt,
+    mismatched, or ambiguous.
+    """
+    candidates = sorted(
+        entry
+        for entry in dest_dir.iterdir()
+        if _TIMELINE_BACKUP_RE.fullmatch(entry.name)
+    )
+    if not candidates:
+        return None
+    matches: List[Dict[str, Any]] = []
+    for cand in candidates:
+        assert_no_symlink_in_path(cand, root)
+        assert_within(cand, dest_dir, "legacy_diary_destination_outside_relation")
+        try:
+            cand_bytes = read_regular_file_bytes(cand)
+            cand_sha = sha256_bytes(cand_bytes)
+        except (OSError, ValueError):
+            raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
+        if cand.name != timeline_backup_rel_path(cand_sha):
+            raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
+        if cand_sha == live_dest_hash:
+            continue
+        try:
+            recomputed = plan_timeline_merge(payload_bytes, cand_bytes)
+        except ValueError:
+            raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
+        if recomputed["dest_after_sha256"] == live_dest_hash:
+            matches.append(merge_details_from_plan(recomputed))
+    if not matches:
+        raise ValueError("legacy_diary_merge_resume_backup_unavailable:timeline.json")
+    if len(matches) > 1:
+        raise ValueError("legacy_diary_merge_resume_ambiguous_backup:timeline.json")
+    return matches[0]
 
 
 def _is_valid_sha256(value: Any) -> bool:
@@ -248,6 +322,43 @@ def _is_valid_sha256(value: Any) -> bool:
 
 def _is_non_neg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def validate_timeline_merge_details(
+    details: Any,
+    *,
+    rel_path: str = "timeline.json",
+    expected_after_sha256: Optional[str] = None,
+) -> List[str]:
+    """Validate internal integrity of a ``timeline_union`` metadata dict."""
+    errors: List[str] = []
+    if not isinstance(details, dict):
+        return [f"manifest_merge_details_invalid:{rel_path}"]
+    for hkey in ("legacy_sha256", "dest_before_sha256", "dest_after_sha256", "backup_sha256"):
+        if not _is_valid_sha256(details.get(hkey)):
+            errors.append(f"manifest_merge_hash_invalid:{rel_path}:{hkey}")
+    if details.get("backup_sha256") != details.get("dest_before_sha256"):
+        errors.append(f"manifest_merge_backup_hash_mismatch:{rel_path}")
+    if expected_after_sha256 is not None and expected_after_sha256 != details.get("dest_after_sha256"):
+        errors.append(f"manifest_merge_after_hash_mismatch:{rel_path}")
+    backup_rel = details.get("backup_rel_path")
+    if not isinstance(backup_rel, str) or not _TIMELINE_BACKUP_RE.fullmatch(backup_rel):
+        errors.append(f"manifest_merge_backup_path_invalid:{rel_path}")
+    elif (
+        _is_valid_sha256(details.get("dest_before_sha256"))
+        and backup_rel != timeline_backup_rel_path(details["dest_before_sha256"])
+    ):
+        errors.append(f"manifest_merge_backup_path_mismatch:{rel_path}")
+    for ckey in _REQUIRED_TIMELINE_COUNT_KEYS:
+        if not _is_non_neg_int(details.get(ckey)):
+            errors.append(f"manifest_merge_count_invalid:{rel_path}:{ckey}")
+    if all(_is_non_neg_int(details.get(ckey)) for ckey in _REQUIRED_TIMELINE_COUNT_KEYS):
+        if (
+            details["result_count"] + details["duplicate_count"]
+            != details["legacy_count"] + details["dest_count"]
+        ):
+            errors.append(f"manifest_merge_count_mismatch:{rel_path}")
+    return errors
 
 
 def validate_merge_entry_metadata(
@@ -272,34 +383,13 @@ def validate_merge_entry_metadata(
             errors.append(f"manifest_merge_mode_invalid:{rel_path}")
         if entry.get("status") not in ("merged", "identical"):
             errors.append(f"manifest_merge_status_invalid:{rel_path}")
-        details = entry.get("merge_details")
-        if not isinstance(details, dict):
-            errors.append(f"manifest_merge_details_invalid:{rel_path}")
-            return errors
-        for hkey in ("legacy_sha256", "dest_before_sha256", "dest_after_sha256", "backup_sha256"):
-            if not _is_valid_sha256(details.get(hkey)):
-                errors.append(f"manifest_merge_hash_invalid:{rel_path}:{hkey}")
-        if details.get("backup_sha256") != details.get("dest_before_sha256"):
-            errors.append(f"manifest_merge_backup_hash_mismatch:{rel_path}")
-        if entry.get("sha256") != details.get("dest_after_sha256"):
-            errors.append(f"manifest_merge_after_hash_mismatch:{rel_path}")
-        backup_rel = details.get("backup_rel_path")
-        if not isinstance(backup_rel, str) or not _TIMELINE_BACKUP_RE.fullmatch(backup_rel):
-            errors.append(f"manifest_merge_backup_path_invalid:{rel_path}")
-        elif (
-            _is_valid_sha256(details.get("dest_before_sha256"))
-            and backup_rel != timeline_backup_rel_path(details["dest_before_sha256"])
-        ):
-            errors.append(f"manifest_merge_backup_path_mismatch:{rel_path}")
-        for ckey in _REQUIRED_TIMELINE_COUNT_KEYS:
-            if not _is_non_neg_int(details.get(ckey)):
-                errors.append(f"manifest_merge_count_invalid:{rel_path}:{ckey}")
-        if all(_is_non_neg_int(details.get(ckey)) for ckey in _REQUIRED_TIMELINE_COUNT_KEYS):
-            if (
-                details["result_count"] + details["duplicate_count"]
-                != details["legacy_count"] + details["dest_count"]
-            ):
-                errors.append(f"manifest_merge_count_mismatch:{rel_path}")
+        errors.extend(
+            validate_timeline_merge_details(
+                entry.get("merge_details"),
+                rel_path=rel_path,
+                expected_after_sha256=entry.get("sha256"),
+            )
+        )
     elif mode == MERGE_MODE_PRESERVE_DEST:
         expected_sidecar = LEGACY_SIDECAR_NAMES.get(rel_path)
         if not expected_sidecar:
