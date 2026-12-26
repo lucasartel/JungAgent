@@ -177,6 +177,7 @@ Guides in this repository (currently in Portuguese):
 Built with FastAPI, Jinja2, and HTMX. Main areas include:
 
 - instance registry and flag controls (`/admin/instances`)
+- per-instance circadian cycle monitoring dashboard (`/admin/instances/<instance_id>/cycle`, authorized via `require_org_admin`)
 - Relations and MCP transport credentials (`/admin/relations`)
 - installation healthcheck (`/admin/instance/setup`)
 - identity, rumination, dreams, world consciousness, will, art/hobby, and visual map
@@ -210,13 +211,25 @@ Design commitments present in the codebase include:
 
 A single deployed service hosts the FastAPI web app, the `/mcp` endpoint, SQLite persistence, and (when `TELEGRAM_BOT_TOKEN` is set) the background schedulers and optional Telegram bot. Inside that service, you can register multiple isolated `agent_instances` and bind each host harness via a Relation and Bearer credential.
 
-For a new deployment using MCP:
+For a new client-facing deployment using MCP:
 
 1. Deploy the service with persistent storage for SQLite and create a master admin account (`setup_instance.py`).
-2. Register your agent instance in `/admin/instances` (leaving `proactivity_enabled` and `consciousness_loop_enabled` off until you explicitly opt in).
-3. Create a Relation for `(instance, participant)` in `/admin/relations` and issue a Bearer transport credential.
-4. Connect your MCP host to `POST /mcp` using `Authorization: Bearer <token>`, following [`docs/INTEGRACAO_PRIMEIRA_CONEXAO.md`](docs/INTEGRACAO_PRIMEIRA_CONEXAO.md).
-5. Optionally enable `consciousness_loop_enabled` for that instance in `/admin/instances` (see the `TELEGRAM_BOT_TOKEN` scheduler limitation above).
+2. Configure `TELEGRAM_BOT_TOKEN` if you expect `main.py` to start the background schedulers inside the web process (see the current startup limitation below).
+3. Register the agent instance in `/admin/instances`. New rows start with `consciousness_loop_enabled=0` and `proactivity_enabled=0` in the database; keep `proactivity_enabled` off until you explicitly opt in to outbox polling.
+4. Create a Relation for `(instance, participant)` in `/admin/relations` and issue a Bearer transport credential.
+5. Connect your MCP host to `POST /mcp` using `Authorization: Bearer <token>`, following [`docs/INTEGRACAO_PRIMEIRA_CONEXAO.md`](docs/INTEGRACAO_PRIMEIRA_CONEXAO.md).
+6. **Required before delivery:** enable `consciousness_loop_enabled` for that instance in `/admin/instances` and verify its dedicated cycle dashboard at `/admin/instances/<instance_id>/cycle`.
+
+Each client-facing instance must have its own active, complete eight-phase daily cycle and an operational monitoring dashboard at `/admin/instances/<instance_id>/cycle`. Do **not** treat an instance without a functional daily cycle and working cycle dashboard as a complete delivery.
+
+Authorized access to `/admin/instances/<instance_id>/cycle` (`admin_web/routes/agent_instances_routes.py`, `core/db/instance_cycle_dashboard.py`):
+
+- Protected by `require_org_admin` and served with `Cache-Control: private, no-store`.
+- `master` admins can inspect the cycle dashboard for any registered instance.
+- `org_admin` accounts can inspect only instances whose `agent_instances.org_id` matches their own `org_id`; requests for unknown or unauthorized instances return `404 Instância não encontrada`.
+- The view reads persisted operational state (`consciousness_loop_state`, latest `consciousness_loop_phase_results`, allowed failure categories, and summary counts) without bootstrapping the scheduler.
+
+> **Current startup limitation without `TELEGRAM_BOT_TOKEN`:** in `main.py`, `lifespan()` returns early when `TELEGRAM_BOT_TOKEN` is unset. Without that token, the HTTP server (`/`, `/health`, `/mcp`, `/admin`) still starts, **but** the daily loop and the other background schedulers do not start. As a result, a deployment running `main.py` without `TELEGRAM_BOT_TOKEN` cannot execute the required per-instance daily cycle inside the web process and is not a complete client-facing delivery.
 
 Older multi-tenant organization routes still exist as legacy infrastructure and are not the recommended path for new installations.
 
@@ -227,7 +240,7 @@ Older multi-tenant organization routes still exist as legacy infrastructure and 
 - **At least one LLM provider key** (e.g., `OPENROUTER_API_KEY`; optional fallbacks: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`)
 - **Master admin account** for the web dashboard (`setup_instance.py`)
 - **Optional — Qdrant cluster or endpoint** if keeping `SEMANTIC_MEMORY_ENABLED=true` (recommended for semantic memory; otherwise set `SEMANTIC_MEMORY_ENABLED=false` to run SQLite-only)
-- **Optional — Telegram bot token** from BotFather for Telegram chat (**note:** currently required in `main.py` if you want the background schedulers to start inside the web process)
+- **Telegram bot token** from BotFather (optional for Telegram chat, **currently required** in `main.py` to start the background schedulers, including the required per-instance daily cycle, inside the web process)
 
 ### Environment
 
@@ -307,13 +320,20 @@ Semantic memory is controlled by `SEMANTIC_MEMORY_ENABLED` (`instance_config.py`
 
 Legacy ChromaDB has been removed from the runtime (`ENABLE_LEGACY_CHROMA = False` in `core/config.py`, `self.chroma_enabled = False` in `core/database.py`). Setting `ENABLE_LEGACY_CHROMA=true` in the environment has no effect.
 
-When using Qdrant, use one collection per instance:
+Current multi-instance limitation: `_default_collection_name()` in `mem0_memory_adapter.py` selects `QDRANT_COLLECTION_NAME` **once per process** (falling back to `jung_memories_<agent_instance>` from the process's `AGENT_INSTANCE` slug), **not** per registered `agent_instances` row. Configuring `QDRANT_COLLECTION_NAME` does **not** automatically create separate Qdrant collections for multiple instances hosted inside the same process:
 
 ```bash
-QDRANT_COLLECTION_NAME=jung_memories_<agent_instance>
+QDRANT_COLLECTION_NAME=jung_memories_<process_agent_instance>
 ```
 
-Do not share a Qdrant collection between unrelated instances, so semantic memories do not mix across agents. See [`docs/QDRANT_SEMANTIC_MEMORY.md`](docs/QDRANT_SEMANTIC_MEMORY.md) for setup details (note that that document still contains historical ChromaDB fallback text superseded by the runtime behavior above).
+How scoping currently works when Qdrant is enabled (`mem0_memory_adapter.py`):
+
+- **Separate collections require separate processes:** to isolate unrelated instances into distinct Qdrant collections, deploy separate processes/services with distinct `AGENT_INSTANCE` and `QDRANT_COLLECTION_NAME` values.
+- **Logical scoping within a single process's collection:** when a Relation resolver is attached, `relation_namespace(relation_id)` stores and queries `mem0`/Qdrant records under the `user_id` namespace `relation:<relation_id>`. Calls with missing or mismatched Relation scope fail with `relation_scope_required_for_semantic_memory` or `relation_participant_mismatch`.
+- **Legacy admin exception:** only when `user_id == ADMIN_USER_ID`, `AGENT_INSTANCE == "jung_v1"`, and the active collection is `jung_memories_jung_v1`, reads also consult the historical bare `ADMIN_USER_ID` key for an eligible resolved Relation.
+- **Local `mem0` history cache (separate from Qdrant):** by default `mem0` keeps its shared default history database (`history.db`). Opting in via `MEM0_HISTORY_DB_PER_INSTANCE=true` switches the process to a stamped file (`mem0_history.<percent-encoded-instance>.db`) with creation-origin attestation (`cache_origin_evidence`).
+
+Do not assume a single multi-instance process auto-provisions per-instance Qdrant collections. See [`docs/QDRANT_SEMANTIC_MEMORY.md`](docs/QDRANT_SEMANTIC_MEMORY.md) for setup details (note that that document still contains historical ChromaDB fallback text superseded by the runtime behavior above).
 
 ### Local Run
 
@@ -349,6 +369,7 @@ After logging into the dashboard:
 
 - Open `/admin/instance/setup` to inspect the default installation wiring: web admin user, `ADMIN_PLATFORM_ID` / `TELEGRAM_ADMIN_IDS` (when `ADMIN_PLATFORM=telegram`), derived `ADMIN_USER_ID`, central admin user row (with safe repair button if missing), loop state row, and the global `PROACTIVE_ENABLED` flag. (Note: this page checks the global `PROACTIVE_ENABLED` env var, not the per-instance `proactivity_enabled` column.)
 - Open `/admin/instances` to register instances and toggle `status`, `proactivity_enabled`, and `consciousness_loop_enabled`.
+- Open `/admin/instances/<instance_id>/cycle` (requires `master`, or `org_admin` matching the instance's `org_id`) to confirm the instance's own daily cycle is active and progressing before treating the instance as delivered.
 - Open `/admin/relations` to manage Relations and issue or revoke MCP Bearer transport credentials.
 
 You can also run the CLI healthcheck:
@@ -365,13 +386,13 @@ The repository includes a `Dockerfile`, `Procfile`, and `railway.toml`.
 
 1. Create a Railway project from this repository.
 2. Add a persistent volume and point `SQLITE_DB_PATH` to that volume (for example `/data/jung_hybrid.db`).
-3. If using semantic memory (`SEMANTIC_MEMORY_ENABLED=true`), configure a Qdrant cluster and set `QDRANT_URL`, `QDRANT_API_KEY`, and `QDRANT_COLLECTION_NAME`; otherwise set `SEMANTIC_MEMORY_ENABLED=false`.
+3. If using semantic memory (`SEMANTIC_MEMORY_ENABLED=true`), configure a Qdrant cluster and set `QDRANT_URL`, `QDRANT_API_KEY`, and `QDRANT_COLLECTION_NAME` (one collection per process; use separate services if you need separate collections per instance); otherwise set `SEMANTIC_MEMORY_ENABLED=false`.
 4. Keep `ENABLE_LEGACY_CHROMA=false` and `TELEGRAM_NON_REPLY_ENABLED=false` (unless you intentionally opt into non-reply Telegram sends).
 5. Set the remaining environment variables described above.
 6. Deploy the service.
 7. Create the master admin account if needed with `python setup_instance.py --master-email admin@example.com`.
 8. Run `python instance_healthcheck.py`.
-9. Verify `/admin/instance/setup`, configure instances in `/admin/instances`, and issue MCP credentials in `/admin/relations`.
+9. Verify `/admin/instance/setup`, configure instances in `/admin/instances` (enable `consciousness_loop_enabled` for every client-facing instance), confirm `/admin/instances/<instance_id>/cycle`, and issue MCP credentials in `/admin/relations`.
 
 ### Security Notes
 
