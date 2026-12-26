@@ -10,11 +10,25 @@ INSTANCE_GLOBAL = "instance_global"
 AUTHORIZED_AGGREGATE = "authorized_aggregate"
 LEGACY_UNSCOPED = "legacy_unscoped"
 
-SOURCE_REF_RE = re.compile(
-    r"^(?:loop|conversation|dream|will|meta|rumination_insight|rumination_fragment|experience|mcp_host|"
-    r"work_run|work_ticket|work_delivery|hobby_artifact|agent_development|"
-    r"knowledge_gap|research)#\d+$"
+SOURCE_REF_PREFIXES: Tuple[str, ...] = (
+    "loop",
+    "conversation",
+    "dream",
+    "will",
+    "meta",
+    "rumination_insight",
+    "rumination_fragment",
+    "experience",
+    "mcp_host",
+    "work_run",
+    "work_ticket",
+    "work_delivery",
+    "hobby_artifact",
+    "agent_development",
+    "knowledge_gap",
+    "research",
 )
+SOURCE_REF_RE = re.compile(rf"^(?:{'|'.join(SOURCE_REF_PREFIXES)})#\d+$")
 ORIGIN_CLASSES = {
     RELATION_PRIVATE,
     INSTANCE_GLOBAL,

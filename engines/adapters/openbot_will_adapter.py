@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 OPENBOT_TRANSPORT = "openbot"
 OPENBOT_ADAPTER_ID = "openbot"
+MIN_POLL_LIMIT = 1
 MAX_POLL_LIMIT = 50
 
 
@@ -158,7 +159,7 @@ def poll_outbox(
     adapter_id: str = OPENBOT_ADAPTER_ID,
 ) -> Dict[str, Any]:
     """Claim pending WILL deliveries scoped strictly to the verified Relation."""
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0 or limit > MAX_POLL_LIMIT:
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < MIN_POLL_LIMIT or limit > MAX_POLL_LIMIT:
         raise ValueError("will_outbox_limit_invalid")
     clean_instance = str(agent_instance or "").strip()
     clean_participant = str(participant_user_id or "").strip()

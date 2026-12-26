@@ -11,6 +11,8 @@ from core.db.interiority_store import (
     DEFAULT_CONTEXT_LIMIT,
     EXPERIENCE_ADMITTED,
     MAX_EXPERIENCE_CONTENT_CHARS,
+    MAX_HOST_ANCHOR_OPERATION_CHARS,
+    MAX_HOST_ANCHOR_VERSION_CHARS,
     SCOPE_REQUIRED,
     create_experience,
     ensure_schema,
@@ -203,7 +205,12 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
             raise ValueError("host_anchor_operation_invalid")
         operation = host_operation.strip()
         version = operation_version.strip()
-        if not operation or len(operation) > 160 or not version or len(version) > 40:
+        if (
+            not operation
+            or len(operation) > MAX_HOST_ANCHOR_OPERATION_CHARS
+            or not version
+            or len(version) > MAX_HOST_ANCHOR_VERSION_CHARS
+        ):
             raise ValueError("host_anchor_operation_invalid")
         instance, origin, relation, participant = _resolve_verified_origin(
             self.db, participant_user_id=participant_user_id,
@@ -312,6 +319,7 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
         )
         if source_kind_error or normalized_source_kind is None:
             raise ValueError("question_source_kind_invalid")
+        refs = _check_refs(source_refs)
 
         result = register_candidate_question(
             self.db,
@@ -321,7 +329,7 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
             question_kind=question_kind,
             source_kind=normalized_source_kind,
             relevance_justification=relevance_justification,
-            source_refs=source_refs,
+            source_refs=refs,
             importance=importance,
             relation_id=resolved_relation,
             origin_class=resolved_origin,
