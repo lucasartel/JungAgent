@@ -30,6 +30,12 @@ from scripts.legacy_diary_fs import (
     file_sha256_and_size,
     validate_manifest_integrity,
 )
+from scripts.legacy_diary_merge import (
+    MERGE_MODE_PRESERVE_DEST,
+    MERGE_MODE_TIMELINE_UNION,
+    verify_merged_timeline_entry,
+    verify_preserved_dest_entry,
+)
 from scripts.legacy_diary_sanitize import extract_handles_from_text, verify_sanitized_entry
 
 _MAX_LOOP_PROVENANCE_DEPTH = 16
@@ -262,8 +268,45 @@ def _verify_entry_match(
     manifest_drop: bool,
     manifest_omitted: set[str],
     live_conflicts: set[str],
+    dest_dir: Optional[Path] = None,
+    root: Optional[Path] = None,
+    manifest_merge: bool = False,
 ) -> Tuple[bool, bool, bool]:
     """Return ``(ok, is_sanitized, has_unaccounted_conflict)`` for one file."""
+    merge_mode = entry.get("merge_mode")
+    if merge_mode is not None:
+        if entry.get("origin_class") != ORIGIN_CLASS_MIGRATED_LEGACY or dest_dir is None or root is None:
+            return False, entry.get("sanitized") is True, False
+        if merge_mode == MERGE_MODE_TIMELINE_UNION:
+            return verify_merged_timeline_entry(
+                rel_path=snap.rel_path,
+                source_bytes=snap.raw_bytes,
+                source_sha256=snap.sha256,
+                dest_dir=dest_dir,
+                root=root,
+                dest_hash=dest_hash,
+                dest_size=dest_size,
+                entry=entry,
+                audit=audit,
+                manifest_merge=manifest_merge,
+                manifest_drop=manifest_drop,
+                manifest_omitted=manifest_omitted,
+                live_conflicts=live_conflicts,
+            )
+        if merge_mode == MERGE_MODE_PRESERVE_DEST:
+            return verify_preserved_dest_entry(
+                rel_path=snap.rel_path,
+                source_bytes=snap.raw_bytes,
+                source_sha256=snap.sha256,
+                dest_dir=dest_dir,
+                root=root,
+                dest_hash=dest_hash,
+                dest_size=dest_size,
+                entry=entry,
+                manifest_merge=manifest_merge,
+                live_conflicts=live_conflicts,
+            )
+        return False, entry.get("sanitized") is True, False
     entry_bytes = entry.get("bytes")
     if (
         entry.get("status") not in ("copied", "identical")
@@ -324,6 +367,9 @@ def verify_manifest_and_snapshots(
     manifest_drop = bool(
         existing_manifest and existing_manifest.get("drop_conflicting_sources") is True
     )
+    manifest_merge = bool(
+        existing_manifest and existing_manifest.get("merge_existing_destination") is True
+    )
     if existing_manifest is not None:
         manifest_files, manifest_omissions, manifest_omitted, manifest_errors = (
             validate_manifest_integrity(
@@ -372,6 +418,9 @@ def verify_manifest_and_snapshots(
             manifest_drop=manifest_drop,
             manifest_omitted=manifest_omitted,
             live_conflicts=live_conflicts,
+            dest_dir=dest_dir,
+            root=root,
+            manifest_merge=manifest_merge,
         )
         if unaccounted:
             unaccounted_conflicts.append(rel_path)
