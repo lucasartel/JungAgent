@@ -37,6 +37,7 @@ from core.db.interiority_anchor_eval import (
 from core.db.interiority_elaborations import list_elaborations_in_scope, voices_for
 from core.db.interiority_store import (
     DEFAULT_CONTEXT_LIMIT,
+    MAX_CONTEXT_CONTENT_CHARS,
     MAX_CONTEXT_ITEMS,
     SCOPE_REQUIRED,
     VOICE_ABSENT,
@@ -271,6 +272,7 @@ def _read_scope_context(
                 "question_kind": question.get("question_kind"),
                 "content": (question.get("public_question") or question.get("the_gap"))
                 if anchors_valid else None,
+                "content_truncated": False,
                 "source_refs": question.get("source_refs") or [],
                 "anchor_support": anchor_support,
                 "anchor_valid": anchors_valid,
@@ -324,14 +326,19 @@ def _read_scope_context(
             continue
         anchor_support = _experience_anchor_support(experience)
         anchors_valid = _anchors_currently_valid(anchor_support)
+        raw_content = str(experience.get("content") or "")
+        content_truncated = bool(
+            anchors_valid and len(raw_content) > MAX_CONTEXT_CONTENT_CHARS
+        )
         items.append(
             {
                 "item_kind": "experience",
                 "item_id": experience.get("id"),
                 "epistemic_class": "source_report",
                 "lifecycle_state": experience.get("lifecycle_state"),
-                "content": str(experience.get("content") or "")[:300]
+                "content": raw_content[:MAX_CONTEXT_CONTENT_CHARS]
                 if anchors_valid else None,
+                "content_truncated": content_truncated,
                 "source_refs": experience.get("source_refs") or [],
                 "anchor_support": anchor_support,
                 "anchor_valid": anchors_valid,
@@ -382,6 +389,7 @@ def _read_scope_context(
                 # Voz bloqueada nao entrega conteudo; o status segue o
                 # gravado (nada e fabricado nem silenciosamente omitido).
                 "content": None if coro_blocked or not anchors_valid else coro.get("content"),
+                "content_truncated": False,
                 "source_refs": elaboration.get("source_refs") or [],
                 "anchor_support": anchor_support,
                 "anchor_valid": anchors_valid,

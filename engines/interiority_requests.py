@@ -43,6 +43,7 @@ __all__ = [
     "experience_envelope",
     "load_experience",
     "load_question",
+    "prepare_source_refs",
     "recorded_outcome",
 ]
 
@@ -56,9 +57,24 @@ def check_idempotency_key(idempotency_key: Any) -> str:
     return key
 
 
+def prepare_source_refs(source_refs: Any) -> tuple[list[Any], bool]:
+    if source_refs is None:
+        return [], False
+    if isinstance(source_refs, (str, bytes)):
+        return [], bool(source_refs.strip())
+    try:
+        items = list(source_refs)
+    except TypeError:
+        return [], bool(str(source_refs).strip())
+    return items, any(str(item or "").strip() for item in items)
+
+
 def check_source_refs(source_refs: Any) -> List[str]:
-    refs = normalize_source_refs(source_refs)
+    raw_refs, has_input = prepare_source_refs(source_refs)
+    refs = normalize_source_refs(raw_refs)
     if not refs:
+        if has_input:
+            raise ValueError("source_refs_invalid_format")
         # A ancora sustenta o material: sem ela nao ha registro.
         raise ValueError("source_refs_required")
     if len(refs) > MAX_SOURCE_REFS:

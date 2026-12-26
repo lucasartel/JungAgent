@@ -10,9 +10,24 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
-from core.db.interiority_store import CONTRACT_VERSION
+from core.db.interiority_store import (
+    CONTRACT_VERSION,
+    MAX_CONTEXT_CONTENT_CHARS,
+    MAX_CONTEXT_ITEMS,
+    MAX_EXPERIENCE_CONTENT_CHARS,
+    MAX_HOST_ANCHOR_OPERATION_CHARS,
+    MAX_HOST_ANCHOR_VERSION_CHARS,
+    MAX_IDEMPOTENCY_KEY_CHARS,
+    MAX_SOURCE_REFS,
+)
 from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
+from engines.adapters.openbot_will_adapter import MAX_POLL_LIMIT, MIN_POLL_LIMIT
+from engines.interiority_mcp_errors import (
+    CALL_ERROR_ALLOWLIST,
+    TOOL_DESCRIPTIONS,
+    build_mcp_error,
+)
 from engines.transport_identity import admit_transport_request
 
 COMPOSE_TIMEOUT_SECONDS = 28.0
@@ -163,6 +178,18 @@ class InteriorityMCPAdapter:
             "automatic_prompt_injection": False,
             "participant_identity_attestation": False,
             "model_generation": "explicit_injected_generator_only",
+            "limits": {
+                "experience_content_max_chars": MAX_EXPERIENCE_CONTENT_CHARS,
+                "source_refs_max": MAX_SOURCE_REFS,
+                "host_anchor_operation_max_chars": MAX_HOST_ANCHOR_OPERATION_CHARS,
+                "host_anchor_version_max_chars": MAX_HOST_ANCHOR_VERSION_CHARS,
+                "idempotency_key_max_chars": MAX_IDEMPOTENCY_KEY_CHARS,
+                "idempotency_key_format": "non_empty_trimmed_string",
+                "will_outbox_poll_min_limit": MIN_POLL_LIMIT,
+                "will_outbox_poll_max_limit": MAX_POLL_LIMIT,
+                "context_item_content_max_chars": MAX_CONTEXT_CONTENT_CHARS,
+                "context_max_items": MAX_CONTEXT_ITEMS,
+            },
         }
 
     @staticmethod
@@ -173,33 +200,93 @@ class InteriorityMCPAdapter:
             "relation_id": {"type": "string", "description": "Optional; must match the authenticated Bearer credential."},
         }
         string_array = {"type": "array", "items": {"type": "string"}}
+        trimmed_key_schema = {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                f"Effective limit after trimming is {MAX_IDEMPOTENCY_KEY_CHARS} characters."
+            ),
+        }
+        normalized_refs_schema = {
+            **string_array,
+            "minItems": 1,
+            "description": (
+                f"Effective limit after normalization and deduplication is {MAX_SOURCE_REFS} refs."
+            ),
+        }
         fields = {
             "conversation.exchange": {
-                "content": {"type": "string"},
-                "idempotency_key": {"type": "string"},
+                "content": {"type": "string", "minLength": 1, "maxLength": MAX_EXPERIENCE_CONTENT_CHARS},
+                "idempotency_key": dict(trimmed_key_schema),
                 "focus": {"type": "string"},
-                "limit": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CONTEXT_ITEMS},
             },
             "conversation.compose": {
-                "user_input": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "user_input": {"type": "string", "minLength": 1, "maxLength": MAX_EXPERIENCE_CONTENT_CHARS},
                 "chat_history": {"type": "array", "items": {"type": "object"}},
-                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS},
             },
-            "experience.intake": {"content": {"type": "string"}, "source_refs": string_array, "idempotency_key": {"type": "string"}},
-            "provenance.register_host_anchor": {"host_operation": {"type": "string"}, "operation_version": {"type": "string"}},
-            "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string", "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS), "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing."}, "relevance_justification": {"type": "string"}, "source_refs": string_array},
+            "experience.intake": {
+                "content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        f"Effective limit after trimming is {MAX_EXPERIENCE_CONTENT_CHARS} characters."
+                    ),
+                },
+                "source_refs": dict(normalized_refs_schema),
+                "idempotency_key": dict(trimmed_key_schema),
+            },
+            "provenance.register_host_anchor": {
+                "host_operation": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        f"Effective limit after trimming is {MAX_HOST_ANCHOR_OPERATION_CHARS} characters."
+                    ),
+                },
+                "operation_version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        f"Effective limit after trimming is {MAX_HOST_ANCHOR_VERSION_CHARS} characters."
+                    ),
+                },
+            },
+            "question.propose": {
+                "topic": {"type": "string"},
+                "the_gap": {"type": "string"},
+                "question_kind": {"type": "string"},
+                "source_kind": {
+                    "type": "string",
+                    "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS),
+                    "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing.",
+                },
+                "relevance_justification": {"type": "string"},
+                "source_refs": {
+                    **string_array,
+                    "minItems": 1,
+                    "description": "Registered '<prefix>#<id>' refs; no 20-ref cap is enforced on question.propose.",
+                },
+            },
             "question.query": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "question.revise": {"gap_id": {"type": "integer"}, "new_state": {"type": "string"}, "reason": {"type": "string"}},
-            "elaboration.elaborate": {"idempotency_key": {"type": "string"}, "source_refs": string_array, "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
-            "context.retrieve": {"focus": {"type": "string"}, "limit": {"type": "integer"}},
-            "correction.apply": {"idempotency_key": {"type": "string"}, "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": string_array},
+            "elaboration.elaborate": {"idempotency_key": dict(trimmed_key_schema), "source_refs": dict(normalized_refs_schema), "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
+            "context.retrieve": {
+                "focus": {"type": "string"},
+                "limit": {
+                    "type": "integer",
+                    "description": f"Effective limit is clamped to 1..{MAX_CONTEXT_ITEMS} (e.g., 0 becomes 1 and 21 becomes {MAX_CONTEXT_ITEMS}).",
+                },
+            },
+            "correction.apply": {"idempotency_key": dict(trimmed_key_schema), "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": dict(normalized_refs_schema)},
             "correction.reconcile": {"correction_id": {"type": "integer"}, "decisions": {"type": "array", "items": {"type": "object", "properties": {"record_kind": {"type": "string"}, "record_id": {"type": "integer"}, "decision": {"type": "string"}, "material_version": {"type": "integer"}}, "additionalProperties": True}}, "reviewer_id": {"type": "string"}},
             "export.export": {},
-            "cycle.record_intention": {"cycle_ref": {"type": "string"}},
-            "cycle.record_result": {"cycle_ref": {"type": "string"}, "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
+            "cycle.record_intention": {"cycle_ref": dict(trimmed_key_schema)},
+            "cycle.record_result": {"cycle_ref": dict(trimmed_key_schema), "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
-            "will.outbox.poll": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+            "will.outbox.poll": {"limit": {"type": "integer", "minimum": MIN_POLL_LIMIT, "maximum": MAX_POLL_LIMIT}},
             "will.outbox.ack": {
                 "outbox_id": {"type": "integer", "minimum": 1},
                 "outcome": {"type": "string", "enum": ["delivered", "failed"]},
@@ -208,8 +295,35 @@ class InteriorityMCPAdapter:
                 "reason": {"type": "string"},
             },
         }
+        required_fields = {
+            "conversation.exchange": ["content", "idempotency_key"],
+            "conversation.compose": ["user_input", "idempotency_key"],
+            "experience.intake": ["content", "source_refs", "idempotency_key"],
+            "provenance.register_host_anchor": ["host_operation", "operation_version"],
+            "question.propose": [
+                "topic", "the_gap", "question_kind", "source_kind",
+                "relevance_justification", "source_refs",
+            ],
+            "question.revise": ["gap_id", "new_state"],
+            "elaboration.elaborate": ["idempotency_key", "source_refs"],
+            "correction.apply": [
+                "idempotency_key", "action", "target_kind",
+                "target_id", "reason", "source_refs",
+            ],
+            "correction.reconcile": ["correction_id", "decisions"],
+            "cycle.record_intention": ["cycle_ref"],
+            "cycle.record_result": ["cycle_ref", "status"],
+            "will.outbox.ack": ["outbox_id", "outcome"],
+        }
         properties = {**({} if name == "conversation.compose" else common), **fields.get(name, {})}
-        return {"type": "object", "properties": properties, "additionalProperties": False}
+        schema: Dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": False,
+        }
+        if name in required_fields:
+            schema["required"] = required_fields[name]
+        return schema
 
     def _load_cycles(self):
         with db_lock(self.db):
@@ -292,37 +406,7 @@ class InteriorityMCPAdapter:
                 self._record(name, started, "ok", tokens=metrics.get("tokens"), cost=metrics.get("cost"))
             return result
         except (TypeError, ValueError) as exc:
-            code = str(exc) if str(exc) in {
-                "transport_identity_required", "transport_identity_unproven",
-                "agent_instance_authentication_mismatch",
-                "relation_scope_required_for_production", "unknown_operation",
-                "invalid_arguments", "relation_not_eligible",
-                "source_refs_required", "voice_generator_required",
-                "experience_content_required", "experience_not_admitted",
-                "experience_refused", "question_refused", "scope_refused",
-                "idempotency_key_required", "idempotency_key_too_long",
-                "idempotency_key_conflict", "conversation_compose_in_progress",
-                "conversation_compose_timeout", "conversation_compose_failed",
-                "conversation_compose_input_invalid", "conversation_compose_history_invalid",
-                "idempotency_key_scope_mismatch", "idempotency_key_payload_mismatch",
-                "consent_gate_unavailable_for_relation_scope",
-                "correction_target_out_of_scope", "correction_impact_material_changed",
-                "question_not_found", "question_not_registered", "question_out_of_scope",
-                "experience_not_found", "experience_out_of_scope",
-                "correction_decisions_required", "correction_impact_unknown",
-                "correction_not_found", "correction_out_of_scope",
-                "experience_content_too_long", "source_refs_too_many",
-                "host_anchor_operation_invalid", "question_source_kind_invalid",
-                "correction_action_unknown", "question_admission_refused",
-                "cycle_result_conflict", "question_text_required",
-                "relevance_justification_required", "correction_target_not_found",
-                "correction_target_out_of_scope",
-                "proactivity_disabled",
-                "will_outbox_item_not_found", "will_outbox_scope_mismatch",
-                "will_outbox_invalid_transition", "will_outbox_limit_invalid",
-                "will_outbox_id_invalid", "will_delivery_confirmation_required",
-                "will_delivery_recipient_mismatch",
-            } else "invalid_or_refused_request"
+            code = str(exc) if str(exc) in CALL_ERROR_ALLOWLIST else "invalid_or_refused_request"
             self._record(name, started, "refused", code)
             raise ValueError(code) from None
         except Exception:
@@ -360,14 +444,14 @@ class InteriorityMCPAdapter:
             raise ValueError("invalid_arguments")
         if not isinstance(content, str) or not content.strip():
             raise ValueError("experience_content_required")
-        if len(content) > 4000:
+        if len(content) > MAX_EXPERIENCE_CONTENT_CHARS:
             raise ValueError("experience_content_too_long")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_CONTEXT_ITEMS:
             raise ValueError("invalid_arguments")
         if not isinstance(focus, str):
             raise ValueError("invalid_arguments")
         key = idempotency_key.strip()
-        if not key or len(key) > 128:
+        if not key or len(key) > MAX_IDEMPOTENCY_KEY_CHARS:
             code = "idempotency_key_required" if not key else "idempotency_key_too_long"
             raise ValueError(code)
         turn_ref = hashlib.blake2s(key.encode("utf-8"), digest_size=20).hexdigest()
@@ -985,27 +1069,7 @@ class InteriorityMCPAdapter:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            descriptions = {
-                "conversation.exchange": "Capture an explicitly submitted authorized turn and return its current scoped context and posture.",
-                "conversation.compose": "Compose prompt blocks for the Relation bound to the Bearer credential; the host generates the final response.",
-                "experience.intake": "Admit an anchored experience into the authenticated Relation scope.",
-                "provenance.register_host_anchor": "Register a versioned host MCP operation as an evidence anchor in this authenticated Relation.",
-                "question.propose": "Propose a knowledge question with its relevance and source anchors.",
-                "question.query": "Search questions in the authenticated Relation scope.",
-                "question.revise": "Revise a question state in the authenticated Relation scope.",
-                "elaboration.elaborate": "Run an explicitly requested elaboration using the configured voice generator.",
-                "context.retrieve": "Retrieve context for a focus within the authenticated Relation scope.",
-                "correction.apply": "Apply a scoped correction with evidence anchors.",
-                "correction.reconcile": "Reconcile a correction using reviewer decisions.",
-                "export.export": "Export data visible in the authenticated Relation scope.",
-                "cycle.record_intention": "Record an explicit cycle intention for this Relation.",
-                "cycle.record_result": "Record an explicit cycle result for this Relation.",
-                "observability.query": "Read operational metrics for the authenticated Relation.",
-                "will.outbox.poll": "Claim pending WILL outbox deliveries for the authenticated instance and Relation when proactivity is enabled.",
-                "will.outbox.ack": "Acknowledge a claimed WILL outbox delivery (delivered with receipt or failed) within the authenticated Relation.",
-                "capabilities": "Return the adapter's declared capabilities and limitations.",
-            }
-            result = {"tools": [{"name": n, "description": descriptions[n] + ("" if n == "conversation.compose" else " Optional agent_instance, participant_user_id, and relation_id arguments must match the Bearer credential."),
+            result = {"tools": [{"name": n, "description": TOOL_DESCRIPTIONS[n] + ("" if n == "conversation.compose" else " Optional agent_instance, participant_user_id, and relation_id arguments must match the Bearer credential."),
                 "inputSchema": self._tool_schema(n)} for n in self.tools]}
         elif method == "tools/call":
             params = message.get("params")
@@ -1016,11 +1080,22 @@ class InteriorityMCPAdapter:
                 value = self.call(params["name"], params.get("arguments"))
                 result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False,
                             default=str)}], "isError": False}
+                refusal = self._refusal_code(value)
+                if refusal:
+                    result["error"] = build_mcp_error(refusal)
             except ValueError as exc:
-                result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+                code = str(exc)
+                result = {
+                    "content": [{"type": "text", "text": code}],
+                    "isError": True,
+                    "error": build_mcp_error(code),
+                }
             except Exception:
-                result = {"content": [{"type": "text", "text": "operation_failed"}],
-                          "isError": True}
+                result = {
+                    "content": [{"type": "text", "text": "operation_failed"}],
+                    "isError": True,
+                    "error": build_mcp_error("operation_failed"),
+                }
         else:
             return {"jsonrpc": "2.0", "id": msg_id,
                     "error": {"code": -32601, "message": "Method not found"}}
