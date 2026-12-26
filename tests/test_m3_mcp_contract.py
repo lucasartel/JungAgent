@@ -25,7 +25,7 @@ from engines.interiority_mcp_errors import (
     ERROR_SPECS,
     build_mcp_error,
 )
-from engines.interiority_requests import check_idempotency_key
+from engines.interiority_requests import check_idempotency_key, check_source_refs
 from tests.m2_transport_identity_support import (
     _INSTANCE_A,
     _conversation,
@@ -123,6 +123,50 @@ def test_question_propose_free_text_vs_empty_ref(tmp_path):
     assert empty["isError"] is True
     assert empty["error"]["code"] == "source_refs_required"
     assert db.conn.execute("SELECT COUNT(*) FROM knowledge_gaps").fetchone()[0] == 0
+
+
+def test_check_source_refs_preserves_iterators_lists_and_rejects_invalid():
+    # Single-pass iterators must not lose items during empty-input detection.
+    assert check_source_refs(iter(["mcp_host#1"])) == ["mcp_host#1"]
+    assert check_source_refs(iter(["mcp_host#1", "mcp_host#2"])) == [
+        "mcp_host#1",
+        "mcp_host#2",
+    ]
+    assert check_source_refs(
+        ref for ref in ["mcp_host#1", "invalid", "experience#2", "mcp_host#1"]
+    ) == ["mcp_host#1", "experience#2"]
+
+    # Lists and tuples preserve valid entries in order.
+    assert check_source_refs(["mcp_host#1", "experience#3"]) == [
+        "mcp_host#1",
+        "experience#3",
+    ]
+    assert check_source_refs(("mcp_host#4",)) == ["mcp_host#4"]
+
+    # Empty or whitespace-only inputs raise source_refs_required.
+    for empty in (None, [], (), iter([]), (x for x in ["", "   "]), "", "   ", b"", b"   ", [None, "   "]):
+        with pytest.raises(ValueError, match="source_refs_required"):
+            check_source_refs(empty)
+
+    # Non-empty invalid inputs raise source_refs_invalid_format.
+    for invalid in (
+        ["free-text"],
+        iter(["bad-1", "bad-2"]),
+        "mcp_host#1",
+        b"mcp_host#1",
+        123,
+        0,
+        False,
+    ):
+        with pytest.raises(ValueError, match="source_refs_invalid_format"):
+            check_source_refs(invalid)
+
+    # Exceeding MAX_SOURCE_REFS fails for both lists and iterators.
+    too_many = [f"mcp_host#{i}" for i in range(1, MAX_SOURCE_REFS + 2)]
+    with pytest.raises(ValueError, match="source_refs_too_many"):
+        check_source_refs(too_many)
+    with pytest.raises(ValueError, match="source_refs_too_many"):
+        check_source_refs(iter(too_many))
 
 
 def test_foreign_relation_and_missing_anchor_share_identical_error_object(tmp_path):

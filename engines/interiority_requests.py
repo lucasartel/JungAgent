@@ -56,20 +56,21 @@ def check_idempotency_key(idempotency_key: Any) -> str:
     return key
 
 
-def _has_nonempty_source_ref_input(source_refs: Any) -> bool:
+def _prepare_source_refs(source_refs: Any) -> tuple[list[Any], bool]:
     if source_refs is None:
-        return False
+        return [], False
     if isinstance(source_refs, (str, bytes)):
-        return bool(str(source_refs).strip())
+        return [], bool(source_refs.strip())
     try:
-        return any(str(item or "").strip() for item in source_refs)
+        items = list(source_refs)
     except TypeError:
-        return bool(str(source_refs).strip())
+        return [], bool(str(source_refs).strip())
+    return items, any(str(item or "").strip() for item in items)
 
 
 def check_source_refs(source_refs: Any) -> List[str]:
-    has_input = _has_nonempty_source_ref_input(source_refs)
-    refs = normalize_source_refs(source_refs)
+    raw_refs, has_input = _prepare_source_refs(source_refs)
+    refs = normalize_source_refs(raw_refs)
     if not refs:
         if has_input:
             raise ValueError("source_refs_invalid_format")
