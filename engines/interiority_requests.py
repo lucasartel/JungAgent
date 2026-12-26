@@ -43,6 +43,7 @@ __all__ = [
     "experience_envelope",
     "load_experience",
     "load_question",
+    "prepare_source_refs",
     "recorded_outcome",
 ]
 
@@ -56,7 +57,7 @@ def check_idempotency_key(idempotency_key: Any) -> str:
     return key
 
 
-def _prepare_source_refs(source_refs: Any) -> tuple[list[Any], bool]:
+def prepare_source_refs(source_refs: Any) -> tuple[list[Any], bool]:
     if source_refs is None:
         return [], False
     if isinstance(source_refs, (str, bytes)):
@@ -69,7 +70,7 @@ def _prepare_source_refs(source_refs: Any) -> tuple[list[Any], bool]:
 
 
 def check_source_refs(source_refs: Any) -> List[str]:
-    raw_refs, has_input = _prepare_source_refs(source_refs)
+    raw_refs, has_input = prepare_source_refs(source_refs)
     refs = normalize_source_refs(raw_refs)
     if not refs:
         if has_input:

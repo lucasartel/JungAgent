@@ -176,8 +176,8 @@ Resposta (trecho ilustrativo):
 }
 ```
 
-- `content_truncated`: booleano por item. E `true` apenas quando o conteudo valido do item foi cortado no limite (`limits.context_item_content_max_chars`, hoje `300`), sem revelar o tamanho original.
-- `truncated`: booleano da lista inteira (indica que havia mais itens alem de `limit`).
+- `content_truncated`: booleano por item. E `true` apenas para itens do tipo `experience` cujo conteudo valido foi cortado no limite (`limits.context_item_content_max_chars`, hoje `300`), sem revelar o tamanho original. Perguntas (`question`) e sinteses de elaboracao (`elaboration`) nao sofrem esse corte e devolvem `content_truncated: false`.
+- `truncated`: booleano da lista inteira (indica que havia mais itens alem de `limit`; `limit` em `context.retrieve` e ajustado para o intervalo efetivo `1..20`, aceitando valores como `0` e `21`).
 
 ## Formato estruturado de erros e recusas
 
@@ -201,13 +201,13 @@ Em toda recusa de `tools/call` (tanto erros com `isError: true` quanto recusas r
 |---|---|---|
 | `source_refs_required` | Nenhuma referencia enviada (`[]`, ausente ou apenas espacos). | Chamar `provenance.register_host_anchor` e reenviar `source_refs` com o `mcp_host#<id>` retornado. |
 | `source_refs_invalid_format` | `source_refs` foi enviado, mas todas as entradas foram descartadas por nao seguirem `<prefixo>#<id>`. | Usar um prefixo aceito (listado em `error.message`) ou registrar a ancora via `provenance.register_host_anchor`. |
-| `source_refs_too_many` | Mais referencias que `limits.source_refs_max` (`20`). | Reduzir a lista para no maximo 20 referencias validas. |
+| `source_refs_too_many` | Mais de `limits.source_refs_max` (`20`) referencias validas **distintas** apos normalizacao/deduplicacao (nao aplicado em `question.propose`). | Reduzir a lista para no maximo 20 referencias validas distintas. |
 | `experience_refused` | Pelo menos uma ancora nao pode ser verificada neste escopo (recusa gravada com `lifecycle_state: "refused"`). | Registrar uma ancora valida nesta Relation via `provenance.register_host_anchor` e reenviar com nova `idempotency_key`. |
 | `experience_content_required` | `content` vazio ou so espacos. | Enviar texto nao vazio em `content`. |
-| `experience_content_too_long` | `content` excede `limits.experience_content_max_chars` (`4000`). | Encurtar `content` para no maximo 4000 caracteres. |
-| `host_anchor_operation_invalid` | `host_operation` (> 160 chars) ou `operation_version` (> 40 chars) ausente, nao string ou acima do limite. | Enviar strings nao vazias dentro dos limites de `capabilities.limits`. |
+| `experience_content_too_long` | `content` excede `limits.experience_content_max_chars` (`4000`, apos trim em `experience.intake` e antes do trim em `conversation.exchange`). | Encurtar `content` para no maximo 4000 caracteres. |
+| `host_anchor_operation_invalid` | `host_operation` (> 160 chars apos trim) ou `operation_version` (> 40 chars apos trim) ausente, nao string ou acima do limite. | Enviar strings nao vazias dentro dos limites efetivos apos trim. |
 | `idempotency_key_required` | `idempotency_key` ausente ou so espacos. | Enviar string nao vazia (apos trim) com ate 128 caracteres. |
-| `idempotency_key_too_long` | `idempotency_key` excede 128 caracteres. | Encurtar `idempotency_key` para no maximo 128 caracteres. |
+| `idempotency_key_too_long` | `idempotency_key` excede 128 caracteres apos trim. | Encurtar `idempotency_key` para no maximo 128 caracteres. |
 | `idempotency_key_payload_mismatch` | Reuso da mesma `idempotency_key` com dados diferentes do pedido original. | Usar nova `idempotency_key` para pedido alterado ou reenviar o mesmo payload para replay. |
 | `question_source_kind_invalid` | `source_kind` fora do enum declarado em `question.propose`. | Consultar `inputSchema.properties.source_kind.enum` via `tools/list`. |
 | `will_outbox_limit_invalid` | `limit` de `will.outbox.poll` fora de `1..50`. | Enviar inteiro entre 1 e 50. |
@@ -223,16 +223,16 @@ Consulte sempre `capabilities` em tempo de execucao; os valores sao derivados di
 
 | Chave | Valor atual | Descricao |
 |---|---|---|
-| `experience_content_max_chars` | `4000` | Tamanho maximo de `content` em `experience.intake` / `conversation.exchange` |
-| `source_refs_max` | `20` | Numero maximo de referencias por chamada |
-| `host_anchor_operation_max_chars` | `160` | Tamanho maximo de `host_operation` |
-| `host_anchor_version_max_chars` | `40` | Tamanho maximo de `operation_version` |
-| `idempotency_key_max_chars` | `128` | Tamanho maximo de `idempotency_key` |
+| `experience_content_max_chars` | `4000` | Limite efetivo de `content` (apos trim em `experience.intake`; antes do trim em `conversation.exchange`) |
+| `source_refs_max` | `20` | Limite efetivo de referencias validas distintas apos normalizacao/deduplicacao (nao aplicado em `question.propose`) |
+| `host_anchor_operation_max_chars` | `160` | Limite efetivo de `host_operation` apos trim |
+| `host_anchor_version_max_chars` | `40` | Limite efetivo de `operation_version` apos trim |
+| `idempotency_key_max_chars` | `128` | Limite efetivo de `idempotency_key` apos trim |
 | `idempotency_key_format` | `non_empty_trimmed_string` | Formato exigido pela validacao de chave |
-| `will_outbox_poll_min_limit` | `1` | Limite minimo em `will.outbox.poll` |
-| `will_outbox_poll_max_limit` | `50` | Limite maximo em `will.outbox.poll` |
-| `context_item_content_max_chars` | `300` | Limite de exibicao do `content` de experiencias em `context.retrieve` |
-| `context_max_items` | `20` | Limite maximo de itens retornados em `context.retrieve` |
+| `will_outbox_poll_min_limit` | `1` | Limite minimo estrito em `will.outbox.poll` |
+| `will_outbox_poll_max_limit` | `50` | Limite maximo estrito em `will.outbox.poll` |
+| `context_item_content_max_chars` | `300` | Limite de exibicao do `content` apenas para itens `experience` em `context.retrieve` |
+| `context_max_items` | `20` | Limite maximo efetivo de itens em `context.retrieve` (valores fora de `1..20` sao ajustados para `1` ou `20`) |
 
 ## Compatibilidade e escopo
 

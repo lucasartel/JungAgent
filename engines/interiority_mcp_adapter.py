@@ -200,10 +200,24 @@ class InteriorityMCPAdapter:
             "relation_id": {"type": "string", "description": "Optional; must match the authenticated Bearer credential."},
         }
         string_array = {"type": "array", "items": {"type": "string"}}
+        trimmed_key_schema = {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                f"Effective limit after trimming is {MAX_IDEMPOTENCY_KEY_CHARS} characters."
+            ),
+        }
+        normalized_refs_schema = {
+            **string_array,
+            "minItems": 1,
+            "description": (
+                f"Effective limit after normalization and deduplication is {MAX_SOURCE_REFS} refs."
+            ),
+        }
         fields = {
             "conversation.exchange": {
                 "content": {"type": "string", "minLength": 1, "maxLength": MAX_EXPERIENCE_CONTENT_CHARS},
-                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS},
+                "idempotency_key": dict(trimmed_key_schema),
                 "focus": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CONTEXT_ITEMS},
             },
@@ -213,24 +227,63 @@ class InteriorityMCPAdapter:
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS},
             },
             "experience.intake": {
-                "content": {"type": "string", "minLength": 1, "maxLength": MAX_EXPERIENCE_CONTENT_CHARS},
-                "source_refs": {**string_array, "minItems": 1, "maxItems": MAX_SOURCE_REFS},
-                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS},
+                "content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        f"Effective limit after trimming is {MAX_EXPERIENCE_CONTENT_CHARS} characters."
+                    ),
+                },
+                "source_refs": dict(normalized_refs_schema),
+                "idempotency_key": dict(trimmed_key_schema),
             },
             "provenance.register_host_anchor": {
-                "host_operation": {"type": "string", "minLength": 1, "maxLength": MAX_HOST_ANCHOR_OPERATION_CHARS},
-                "operation_version": {"type": "string", "minLength": 1, "maxLength": MAX_HOST_ANCHOR_VERSION_CHARS},
+                "host_operation": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        f"Effective limit after trimming is {MAX_HOST_ANCHOR_OPERATION_CHARS} characters."
+                    ),
+                },
+                "operation_version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        f"Effective limit after trimming is {MAX_HOST_ANCHOR_VERSION_CHARS} characters."
+                    ),
+                },
             },
-            "question.propose": {"topic": {"type": "string"}, "the_gap": {"type": "string"}, "question_kind": {"type": "string"}, "source_kind": {"type": "string", "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS), "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing."}, "relevance_justification": {"type": "string"}, "source_refs": {**string_array, "minItems": 1, "maxItems": MAX_SOURCE_REFS}},
+            "question.propose": {
+                "topic": {"type": "string"},
+                "the_gap": {"type": "string"},
+                "question_kind": {"type": "string"},
+                "source_kind": {
+                    "type": "string",
+                    "enum": sorted(KNOWLEDGE_GAP_SOURCE_KINDS),
+                    "description": "Knowledge-gap origin. Must be one of the declared values; invalid values are refused before writing.",
+                },
+                "relevance_justification": {"type": "string"},
+                "source_refs": {
+                    **string_array,
+                    "minItems": 1,
+                    "description": "Registered '<prefix>#<id>' refs; no 20-ref cap is enforced on question.propose.",
+                },
+            },
             "question.query": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "question.revise": {"gap_id": {"type": "integer"}, "new_state": {"type": "string"}, "reason": {"type": "string"}},
-            "elaboration.elaborate": {"idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS}, "source_refs": {**string_array, "minItems": 1, "maxItems": MAX_SOURCE_REFS}, "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
-            "context.retrieve": {"focus": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CONTEXT_ITEMS}},
-            "correction.apply": {"idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS}, "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": {**string_array, "minItems": 1, "maxItems": MAX_SOURCE_REFS}},
+            "elaboration.elaborate": {"idempotency_key": dict(trimmed_key_schema), "source_refs": dict(normalized_refs_schema), "experience_id": {"type": "integer"}, "gap_id": {"type": "integer"}, "subject": {"type": "string"}},
+            "context.retrieve": {
+                "focus": {"type": "string"},
+                "limit": {
+                    "type": "integer",
+                    "description": f"Effective limit is clamped to 1..{MAX_CONTEXT_ITEMS} (e.g., 0 becomes 1 and 21 becomes {MAX_CONTEXT_ITEMS}).",
+                },
+            },
+            "correction.apply": {"idempotency_key": dict(trimmed_key_schema), "action": {"type": "string"}, "target_kind": {"type": "string"}, "target_id": {"type": "integer"}, "reason": {"type": "string"}, "source_refs": dict(normalized_refs_schema)},
             "correction.reconcile": {"correction_id": {"type": "integer"}, "decisions": {"type": "array", "items": {"type": "object", "properties": {"record_kind": {"type": "string"}, "record_id": {"type": "integer"}, "decision": {"type": "string"}, "material_version": {"type": "integer"}}, "additionalProperties": True}}, "reviewer_id": {"type": "string"}},
             "export.export": {},
-            "cycle.record_intention": {"cycle_ref": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS}},
-            "cycle.record_result": {"cycle_ref": {"type": "string", "minLength": 1, "maxLength": MAX_IDEMPOTENCY_KEY_CHARS}, "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
+            "cycle.record_intention": {"cycle_ref": dict(trimmed_key_schema)},
+            "cycle.record_result": {"cycle_ref": dict(trimmed_key_schema), "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
             "will.outbox.poll": {"limit": {"type": "integer", "minimum": MIN_POLL_LIMIT, "maximum": MAX_POLL_LIMIT}},

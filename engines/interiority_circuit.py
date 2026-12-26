@@ -51,6 +51,7 @@ from engines.interiority_requests import (
     check_idempotency_key as _check_key,
     check_source_refs as _check_refs,
     experience_envelope as _experience_envelope,
+    prepare_source_refs as _prepare_source_refs,
 )
 from engines.interiority_scope import (
     bind_instance as _bind_instance,
@@ -319,24 +320,29 @@ class InteriorityCircuit(InteriorityLifecycleMixin):
         )
         if source_kind_error or normalized_source_kind is None:
             raise ValueError("question_source_kind_invalid")
-        refs = _check_refs(source_refs)
+        raw_refs, has_source_ref_input = _prepare_source_refs(source_refs)
 
-        result = register_candidate_question(
-            self.db,
-            user_id=participant,
-            topic=topic,
-            the_gap=the_gap,
-            question_kind=question_kind,
-            source_kind=normalized_source_kind,
-            relevance_justification=relevance_justification,
-            source_refs=refs,
-            importance=importance,
-            relation_id=resolved_relation,
-            origin_class=resolved_origin,
-            agent_instance=instance,
-            interpretation=interpretation,
-            public_question=public_question,
-        )
+        try:
+            result = register_candidate_question(
+                self.db,
+                user_id=participant,
+                topic=topic,
+                the_gap=the_gap,
+                question_kind=question_kind,
+                source_kind=normalized_source_kind,
+                relevance_justification=relevance_justification,
+                source_refs=raw_refs,
+                importance=importance,
+                relation_id=resolved_relation,
+                origin_class=resolved_origin,
+                agent_instance=instance,
+                interpretation=interpretation,
+                public_question=public_question,
+            )
+        except ValueError as exc:
+            if str(exc) == "source_refs_required" and has_source_ref_input:
+                raise ValueError("source_refs_invalid_format") from None
+            raise
         if result is None:
             # Politica recusou (gate C12g): nenhum falso sucesso.
             return {

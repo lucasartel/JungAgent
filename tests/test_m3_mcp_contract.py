@@ -348,3 +348,145 @@ def test_soft_refusal_envelopes_get_structured_error_over_mcp(tmp_path):
     assert res["isError"] is False
     assert res["error"]["code"] == "question_refused"
     assert json.loads(res["content"][0]["text"])["accepted"] is False
+
+
+def test_schema_and_runtime_accept_pre_normalization_edge_values(tmp_path):
+    _db_obj, _rel, _conv, _issued_info, _circuit, adapter, claims = _setup(tmp_path)
+    tools_reply = adapter.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    schemas = {tool["name"]: tool["inputSchema"] for tool in tools_reply}
+
+    # context.retrieve clamps limit (0 -> 1, 21 -> 20) instead of rejecting.
+    ctx_limit_schema = schemas["context.retrieve"]["properties"]["limit"]
+    assert "minimum" not in ctx_limit_schema and "maximum" not in ctx_limit_schema
+    for raw_limit, expected_limit in ((0, 1), (1, 1), (20, 20), (21, 20)):
+        ctx = adapter.call("context.retrieve", {**claims, "limit": raw_limit})
+        assert ctx["limit"] == expected_limit
+
+    # host_operation / operation_version are trimmed before length check.
+    op_schema = schemas["provenance.register_host_anchor"]["properties"]["host_operation"]
+    ver_schema = schemas["provenance.register_host_anchor"]["properties"]["operation_version"]
+    assert "maxLength" not in op_schema and "maxLength" not in ver_schema
+    padded_op = " " + ("o" * MAX_HOST_ANCHOR_OPERATION_CHARS) + " "
+    padded_ver = " " + ("v" * MAX_HOST_ANCHOR_VERSION_CHARS) + " "
+    assert len(padded_op) == MAX_HOST_ANCHOR_OPERATION_CHARS + 2
+    anchor_res = adapter.call("provenance.register_host_anchor", {
+        **claims, "host_operation": padded_op, "operation_version": padded_ver,
+    })
+    anchor = anchor_res["source_ref"]
+    with pytest.raises(ValueError, match="host_anchor_operation_invalid"):
+        adapter.call("provenance.register_host_anchor", {
+            **claims,
+            "host_operation": "o" * (MAX_HOST_ANCHOR_OPERATION_CHARS + 1),
+            "operation_version": "1",
+        })
+
+    # experience.intake trims content/key and deduplicates source_refs before capping.
+    intake_props = schemas["experience.intake"]["properties"]
+    assert "maxItems" not in intake_props["source_refs"]
+    assert "maxLength" not in intake_props["content"]
+    assert "maxLength" not in intake_props["idempotency_key"]
+
+    repeated_refs = [anchor] * (MAX_SOURCE_REFS + 1)
+    admitted = adapter.call("experience.intake", {
+        **claims,
+        "content": " " + ("x" * MAX_EXPERIENCE_CONTENT_CHARS) + " ",
+        "source_refs": repeated_refs,
+        "idempotency_key": " " + ("k" * MAX_IDEMPOTENCY_KEY_CHARS) + " ",
+    })
+    assert admitted["lifecycle_state"] == "admitted"
+    assert admitted["source_refs"] == [anchor]
+
+    distinct_refs = [f"mcp_host#{i}" for i in range(1, MAX_SOURCE_REFS + 2)]
+    too_many = _rpc_call(adapter, "experience.intake", {
+        **claims,
+        "content": "distinct overflow",
+        "source_refs": distinct_refs,
+        "idempotency_key": "distinct-overflow-key",
+    })
+    assert too_many["isError"] is True
+    assert too_many["error"]["code"] == "source_refs_too_many"
+
+
+def test_question_propose_preserves_no_ref_cap_and_error_priority(tmp_path):
+    db, rel, _conv, issued_info, _circuit, adapter, claims = _setup(tmp_path)
+    tools_reply = adapter.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    schemas = {tool["name"]: tool["inputSchema"] for tool in tools_reply}
+    assert "maxItems" not in schemas["question.propose"]["properties"]["source_refs"]
+
+    anchors = []
+    for idx in range(MAX_SOURCE_REFS + 1):
+        anchors.append(adapter.call("provenance.register_host_anchor", {
+            **claims, "host_operation": "host.batch", "operation_version": str(idx),
+        })["source_ref"])
+    assert len(anchors) == MAX_SOURCE_REFS + 1
+
+    base = {
+        **claims,
+        "topic": "escala",
+        "the_gap": "Como preservar aceitacao de 21 referencias distintas?",
+        "question_kind": "sense_question",
+        "source_kind": "conversation",
+        "relevance_justification": "teste de compatibilidade sem limite novo",
+    }
+    accepted = adapter.call("question.propose", {**base, "source_refs": anchors})
+    assert accepted["accepted"] is True
+
+    # Error priority matches pre-PR register_candidate_question ordering.
+    circuit = InteriorityCircuit(db, _generator, agent_instance=_INSTANCE_A)
+    for bad_kwargs, expected_err in (
+        ({"question_kind": "invalid_kind"}, "question_kind_unknown"),
+        ({"the_gap": "   "}, "question_text_required"),
+        ({"relevance_justification": "   "}, "relevance_justification_required"),
+    ):
+        with pytest.raises(ValueError, match=expected_err):
+            circuit.propose_question(
+                participant_user_id="alice", relation_id=rel,
+                **{**{"topic": "t", "the_gap": "q", "question_kind": "sense_question",
+                      "source_kind": "conversation", "relevance_justification": "r",
+                      "source_refs": ["free-text:invalid"]}, **bad_kwargs},
+            )
+    assert issued_info["secret"] not in json.dumps(accepted)
+
+
+def test_context_retrieve_does_not_clip_questions_or_elaboration_syntheses(tmp_path):
+    db, _rel, _conv, issued_info, _circuit, _adapter, claims = _setup(tmp_path)
+    long_question = "q" * (MAX_CONTEXT_CONTENT_CHARS + 60)
+    long_synthesis = "s" * (MAX_CONTEXT_CONTENT_CHARS + 80)
+
+    def long_generator(_voice, _payload):
+        return long_synthesis
+
+    circuit = InteriorityCircuit(db, long_generator, agent_instance=_INSTANCE_A)
+    adapter = InteriorityMCPAdapter(db, circuit, issued_info["secret"])
+
+    tools_reply = adapter.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    ctx_desc = next(t["description"] for t in tools_reply if t["name"] == "context.retrieve")
+    assert "Experience item content" in ctx_desc
+    assert "not clipped" in ctx_desc
+
+    anchor = adapter.call("provenance.register_host_anchor", {
+        **claims, "host_operation": "host.doc", "operation_version": "1",
+    })["source_ref"]
+    question = adapter.call("question.propose", {
+        **claims,
+        "topic": "corte",
+        "the_gap": long_question,
+        "question_kind": "sense_question",
+        "source_kind": "conversation",
+        "relevance_justification": "verificar ausencia de corte em questoes",
+        "source_refs": [anchor],
+    })
+    elaboration = adapter.call("elaboration.elaborate", {
+        **claims,
+        "idempotency_key": "long-synthesis-check",
+        "source_refs": [anchor],
+        "gap_id": question["gap_id"],
+    })
+    assert elaboration["status"] == "completed"
+
+    ctx = adapter.call("context.retrieve", {**claims, "limit": 10})
+    by_kind = {item["item_kind"]: item for item in ctx["items"]}
+    assert by_kind["question"]["content"] == long_question
+    assert by_kind["question"]["content_truncated"] is False
+    assert by_kind["elaboration"]["content"] == long_synthesis
+    assert by_kind["elaboration"]["content_truncated"] is False

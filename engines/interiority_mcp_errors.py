@@ -61,8 +61,8 @@ ERROR_SPECS: Dict[str, Tuple[str, str]] = {
         _REGISTER_ANCHOR_STEP,
     ),
     "source_refs_too_many": (
-        f"Too many source_refs were supplied (maximum {MAX_SOURCE_REFS}).",
-        f"Reduce source_refs to at most {MAX_SOURCE_REFS} valid '<prefix>#<id>' entries and retry.",
+        f"Too many distinct valid source_refs were supplied (maximum {MAX_SOURCE_REFS} after normalization and deduplication).",
+        f"Reduce source_refs to at most {MAX_SOURCE_REFS} distinct valid '<prefix>#<id>' entries and retry.",
     ),
     "voice_generator_required": (
         "No explicit voice generator is configured for elaboration.",
@@ -73,7 +73,7 @@ ERROR_SPECS: Dict[str, Tuple[str, str]] = {
         "Provide non-empty text in content and retry.",
     ),
     "experience_content_too_long": (
-        f"Experience content exceeds the maximum length of {MAX_EXPERIENCE_CONTENT_CHARS} characters.",
+        f"Experience content exceeds the maximum length of {MAX_EXPERIENCE_CONTENT_CHARS} characters (checked after trimming in experience.intake, before trimming in conversation.exchange).",
         f"Shorten content to at most {MAX_EXPERIENCE_CONTENT_CHARS} characters and retry.",
     ),
     "experience_not_admitted": (
@@ -133,7 +133,7 @@ ERROR_SPECS: Dict[str, Tuple[str, str]] = {
         f"Provide a trimmed non-empty string up to {MAX_IDEMPOTENCY_KEY_CHARS} characters in idempotency_key.",
     ),
     "idempotency_key_too_long": (
-        f"idempotency_key exceeds the maximum length of {MAX_IDEMPOTENCY_KEY_CHARS} characters.",
+        f"idempotency_key exceeds the maximum length of {MAX_IDEMPOTENCY_KEY_CHARS} characters after trimming.",
         f"Shorten idempotency_key to at most {MAX_IDEMPOTENCY_KEY_CHARS} characters and retry.",
     ),
     "idempotency_key_conflict": (
@@ -173,9 +173,9 @@ ERROR_SPECS: Dict[str, Tuple[str, str]] = {
         "Confirm Relation consent status is readable and retry.",
     ),
     "host_anchor_operation_invalid": (
-        f"host_operation (max {MAX_HOST_ANCHOR_OPERATION_CHARS} chars) and operation_version "
-        f"(max {MAX_HOST_ANCHOR_VERSION_CHARS} chars) must be non-empty strings.",
-        "Supply non-empty strings within those character limits and retry.",
+        f"host_operation (max {MAX_HOST_ANCHOR_OPERATION_CHARS} chars after trimming) and operation_version "
+        f"(max {MAX_HOST_ANCHOR_VERSION_CHARS} chars after trimming) must be non-empty strings.",
+        "Supply non-empty strings within those character limits after trimming and retry.",
     ),
     "correction_action_unknown": (
         "The supplied correction action is not recognized.",
@@ -304,8 +304,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     ),
     "context.retrieve": (
         f"Retrieve context for a focus within the authenticated Relation scope. "
-        f"Item content longer than {MAX_CONTEXT_CONTENT_CHARS} characters is clipped and flagged with "
-        "content_truncated=true; list truncation is flagged separately with truncated."
+        f"Experience item content longer than {MAX_CONTEXT_CONTENT_CHARS} characters is clipped "
+        "and flagged with content_truncated=true; questions and elaboration syntheses are not "
+        "clipped and report content_truncated=false. List truncation is flagged separately with truncated."
     ),
     "correction.apply": (
         "Apply a scoped correction with evidence anchors. "
