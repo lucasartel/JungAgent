@@ -42,7 +42,7 @@ Capabilities are treated as available only when supported by code and evidence i
   - Daily cycle (`consciousness_loop.py`) with configurable pulses (up to 8 per phase), retry/cooldown policies, per-instance opt-in (`consciousness_loop_enabled`), and durable scheduler leases (`engines/instance_consciousness_scheduler.py`).
   - Computational subsystems for rumination, dream generation, identity tracking, world context, and will dynamics with an instance-scoped delivery outbox.
   - FastAPI admin dashboard (including `/admin/instances`, `/admin/relations`, `/admin/instance/setup`, identity, rumination, dreams, world consciousness, will, and visual map).
-  - SQLite as the operational source of truth, with optional semantic memory controlled by `SEMANTIC_MEMORY_ENABLED`.
+  - SQLite as the operational source of truth, with `mem0` + Qdrant semantic memory enabled by default (`SEMANTIC_MEMORY_ENABLED=true`; set `false` for SQLite-only mode).
 - **In progress:**
   - Ongoing operational integration with OpenBot (already connected) and testing with additional MCP clients.
   - Completion of verification gates documented in [`docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md`](docs/DOCUMENTO_MESTRE_EMULACAO_COGNITIVA_V2.md).
@@ -73,7 +73,7 @@ Conversation traces and derived records are persisted in SQLite (the operational
 - agent identity structures
 - scoped experiences, open questions, elaborations, and provenance anchors (`mcp_host#<id>`)
 
-Semantic memory is optional (`SEMANTIC_MEMORY_ENABLED`); SQLite is the operational source of truth.
+Semantic memory via `mem0` + Qdrant is enabled by default (`SEMANTIC_MEMORY_ENABLED=true`). Set `SEMANTIC_MEMORY_ENABLED=false` to run on SQLite and textual fallback only. See [Semantic Memory (Default Enabled)](#semantic-memory-default-enabled) for required configuration, process-isolation limits, and data protection.
 
 ### Rumination
 
@@ -225,6 +225,7 @@ Older multi-tenant organization routes still exist as legacy infrastructure and 
 - **Persistent storage** for the SQLite database
 - **At least one LLM provider key** (e.g., `OPENROUTER_API_KEY`; optional fallbacks: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`)
 - **Master admin account** for the web dashboard (`setup_instance.py`)
+- **Qdrant cluster or endpoint** when keeping the default `SEMANTIC_MEMORY_ENABLED=true` (plus `OPENROUTER_API_KEY`, or `OPENAI_EMBEDDING_API_KEY`/`OPENAI_API_KEY` for embeddings); otherwise set `SEMANTIC_MEMORY_ENABLED=false` to run SQLite-only
 
 ### Environment
 
@@ -253,8 +254,15 @@ CONVERSATION_MODEL=z-ai/glm-5
 INTERNAL_MODEL=z-ai/glm-5
 DREAM_TEXT_FALLBACK_MODEL=openai/gpt-4o-mini
 
-# Semantic memory (optional; SQLite is the operational source of truth)
+# Semantic memory via mem0 + Qdrant (enabled by default; set false for SQLite-only mode)
 SEMANTIC_MEMORY_ENABLED=true
+QDRANT_URL=https://your-cluster.qdrant.io
+QDRANT_API_KEY=your-qdrant-api-key
+QDRANT_COLLECTION_NAME=jung_memories_jung_v1
+MEM0_LLM_MODEL=openai/gpt-4o-mini
+MEM0_LLM_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_EMBEDDING_MODEL=openai/text-embedding-3-small
+OPENAI_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1
 
 # Proactivity, loop, and safety gates
 PROACTIVE_ENABLED=true
@@ -271,6 +279,30 @@ Notes on specific variables:
 - `ADMIN_USER_ID` is derived as `sha256(ADMIN_PLATFORM_ID)[:16]` when left empty; set `ADMIN_USER_ID` directly only when migrating an existing installation with history under a known id.
 - `ISM_PROMPT_CONTEXT_ENABLED` is a feature flag for canary activation of the Integrative Self Model in the prompt; it defaults to `false`. `ISM_PROMPT_CONTEXT_ADMIN_ONLY=true` limits activation to the admin.
 - `INSTANCE_TIMEZONE` is used for instance configuration and diagnostics, but `consciousness_loop.py` currently hardcodes `America/Sao_Paulo` for phase windows.
+
+### Semantic Memory (Default Enabled)
+
+SQLite and Qdrant serve different roles:
+
+- **SQLite** is the operational source of truth: conversations, instances, Relations, dreams, rumination, identity, will, outbox, loop state, admin users, and structured records.
+- **Qdrant** (via `mem0`) is the semantic memory backend, enabled by default (`SEMANTIC_MEMORY_ENABLED=true` in `instance_config.py`), storing vectorized memories in an external service for meaning-based retrieval.
+
+**Required configuration when enabled (`mem0_memory_adapter.py`):**
+
+- `QDRANT_URL` and `QDRANT_API_KEY` (if either is absent or initialization fails, the runtime falls back instead of crashing).
+- `OPENROUTER_API_KEY` for `mem0` fact extraction (`MEM0_LLM_MODEL`, default `openai/gpt-4o-mini`, via `MEM0_LLM_BASE_URL`, default `https://openrouter.ai/api/v1`).
+- Embeddings default to `openai/text-embedding-3-small` via `OPENAI_EMBEDDING_BASE_URL` (defaulting to OpenRouter when `OPENROUTER_API_KEY` is set) using `OPENAI_EMBEDDING_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`.
+- `QDRANT_COLLECTION_NAME` is optional and defaults to `jung_memories_<agent_instance>` derived from `AGENT_INSTANCE`.
+
+**SQLite-only alternative:** set `SEMANTIC_MEMORY_ENABLED=false` to disable `mem0`/Qdrant at runtime and run solely on SQLite and textual fallback (this does **not** delete existing Qdrant data).
+
+**Process-isolation limits (`mem0_memory_adapter.py`):**
+
+- **One Qdrant collection per process:** `_default_collection_name()` selects `QDRANT_COLLECTION_NAME` (or `jung_memories_<agent_instance>`) once per process, not per registered `agent_instances` row. A single multi-instance process does **not** auto-provision separate Qdrant collections; deploy separate processes/services with distinct `AGENT_INSTANCE` and `QDRANT_COLLECTION_NAME` values when separate collections are required.
+- **Logical scoping within a collection:** with a Relation resolver attached, `_memory_user_id()` stores and queries records under `relation:<relation_id>` and raises `ValueError` on missing scope for non-admin users (`relation_scope_required_for_semantic_memory`), participant mismatch (`relation_participant_mismatch`), or resolver failure (`relation_scope_resolution_failed`). Without a resolver it falls back to `str(user_id)` (or `relation:<relation_id>` if provided); for `ADMIN_USER_ID` without a resolved Relation it falls back to bare `str(user_id)`. Legacy bare `ADMIN_USER_ID` reads remain limited to `AGENT_INSTANCE == "jung_v1"` and collection `jung_memories_jung_v1` (with an attached Relation resolver and eligibility checker). Adapter methods (`get_context()`, `add_exchange()`, `get_all_facts()`, `get_all_memories()`) catch exceptions, log a warning, and return empty fallbacks, so scope errors do not always surface visibly to callers.
+- **Local `mem0` history cache:** separate from Qdrant, `mem0` defaults to a shared `history.db`. Setting `MEM0_HISTORY_DB_PER_INSTANCE=true` (opt-in, default `false`) selects a stamped per-instance file (`mem0_history.<percent-encoded-instance>.db`) with creation-origin attestation, overridden by `MEM0_HISTORY_DB_PATH` (treated as operator-managed and unattested). Pre-existing unmarked files are not retroactively attested (`cache_origin_unverifiable`).
+
+See [`docs/QDRANT_SEMANTIC_MEMORY.md`](docs/QDRANT_SEMANTIC_MEMORY.md) for setup background (note that parts of that doc mention legacy fallback options superseded by the SQLite-only fallback above).
 
 ### Local Run
 
@@ -320,7 +352,7 @@ The repository includes a `Dockerfile`, `Procfile`, and `railway.toml`.
 
 1. Create a Railway project from this repository.
 2. Add a persistent volume and point `SQLITE_DB_PATH` to that volume (for example `/data/jung_hybrid.db`).
-3. Set the environment variables described above.
+3. Set the environment variables described above, including either `QDRANT_URL`/`QDRANT_API_KEY`/`QDRANT_COLLECTION_NAME` (for the default `SEMANTIC_MEMORY_ENABLED=true`, one collection per process) or `SEMANTIC_MEMORY_ENABLED=false` for SQLite-only mode.
 4. Deploy the service.
 5. Create the master admin account if needed using the absolute `SQLITE_DB_PATH` and interactive password prompt (`setup_instance.py`).
 6. Run `SQLITE_DB_PATH=/absolute/path/to/jung_hybrid.db python instance_healthcheck.py`.
@@ -328,11 +360,11 @@ The repository includes a `Dockerfile`, `Procfile`, and `railway.toml`.
 
 ### Security Notes
 
-- Keep LLM provider keys and MCP Bearer transport credentials out of git and logs.
+- Keep `QDRANT_API_KEY`, LLM provider keys, and MCP Bearer transport credentials out of git and logs.
 - Bind each MCP client to its own Relation-scoped Bearer credential, and revoke compromised or unused credentials in `/admin/relations`.
 - Keep `proactivity_enabled` set to `0` on each instance in `/admin/instances` until you intentionally activate outbox polling for that instance.
 - Keep `ENABLE_UNSAFE_ADMIN_ENDPOINTS=false` in production unless performing short, controlled maintenance.
-- Treat the SQLite database as a sensitive memory store.
+- Treat the SQLite database **and**, when semantic memory is enabled (`SEMANTIC_MEMORY_ENABLED=true`, the default), the external Qdrant collection(s) and local `mem0` history cache (`history.db`, `mem0_history.*.db`, or `MEM0_HISTORY_DB_PATH`) as sensitive memory stores: protect external credentials and access, apply retention/erasure procedures to both SQLite and Qdrant (disabling `SEMANTIC_MEMORY_ENABLED` does not delete existing Qdrant data), and account for per-process collection isolation.
 - Maintain backups before running migrations or repair scripts.
 
 ## Repository layout
@@ -354,6 +386,7 @@ The repository includes a `Dockerfile`, `Procfile`, and `railway.toml`.
 - **Web:** FastAPI, Jinja2, HTMX
 - **Middleware integration:** JSON-RPC 2.0 MCP server (`POST /mcp` HTTP and `stdio`)
 - **Database:** SQLite
+- **Semantic memory:** `mem0` with Qdrant (enabled by default; toggleable via `SEMANTIC_MEMORY_ENABLED`)
 - **LLMs:** OpenRouter integration with direct-provider fallbacks
 - **Scheduling:** asynchronous recurring jobs with durable per-instance scheduler leases
 
