@@ -215,7 +215,7 @@ Authorized access to `/admin/instances/<instance_id>/cycle` (`admin_web/routes/a
 - `org_admin` accounts can inspect only instances whose `agent_instances.org_id` matches their own `org_id`; requests for unknown or unauthorized instances return `404 Instância não encontrada`.
 - The view reads persisted operational state (`consciousness_loop_state`, latest `consciousness_loop_phase_results`, allowed failure categories, and summary counts) without bootstrapping the scheduler.
 
-> **Startup note:** Background schedulers (including the daily cycle) currently require the legacy bot token environment variable to be set in `main.py` (`lifespan()`); otherwise the HTTP server starts without them. This dependency is being removed.
+> **Startup note:** Background schedulers (including the daily cycle) currently require the legacy bot token environment variable to be set in `main.py` (`lifespan()`); otherwise the HTTP server starts without them.
 
 Older multi-tenant organization routes still exist as legacy infrastructure and are not the recommended path for new installations.
 
@@ -225,7 +225,7 @@ Older multi-tenant organization routes still exist as legacy infrastructure and 
 - **Persistent storage** for the SQLite database
 - **At least one LLM provider key** (e.g., `OPENROUTER_API_KEY`; optional fallbacks: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`)
 - **Master admin account** for the web dashboard (`setup_instance.py`)
-- **Qdrant cluster or endpoint** when keeping the default `SEMANTIC_MEMORY_ENABLED=true` (plus `OPENROUTER_API_KEY`, or `OPENAI_EMBEDDING_API_KEY`/`OPENAI_API_KEY` for embeddings); otherwise set `SEMANTIC_MEMORY_ENABLED=false` to run SQLite-only
+- **Qdrant cluster or endpoint** when keeping the default `SEMANTIC_MEMORY_ENABLED=true` (requires `OPENROUTER_API_KEY` for fact extraction; embeddings also require an appropriate API key such as `OPENAI_EMBEDDING_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`); otherwise set `SEMANTIC_MEMORY_ENABLED=false` to run SQLite-only
 
 ### Environment
 
@@ -300,7 +300,7 @@ SQLite and Qdrant serve different roles:
 
 - **One Qdrant collection per process:** `_default_collection_name()` selects `QDRANT_COLLECTION_NAME` (or `jung_memories_<agent_instance>`) once per process, not per registered `agent_instances` row. A single multi-instance process does **not** auto-provision separate Qdrant collections; deploy separate processes/services with distinct `AGENT_INSTANCE` and `QDRANT_COLLECTION_NAME` values when separate collections are required.
 - **Logical scoping within a collection:** with a Relation resolver attached, `_memory_user_id()` stores and queries records under `relation:<relation_id>` and raises `ValueError` on missing scope for non-admin users (`relation_scope_required_for_semantic_memory`), participant mismatch (`relation_participant_mismatch`), or resolver failure (`relation_scope_resolution_failed`). Without a resolver it falls back to `str(user_id)` (or `relation:<relation_id>` if provided); for `ADMIN_USER_ID` without a resolved Relation it falls back to bare `str(user_id)`. Legacy bare `ADMIN_USER_ID` reads remain limited to `AGENT_INSTANCE == "jung_v1"` and collection `jung_memories_jung_v1` (with an attached Relation resolver and eligibility checker). Adapter methods (`get_context()`, `add_exchange()`, `get_all_facts()`, `get_all_memories()`) catch exceptions, log a warning, and return empty fallbacks, so scope errors do not always surface visibly to callers.
-- **Local `mem0` history cache:** separate from Qdrant, `mem0` defaults to a shared `history.db`. Setting `MEM0_HISTORY_DB_PER_INSTANCE=true` (opt-in, default `false`) selects a stamped per-instance file (`mem0_history.<percent-encoded-instance>.db`) with creation-origin attestation, overridden by `MEM0_HISTORY_DB_PATH` (treated as operator-managed and unattested). Pre-existing unmarked files are not retroactively attested (`cache_origin_unverifiable`).
+- **Local `mem0` history cache:** separate from Qdrant, `mem0` defaults to a shared `history.db`. Setting `MEM0_HISTORY_DB_PER_INSTANCE=true` (opt-in, default `false`) selects a stamped per-instance file (`mem0_history.<percent-encoded-instance>.db`) with creation-origin attestation; when enabled, `MEM0_HISTORY_DB_PATH` overrides the stamped path (treated as operator-managed and unattested). Pre-existing unmarked files are not retroactively attested (`cache_origin_unverifiable`).
 
 See [`docs/QDRANT_SEMANTIC_MEMORY.md`](docs/QDRANT_SEMANTIC_MEMORY.md) for setup background (note that parts of that doc mention legacy fallback options superseded by the SQLite-only fallback above).
 
