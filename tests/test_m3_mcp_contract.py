@@ -16,6 +16,7 @@ from core.db.interiority_store import (
     MAX_IDEMPOTENCY_KEY_CHARS,
     MAX_SOURCE_REFS,
 )
+from engines import cycle_retrieve, will_state_read
 from engines.adapters.openbot_will_adapter import MAX_POLL_LIMIT, MIN_POLL_LIMIT
 from engines.interiority_circuit import InteriorityCircuit
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
@@ -276,6 +277,10 @@ def test_capabilities_limits_match_code_constants(tmp_path):
         "will_outbox_poll_max_limit": MAX_POLL_LIMIT,
         "context_item_content_max_chars": MAX_CONTEXT_CONTENT_CHARS,
         "context_max_items": MAX_CONTEXT_ITEMS,
+        "cycle_retrieve_default_cycles": cycle_retrieve.DEFAULT_CYCLES,
+        "cycle_retrieve_max_cycles": cycle_retrieve.MAX_CYCLES,
+        "will_state_default_cycles": will_state_read.DEFAULT_CYCLES,
+        "will_state_max_cycles": will_state_read.MAX_CYCLES,
     }
     # Sanity-check idempotency key rules match check_idempotency_key directly.
     assert check_idempotency_key("  valid-key-123  ") == "valid-key-123"

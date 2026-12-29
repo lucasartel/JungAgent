@@ -109,3 +109,8 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
     if not support.get("supported"):
         return {"state": "withheld"}
     return {"state": "failed"} if failed else {"state": "available", "source_refs": refs}
+
+
+# Public handles for sibling read-only tools: one gate, never a second copy.
+PHASES = _PHASES
+classify_phase_event = _classify
