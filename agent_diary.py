@@ -23,6 +23,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from engines.interiority_derived_guard import (
+    DERIVED_META,
+    DERIVED_WILL,
+    exclusion_clause,
+)
+
 try:
     from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
 except Exception:  # pragma: no cover - allows local one-file smoke tests
@@ -1204,6 +1210,9 @@ Evidencias:
         # quebra o SELECT e as linhas saem ``no_relation`` (sem Relation).
         has_relation = self._has_column("agent_will_states", "relation_id")
         relation_select = "relation_id, " if has_relation else ""
+        held_sql, held_params = exclusion_clause(
+            self.conn, agent_instance=self.agent_instance, kind=DERIVED_WILL
+        )
         rows = self._fetch_all(
             f"""
             SELECT {relation_select}id, cycle_id, phase, status, saber_score,
@@ -1211,11 +1220,11 @@ Evidencias:
                    secondary_will, constrained_will, will_conflict,
                    attention_bias_note, daily_text, created_at, updated_at
             FROM agent_will_states
-            WHERE user_id = ?{instance_clause}{clause} AND cycle_id = ?
+            WHERE user_id = ?{instance_clause}{clause} AND cycle_id = ?{held_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT 5
             """,
-            (self.user_id, *instance_params, *clause_params, cycle_id),
+            (self.user_id, *instance_params, *clause_params, cycle_id, *held_params),
         )
         for row in rows:
             row["scope"] = "relation" if row.get("relation_id") else "no_relation"
@@ -1226,17 +1235,20 @@ Evidencias:
         clause, clause_params = scope.sql(("id", "user_id", "agent_instance"))
         if not self._table_exists("agent_meta_consciousness"):
             return []
+        held_sql, held_params = exclusion_clause(
+            self.conn, agent_instance=self.agent_instance, kind=DERIVED_META
+        )
         return self._fetch_all(
             f"""
             SELECT id, cycle_id, phase, status, dominant_form, emergent_shift,
                    dominant_gravity, blind_spot, integration_note,
                    internal_questions_json, source_summary_json, created_at
             FROM agent_meta_consciousness
-            WHERE user_id = ?{clause} AND agent_instance = ? AND cycle_id = ?
+            WHERE user_id = ?{clause} AND agent_instance = ? AND cycle_id = ?{held_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT 5
             """,
-            (self.user_id, *clause_params, self.agent_instance, cycle_id),
+            (self.user_id, *clause_params, self.agent_instance, cycle_id, *held_params),
         )
 
     def _fetch_rumination_insights(self, cycle_id: str) -> List[Dict[str, Any]]:

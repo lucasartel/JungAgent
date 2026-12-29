@@ -161,6 +161,67 @@ def test_blocked_derived_rows_are_not_served_by_the_readers(rig, action):
     assert builder._get_latest_will_signal(cursor, "admin") is None
 
 
+def _correct(rig, eid, action):
+    create_correction(
+        rig.db, agent_instance=INSTANCE, origin_relation_id=rig.relation,
+        user_id="admin", idempotency_key=f"k-{action}", action=action,
+        target_kind="experience", target_id=eid, reason="synthetic",
+        source_refs=["conversation#1"])
+
+
+def _engine_will_texts(rig, monkeypatch):
+    from core.engine import JungianEngine
+
+    engine = object.__new__(JungianEngine)
+    engine.db = rig.db
+    monkeypatch.setattr(JungianEngine, "_get_admin_user_id", lambda self: "admin")
+    return json.dumps(engine._fetch_recent_will_states("admin", relation_id=rig.relation))
+
+
+def _diary_texts(rig, tmp_path):
+    from agent_diary import AgentDiaryWriter
+
+    diary = AgentDiaryWriter(rig.db, tmp_path, user_id="admin", agent_instance=INSTANCE)
+    return (
+        json.dumps(diary._fetch_will_states("c1"), default=str),
+        json.dumps(diary._fetch_meta_states("c1"), default=str),
+    )
+
+
+def _integrative_will_text(rig):
+    from engines.integrative_self import IntegrativeSelfModel
+
+    # The rig keeps a stub rumination table the model does not need here.
+    rig.db.conn.execute("DROP TABLE IF EXISTS rumination_insights")
+    model = IntegrativeSelfModel(rig.db, agent_instance=INSTANCE)
+    parts = model._latest_components(user_id="admin", relation_id=rig.relation)
+    return json.dumps([c for c in parts if c and c.get("key") == "will"], default=str)
+
+
+@pytest.mark.parametrize("action", ["none", "correction", "retraction"])
+def test_conversation_diary_and_integrative_readers_withhold_blocked_derived_text(
+    rig, tmp_path, monkeypatch, action
+):
+    eid, _, _ = _echo_cycle(rig)
+    if action != "none":
+        _correct(rig, eid, action)
+
+    engine_text = _engine_will_texts(rig, monkeypatch)
+    diary_will, diary_meta = _diary_texts(rig, tmp_path)
+    integrative = _integrative_will_text(rig)
+
+    if action == "none":
+        # Control: an unblocked derived row is served by every reader.
+        assert ECHO in engine_text
+        assert ECHO in diary_will and ECHO in diary_meta
+        assert ECHO in integrative
+    else:
+        for served in (engine_text, diary_will, diary_meta, integrative):
+            assert ECHO not in served and RAW not in served
+        assert diary_will == "[]" and diary_meta == "[]"
+        assert integrative == "[]" and engine_text == "[]"
+
+
 def test_withholding_ignores_other_instances_and_unrelated_experiences(rig):
     from engines.interiority_derived_guard import DERIVED_META, withheld_derived_ids
 
