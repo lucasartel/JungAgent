@@ -586,7 +586,7 @@ class WillEngine:
     ) -> List[Dict[str, str]]:
         cursor = self.db.conn.cursor()
         query = """
-            SELECT user_input, ai_response, timestamp
+            SELECT id, user_input, ai_response, timestamp
             FROM conversations
             WHERE user_id = ?
         """
@@ -610,7 +610,9 @@ class WillEngine:
         params.append(limit)
         cursor.execute(query, tuple(params))
         items = []
+        self._last_conversation_source_refs = []
         for row in cursor.fetchall():
+            self._last_conversation_source_refs.append(f"conversation#{row['id']}")
             items.append(
                 {
                     "participant_input": self._truncate(row["user_input"], 180),
@@ -869,9 +871,16 @@ class WillEngine:
             if scoped_relation_id
             else self._latest_relational_state(user_id, agent_instance=scoped_instance)
         )
+        self._last_conversation_source_refs = []
         conversations = self._recent_conversations(
             user_id, relation_id=scoped_relation_id, agent_instance=scoped_instance
         )
+        phase_refs = list(self._last_conversation_source_refs)
+        if dream and str(dream.get("id") or "").isdigit():
+            phase_refs.append(f"dream#{dream['id']}")
+        phase_refs.extend(f"rumination_insight#{item['id']}" for item in rumination
+                          if str(item.get("id") or "").isdigit())
+        self.last_phase_source_refs = list(dict.fromkeys(phase_refs))
         pressure_state = None
         try:
             from will_pressure import load_latest_pressure_state
@@ -1403,6 +1412,7 @@ Material do ciclo:
         agent_instance: Optional[str] = None,
         scope_kind: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self.last_phase_source_refs = None
         from engines.fallback_diagnostics import (
             classify_exception_reason,
             compute_table_fallback_telemetry,

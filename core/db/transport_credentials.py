@@ -177,10 +177,16 @@ def insert_credential(
     }
 
 
-def credential_by_secret(db: Any, secret_hash: str) -> Optional[Dict[str, Any]]:
+def credential_by_secret(db: Any, secret_hash: str, *, read_only: bool = False) -> Optional[Dict[str, Any]]:
     """Consulta a credencial pelo hash do segredo; ausente = `None`."""
-    ensure_schema(db)
+    if not read_only:
+        ensure_schema(db)
     with db_lock(db):
+        if read_only and not db.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (CREDENTIALS_TABLE,),
+        ).fetchone():
+            return None
         row = db.conn.execute(
             "SELECT * FROM transport_credentials WHERE secret_hash = ? LIMIT 1",
             (str(secret_hash or ""),),

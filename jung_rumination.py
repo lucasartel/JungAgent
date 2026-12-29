@@ -606,6 +606,10 @@ class RuminationEngine:
 
             claude = create_llm_provider("claude")
             response = _call_rumination_llm(claude, prompt, temperature=0.4, max_tokens=4500)
+            phase_refs = getattr(self, "_phase_source_refs", None)
+            if phase_refs is not None:
+                phase_refs.extend(f"rumination_fragment#{row[0]}"
+                                  for row in (*recent_fragments, *historical_fragments))
 
             # Parse JSON
             result = self._parse_json_response(response)
@@ -1823,6 +1827,9 @@ class RuminationEngine:
         )
         rows = cursor.fetchall()
         anchor_terms = self._tension_anchor_terms(tension)
+        phase_refs = getattr(self, "_phase_source_refs", None)
+        if phase_refs is not None:
+            phase_refs.extend(f"rumination_fragment#{row['id']}" for row in rows)
         related_ids = set()
 
         for row in rows:

@@ -162,6 +162,7 @@ class InteriorityMCPAdapter:
             "export.export": self._export,
             "cycle.record_intention": self._record_intention,
             "cycle.record_result": self._record_result,
+            "cycle.status": self._cycle_status,
             "observability.query": self._observability_query,
             "will.outbox.poll": self._will_outbox_poll,
             "will.outbox.ack": self._will_outbox_ack,
@@ -173,6 +174,7 @@ class InteriorityMCPAdapter:
         return {
             "tools_invocable": True,
             "explicit_cycle_flow": True,
+            "cycle_status_read_only": True,
             "explicit_turn_capture": True,
             "automatic_turn_capture": False,
             "automatic_prompt_injection": False,
@@ -284,6 +286,7 @@ class InteriorityMCPAdapter:
             "export.export": {},
             "cycle.record_intention": {"cycle_ref": dict(trimmed_key_schema)},
             "cycle.record_result": {"cycle_ref": dict(trimmed_key_schema), "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
+            "cycle.status": {},
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
             "will.outbox.poll": {"limit": {"type": "integer", "minimum": MIN_POLL_LIMIT, "maximum": MAX_POLL_LIMIT}},
@@ -370,7 +373,8 @@ class InteriorityMCPAdapter:
             if callable(reset_metrics):
                 reset_metrics()
         if not isinstance(args, dict) or not isinstance(name, str):
-            self._record(name, started, "refused", "invalid_arguments")
+            if name != "cycle.status":
+                self._record(name, started, "refused", "invalid_arguments")
             raise ValueError("invalid_arguments")
         try:
             if name not in self.tools:
@@ -378,6 +382,28 @@ class InteriorityMCPAdapter:
             allowed = set(self._tool_schema(name)["properties"])
             if set(args) - allowed:
                 raise ValueError("invalid_arguments")
+            if name == "cycle.status":
+                # Keep credential, consent, corrections and source checks in
+                # one guarded read to avoid serving after concurrent revocation.
+                with db_lock(self.db):
+                    identity = admit_transport_request(
+                        self.db, credential=self._credential, read_only=True,
+                        claimed_instance=args.get("agent_instance"),
+                        claimed_participant=args.get("participant_user_id"),
+                        claimed_relation_id=args.get("relation_id"),
+                    )
+                    bound_instance = getattr(self.circuit, "_instance", None)
+                    if not bound_instance or identity.agent_instance != bound_instance:
+                        from engines.transport_identity import _record_denied
+                        _record_denied(
+                            self.db, "agent_instance_authentication_mismatch",
+                            credential_id=identity.credential_id,
+                            claimed_instance=bool(args.get("agent_instance")),
+                            claimed_participant=bool(args.get("participant_user_id")),
+                            claimed_relation_id=bool(args.get("relation_id")),
+                        )
+                        raise ValueError("agent_instance_authentication_mismatch")
+                    return self._cycle_status(**identity.claims())
             identity = admit_transport_request(
                 self.db, credential=self._credential, **{
                     "claimed_instance": args.get("agent_instance"),
@@ -407,10 +433,12 @@ class InteriorityMCPAdapter:
             return result
         except (TypeError, ValueError) as exc:
             code = str(exc) if str(exc) in CALL_ERROR_ALLOWLIST else "invalid_or_refused_request"
-            self._record(name, started, "refused", code)
+            if name != "cycle.status":
+                self._record(name, started, "refused", code)
             raise ValueError(code) from None
         except Exception:
-            self._record(name, started, "failed", "operation_failed")
+            if name != "cycle.status":
+                self._record(name, started, "failed", "operation_failed")
             raise
 
     def _generation_metrics(self, name: str, result: Any) -> Dict[str, Any]:
@@ -419,6 +447,13 @@ class InteriorityMCPAdapter:
             return {}
         metrics = getattr(getattr(self.circuit, "voice_generator", None), "last_metrics", None)
         return metrics if isinstance(metrics, dict) else {}
+
+    def _cycle_status(self, *, agent_instance: str, relation_id: str,
+                      participant_user_id: str) -> Dict[str, Any]:
+        from engines.cycle_status import cycle_status
+        return cycle_status(self.db, agent_instance=agent_instance,
+                            relation_id=relation_id,
+                            participant_user_id=participant_user_id)
 
     @staticmethod
     def _refusal_code(result: Any) -> Optional[str]:

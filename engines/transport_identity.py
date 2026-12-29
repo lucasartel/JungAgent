@@ -278,6 +278,7 @@ def admit_transport_request(
     claimed_instance: Optional[str] = None,
     claimed_participant: Optional[str] = None,
     claimed_relation_id: Optional[str] = None,
+    read_only: bool = False,
 ) -> TransportIdentity:
     """Unica porta de entrada do transporte; fail-closed em toda duvida.
 
@@ -314,7 +315,8 @@ def admit_transport_request(
         raise ValueError(TRANSPORT_IDENTITY_UNPROVEN)
 
     fingerprint = secret_fingerprint(secret)
-    row = credential_by_secret(db, fingerprint)
+    row = (credential_by_secret(db, fingerprint, read_only=True) if read_only
+           else credential_by_secret(db, fingerprint))
     if row is None or not hmac.compare_digest(
         str(row.get("secret_hash") or ""), fingerprint
     ):
@@ -434,6 +436,18 @@ def admit_transport_request(
             claimed_relation_id=claim_relation,
         )
         raise
+    if read_only:
+        from core.db.relations import require_eligible_relation
+        try:
+            require_eligible_relation(db, identity.relation_id)
+        except ValueError:
+            _record_denied(
+                db, "relation_not_eligible", credential_id=identity.credential_id,
+                claimed_instance=claim_instance,
+                claimed_participant=claim_participant,
+                claimed_relation_id=claim_relation,
+            )
+            raise ValueError("relation_not_eligible") from None
     logger.info(
         "transport_identity: pedido admitido credential_id=%s instance=%s relation=%s",
         identity.credential_id,

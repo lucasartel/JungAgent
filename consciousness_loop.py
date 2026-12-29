@@ -910,14 +910,29 @@ class ConsciousnessLoopManager:
                            register_post_commit: bool = True) -> int:
         connection = connection if connection is not None else self.db.conn
         cursor = connection.cursor()
+        phase_columns = {row[1] for row in cursor.execute(
+            "PRAGMA table_info(consciousness_loop_phase_results)"
+        )}
+        extra_columns = [name for name in (
+            "source_empty_reason", "source_owner_relation", "source_owner_participant",
+            "source_refs_complete"
+        ) if name in phase_columns]
+        extra_values = [
+            json.dumps(result.get(name), ensure_ascii=False)
+            if name == "source_empty_reason" and result.get(name) is not None
+            else result.get(name, 0 if name == "source_refs_complete" else None)
+            for name in extra_columns
+        ]
+        suffix_columns = "".join(f", {name}" for name in extra_columns)
+        suffix_placeholders = ", ?" * len(extra_columns)
         cursor.execute(
-            """
+            f"""
             INSERT INTO consciousness_loop_phase_results (
                 cycle_id, agent_instance, phase, trigger_name, trigger_source,
                 started_at, completed_at, duration_ms, status,
                 input_summary, output_summary, artifacts_created_json,
-                warnings_json, errors_json, metrics_json, raw_result_json, source_refs
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                warnings_json, errors_json, metrics_json, raw_result_json, source_refs{suffix_columns}
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{suffix_placeholders})
             """,
             (
                 result["cycle_id"],
@@ -938,7 +953,7 @@ class ConsciousnessLoopManager:
                 self._serialize_raw_result(result["raw_result"]),
                 json.dumps(result.get("source_refs"), ensure_ascii=False)
                 if result.get("source_refs") is not None else None,
-            ),
+            ) + tuple(extra_values),
         )
         phase_result_id = cursor.lastrowid
 
@@ -1573,8 +1588,10 @@ class ConsciousnessLoopManager:
         synthetic_id = -int(self._now().timestamp())
         injected_fragments: List[int] = []
         injected_materials: List[str] = []
+        used_source_refs: List[str] = []
 
-        def _ingest_material(summary: str, tension: float, affective: float, depth: float):
+        def _ingest_material(summary: str, tension: float, affective: float, depth: float,
+                             source_ref: Optional[str] = None):
             nonlocal synthetic_id
             synthetic_id -= 1
             if not summary.strip():
@@ -1598,6 +1615,8 @@ class ConsciousnessLoopManager:
             if fragment_ids:
                 injected_materials.append(summary[:160])
                 injected_fragments.extend(fragment_ids)
+                if source_ref:
+                    used_source_refs.append(source_ref)
 
         cursor = self.db.conn.cursor()
         from core.db.relation_scope import legacy_quarantine_clause
@@ -1612,7 +1631,7 @@ class ConsciousnessLoopManager:
         if phase_mode == "intro":
             cursor.execute(
                 f"""
-                SELECT symbolic_theme, extracted_insight
+                SELECT id, symbolic_theme, extracted_insight
                 FROM agent_dreams
                 WHERE user_id = ?{dream_clause}
                 ORDER BY id DESC
@@ -1631,6 +1650,7 @@ class ConsciousnessLoopManager:
                     0.92,
                     0.88,
                     0.91,
+                    source_ref=f"dream#{dream_row['id']}",
                 )
 
             try:
@@ -1740,6 +1760,7 @@ class ConsciousnessLoopManager:
             "material_count": len(injected_materials),
             "fragment_count": len(injected_fragments),
             "material_samples": injected_materials[:3],
+            "source_refs": used_source_refs,
         }
 
     def _build_notification_text(self, result: Dict) -> str:
@@ -2220,6 +2241,9 @@ class ConsciousnessLoopManager:
         dream_fragments_before = self._count_dream_rumination_fragments()
         dream_engine = DreamEngine(self.db, agent_instance=self.agent_instance)
         success = dream_engine.generate_dream(self.admin_user_id)
+        used_refs = getattr(dream_engine, "last_phase_source_refs", None)
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys(used_refs))
         result["raw_result"]["dream_generated"] = success
         dreams_after = self._count_rows(
             "agent_dreams",
@@ -2296,6 +2320,11 @@ class ConsciousnessLoopManager:
         self._promote_from_placeholder(result)
         extractions_before = self._count_rows("agent_identity_extractions")
         consolidation_result = asyncio.run(run_agent_identity_consolidation(agent_instance=self.agent_instance))
+        # This is a partial trace: other identity consumers do not yet expose
+        # their inputs, so do not mark the resulting source list as complete.
+        used_refs = consolidation_result.get("used_source_refs") or []
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys(used_refs))
         relation_id = self.db.resolve_relation_id(
             agent_instance=self.agent_instance,
             participant_user_id=str(self.admin_user_id),
@@ -2335,6 +2364,9 @@ class ConsciousnessLoopManager:
             trigger_source="consciousness_loop_identity",
             current_state=current_state,
         )
+        used_refs = getattr(will_engine, "last_phase_source_refs", None)
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_refs))
         current_state = builder.build_current_mind_state(
             user_id=self.admin_user_id,
             style="concise",
@@ -2419,6 +2451,17 @@ class ConsciousnessLoopManager:
             agent_instance=self.agent_instance,
         )
         world_state = self._world_fetcher().get_world_state(force_refresh=True, will_state=will_state)
+        will_id = will_state.get("id") if isinstance(will_state, dict) else None
+        if str(will_id or "").isdigit():
+            result["source_refs"] = list(dict.fromkeys(
+                (result.get("source_refs") or []) + [f"will_state#{int(will_id)}"]
+            ))
+        gap = world_state.get("knowledge_gap")
+        gap_id = gap.get("knowledge_gap_id") if isinstance(gap, dict) else None
+        if str(gap_id or "").isdigit():
+            result["source_refs"] = list(dict.fromkeys(
+                (result.get("source_refs") or []) + [f"knowledge_gap#{int(gap_id)}"]
+            ))
         result["raw_result"]["world_state"] = {
             "dominant_tensions": world_state.get("dominant_tensions", []),
             "atmosphere": world_state.get("atmosphere"),
@@ -2532,6 +2575,12 @@ class ConsciousnessLoopManager:
             trigger_source=result.get("trigger_source") or "consciousness_loop",
             cycle_id=cycle_id,
         )
+        work_metrics = work_result.get("metrics") or {}
+        new_tickets = {str(item) for item in work_metrics.get("new_ticket_ids") or []}
+        used_tickets = [f"work_ticket#{int(item)}" for item in work_metrics.get("ticket_ids") or []
+                        if str(item).isdigit() and str(item) not in new_tickets]
+        if used_tickets:
+            result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_tickets))
 
         # Progress is committed by the reading transaction only after verified
         # source extraction and successful assimilation.
@@ -2588,6 +2637,31 @@ class ConsciousnessLoopManager:
             result["status"] = "partial_success"
             result["warnings"].append("hobby_no_world_seeds")
             result["output_summary"] = "Hobby/Art sem seeds simbolicos ativos nesta janela."
+            # The generator is not invoked when there are no eligible seeds.
+            # Record this narrowly; an unknown Relation stays unowned and
+            # therefore cannot be disclosed by scoped status readers.
+            if result.get("source_refs") is None:
+                result["source_refs"] = []
+                result["source_empty_reason"] = {"code": "no_world_hobby_seeds"}
+                result["source_refs_complete"] = 1
+                try:
+                    resolver = getattr(self.db, "resolve_relation_id", None)
+                    relation = resolver(
+                        agent_instance=self.agent_instance,
+                        participant_user_id=str(self.admin_user_id),
+                    ) if callable(resolver) else None
+                    if relation:
+                        from engines.interiority_scope import verify_relation_claim
+                        from core.db.relations import require_eligible_relation
+                        if verify_relation_claim(
+                            self.db, instance=self.agent_instance,
+                            participant_user_id=str(self.admin_user_id), relation_id=relation,
+                        ):
+                            require_eligible_relation(self.db, str(relation))
+                            result["source_owner_relation"] = relation
+                            result["source_owner_participant"] = str(self.admin_user_id)
+                except ValueError as exc:
+                    logger.warning("LOOP HOBBY ownership unavailable: %s", exc)
             return result
 
         engine = HobbyArtEngine(self.db)
@@ -2596,6 +2670,9 @@ class ConsciousnessLoopManager:
             cycle_id=result["cycle_id"],
             world_state=world_state,
         )
+        used_refs = getattr(engine, "last_phase_source_refs", None)
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_refs))
         result["raw_result"]["hobby_art"] = art_result
 
         if art_result.get("success"):
@@ -2653,6 +2730,7 @@ class ConsciousnessLoopManager:
 
         self._promote_from_placeholder(result)
         ruminator = RuminationEngine(self.db, agent_instance=self.agent_instance)
+        ruminator._phase_source_refs = []
         before_stats = ruminator.get_stats(self.admin_user_id)
         bridge_metrics = {
             "tensions_to_contradictions": 0,
@@ -2666,6 +2744,9 @@ class ConsciousnessLoopManager:
             phase_mode=phase_mode,
             cycle_id=result["cycle_id"],
         )
+        used_refs = injected_materials.get("source_refs") or []
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_refs))
 
         if phase_mode == "extro":
             bridge = IdentityRuminationBridge(self.db, agent_instance=self.agent_instance)
@@ -2778,6 +2859,10 @@ class ConsciousnessLoopManager:
         if injected_materials["material_count"] == 0:
             result["warnings"].append(f"rumination_{phase_mode}_no_external_material")
 
+        used_refs = getattr(ruminator, "_phase_source_refs", None) or []
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_refs))
+
         return result
 
     def _run_action_proposal_cycle(self, result: Dict) -> None:
@@ -2871,6 +2956,9 @@ class ConsciousnessLoopManager:
             current_state=current_state,
             world_state=world_state,
         )
+        used_refs = getattr(will_engine, "last_phase_source_refs", None)
+        if used_refs:
+            result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_refs))
         will_after = self._count_rows(
             "agent_will_states", f"user_id = ?{instance_clause}",
             (self.admin_user_id, *instance_params),

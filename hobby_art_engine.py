@@ -179,7 +179,7 @@ class HobbyArtEngine:
         )
         cursor.execute(
             f"""
-            SELECT user_input, ai_response
+            SELECT id, user_input, ai_response
             FROM conversations
             WHERE user_id = ?{clause}
             ORDER BY timestamp DESC
@@ -188,6 +188,7 @@ class HobbyArtEngine:
             (user_id, *clause_params, limit),
         )
         lines: List[str] = []
+        self._last_conversation_source_refs = []
         for row in reversed(cursor.fetchall()):
             user_input = self._truncate(row["user_input"], 180)
             ai_response = self._truncate(row["ai_response"], 180)
@@ -195,6 +196,8 @@ class HobbyArtEngine:
                 lines.append(f"Usuario: {user_input}")
             if ai_response:
                 lines.append(f"Jung: {ai_response}")
+            if user_input or ai_response:
+                self._last_conversation_source_refs.append(f"conversation#{row['id']}")
         return lines
 
     def _latest_dream(
@@ -281,7 +284,17 @@ class HobbyArtEngine:
         dream = self._latest_dream(user_id, scope=scope)
         rumination = self._latest_rumination(user_id, scope=scope)
         will_state = self._latest_will(user_id, scope=scope)
+        self._last_conversation_source_refs = []
         conversations = self._recent_conversations(user_id, scope=scope)
+        refs = list(getattr(self, "_last_conversation_source_refs", []))
+        if (dream and str(dream.get("id") or "").isdigit()
+                and (dream.get("symbolic_theme") or dream.get("extracted_insight"))):
+            refs.append(f"dream#{dream['id']}")
+        for item in rumination:
+            if (str(item.get("id") or "").isdigit()
+                    and (item.get("title") or item.get("core_image") or item.get("full_message"))):
+                refs.append(f"rumination_insight#{item['id']}")
+        self.last_phase_source_refs = refs
 
         return {
             "cycle_id": cycle_id,
@@ -808,6 +821,7 @@ Responda APENAS com JSON valido:
         scope: Optional[Dict[str, Optional[str]]] = None,
         text_only: bool = False,
     ) -> Dict[str, Any]:
+        self.last_phase_source_refs = None
         # C12g: gerar artefato de hobby a partir de conversas exige Relation
         # elegivel (ou admin legado na quarentena).
         self._query_scope(user_id, scope=scope).require_production()

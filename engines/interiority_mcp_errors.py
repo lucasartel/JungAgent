@@ -322,6 +322,11 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     "cycle.record_intention": (
         "Record an explicit cycle intention for this Relation. Precondition: requires non-empty cycle_ref."
     ),
+    "cycle.status": (
+        "Read scoped non-dream phase states without starting a cycle or writing on authorized calls. "
+        "not_run means no visible proven event in this Relation, not proof that the instance never ran. "
+        "Events without proven ownership are hidden; legacy source provenance is never inferred."
+    ),
     "cycle.record_result": (
         "Record an explicit cycle result for this Relation. "
         "Precondition: requires cycle_ref (normally recorded via cycle.record_intention) and status in ok/failed/refused."

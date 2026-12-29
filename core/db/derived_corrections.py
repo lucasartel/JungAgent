@@ -247,7 +247,7 @@ def impacts_for(db: Any, correction_id: int) -> List[Dict[str, Any]]:
 
 
 def blocked_records(
-    db: Any, *, agent_instance: str, origin_relation_id: str
+    db: Any, *, agent_instance: str, origin_relation_id: str, read_only: bool = False
 ) -> BlockedRecords:
     """Registros do escopo com recuperacao bloqueada (`pending`/`retracted`).
 
@@ -255,7 +255,8 @@ def blocked_records(
     bloqueado; decisao `retained` de um pedido nunca desbloqueia o bloqueio
     de outro.
     """
-    ensure_schema(db)
+    if not read_only:
+        ensure_schema(db)
     rows = db.conn.execute(
         "SELECT record_kind, record_id, state FROM derived_correction_impacts"
         " WHERE agent_instance = ? AND origin_relation_id = ?"
