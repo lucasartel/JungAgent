@@ -7,6 +7,7 @@ event never lets an older one stand in for it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Dict, List, Optional
 
@@ -14,7 +15,7 @@ from core.db.db_lock import db_lock
 from core.db.interiority_store import MAX_CONTEXT_CONTENT_CHARS
 from engines.cycle_status import PHASES, classify_phase_event
 from engines.transformation_outcome import (
-    OUTCOMES, classify_observability, overall_label,
+    OUTCOMES, classify_content, overall_label,
 )
 
 DEFAULT_CYCLES = 3
@@ -22,7 +23,6 @@ MAX_CYCLES = 10
 MAX_SCAN_ROWS = 500
 STATE_PHASES = ("identity", "will")
 ELABORATION_PHASES = ("rumination_intro", "rumination_extro", "work")
-_VISIBLE = frozenset({"available", "empty"})
 _REQUIRED = {"id", "cycle_id", "agent_instance", "phase", "status", "output_summary",
              "source_refs", "source_empty_reason", "source_owner_relation",
              "source_owner_participant", "source_refs_complete",
@@ -108,6 +108,7 @@ def _read_event(db: Any, data: dict, *, agent_instance: str, relation_id: str,
     summary = str(data.get("output_summary") or "")
     return {
         "state": "available", "result_id": data["id"], "status": data["status"],
+        "content_digest": hashlib.sha256(summary.strip().encode("utf-8")).hexdigest()[:16],
         "summary": summary[:MAX_CONTEXT_CONTENT_CHARS],
         "content_truncated": len(summary) > MAX_CONTEXT_CONTENT_CHARS,
         "source_refs": verdict["source_refs"],
@@ -116,8 +117,11 @@ def _read_event(db: Any, data: dict, *, agent_instance: str, relation_id: str,
     }
 
 
-def _visible(entry: Optional[Dict[str, Any]]) -> bool:
-    return entry is not None and entry["state"] in _VISIBLE
+def _fingerprint(entry: Optional[Dict[str, Any]]) -> Optional[tuple]:
+    """Identity of a verified result; None when the cycle has none to compare."""
+    if entry is None or entry["state"] != "available":
+        return None
+    return (entry["content_digest"], tuple(sorted(entry["source_refs"])))
 
 
 def _assemble(cycles: List[Dict[str, Any]], *, truncated: bool) -> Dict[str, Any]:
@@ -126,9 +130,9 @@ def _assemble(cycles: List[Dict[str, Any]], *, truncated: bool) -> Dict[str, Any
     pairs = [_compare(newer, older) for newer, older in zip(cycles, cycles[1:])]
     per_phase = {}
     for name in PHASES:
-        series = [1 if _visible(cycle["phases"].get(name)) else 0 for cycle in reversed(cycles)]
-        if any(series):
-            per_phase[name] = classify_observability(series)
+        series = [_fingerprint(cycle["phases"].get(name)) for cycle in reversed(cycles)]
+        if any(point is not None for point in series):
+            per_phase[name] = classify_content(series)
     older = cycles[1] if len(cycles) > 1 else None
     return {
         "read_only": True, "cycles": cycles, "truncated": truncated,
@@ -158,7 +162,7 @@ def _compare(newer: Dict[str, Any], older: Dict[str, Any]) -> Dict[str, Any]:
                 "source_refs_added": sorted(now - before),
                 "source_refs_removed": sorted(before - now),
                 "source_refs_shared": len(now & before),
-                "summary_changed": new_item["summary"].strip() != old_item["summary"].strip(),
+                "summary_changed": new_item["content_digest"] != old_item["content_digest"],
             })
         phases[name] = entry
     return {"newer_cycle_id": newer["cycle_id"], "older_cycle_id": older["cycle_id"],

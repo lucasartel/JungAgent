@@ -3,8 +3,10 @@
 Only rows stamped with the caller's instance, Relation and participant are
 considered; legacy or global rows are not ownership proof and stay invisible.
 Numbers and enumerated labels are exposed; generated prose and the stored
-source summary never are. A state computed with dream material, or whose
-provenance cannot be read, is withheld without a reason. Reading never depends
+source summary never are. A state is disclosed only when the producer recorded
+complete lineage (no untracked input), every source verifies for the caller and
+descends from conversations alone, and no correction is pending. Anything else,
+including legacy rows and any dream influence, is withheld without a reason. Reading never depends
 on proactivity and never authorizes an action, delivery or dream.
 """
 from __future__ import annotations
@@ -13,9 +15,11 @@ import logging
 import sqlite3
 from typing import Any, Dict, List, Optional
 
+from core.db.cognitive_provenance import normalize_source_refs
 from core.db.db_lock import db_lock
 from core.db.knowledge_question_anchors import verify_anchor_support
 from core.db.phase_source_lineage import phase_sources_may_include_private_dream
+from engines.will_lineage import LINEAGE_VERSION, MAX_LINEAGE_REFS
 from engines.transformation_outcome import (
     OUTCOMES, WILLS, classify_wills, valid_will_scores, will_deltas,
 )
@@ -26,6 +30,11 @@ DEFAULT_CYCLES = 5
 MAX_CYCLES = 10
 MAX_SCAN_ROWS = 200
 _STANCES = frozenset({"curious", "distant", "concerned", "companionable"})
+# Closed vocabularies: free text stored beside a state is never echoed back.
+_EPISTEMIC = frozenset({"validated_deliberation", "preliminary_deliberation",
+                        "heuristic_contingency"})
+_STATUSES = frozenset({"generated", "fallback", "preliminary_generated",
+                       "preliminary_fallback"})
 _REQUIRED = {"id", "user_id", "cycle_id", "status", "saber_score", "relacionar_score",
              "expressar_score", "dominant_will", "secondary_will", "constrained_will",
              "source_summary_json", "created_at", "agent_instance", "relation_id",
@@ -83,32 +92,63 @@ def will_state(db: Any, *, agent_instance: str, relation_id: str,
     return {**base, **_assemble(entries, truncated=len(rows) >= MAX_SCAN_ROWS)}
 
 
+def _lineage_refs(summary: Any) -> Optional[List[str]]:
+    """Explicit, complete lineage recorded by the producer; else None."""
+    lineage = summary.get("source_lineage") if isinstance(summary, dict) else None
+    if not isinstance(lineage, dict) or lineage.get("version") != LINEAGE_VERSION:
+        return None
+    complete = lineage.get("source_refs_complete")
+    if type(complete) is not int or complete != 1 or lineage.get("untracked_inputs") != []:
+        return None
+    refs = lineage.get("source_refs")
+    if (not isinstance(refs, list) or not refs or len(refs) > MAX_LINEAGE_REFS
+            or any(not isinstance(ref, str) for ref in refs)
+            or set(normalize_source_refs(refs)) != set(refs)):
+        return None
+    return refs
+
+
+def _correction_blocked(db: Any, agent_instance: str, data: dict, refs: List[str]) -> bool:
+    """A pending or retracted correction on the state or a source withholds it."""
+    pairs = [("will_state", int(data["id"]))]
+    for ref in refs:
+        kind, _, raw_id = ref.partition("#")
+        pairs.append((kind, int(raw_id)))
+    marks = " OR ".join("(record_kind=? AND record_id=?)" for _ in pairs)
+    params: list = [agent_instance]
+    for kind, record_id in pairs:
+        params.extend((kind, record_id))
+    return db.conn.execute(
+        "SELECT 1 FROM derived_correction_impacts WHERE agent_instance=? "
+        f"AND state IN ('pending','retracted') AND ({marks}) LIMIT 1", tuple(params),
+    ).fetchone() is not None
+
+
 def _read_row(db: Any, data: dict, *, agent_instance: str, relation_id: str,
               participant_user_id: str) -> Dict[str, Any]:
     from will_engine import _row_to_will_state
     withheld = {"state": "withheld"}
     state = _row_to_will_state(data)
     summary = state.get("source_summary")
-    # Absent evidence of a dream-free state is uncertainty, not permission.
+    # Absent evidence of a dream-free, fully traced state is uncertainty, not
+    # permission: legacy rows and any untracked input are withheld.
     if not isinstance(summary, dict) or "has_dream" not in summary:
         return withheld
     flag = summary["has_dream"]
     if isinstance(flag, bool) or flag != 0:
         return withheld
-    if "source_refs" in summary:
-        refs = summary["source_refs"]
-        if (not isinstance(refs, list) or not refs
-                or phase_sources_may_include_private_dream(db, refs)):
+    refs = _lineage_refs(summary)
+    if refs is None or phase_sources_may_include_private_dream(db, refs):
+        return withheld
+    try:
+        support = verify_anchor_support(
+            db, refs, agent_instance=agent_instance, relation_id=relation_id,
+            participant_user_id=participant_user_id, read_only=True)
+        if not support.get("supported") or _correction_blocked(db, agent_instance, data, refs):
             return withheld
-        try:
-            support = verify_anchor_support(
-                db, refs, agent_instance=agent_instance, relation_id=relation_id,
-                participant_user_id=participant_user_id, read_only=True)
-        except (sqlite3.Error, TypeError, ValueError) as exc:
-            logger.warning("will.state anchor verification unavailable: %s", exc)
-            return withheld
-        if not support.get("supported"):
-            return withheld
+    except (sqlite3.Error, TypeError, ValueError) as exc:
+        logger.warning("will.state provenance unavailable: %s", exc)
+        return withheld
     scores = {name: data.get(f"{name}_score") for name in WILLS}
     if not valid_will_scores(scores):
         return withheld
@@ -117,10 +157,13 @@ def _read_row(db: Any, data: dict, *, agent_instance: str, relation_id: str,
         return value if value in WILLS else None
 
     stance = data.get("agent_stance")
+    epistemic = state.get("epistemic_status")
+    status = data.get("status")
     return {
         "state": "available", "cycle_id": str(data["cycle_id"]),
-        "created_at": data["created_at"], "status": str(data["status"] or ""),
-        "epistemic_status": state.get("epistemic_status"),
+        "created_at": data["created_at"],
+        "status": status if status in _STATUSES else None,
+        "epistemic_status": epistemic if epistemic in _EPISTEMIC else None,
         "scores": {name: round(float(scores[name]), 4) for name in WILLS},
         "dominant_will": label(data.get("dominant_will")),
         "secondary_will": label(data.get("secondary_will")),

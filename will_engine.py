@@ -19,6 +19,7 @@ import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from engines.will_lineage import build_source_lineage
 from engines.will_scope import (
     GLOBAL_SCOPE,
     RELATION_SCOPE,
@@ -926,21 +927,43 @@ class WillEngine:
             else None
         )
 
+        current_snapshot = {
+            "self_kernel": (current_state or {}).get("self_kernel", [])[:2],
+            "current_phase": (current_state or {}).get("current_phase"),
+            "dominant_conflict": (current_state or {}).get("dominant_conflict"),
+            "relational_stance": (current_state or {}).get("relational_stance"),
+            "active_possible_self": (current_state or {}).get("active_possible_self"),
+            "meta_signal": (current_state or {}).get("meta_signal"),
+            "recent_shift": (current_state or {}).get("recent_shift"),
+            "working_memory_focus_context": (current_state or {}).get("working_memory_focus_context"),
+        }
+        # Only conversations and rumination carry verifiable lineage; every
+        # other consumed input is declared untracked (never inferred later).
+        source_lineage = build_source_lineage(
+            self.db,
+            conversation_refs=list(self._last_conversation_source_refs),
+            rumination=rumination,
+            active_tensions=active_tensions,
+            untracked={
+                "dream": bool(dream),
+                "meta_consciousness": bool(meta),
+                "hobby": bool(hobby),
+                "world": bool(world),
+                "pressure_state": bool(pressure_state),
+                "relational_state": bool(relational),
+                "message_signals": bool(message_signal_summary.get("count")),
+                "global_relation_signals": bool(global_relation_signal_summary),
+                "current_state": any(current_snapshot.values()),
+                "current_user_message": bool((current_user_message or "").strip()),
+            },
+        )
+
         return {
             "will_scope": scope,
             "cycle_id": cycle_id,
             "source_phase": source_phase,
             "current_user_message": self._truncate(current_user_message or "", 220),
-            "current_state": {
-                "self_kernel": (current_state or {}).get("self_kernel", [])[:2],
-                "current_phase": (current_state or {}).get("current_phase"),
-                "dominant_conflict": (current_state or {}).get("dominant_conflict"),
-                "relational_stance": (current_state or {}).get("relational_stance"),
-                "active_possible_self": (current_state or {}).get("active_possible_self"),
-                "meta_signal": (current_state or {}).get("meta_signal"),
-                "recent_shift": (current_state or {}).get("recent_shift"),
-                "working_memory_focus_context": (current_state or {}).get("working_memory_focus_context"),
-            },
+            "current_state": current_snapshot,
             "dream": {
                 "symbolic_theme": (dream or {}).get("symbolic_theme"),
                 "extracted_insight": self._truncate((dream or {}).get("extracted_insight", ""), 220),
@@ -1010,6 +1033,7 @@ class WillEngine:
                 "has_pressure_state": 1 if pressure_state else 0,
                 "has_relational_state": 1 if relational else 0,
                 "message_signal_count": message_signal_summary.get("count", 0),
+                "source_lineage": source_lineage,
                 "global_relation_signal_count": (
                     global_relation_signal_summary.get("relation_count")
                     if global_relation_signal_summary

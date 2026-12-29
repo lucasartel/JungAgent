@@ -150,22 +150,61 @@ def test_zero_one_and_many_cycles_factual_comparison(tmp_path):
         "source_refs_added": [f"conversation#{second}"],
         "source_refs_removed": [f"conversation#{first}"], "source_refs_shared": 0,
         "summary_changed": True}
-    assert two["outcome"]["per_phase"]["identity"]["label"] == "stability"
-    assert two["outcome"]["overall"]["label"] == "stability"
-    _event(db, "c3", "identity", relation, [f"conversation#{second}"], status="failed")
+    # Different verified content is a factual difference, never "stability".
+    assert two["outcome"]["per_phase"]["identity"] == {
+        "label": "indeterminate", "reason": "content_changed",
+        "basis": "mechanical_factual_classification"}
+    _event(db, "c3", "identity", relation, [f"conversation#{second}"], summary="after")
     three = adapter.call("cycle.retrieve")
-    assert three["outcome"]["per_phase"]["identity"]["label"] == "regression"
-    assert three["comparison"]["pairs"][0]["phases"]["identity"]["newer"] == "failed"
-    assert "source_refs_added" not in three["comparison"]["pairs"][0]["phases"]["identity"]
-    _event(db, "c4", "identity", relation, [f"conversation#{first}"])
+    assert three["outcome"]["per_phase"]["identity"]["label"] == "stability"
+    assert three["outcome"]["overall"]["label"] == "stability"
+    assert three["comparison"]["pairs"][0]["phases"]["identity"]["summary_changed"] is False
+    _event(db, "c4", "identity", relation, [f"conversation#{first}"], summary="before")
+    assert adapter.call("cycle.retrieve")["outcome"]["per_phase"]["identity"]["reason"] == "content_changed"
+    _event(db, "c5", "identity", relation, [f"conversation#{second}"], summary="after")
     assert adapter.call("cycle.retrieve")["outcome"]["per_phase"]["identity"]["label"] == "reversal"
-    assert [c["cycle_id"] for c in adapter.call("cycle.retrieve", {"limit": 2})["cycles"]] == ["c4", "c3"]
+    # Same summary beyond the clipped text still counts as different content.
+    _event(db, "c6", "identity", relation, [f"conversation#{second}"], summary="x" * 400 + "a")
+    _event(db, "c7", "identity", relation, [f"conversation#{second}"], summary="x" * 400 + "b")
+    clipped = adapter.call("cycle.retrieve")
+    assert clipped["outcome"]["per_phase"]["identity"]["reason"] == "content_changed"
+    assert clipped["cycles"][0]["phases"]["identity"]["summary"] == \
+        clipped["cycles"][1]["phases"]["identity"]["summary"]
+    assert clipped["cycles"][0]["phases"]["identity"]["content_truncated"] is True
+    assert [c["cycle_id"] for c in adapter.call("cycle.retrieve", {"limit": 2})["cycles"]] == ["c7", "c6"]
     started = adapter.call("cycle.retrieve", {"cycle_id": "c3", "limit": 2})
     assert [c["cycle_id"] for c in started["cycles"]] == ["c3", "c2"]
     assert adapter.call("cycle.retrieve", {"cycle_id": "unknown"})["cycles"] == []
     only = adapter.call("cycle.retrieve", {"phase": "identity"})
     assert all(set(c["phases"]) == {"identity"} for c in only["cycles"])
     assert all(set(c["phases"]) == set() for c in adapter.call("cycle.retrieve", {"phase": "work"})["cycles"])
+
+
+def test_unverified_side_is_indeterminate_never_regression_or_stability(tmp_path):
+    db, relation, first, _, _, adapter, _ = _setup(tmp_path)
+    ref = [f"conversation#{first}"]
+    _event(db, "c1", "identity", relation, ref)
+    _event(db, "c1", "will", relation, ref)
+    _event(db, "c2", "identity", relation, ref)   # c2 is still in progress: no will yet
+    result = adapter.call("cycle.retrieve")
+    per_phase = result["outcome"]["per_phase"]
+    assert per_phase["identity"]["label"] == "stability"
+    assert (per_phase["will"]["label"], per_phase["will"]["reason"]) == (
+        "indeterminate", "side_not_verified")
+    assert result["outcome"]["overall"]["reason"] == "mixed_phase_outcomes"
+    # A newer failed, withheld or incomplete result is not a regression.
+    for cycle, kwargs in (("c3", {"status": "failed"}), ("c4", {"complete": 0}),
+                          ("c5", {"refs": ["dream#1"]})):
+        _event(db, cycle, "identity", relation, kwargs.get("refs", ref),
+               status=kwargs.get("status", "success"), complete=kwargs.get("complete", 1))
+        identity = adapter.call("cycle.retrieve")["outcome"]["per_phase"]["identity"]
+        assert (identity["label"], identity["reason"]) == ("indeterminate", "side_not_verified")
+        labels = {item["label"] for item in
+                  adapter.call("cycle.retrieve")["outcome"]["per_phase"].values()}
+        assert labels.isdisjoint({"regression", "objection"})
+    # With no verified result in the window nothing is labelled, least of all "stability".
+    _event(db, "c6", "identity", relation, ref, complete=0)
+    assert "identity" not in adapter.call("cycle.retrieve")["outcome"]["per_phase"]
 
 
 def test_transformation_chain_marks_present_and_missing_links(tmp_path):
