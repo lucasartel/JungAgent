@@ -957,6 +957,8 @@ class WillEngine:
                 "current_user_message": bool((current_user_message or "").strip()),
             },
         )
+        # Persisted only; never part of the payload serialized into the LLM prompt.
+        self._candidate_source_lineage = source_lineage
 
         return {
             "will_scope": scope,
@@ -1033,7 +1035,6 @@ class WillEngine:
                 "has_pressure_state": 1 if pressure_state else 0,
                 "has_relational_state": 1 if relational else 0,
                 "message_signal_count": message_signal_summary.get("count", 0),
-                "source_lineage": source_lineage,
                 "global_relation_signal_count": (
                     global_relation_signal_summary.get("relation_count")
                     if global_relation_signal_summary
@@ -1454,6 +1455,9 @@ Material do ciclo:
         # traces each run so an earlier invocation cannot authorize this one.
         self._candidate_phase_source_refs = None
         self._fallback_phase_source_refs = None
+        # Lineage is produced by the payload builder; reset so a stale value
+        # from an earlier run (or a custom builder) can never vouch for this one.
+        self._candidate_source_lineage = None
         from engines.fallback_diagnostics import (
             classify_exception_reason,
             compute_table_fallback_telemetry,
@@ -1544,6 +1548,8 @@ Material do ciclo:
         )
         r3b_diagnostics = {**diag, **telemetry}
         source_summary = dict(payload.get("source_summary") or {})
+        if getattr(self, "_candidate_source_lineage", None):
+            source_summary["source_lineage"] = self._candidate_source_lineage
         source_summary["r3b_diagnostics"] = r3b_diagnostics
 
         state_id = self._save_state(

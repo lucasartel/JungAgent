@@ -177,3 +177,53 @@ def test_world_cache_and_live_message_are_untracked(tmp_path, monkeypatch):
     assert {"world", "current_user_message"} <= set(lineage["untracked_inputs"])
     assert adapter.call("will.state")["current"] == {"state": "withheld"}
     assert "live private text" not in json.dumps(adapter.call("will.state"))
+
+
+def test_lineage_is_persisted_but_never_sent_to_the_llm_prompt(tmp_path, monkeypatch):
+    import will_engine
+
+    db, relation, conversation, adapter, engine = _rig(tmp_path, monkeypatch)
+    monkeypatch.undo()  # keep the real LLM path; only the provider call is faked
+    monkeypatch.setattr(engine, "_latest_world_state", lambda *_a, **_k: {})
+    prompts = []
+
+    def _fake_llm(*args, **kwargs):
+        prompts.append(" ".join(str(a) for a in args) + " ".join(str(v) for v in kwargs.values()))
+        return json.dumps({
+            "saber_score": 0.5, "relacionar_score": 0.3, "expressar_score": 0.2,
+            "dominant_will": "saber", "secondary_will": "relacionar",
+            "constrained_will": "expressar", "will_conflict": "c",
+            "attention_bias_note": "n", "daily_text": "t"})
+
+    monkeypatch.setattr(will_engine, "get_llm_response", _fake_llm)
+    saved = _refresh(engine, db, relation)
+    assert saved["status"] != "fallback" and prompts, "the real LLM path must have been used"
+    prompt = prompts[0]
+    for leaked in ("source_lineage", "untracked_inputs", "source_refs_complete",
+                   f"conversation#{conversation}"):
+        assert leaked not in prompt
+    # The judgement payload keeps exactly the pre-lineage source_summary keys.
+    assert '"has_dream": 0' in prompt and '"message_signal_count"' in prompt
+    stored = json.loads(db.conn.execute(
+        "SELECT source_summary_json FROM agent_will_states WHERE id=?",
+        (saved["id"],)).fetchone()[0])
+    assert stored["source_lineage"]["source_refs"] == [f"conversation#{conversation}"]
+    assert stored["source_lineage"]["source_refs_complete"] == 1
+    current = adapter.call("will.state")["current"]
+    assert current["state"] == "available" and current["epistemic_status"] == "validated_deliberation"
+
+
+def test_lineage_never_survives_into_a_run_whose_builder_does_not_report_it(tmp_path, monkeypatch):
+    db, relation, _, adapter, engine = _rig(tmp_path, monkeypatch)
+    _refresh(engine, db, relation, cycle="c1")
+    real = engine._build_source_payload
+
+    def _builder_without_lineage(*args, **kwargs):
+        payload = real(*args, **kwargs)
+        engine._candidate_source_lineage = None  # a custom builder that reports nothing
+        return payload
+
+    monkeypatch.setattr(engine, "_build_source_payload", _builder_without_lineage)
+    saved = _refresh(engine, db, relation, cycle="c2")
+    assert "source_lineage" not in saved["source_summary"]
+    assert adapter.call("will.state")["current"] == {"state": "withheld"}
