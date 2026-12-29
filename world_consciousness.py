@@ -833,6 +833,23 @@ class WorldConsciousnessFetcher:
             tension_clause, tension_params = scope.sql(("id", "user_id", "relation_id"))
             meta_clause, meta_params = scope.sql(("id", "user_id", "agent_instance"))
             will_clause, will_params = scope.sql(("id", "user_id", "agent_instance"))
+            # Derived text of a pending/retracted experience is withheld.
+            from engines.interiority_derived_guard import (
+                DERIVED_META,
+                DERIVED_WILL,
+                exclusion_clause,
+            )
+
+            held_meta_sql, held_meta_params = exclusion_clause(
+                conn, agent_instance=self.agent_instance, kind=DERIVED_META
+            )
+            held_will_sql, held_will_params = exclusion_clause(
+                conn, agent_instance=self.agent_instance, kind=DERIVED_WILL
+            )
+            meta_clause += held_meta_sql
+            meta_params = [*meta_params, *held_meta_params]
+            will_clause += held_will_sql
+            will_params = [*will_params, *held_will_params]
             cursor = conn.cursor()
 
             cursor.execute(

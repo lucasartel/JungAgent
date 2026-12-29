@@ -2324,6 +2324,7 @@ class ConsciousnessLoopManager:
         from will_engine import WillEngine
         from engines.circadian_interiority_bridge import fetch_pending_for_loop
         from engines.interiority_assimilation import IDS_KEY, summarize_states
+        from engines.interiority_derived_guard import reference_only, safe_mind_state
 
         self._promote_from_placeholder(result)
         extractions_before = self._count_rows("agent_identity_extractions")
@@ -2384,11 +2385,21 @@ class ConsciousnessLoopManager:
         current_state = self._inject_working_memory_context(result, current_state)
         extractions_after = self._count_rows("agent_identity_extractions")
 
+        # Experiences handed to the engines this cycle may have echoed into
+        # their text. Phase results/artifacts/events are not reached by
+        # erase_relation nor by a correction, so they keep references only.
+        derived_text_possible = bool(pending_ids)
         result["raw_result"]["identity_consolidation"] = consolidation_result
-        result["raw_result"]["current_mind_state"] = current_state
-        result["raw_result"]["meta_consciousness"] = meta_reading
+        result["raw_result"]["current_mind_state"] = (
+            safe_mind_state(current_state) if derived_text_possible else current_state
+        )
+        result["raw_result"]["meta_consciousness"] = (
+            reference_only(meta_reading) if derived_text_possible else meta_reading
+        )
         result["raw_result"]["relational_state_snapshot"] = result["raw_result"].get("relational_state")
-        result["raw_result"]["will_state"] = preliminary_will
+        result["raw_result"]["will_state"] = (
+            reference_only(preliminary_will) if derived_text_possible else preliminary_will
+        )
         result["metrics"]["conversations_processed"] = consolidation_result.get("processed_count", 0)
         result["metrics"]["elements_extracted"] = consolidation_result.get("elements_total", 0)
         result["metrics"]["identity_extractions_delta"] = max(0, extractions_after - extractions_before)
@@ -2415,14 +2426,20 @@ class ConsciousnessLoopManager:
             artifact_type="meta_consciousness",
             artifact_id=meta_reading.get("id"),
             artifact_table="agent_meta_consciousness",
-            summary=meta_reading.get("dominant_form") or meta_reading.get("integration_note") or "leitura metaconsciente",
+            summary=(
+                "leitura metaconsciente" if derived_text_possible
+                else meta_reading.get("dominant_form") or meta_reading.get("integration_note") or "leitura metaconsciente"
+            ),
         )
         self._record_virtual_artifact(
             result,
             artifact_type="will_state",
             artifact_id=preliminary_will.get("id"),
             artifact_table="agent_will_states",
-            summary=preliminary_will.get("daily_text") or preliminary_will.get("will_conflict") or "estado preliminar das vontades",
+            summary=(
+                "estado preliminar das vontades" if derived_text_possible
+                else preliminary_will.get("daily_text") or preliminary_will.get("will_conflict") or "estado preliminar das vontades"
+            ),
         )
 
         status = consolidation_result.get("status")
@@ -2433,10 +2450,14 @@ class ConsciousnessLoopManager:
             elif status == "no_conversations":
                 result["warnings"].append("identity_no_new_conversations")
 
+            meta_note = (
+                "gerada" if derived_text_possible
+                else meta_reading.get('integration_note') or meta_reading.get('dominant_form') or 'gerada'
+            )
             result["output_summary"] = (
                 f"Identidade sincronizada; processadas {consolidation_result.get('processed_count', 0)} "
                 f"de {consolidation_result.get('total_conversations', 0)} conversas. "
-                f"Leitura metaconsciente: {meta_reading.get('integration_note') or meta_reading.get('dominant_form') or 'gerada'}. "
+                f"Leitura metaconsciente: {meta_note}. "
                 f"Estado preliminar das vontades: {preliminary_will.get('dominant_will') or 'em formacao'}."
             )
         else:

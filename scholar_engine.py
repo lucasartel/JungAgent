@@ -508,15 +508,21 @@ class ScholarEngine:
 
     def _get_latest_meta_consciousness_context(self, user_id: str) -> str:
         cursor = self.db.conn.cursor()
+        from engines.interiority_derived_guard import DERIVED_META, exclusion_clause
+
+        # Derived text of a pending/retracted experience is withheld.
+        held_sql, held_params = exclusion_clause(
+            self.db, agent_instance=self.agent_instance, kind=DERIVED_META
+        )
         cursor.execute(
-            """
+            f"""
             SELECT dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json
             FROM agent_meta_consciousness
-            WHERE user_id = ?
+            WHERE user_id = ?{held_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT 1
             """,
-            (user_id,),
+            (user_id, *held_params),
         )
         row = cursor.fetchone()
         if not row:

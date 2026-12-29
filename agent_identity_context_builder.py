@@ -14,6 +14,7 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from engines.interiority_derived_guard import DERIVED_META, DERIVED_WILL, exclusion_clause
 from instance_config import ADMIN_USER_ID, AGENT_INSTANCE
 
 logger = logging.getLogger(__name__)
@@ -274,6 +275,14 @@ class AgentIdentityContextBuilder:
                         will_clauses.append(
                             "scope_kind = 'global' AND relation_id IS NULL"
                         )
+                # Derived text of a pending/retracted experience is withheld.
+                held_sql, held_params = exclusion_clause(
+                    cursor.connection, agent_instance=self.agent_instance,
+                    kind=DERIVED_WILL,
+                )
+                if held_sql:
+                    will_clauses.append(held_sql[len(" AND "):])
+                    will_params.extend(held_params)
                 cursor.execute(
                     f"""
                     SELECT id, dominant_will, secondary_will, constrained_will,
@@ -574,8 +583,12 @@ class AgentIdentityContextBuilder:
         if not user_id:
             return None
 
+        # Derived text of a pending/retracted experience is withheld.
+        held_sql, held_params = exclusion_clause(
+            cursor.connection, agent_instance=self.agent_instance, kind=DERIVED_META
+        )
         cursor.execute(
-            """
+            f"""
             SELECT
                 dominant_form,
                 emergent_shift,
@@ -588,11 +601,11 @@ class AgentIdentityContextBuilder:
                 created_at,
                 source_summary_json
             FROM agent_meta_consciousness
-            WHERE agent_instance = ? AND user_id = ?
+            WHERE agent_instance = ? AND user_id = ?{held_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT 1
             """,
-            (self.agent_instance, user_id),
+            (self.agent_instance, user_id, *held_params),
         )
 
         row = cursor.fetchone()
@@ -1808,6 +1821,12 @@ class AgentIdentityContextBuilder:
                 params.append(relation_id)
             else:
                 clauses.append("scope_kind = 'global' AND relation_id IS NULL")
+        held_sql, held_params = exclusion_clause(
+            cursor.connection, agent_instance=self.agent_instance, kind=DERIVED_WILL
+        )
+        if held_sql:
+            clauses.append(held_sql[len(" AND "):])
+            params.extend(held_params)
 
         cursor.execute(
             f"""

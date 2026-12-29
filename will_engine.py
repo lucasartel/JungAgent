@@ -358,6 +358,20 @@ def _row_to_will_state(row: Any) -> Dict[str, Any]:
     return data
 
 
+def _withhold_blocked_derived(conn: Any, scope: Dict[str, Any], state: Optional[Dict[str, Any]]):
+    """Drop a will state whose source experience has a pending/retracted correction."""
+    if not state:
+        return state
+    from engines.interiority_derived_guard import DERIVED_WILL, is_withheld
+
+    if is_withheld(
+        conn, agent_instance=str(scope.get("agent_instance") or ""),
+        kind=DERIVED_WILL, record_id=state.get("id"),
+    ):
+        return None
+    return state
+
+
 def _merge_pressure_state(base_state: Optional[Dict[str, Any]], pressure_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not base_state and not pressure_state:
         return None
@@ -436,6 +450,7 @@ def load_latest_will_state_from_sqlite(
         cursor.execute(query, tuple(params))
         row = cursor.fetchone()
         state = _row_to_will_state(row) if row else None
+        state = _withhold_blocked_derived(conn, scope, state)
         message_summary = _aggregate_message_signals(
             cursor,
             user_id=user_id,
@@ -508,6 +523,7 @@ def load_latest_will_state(
     cursor.execute(query, tuple(params))
     row = cursor.fetchone()
     state = _row_to_will_state(row) if row else None
+    state = _withhold_blocked_derived(db_manager.conn, scope, state)
     message_summary = _aggregate_message_signals(
         cursor,
         user_id=user_id,
@@ -734,6 +750,18 @@ class WillEngine:
             WHERE user_id = ?
         """
         params: List[Any] = [user_id]
+        from engines.interiority_derived_guard import DERIVED_META, exclusion_clause
+
+        # Derived text of a pending/retracted experience is never resent.
+        withheld_sql, withheld_params = exclusion_clause(
+            self.db,
+            agent_instance=resolve_instance(
+                agent_instance or getattr(self, "agent_instance", None)
+            ),
+            kind=DERIVED_META,
+        )
+        query += withheld_sql
+        params.extend(withheld_params)
         if "agent_instance" in table_columns(cursor, "agent_meta_consciousness"):
             # Mesma politica das conversas (C12g/M2): a leitura nunca mistura
             # leituras metaconscientes de outra instancia; NULL = migracao sem
