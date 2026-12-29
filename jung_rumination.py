@@ -1827,9 +1827,6 @@ class RuminationEngine:
         )
         rows = cursor.fetchall()
         anchor_terms = self._tension_anchor_terms(tension)
-        phase_refs = getattr(self, "_phase_source_refs", None)
-        if phase_refs is not None:
-            phase_refs.extend(f"rumination_fragment#{row['id']}" for row in rows)
         related_ids = set()
 
         for row in rows:
@@ -1848,6 +1845,9 @@ class RuminationEngine:
             elif len(lexical_overlap) >= 2:
                 related_ids.add(int(row["id"]))
 
+        phase_refs = getattr(self, "_phase_source_refs", None)
+        if phase_refs is not None:
+            phase_refs.extend(f"rumination_fragment#{row_id}" for row_id in sorted(related_ids))
         count = len(related_ids)
 
         logger.debug(

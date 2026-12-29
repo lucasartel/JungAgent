@@ -294,6 +294,12 @@ class HobbyArtEngine:
             if (str(item.get("id") or "").isdigit()
                     and (item.get("title") or item.get("core_image") or item.get("full_message"))):
                 refs.append(f"rumination_insight#{item['id']}")
+        if (will_state and str(will_state.get("id") or "").isdigit()
+                and any(will_state.get(field) for field in (
+                    "dominant_will", "secondary_will", "constrained_will", "will_conflict",
+                    "daily_text", "pressure_summary", "dominant_pressure", "last_release_will",
+                ))):
+            refs.append(f"will_state#{will_state['id']}")
         self.last_phase_source_refs = refs
 
         return {

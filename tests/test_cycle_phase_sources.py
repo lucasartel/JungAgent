@@ -30,11 +30,12 @@ def test_additive_migration_keeps_legacy_provenance_unknown(tmp_path):
         VALUES ('legacy','identity','success',NULL);
     """)
     db._init_sqlite_schema()
-    row = db.conn.execute("SELECT source_refs,source_empty_reason,source_refs_complete "
+    row = db.conn.execute("SELECT source_refs,source_empty_reason,source_refs_complete,source_privacy_uncertain "
                           "FROM consciousness_loop_phase_results").fetchone()
     assert row["source_refs"] is None
     assert row["source_empty_reason"] is None
     assert row["source_refs_complete"] == 0
+    assert row["source_privacy_uncertain"] is None
 
 
 def _conversation(db, *, user, relation, instance):

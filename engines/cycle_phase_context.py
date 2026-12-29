@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from typing import Any, Dict, List
 
 from core.db.derived_corrections import blocked_records_for_instance
 from core.db.cognitive_provenance import normalize_source_refs
+from core.db.phase_source_lineage import phase_sources_may_include_private_dream
 from core.db.knowledge_question_anchors import verify_anchor_support
+
+logger = logging.getLogger(__name__)
 
 
 def phase_context_items(db: Any, *, instance: str, relation: str,
@@ -22,10 +26,13 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             "SELECT id, phase, status, output_summary, source_refs, created_at "
             "FROM consciousness_loop_phase_results WHERE agent_instance=? "
             "AND source_owner_relation=? AND source_owner_participant=? "
-            "AND source_refs_complete=1 AND phase != 'dream' ORDER BY id DESC",
+            "AND source_refs_complete=1 "
+            "AND (source_privacy_uncertain IS NULL OR source_privacy_uncertain=0) "
+            "AND phase != 'dream' ORDER BY id DESC",
             (instance, relation, participant),
         )
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        logger.warning("cycle phase context unavailable: %s", exc)
         return {"items": items, "status": stats}
     for row in rows:
         data = dict(row)
@@ -37,7 +44,7 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             continue
         # Normalization discards malformed entries; never authorize a result
         # on the strength of a silently reduced or empty set of sources.
-        if any(not isinstance(ref, str) or ref.startswith("dream#") for ref in refs):
+        if phase_sources_may_include_private_dream(db, refs):
             continue
         if set(normalize_source_refs(refs)) != set(refs):
             continue

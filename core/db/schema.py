@@ -1003,6 +1003,7 @@ class SchemaDatabaseMixin:
                 source_owner_relation TEXT,
                 source_owner_participant TEXT,
                 source_refs_complete INTEGER NOT NULL DEFAULT 0,
+                source_privacy_uncertain INTEGER,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -1026,6 +1027,10 @@ class SchemaDatabaseMixin:
             cursor.execute(
                 "ALTER TABLE consciousness_loop_phase_results ADD COLUMN "
                 "source_refs_complete INTEGER NOT NULL DEFAULT 0"
+            )
+        if "source_privacy_uncertain" not in phase_result_columns:
+            cursor.execute(
+                "ALTER TABLE consciousness_loop_phase_results ADD COLUMN source_privacy_uncertain INTEGER"
             )
 
         cursor.execute("""

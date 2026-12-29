@@ -7,10 +7,43 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 
 ## Ferramentas
 
-`conversation.exchange`, `experience.intake`, `provenance.register_host_anchor`, `question.propose`, `question.query`, `question.revise`,
+`conversation.exchange`, `conversation.compose`, `experience.intake`, `provenance.register_host_anchor`, `question.propose`, `question.query`, `question.revise`,
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
-`cycle.record_intention` e `cycle.record_result`.
+`cycle.record_intention`, `cycle.record_result`, `cycle.status`,
+`will.outbox.poll` e `will.outbox.ack`.
+
+`cycle.status` consulta somente eventos cuja titularidade é comprovada pela
+credencial do transporte. Uma chamada autorizada não grava no banco; recusas
+de autenticação ou escopo continuam auditadas. Os estados são `not_run`,
+`failed`, `empty`, `withheld` e `available`; `not_run` significa que não há
+evento visível comprovado, não que a instância não tenha executado a fase.
+Sonhos e fontes derivadas sem linhagem verificável não são expostos. Fontes
+legadas ou incompletas não são reconstruídas e ficam retidas. Quando uma fase
+usa o cache de mundo sem linhagem verificável, sua existência também pode ser
+privada: o resultado não é divulgado e o estado visível permanece `not_run`.
+
+O evento mais recente da fase, com titularidade da Relation chamadora, decide o
+estado; um evento anterior nunca é apresentado como atual. O produtor real grava
+a titularidade (Relation e participante-alvo do ciclo, quando verificáveis) em
+toda fase que não seja `dream`, inclusive em falhas, sem implicar procedência.
+Regras, em modo estrito (fail-closed):
+
+- `failed`: a fase falhou; só o estado é revelado, nunca fontes ou motivos.
+- `empty`: lista vazia com motivo estruturado e completude explícita.
+- `available` e a leitura em `context.retrieve`: exigem completude explícita
+  (`source_refs_complete=1`), fontes autenticadas pelo escopo e linhagem
+  comprovada de conversas (`conversation#`, `mcp_host#`, ou fragmento/insight
+  de ruminação de origem conversa).
+- `withheld`: rastreio parcial ou incompleto, fonte sem linhagem comprovada,
+  sem sustentação de âncora ou sob correção.
+- `not_run`: nenhum evento visível ao escopo, ou o evento mais recente é de
+  sonho ou derivado comprovado de sonho (gate M5: nada é revelado).
+
+Nenhum produtor real marca ainda `source_refs_complete=1` em fases com
+entradas não rastreadas; por decisão do mantenedor, essas fases ficam retidas
+(`withheld`) e fora de `context.retrieve` até que os motores sejam
+instrumentados em cortes separados.
 
 `question.propose` aceita apenas `source_kind` do contrato fechado de lacunas:
 `conversation`, `world`, `goal_manager` e `work_reading`. Valores desconhecidos

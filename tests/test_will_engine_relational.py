@@ -232,6 +232,22 @@ class TestBuildSourcePayload:
 # ---------------------------------------------------------------------------
 
 class TestRefreshCycleStateEnrichment:
+    def test_fallback_records_only_material_it_actually_uses(self, monkeypatch):
+        will_module = _load_will_engine_module()
+        db = _make_db()
+        engine = will_module.WillEngine(db)
+        _stub_auxiliary_fetchers(engine)
+        engine._latest_dream = lambda *args, **kwargs: {
+            "id": 7, "symbolic_theme": "bridge", "extracted_insight": ""}
+        engine._recent_rumination = lambda *args, **kwargs: [
+            {"id": 8, "symbol_content": "", "question_content": "", "full_message": ""},
+            {"id": 9, "symbol_content": "river", "question_content": "", "full_message": ""},
+        ]
+        monkeypatch.setattr(engine, "_generate_with_llm",
+                            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("test")))
+        engine.refresh_cycle_state(user_id="user_1", cycle_id="2026-07-08", source_phase="will")
+        assert engine.last_phase_source_refs == ["dream#7", "rumination_insight#9"]
+
     def test_refresh_enriches_fallback_state_with_agent_stance(self, monkeypatch):
         will_module = _load_will_engine_module()
         db = _make_db()

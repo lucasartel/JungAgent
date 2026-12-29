@@ -14,6 +14,7 @@ import logging
 import asyncio
 import base64
 import os
+import sqlite3
 import traceback
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -233,6 +234,9 @@ class ConsciousnessLoopManager:
         }
 
     def _count_consecutive_phase_failures(self, phase_key: str, limit: int = 10) -> int:
+        return self._phase_failure_history(phase_key, limit)[0]
+
+    def _phase_failure_history(self, phase_key: str, limit: int = 10) -> tuple[int, bool]:
         cursor = self.db.conn.cursor()
         cursor.execute(
             """
@@ -244,12 +248,13 @@ class ConsciousnessLoopManager:
             """,
             (self.agent_instance, phase_key, limit),
         )
+        rows = cursor.fetchall()
         consecutive = 0
-        for row in cursor.fetchall():
+        for row in rows:
             if row["status"] != "failed":
                 break
             consecutive += 1
-        return consecutive
+        return consecutive, bool(rows)
 
     def _classify_phase_exception(self, exc: Exception) -> Dict[str, Any]:
         exc_type = exc.__class__.__name__
@@ -909,13 +914,18 @@ class ConsciousnessLoopManager:
     def _save_phase_result(self, result: Dict, *, connection=None, commit: bool = True,
                            register_post_commit: bool = True) -> int:
         connection = connection if connection is not None else self.db.conn
+        if (result.get("phase") != "dream" and "source_owner_relation" not in result
+                and result.get("source_privacy_uncertain") is None):
+            # Ownership is the target of the run and holds even when it failed
+            # or its sources are partial; it never implies provenance.
+            self._bind_phase_owner(result)
         cursor = connection.cursor()
         phase_columns = {row[1] for row in cursor.execute(
             "PRAGMA table_info(consciousness_loop_phase_results)"
         )}
         extra_columns = [name for name in (
             "source_empty_reason", "source_owner_relation", "source_owner_participant",
-            "source_refs_complete"
+            "source_refs_complete", "source_privacy_uncertain"
         ) if name in phase_columns]
         extra_values = [
             json.dumps(result.get(name), ensure_ascii=False)
@@ -2607,11 +2617,54 @@ class ConsciousnessLoopManager:
         result["output_summary"] = work_result.get("output_summary") or "Work executado sem acoes pendentes."
         return result
 
+    def _bind_phase_owner(self, result: Dict) -> None:
+        """Record the eligible target Relation, without claiming its inputs are public."""
+        instance = str(getattr(self, "agent_instance", "") or "").strip()
+        participant = str(getattr(self, "admin_user_id", "") or "").strip()
+        resolver = getattr(self.db, "resolve_relation_id", None)
+        if not instance or not participant or not callable(resolver):
+            return
+        try:
+            relation = resolver(agent_instance=instance, participant_user_id=participant)
+            if not relation:
+                return
+            from engines.interiority_scope import verify_relation_claim
+            from core.db.relations import require_eligible_relation
+            if verify_relation_claim(self.db, instance=instance,
+                                     participant_user_id=participant, relation_id=relation):
+                require_eligible_relation(self.db, str(relation))
+                result["source_owner_relation"] = str(relation)
+                result["source_owner_participant"] = participant
+        except (ValueError, sqlite3.Error) as exc:
+            logger.warning("LOOP phase ownership unavailable: %s", exc)
+
     def _run_hobby_phase(self, result: Dict) -> Dict:
         from hobby_art_engine import HobbyArtEngine
 
         self._promote_from_placeholder(result)
-        world_state = self._world_fetcher().get_world_state(force_refresh=False)
+        # Establish the target before touching the unversioned cache, including
+        # the failure path. Unknown lineage keeps the event itself private.
+        result["source_privacy_uncertain"] = 1
+        self._bind_phase_owner(result)
+        try:
+            fetcher = self._world_fetcher()
+        except Exception:
+            # The constructor only sets up the instance cache path. When the
+            # loop has proved that no inbox, pulse, legacy conversations or
+            # cycle artifacts were present, this failure occurred before any
+            # cognitive material was read. Do not infer this for failures
+            # inside get_world_state(), which may already have read the cache.
+            if (result.get("source_refs") is None
+                    and result.get("input_summary") ==
+                    "fase=hobby; conversas_admin=0; artefatos_do_ciclo=0"
+                    and result.get("metrics", {}).get("working_memory_inbox_present") == 0
+                    and not result.get("raw_result", {}).get("phase_pulse")):
+                result["source_refs"] = []
+                result["source_empty_reason"] = {"code": "world_source_unavailable"}
+                result["source_refs_complete"] = 1
+                result["source_privacy_uncertain"] = 0
+            raise
+        world_state = fetcher.get_world_state(force_refresh=False)
         world_state = self._inject_working_memory_context(result, world_state)
         hobby_seeds = world_state.get("hobby_seeds", []) or []
         result["raw_result"]["hobby_inputs"] = {
@@ -2644,27 +2697,20 @@ class ConsciousnessLoopManager:
                 result["source_refs"] = []
                 result["source_empty_reason"] = {"code": "no_world_hobby_seeds"}
                 result["source_refs_complete"] = 1
-                try:
-                    resolver = getattr(self.db, "resolve_relation_id", None)
-                    relation = resolver(
-                        agent_instance=self.agent_instance,
-                        participant_user_id=str(self.admin_user_id),
-                    ) if callable(resolver) else None
-                    if relation:
-                        from engines.interiority_scope import verify_relation_claim
-                        from core.db.relations import require_eligible_relation
-                        if verify_relation_claim(
-                            self.db, instance=self.agent_instance,
-                            participant_user_id=str(self.admin_user_id), relation_id=relation,
-                        ):
-                            require_eligible_relation(self.db, str(relation))
-                            result["source_owner_relation"] = relation
-                            result["source_owner_participant"] = str(self.admin_user_id)
-                except ValueError as exc:
-                    logger.warning("LOOP HOBBY ownership unavailable: %s", exc)
+                result["source_privacy_uncertain"] = 0
             return result
 
-        engine = HobbyArtEngine(self.db)
+        engine = HobbyArtEngine(self.db, agent_instance=self.agent_instance)
+        # This producer explicitly targets a verified Relation. Its unversioned
+        # world input can still contain private or dream-derived material, so
+        # do not expose even event metadata until that lineage is provable.
+        scope = engine._query_scope(str(self.admin_user_id)).require_production()
+        if scope.relation_id:
+            result["source_owner_relation"] = str(scope.relation_id)
+            result["source_owner_participant"] = str(self.admin_user_id)
+        else:
+            result.pop("source_owner_relation", None)
+            result.pop("source_owner_participant", None)
         art_result = engine.generate_cycle_art(
             user_id=self.admin_user_id,
             cycle_id=result["cycle_id"],
@@ -3145,7 +3191,19 @@ class ConsciousnessLoopManager:
 
         consecutive_failures = 0
         if result["status"] == "failed":
-            consecutive_failures = self._count_consecutive_phase_failures(phase.key) + 1
+            if result.get("source_empty_reason") == {"code": "world_source_unavailable"}:
+                previous_failures, history_was_read = self._phase_failure_history(phase.key)
+                if history_was_read:
+                    # The retry policy examined another phase event whose
+                    # privacy and lineage may be unknown. Do not claim an
+                    # empty, complete input set for this result.
+                    result["source_refs"] = None
+                    result["source_empty_reason"] = None
+                    result["source_refs_complete"] = 0
+                    result["source_privacy_uncertain"] = 1
+            else:
+                previous_failures = self._count_consecutive_phase_failures(phase.key)
+            consecutive_failures = previous_failures + 1
             retry_policy = self._get_phase_retry_policy(phase.key)
             result["metrics"]["consecutive_failures"] = consecutive_failures
             result["metrics"]["retry_limit"] = retry_policy["retry_limit"]
