@@ -143,3 +143,7 @@ def _insight_has_dream_fragment(cursor: sqlite3.Cursor, insight_id: int) -> bool
         f"SELECT 1 FROM rumination_fragments WHERE id IN ({marks}) AND source_kind='dream' LIMIT 1",
         tuple(sorted(ids)),
     ).fetchone() is not None
+
+
+# Public handle for producers that must cite the fragments behind a tension.
+parse_fragment_ids = _fragment_ids

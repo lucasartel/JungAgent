@@ -23,6 +23,11 @@ from core.db.interiority_store import (
 from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.adapters.openbot_will_adapter import MAX_POLL_LIMIT, MIN_POLL_LIMIT
+from engines.cycle_retrieve import DEFAULT_CYCLES as CYCLE_RETRIEVE_DEFAULT
+from engines.cycle_retrieve import MAX_CYCLES as CYCLE_RETRIEVE_MAX
+from engines.cycle_status import PHASES as CYCLE_PHASES
+from engines.will_state_read import DEFAULT_CYCLES as WILL_STATE_DEFAULT
+from engines.will_state_read import MAX_CYCLES as WILL_STATE_MAX
 from engines.interiority_mcp_errors import (
     CALL_ERROR_ALLOWLIST,
     TOOL_DESCRIPTIONS,
@@ -31,7 +36,14 @@ from engines.interiority_mcp_errors import (
 from engines.transport_identity import admit_transport_request
 
 COMPOSE_TIMEOUT_SECONDS = 28.0
+# Authorized calls to these tools never write; refusals stay audited by the
+# transport (not by the adapter's own event table).
+READ_ONLY_TOOLS = frozenset({"cycle.status", "cycle.retrieve", "will.state"})
 logger = logging.getLogger(__name__)
+
+
+def _is_read_only(name: Any) -> bool:
+    return isinstance(name, str) and name in READ_ONLY_TOOLS
 
 
 def ensure_mcp_schema(db: Any) -> None:
@@ -163,6 +175,8 @@ class InteriorityMCPAdapter:
             "cycle.record_intention": self._record_intention,
             "cycle.record_result": self._record_result,
             "cycle.status": self._cycle_status,
+            "cycle.retrieve": self._cycle_retrieve,
+            "will.state": self._will_state,
             "observability.query": self._observability_query,
             "will.outbox.poll": self._will_outbox_poll,
             "will.outbox.ack": self._will_outbox_ack,
@@ -175,6 +189,8 @@ class InteriorityMCPAdapter:
             "tools_invocable": True,
             "explicit_cycle_flow": True,
             "cycle_status_read_only": True,
+            "cycle_retrieve_read_only": True,
+            "will_state_read_only": True,
             "explicit_turn_capture": True,
             "automatic_turn_capture": False,
             "automatic_prompt_injection": False,
@@ -191,6 +207,10 @@ class InteriorityMCPAdapter:
                 "will_outbox_poll_max_limit": MAX_POLL_LIMIT,
                 "context_item_content_max_chars": MAX_CONTEXT_CONTENT_CHARS,
                 "context_max_items": MAX_CONTEXT_ITEMS,
+                "cycle_retrieve_default_cycles": CYCLE_RETRIEVE_DEFAULT,
+                "cycle_retrieve_max_cycles": CYCLE_RETRIEVE_MAX,
+                "will_state_default_cycles": WILL_STATE_DEFAULT,
+                "will_state_max_cycles": WILL_STATE_MAX,
             },
         }
 
@@ -287,6 +307,17 @@ class InteriorityMCPAdapter:
             "cycle.record_intention": {"cycle_ref": dict(trimmed_key_schema)},
             "cycle.record_result": {"cycle_ref": dict(trimmed_key_schema), "status": {"type": "string", "enum": ["ok", "failed", "refused"]}},
             "cycle.status": {},
+            "cycle.retrieve": {
+                "phase": {"type": "string", "enum": list(CYCLE_PHASES)},
+                "cycle_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                             "description": "Start from this visible cycle and read it and older ones."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": CYCLE_RETRIEVE_MAX,
+                          "description": f"Cycles to return; default {CYCLE_RETRIEVE_DEFAULT}."},
+            },
+            "will.state": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": WILL_STATE_MAX,
+                          "description": f"Cycles to return; default {WILL_STATE_DEFAULT}."},
+            },
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
             "will.outbox.poll": {"limit": {"type": "integer", "minimum": MIN_POLL_LIMIT, "maximum": MAX_POLL_LIMIT}},
@@ -373,7 +404,7 @@ class InteriorityMCPAdapter:
             if callable(reset_metrics):
                 reset_metrics()
         if not isinstance(args, dict) or not isinstance(name, str):
-            if name != "cycle.status":
+            if not _is_read_only(name):
                 self._record(name, started, "refused", "invalid_arguments")
             raise ValueError("invalid_arguments")
         try:
@@ -382,7 +413,7 @@ class InteriorityMCPAdapter:
             allowed = set(self._tool_schema(name)["properties"])
             if set(args) - allowed:
                 raise ValueError("invalid_arguments")
-            if name == "cycle.status":
+            if _is_read_only(name):
                 # Keep credential, consent, corrections and source checks in
                 # one guarded read to avoid serving after concurrent revocation.
                 with db_lock(self.db):
@@ -403,7 +434,9 @@ class InteriorityMCPAdapter:
                             claimed_relation_id=bool(args.get("relation_id")),
                         )
                         raise ValueError("agent_instance_authentication_mismatch")
-                    return self._cycle_status(**identity.claims())
+                    safe_args = {k: v for k, v in args.items()
+                                 if k not in ("agent_instance", "participant_user_id", "relation_id")}
+                    return self.tools[name](**identity.claims(), **safe_args)
             identity = admit_transport_request(
                 self.db, credential=self._credential, **{
                     "claimed_instance": args.get("agent_instance"),
@@ -433,11 +466,11 @@ class InteriorityMCPAdapter:
             return result
         except (TypeError, ValueError) as exc:
             code = str(exc) if str(exc) in CALL_ERROR_ALLOWLIST else "invalid_or_refused_request"
-            if name != "cycle.status":
+            if not _is_read_only(name):
                 self._record(name, started, "refused", code)
             raise ValueError(code) from None
         except Exception:
-            if name != "cycle.status":
+            if not _is_read_only(name):
                 self._record(name, started, "failed", "operation_failed")
             raise
 
@@ -454,6 +487,22 @@ class InteriorityMCPAdapter:
         return cycle_status(self.db, agent_instance=agent_instance,
                             relation_id=relation_id,
                             participant_user_id=participant_user_id)
+
+    def _cycle_retrieve(self, *, agent_instance: str, relation_id: str,
+                        participant_user_id: str, phase: Optional[str] = None,
+                        cycle_id: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+        from engines.cycle_retrieve import cycle_retrieve
+        return cycle_retrieve(self.db, agent_instance=agent_instance,
+                              relation_id=relation_id,
+                              participant_user_id=participant_user_id,
+                              phase=phase, cycle_id=cycle_id, limit=limit)
+
+    def _will_state(self, *, agent_instance: str, relation_id: str,
+                    participant_user_id: str, limit: Optional[int] = None) -> Dict[str, Any]:
+        from engines.will_state_read import will_state
+        return will_state(self.db, agent_instance=agent_instance,
+                          relation_id=relation_id,
+                          participant_user_id=participant_user_id, limit=limit)
 
     @staticmethod
     def _refusal_code(result: Any) -> Optional[str]:

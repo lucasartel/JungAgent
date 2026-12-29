@@ -11,7 +11,8 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention`, `cycle.record_result`, `cycle.status`,
-`will.outbox.poll` e `will.outbox.ack`.
+`cycle.retrieve`, `will.state`, `will.outbox.poll` e `will.outbox.ack`
+(21 ferramentas; as 19 anteriores permanecem compatíveis).
 
 `cycle.status` consulta somente eventos cuja titularidade é comprovada pela
 credencial do transporte. Uma chamada autorizada não grava no banco; recusas
@@ -44,6 +45,88 @@ Nenhum produtor real marca ainda `source_refs_complete=1` em fases com
 entradas não rastreadas; por decisão do mantenedor, essas fases ficam retidas
 (`withheld`) e fora de `context.retrieve` até que os motores sejam
 instrumentados em cortes separados.
+
+## Diário de transformação (Lado A, etapa 2)
+
+`cycle.retrieve` e `will.state` são somente leitura, como `cycle.status`: uma
+chamada autorizada não grava no banco nem em `interiority_mcp_events`; recusas
+continuam auditadas pelo transporte. Os argumentos extras além dos declarados
+são recusados antes de qualquer leitura.
+
+**`cycle.retrieve`** (`phase`, `cycle_id`, `limit`; padrão 3 ciclos, máximo 10).
+Devolve fatias de resultados de fase por ciclo (mais recente primeiro), usando
+o mesmo portão fail-closed de `cycle.status`: titularidade
+(instância, Relation, participante), `source_refs_complete=1`, `anchor_support`
+verificado sem escrita, nenhuma correção `pending`/`retracted` e nenhuma
+linhagem de sonho. Fases `dream` ou de titularidade incerta não aparecem nem
+como metadado; um evento mais novo retido nunca é substituído por um anterior.
+`cycle_id` significa "a partir deste ciclo visível, para trás".
+
+- `comparison`: diferença factual entre ciclos adjacentes (estado por fase,
+  fontes adicionadas, removidas e compartilhadas, mudança de resumo). Com 0 ou 1
+  ciclo visível, `no_cycles` ou `single_cycle`, sem tendência.
+- `outcome`: rótulo mecânico entre `stability`, `objection`, `regression`,
+  `reversal` e `indeterminate`. Visibilidade não é mudança cognitiva: se um dos
+  lados comparados não está disponível (`not_run`, `withheld`, `failed`, ciclo
+  incompleto ou em andamento), o rótulo é `indeterminate` (`side_not_verified`),
+  nunca `regression`. `stability` exige conteúdo (`content_digest` do resumo
+  completo, não do trecho cortado) e conjunto de fontes iguais. Conteúdo
+  diferente entre dois ciclos disponíveis é reportado como diferença factual e
+  fica `indeterminate` (`content_changed`); só A→B→A com três ciclos
+  verificados vira `reversal`. `regression` e `objection` são admitidos no
+  vocabulário, mas `cycle.retrieve` não os produz: não há registro factual de
+  reversão ou objeção nos resultados de fase.
+- `transformation_chain`: `previous_state`, `experience_and_sources`,
+  `verifiable_elaboration`, `posterior_state`, `manifestation_in_new_encounter`
+  e `remaining_uncertainty`. Elos ausentes são marcados; a manifestação em novo
+  encontro nunca é observável pelos resultados de ciclo.
+- `retrospective_interpretation` é sempre `null`: nenhuma narrativa causal ou
+  consenso é gerado.
+
+**`will.state`** (`limit`; padrão 5 ciclos, máximo 10). Lê `agent_will_states`
+apenas com `scope_kind='relation'` e Relation, instância e participante
+comprovados; linhas globais ou legadas ficam invisíveis. Devolve as três
+vontades (`saber`, `relacionar`, `expressar`) em pontuações, vontade dominante,
+secundária e contida, `agent_stance` e `epistemic_status`, sem texto gerado
+(`daily_text`, `attention_bias_note`, `will_conflict` e o resumo de fontes nunca
+são expostos). A leitura é idêntica com `proactivity_enabled` falso ou
+verdadeiro: o sinalizador é só reportado, `authorizes_action` é sempre `false`
+e nada é liberado em outbox, envio ou sonho.
+
+Linhagem comprovada (fail-closed). O produtor (`will_engine.py`, via
+`engines/will_lineage.py`) grava em `source_summary_json` um bloco
+`source_lineage` com `version=1`, as referências realmente consumidas
+(conversas da Relation, `rumination_insight#id` e os `rumination_fragment#id`
+dos polos das tensões ativas), `source_refs_complete` e `untracked_inputs`.
+Toda entrada que o produtor não sabe rastrear (sonho, metaconsciência, hobby,
+mundo, pressão, estado relacional, sinais de mensagem, estado corrente e
+mensagem atual) é declarada em `untracked_inputs` e torna a linhagem
+incompleta. O leitor (`engines/will_state_read.py`) só expõe uma linha com
+`has_dream` igual a 0, `source_lineage` completa e explícita
+(`source_refs_complete` inteiro 1, `untracked_inputs` vazio), referências
+normalizadas e verificadas por `verify_anchor_support(read_only=True)` na
+Relation e participante do chamador, sem correção `pending`/`retracted` e sem
+linhagem de sonho (`core/db/phase_source_lineage.py`: insight de ruminação só
+conta se a tensão de origem descende apenas de conversas). Qualquer outra linha,
+inclusive legada ou sem prova, vira `{"state": "withheld"}` uniforme, sem motivo,
+pontuações nem `cycle_id`; `current` nunca é substituído por um anterior.
+`epistemic_status` e `status` só saem de vocabulários fechados; qualquer outro
+texto vira `null`.
+
+Rótulos de `outcome`: `stability` (dominante e contida iguais, variações abaixo
+de 0,05), `reversal` (A→B→A com três ciclos), `regression` (mesma dominante,
+queda de 0,05 ou mais) e `indeterminate`, inclusive com 0 ou 1 ciclo
+(`insufficient_cycles`) e quando a dominante anterior passa a contida
+(`dominant_became_constrained`). `objection` é admitido, mas não produzido: só
+um registro explícito de objeção o justificaria, e nenhuma fonte o fornece.
+Um estado retido nunca é "atravessado" na comparação.
+
+Limitação conhecida: por ser conservador, a maioria dos estados de vontade
+gerados em produção ficará retida até que metaconsciência, hobby, mundo,
+pressão, estado relacional e sinais passem a registrar linhagem verificável. O
+caminho limpo hoje é a vontade gerada somente a partir de conversas da Relation
+(e ruminação derivada delas). Os produtores legados em `consciousness_loop.py`
+não foram instrumentados neste corte.
 
 `question.propose` aceita apenas `source_kind` do contrato fechado de lacunas:
 `conversation`, `world`, `goal_manager` e `work_reading`. Valores desconhecidos

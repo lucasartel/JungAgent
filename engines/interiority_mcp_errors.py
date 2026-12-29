@@ -327,6 +327,19 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "not_run means no visible proven event in this Relation, not proof that the instance never ran. "
         "Events without proven ownership are hidden; legacy source provenance is never inferred."
     ),
+    "cycle.retrieve": (
+        "Read scoped non-dream phase results by cycle, with a factual comparison between cycles, "
+        "without writing on authorized calls. Optional phase, cycle_id (start at that visible cycle) "
+        "and limit. Results use the same fail-closed gate as cycle.status; hidden or dream-derived "
+        "events are never listed. The transformation_chain marks absent links and remaining "
+        "uncertainty; no retrospective interpretation is generated."
+    ),
+    "will.state": (
+        "Read the scoped current state and evolution of the three wills (saber, relacionar, expressar) "
+        "and their factual comparison between cycles, without writing on authorized calls. Works the "
+        "same with proactivity on or off and never authorizes an action, delivery or dream. Generated "
+        "text is withheld; states computed with dream material or unproven provenance are withheld."
+    ),
     "cycle.record_result": (
         "Record an explicit cycle result for this Relation. "
         "Precondition: requires cycle_ref (normally recorded via cycle.record_intention) and status in ok/failed/refused."

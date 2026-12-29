@@ -19,6 +19,7 @@ import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from engines.will_lineage import build_source_lineage
 from engines.will_scope import (
     GLOBAL_SCOPE,
     RELATION_SCOPE,
@@ -926,21 +927,45 @@ class WillEngine:
             else None
         )
 
+        current_snapshot = {
+            "self_kernel": (current_state or {}).get("self_kernel", [])[:2],
+            "current_phase": (current_state or {}).get("current_phase"),
+            "dominant_conflict": (current_state or {}).get("dominant_conflict"),
+            "relational_stance": (current_state or {}).get("relational_stance"),
+            "active_possible_self": (current_state or {}).get("active_possible_self"),
+            "meta_signal": (current_state or {}).get("meta_signal"),
+            "recent_shift": (current_state or {}).get("recent_shift"),
+            "working_memory_focus_context": (current_state or {}).get("working_memory_focus_context"),
+        }
+        # Only conversations and rumination carry verifiable lineage; every
+        # other consumed input is declared untracked (never inferred later).
+        source_lineage = build_source_lineage(
+            self.db,
+            conversation_refs=list(self._last_conversation_source_refs),
+            rumination=rumination,
+            active_tensions=active_tensions,
+            untracked={
+                "dream": bool(dream),
+                "meta_consciousness": bool(meta),
+                "hobby": bool(hobby),
+                "world": bool(world),
+                "pressure_state": bool(pressure_state),
+                "relational_state": bool(relational),
+                "message_signals": bool(message_signal_summary.get("count")),
+                "global_relation_signals": bool(global_relation_signal_summary),
+                "current_state": any(current_snapshot.values()),
+                "current_user_message": bool((current_user_message or "").strip()),
+            },
+        )
+        # Persisted only; never part of the payload serialized into the LLM prompt.
+        self._candidate_source_lineage = source_lineage
+
         return {
             "will_scope": scope,
             "cycle_id": cycle_id,
             "source_phase": source_phase,
             "current_user_message": self._truncate(current_user_message or "", 220),
-            "current_state": {
-                "self_kernel": (current_state or {}).get("self_kernel", [])[:2],
-                "current_phase": (current_state or {}).get("current_phase"),
-                "dominant_conflict": (current_state or {}).get("dominant_conflict"),
-                "relational_stance": (current_state or {}).get("relational_stance"),
-                "active_possible_self": (current_state or {}).get("active_possible_self"),
-                "meta_signal": (current_state or {}).get("meta_signal"),
-                "recent_shift": (current_state or {}).get("recent_shift"),
-                "working_memory_focus_context": (current_state or {}).get("working_memory_focus_context"),
-            },
+            "current_state": current_snapshot,
             "dream": {
                 "symbolic_theme": (dream or {}).get("symbolic_theme"),
                 "extracted_insight": self._truncate((dream or {}).get("extracted_insight", ""), 220),
@@ -1430,6 +1455,9 @@ Material do ciclo:
         # traces each run so an earlier invocation cannot authorize this one.
         self._candidate_phase_source_refs = None
         self._fallback_phase_source_refs = None
+        # Lineage is produced by the payload builder; reset so a stale value
+        # from an earlier run (or a custom builder) can never vouch for this one.
+        self._candidate_source_lineage = None
         from engines.fallback_diagnostics import (
             classify_exception_reason,
             compute_table_fallback_telemetry,
@@ -1520,6 +1548,8 @@ Material do ciclo:
         )
         r3b_diagnostics = {**diag, **telemetry}
         source_summary = dict(payload.get("source_summary") or {})
+        if getattr(self, "_candidate_source_lineage", None):
+            source_summary["source_lineage"] = self._candidate_source_lineage
         source_summary["r3b_diagnostics"] = r3b_diagnostics
 
         state_id = self._save_state(
