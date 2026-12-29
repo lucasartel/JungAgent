@@ -65,7 +65,8 @@ def test_bridge_empty_when_no_new_experience_and_logs_no_content(tmp_path, caplo
     assert "private synthetic fact" not in caplog.text
 
 
-def _identity_manager(db, monkeypatch, *, consolidation_success=True, observed_states=None):
+def _identity_manager(db, monkeypatch, *, consolidation_success=True, observed_states=None,
+                      real_engines=False):
     """Build an offline identity-phase manager with deterministic collaborators."""
     from consciousness_loop import ConsciousnessLoopManager
 
@@ -108,11 +109,13 @@ def _identity_manager(db, monkeypatch, *, consolidation_success=True, observed_s
                 observed_states.append(dict(kwargs["current_state"]))
             return {"id": 2, "daily_text": "ok", "dominant_will": "synthetic"}
 
-    for module_name, symbol, replacement in (
-        ("agent_identity_context_builder", "AgentIdentityContextBuilder", Builder),
-        ("agent_meta_consciousness", "AgentMetaConsciousnessEngine", MetaEngine),
-        ("will_engine", "WillEngine", WillEngine),
-    ):
+    replacements = [("agent_identity_context_builder", "AgentIdentityContextBuilder", Builder)]
+    if not real_engines:
+        replacements += [
+            ("agent_meta_consciousness", "AgentMetaConsciousnessEngine", MetaEngine),
+            ("will_engine", "WillEngine", WillEngine),
+        ]
+    for module_name, symbol, replacement in replacements:
         module = types.ModuleType(module_name)
         setattr(module, symbol, replacement)
         monkeypatch.setitem(sys.modules, module_name, module)
@@ -136,7 +139,8 @@ def _phase_result(cycle_id):
     }
 
 
-def test_identity_phase_consumes_after_success_and_second_run_does_not_read_again(tmp_path, monkeypatch, caplog):
+def test_identity_phase_without_assimilation_proof_does_not_mark_consumed(tmp_path, monkeypatch, caplog):
+    """Engines that ignore the experience (as the old mocks did) prove nothing."""
     from engines.circadian_interiority_bridge import fetch_pending_for_loop
 
     db = _db(tmp_path)
@@ -151,19 +155,17 @@ def test_identity_phase_consumes_after_success_and_second_run_does_not_read_agai
     first = manager._run_identity_phase(_phase_result("first"))
     second = manager._run_identity_phase(_phase_result("second"))
 
-    assert first["status"] == "running"
-    assert second["status"] == "running"
-    assert observed[0]["interiority_experiences"] == ["SYNTHETIC_PRIVATE_BRIDGE_MARKER"]
-    assert "interiority_experiences" not in observed[2]
-    assert fetch_pending_for_loop(
-        db, agent_instance="jung_v1", relation_id=relation, admin_user_id="admin"
-    ) == []
-    marker = db.conn.execute(
-        "SELECT experience_id, agent_instance, consumed_at FROM interiority_loop_feed_state"
-    ).fetchone()
-    assert marker["experience_id"] == eid
-    assert marker["agent_instance"] == "jung_v1"
-    assert marker["consumed_at"]
+    assert first["status"] == "running" and second["status"] == "running"
+    # The state carries candidate ids only; content is re-read by each engine.
+    assert observed[0]["interiority_experience_ids"] == [eid]
+    assert "interiority_experiences" not in observed[0]
+    assert "interiority_experience_ids" not in first["raw_result"]["current_mind_state"]
+    assert "SYNTHETIC_PRIVATE_BRIDGE_MARKER" not in json.dumps(first["raw_result"], default=str)
+    assert first["metrics"]["interiority_experiences_derived_linked"] == 0
+    assert "interiority_experiences_not_fully_assimilated" in first["warnings"]
+    assert [row["id"] for row in fetch_pending_for_loop(
+        db, agent_instance="jung_v1", relation_id=relation, admin_user_id="admin")] == [eid]
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_loop_feed_state").fetchone()[0] == 0
     assert "SYNTHETIC_PRIVATE_BRIDGE_MARKER" not in caplog.text
 
 

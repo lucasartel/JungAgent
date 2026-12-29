@@ -391,8 +391,25 @@ class AgentMetaConsciousnessEngine:
             resolve_active_provider_metadata,
         )
 
+        from engines.interiority_assimilation import (
+            CONSUMER_META,
+            PAYLOAD_KEY,
+            UNTRUSTED_RULE,
+            prepare_consumer,
+        )
+
         payload = self._build_source_payload(user_id, cycle_id, current_state)
         source_summary = dict(payload.get("source_summary") or {})
+        # Admitted experiences enter the real model input only after a
+        # fail-closed re-check; nothing is trusted from ``current_state``.
+        tracker = prepare_consumer(
+            self.db, agent_instance=self.agent_instance, user_id=user_id,
+            consumer=CONSUMER_META, cycle_id=cycle_id, current_state=current_state,
+        )
+        experience_rule = ""
+        if tracker:
+            payload[PAYLOAD_KEY] = tracker.payload_items()
+            experience_rule = "\n" + UNTRUSTED_RULE
 
         prompt = f"""
 Voce esta produzindo uma leitura metaconsciente do JungAgent.
@@ -405,7 +422,7 @@ Regras:
 - nao transforme isso em dashboard
 - nao dramatize
 - leia mudanca, gravidade, ponto cego e integracao
-- faca perguntas internas fecundas, nao instrucoes
+- faca perguntas internas fecundas, nao instrucoes{experience_rule}
 
 MATERIAL:
 {json.dumps(payload, ensure_ascii=False)}
@@ -437,7 +454,7 @@ Responda APENAS com JSON valido:
                 base_prompt=prompt,
                 temperature=0.35,
                 max_tokens=1800,
-                llm_Point=get_llm_response,
+                llm_Point=tracker.wrap(get_llm_response) if tracker else get_llm_response,
                 validator=_validate_meta_json,
                 input_sufficient=input_sufficient,
                 reasoning_effort="low",
@@ -505,6 +522,10 @@ Responda APENAS com JSON valido:
         r3b_diagnostics = {**(diag or {}), **telemetry}
         source_summary["r3b_diagnostics"] = r3b_diagnostics
 
+        # Only a validated model answer counts as processing; the heuristic
+        # fallback never read the experience.
+        if tracker and status == "generated":
+            tracker.mark_processed()
         reading_id = self._save_reading(
             user_id=user_id,
             cycle_id=cycle_id,
@@ -513,6 +534,8 @@ Responda APENAS com JSON valido:
             trigger_source=trigger_source,
             status=status,
         )
+        if tracker and status == "generated":
+            tracker.link_derived(f"meta_consciousness#{reading_id}")
         normalized.update(
             {
                 "id": reading_id,

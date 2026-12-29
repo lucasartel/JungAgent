@@ -2322,10 +2322,8 @@ class ConsciousnessLoopManager:
         from agent_identity_context_builder import AgentIdentityContextBuilder
         from agent_meta_consciousness import AgentMetaConsciousnessEngine
         from will_engine import WillEngine
-        from engines.circadian_interiority_bridge import (
-            fetch_pending_for_loop,
-            mark_consumed,
-        )
+        from engines.circadian_interiority_bridge import fetch_pending_for_loop
+        from engines.interiority_assimilation import IDS_KEY, summarize_states
 
         self._promote_from_placeholder(result)
         extractions_before = self._count_rows("agent_identity_extractions")
@@ -2346,9 +2344,11 @@ class ConsciousnessLoopManager:
         pending_ids = [int(row["id"]) for row in pending_experiences]
 
         def add_bridge_context(state):
-            if pending_experiences:
+            # Ids only: each engine re-reads, re-verifies and renders the
+            # content itself (fail-closed). Content never rides in the state.
+            if pending_ids:
                 state = dict(state)
-                state["interiority_experiences"] = [row["content"] for row in pending_experiences]
+                state[IDS_KEY] = list(pending_ids)
             return state
 
         builder = AgentIdentityContextBuilder(self.db, agent_instance=self.agent_instance)
@@ -2382,7 +2382,6 @@ class ConsciousnessLoopManager:
             style="concise",
         )
         current_state = self._inject_working_memory_context(result, current_state)
-        current_state = add_bridge_context(current_state)
         extractions_after = self._count_rows("agent_identity_extractions")
 
         result["raw_result"]["identity_consolidation"] = consolidation_result
@@ -2445,8 +2444,16 @@ class ConsciousnessLoopManager:
             result["errors"].extend(consolidation_result.get("errors", []) or ["identity_phase_failed"])
             result["output_summary"] = "Fase de identidade falhou ao consolidar conversas do admin."
 
-        if pending_ids and result.get("status") != "failed":
-            mark_consumed(self.db, agent_instance=self.agent_instance, experience_ids=pending_ids)
+        if pending_ids:
+            # Progress is proven by the engines (included/processed/linked);
+            # a phase that merely did not fail proves nothing. Counts only.
+            states = summarize_states(
+                self.db, agent_instance=self.agent_instance, experience_ids=pending_ids)
+            linked = sum(1 for item in states.values() if item["state"] == "derived_linked")
+            result["metrics"]["interiority_experiences_pending"] = len(pending_ids)
+            result["metrics"]["interiority_experiences_derived_linked"] = linked
+            if linked < len(pending_ids):
+                result["warnings"].append("interiority_experiences_not_fully_assimilated")
 
         return result
 
