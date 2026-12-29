@@ -160,6 +160,7 @@ async def run_agent_identity_consolidation(agent_instance=None):
 
         # Processar conversas
         processed_count = 0
+        used_source_refs = []
         elements_total = 0
         errors = []
         start_time = datetime.now()
@@ -178,6 +179,9 @@ async def run_agent_identity_consolidation(agent_instance=None):
                     user_input=user_input,
                     agent_response=agent_response
                 )
+                # Only report conversations actually passed through extraction;
+                # selection alone is not evidence of use.
+                used_source_refs.append(f"conversation#{conv_id}")
 
                 extraction_time = int((datetime.now() - extraction_start).total_seconds() * 1000)
 
@@ -252,6 +256,7 @@ async def run_agent_identity_consolidation(agent_instance=None):
             "success": processed_count > 0 and processed_count == len(conversations),
             "status": "completed" if processed_count == len(conversations) else ("partial_success" if processed_count > 0 else "failed"),
             "processed_count": processed_count,
+            "used_source_refs": used_source_refs,
             "total_conversations": len(conversations),
             "elements_total": elements_total,
             "errors": errors,

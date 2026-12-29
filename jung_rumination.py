@@ -606,6 +606,10 @@ class RuminationEngine:
 
             claude = create_llm_provider("claude")
             response = _call_rumination_llm(claude, prompt, temperature=0.4, max_tokens=4500)
+            phase_refs = getattr(self, "_phase_source_refs", None)
+            if phase_refs is not None:
+                phase_refs.extend(f"rumination_fragment#{row[0]}"
+                                  for row in (*recent_fragments, *historical_fragments))
 
             # Parse JSON
             result = self._parse_json_response(response)
@@ -1841,6 +1845,9 @@ class RuminationEngine:
             elif len(lexical_overlap) >= 2:
                 related_ids.add(int(row["id"]))
 
+        phase_refs = getattr(self, "_phase_source_refs", None)
+        if phase_refs is not None:
+            phase_refs.extend(f"rumination_fragment#{row_id}" for row_id in sorted(related_ids))
         count = len(related_ids)
 
         logger.debug(

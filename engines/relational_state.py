@@ -328,9 +328,18 @@ class RelationalStateEngine:
             affective_tone=affective_tone,
         )
 
-        # Source refs: up to 5 most recent conversation IDs.
+        # Track the rows used by the baseline, recent window or fallback,
+        # and the latest contact; merely fetched older rows are not evidence.
         source_refs: List[str] = []
-        for conv in recent_convs[-5:]:
+        baseline_has_rows = any(ts >= baseline_cutoff for ts, _ in parsed)
+        recent_has_rows = any(ts >= recent_cutoff for ts, _ in parsed)
+        for index, (timestamp, conv) in enumerate(parsed):
+            used = (not baseline_has_rows or timestamp >= baseline_cutoff
+                    or timestamp >= recent_cutoff
+                    or (not recent_has_rows and index >= len(parsed) - 5)
+                    or index == len(parsed) - 1)
+            if not used:
+                continue
             cid = conv.get("id")
             if cid is not None:
                 source_refs.append(f"conversation#{int(cid)}")

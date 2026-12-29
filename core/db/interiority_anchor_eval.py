@@ -178,6 +178,9 @@ def anchor_valid_sql(
     has_corrections: bool,
 ) -> str:
     """Expressao SQL equivalente a ``_anchor_verdict`` para a tabela de ancora."""
+    if table == "agent_will_states":
+        # Its lineage is not yet proven by the canonical verifier.
+        return "0"
     if table == "interiority_mcp_host_anchors":
         return (
             f"CAST({alias}.agent_instance AS TEXT) = e.agent_instance"
@@ -277,6 +280,8 @@ def evaluate_anchor_row_valid(
     has_corrections: bool,
 ) -> int:
     """Avalia uma ancora contra a experiencia pelas regras canonicas vigentes."""
+    if table == "agent_will_states":
+        return 0
     data = _fetch_row_dict(cursor, f"SELECT * FROM {table} WHERE id = ?", (int(row_id),))
     if data is None:
         return 0

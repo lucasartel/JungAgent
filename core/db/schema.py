@@ -999,6 +999,11 @@ class SchemaDatabaseMixin:
                 metrics_json TEXT,
                 raw_result_json TEXT,
                 source_refs TEXT,
+                source_empty_reason TEXT,
+                source_owner_relation TEXT,
+                source_owner_participant TEXT,
+                source_refs_complete INTEGER NOT NULL DEFAULT 0,
+                source_privacy_uncertain INTEGER,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -1012,6 +1017,20 @@ class SchemaDatabaseMixin:
         if "source_refs" not in phase_result_columns:
             cursor.execute(
                 "ALTER TABLE consciousness_loop_phase_results ADD COLUMN source_refs TEXT"
+            )
+        for column in ("source_empty_reason", "source_owner_relation", "source_owner_participant"):
+            if column not in phase_result_columns:
+                cursor.execute(
+                    f"ALTER TABLE consciousness_loop_phase_results ADD COLUMN {column} TEXT"
+                )
+        if "source_refs_complete" not in phase_result_columns:
+            cursor.execute(
+                "ALTER TABLE consciousness_loop_phase_results ADD COLUMN "
+                "source_refs_complete INTEGER NOT NULL DEFAULT 0"
+            )
+        if "source_privacy_uncertain" not in phase_result_columns:
+            cursor.execute(
+                "ALTER TABLE consciousness_loop_phase_results ADD COLUMN source_privacy_uncertain INTEGER"
             )
 
         cursor.execute("""

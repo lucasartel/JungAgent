@@ -49,6 +49,7 @@ _ANCHOR_TABLES: Dict[str, str] = {
     "meta": "agent_meta_consciousness",
     "loop": "consciousness_loop_events",
     "will": "will_expressions",
+    "will_state": "agent_will_states",
     "work_run": "work_runs",
     "work_ticket": "work_approval_tickets",
     "work_delivery": "work_delivery_events",
@@ -84,6 +85,7 @@ def _anchor_verdict(
     agent_instance: str,
     relation_id: Optional[str],
     participant_user_id: Optional[str],
+    read_only: bool = False,
 ) -> str:
     """Veredito de uma ancora: existencia + escopo C12 fail-closed.
 
@@ -92,6 +94,22 @@ def _anchor_verdict(
     ``unverifiable`` (revisao pendente), nunca consentimento.
     """
     cursor = db.conn.cursor()
+    if table == "agent_will_states":
+        if not _table_exists(cursor, table):
+            return MISSING
+        row = cursor.execute("SELECT * FROM agent_will_states WHERE id = ?", (row_id,)).fetchone()
+        if row is None:
+            return MISSING
+        data = dict(row)
+        # A scope mismatch is definite; absent scope or source lineage is not
+        # evidence that this derived state is safe to disclose.
+        if (data.get("agent_instance") and str(data["agent_instance"]) != str(agent_instance)):
+            return UNAUTHORIZED
+        if (data.get("relation_id") and str(data["relation_id"]) != str(relation_id or "")):
+            return UNAUTHORIZED
+        if (data.get("user_id") and str(data["user_id"]) != str(participant_user_id or "")):
+            return UNAUTHORIZED
+        return UNVERIFIABLE
     # MCP host references are capabilities registered explicitly for the
     # authenticated Relation and participant, never arbitrary client refs.
     if table == "interiority_mcp_host_anchors":
@@ -130,7 +148,7 @@ def _anchor_verdict(
         from core.db.derived_corrections import blocked_records
         blocked = blocked_records(
             db, agent_instance=str(agent_instance),
-            origin_relation_id=str(relation_id),
+            origin_relation_id=str(relation_id), read_only=read_only,
         )
         if ("experience", row_id) in blocked:
             return UNAUTHORIZED
@@ -202,6 +220,7 @@ def verify_anchor_support(
     agent_instance: str,
     relation_id: Optional[str],
     participant_user_id: Optional[str] = None,
+    read_only: bool = False,
 ) -> Dict[str, Any]:
     """Verifica sustentacao das ancoras: existencia + escopo (somente leitura).
 
@@ -221,7 +240,7 @@ def verify_anchor_support(
         verdicts[ref] = _anchor_verdict(
             db, table, int(raw_id),
             agent_instance=agent_instance, relation_id=relation_id,
-            participant_user_id=participant_user_id,
+            participant_user_id=participant_user_id, read_only=read_only,
         )
     blocking = [ref for ref, verdict in verdicts.items() if verdict in BLOCKING_VERDICTS]
     unverified = [ref for ref, verdict in verdicts.items() if verdict == UNVERIFIABLE]

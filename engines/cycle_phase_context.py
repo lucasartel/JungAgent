@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from typing import Any, Dict, List
 
 from core.db.derived_corrections import blocked_records_for_instance
+from core.db.cognitive_provenance import normalize_source_refs
+from core.db.phase_source_lineage import phase_sources_may_include_private_dream
 from core.db.knowledge_question_anchors import verify_anchor_support
+
+logger = logging.getLogger(__name__)
 
 
 def phase_context_items(db: Any, *, instance: str, relation: str,
@@ -20,27 +25,38 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
         rows = db.conn.execute(
             "SELECT id, phase, status, output_summary, source_refs, created_at "
             "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-            "AND phase != 'dream' ORDER BY id DESC LIMIT ?", (instance, max(1, limit * 4)),
-        ).fetchall()
-    except sqlite3.OperationalError:
+            "AND source_owner_relation=? AND source_owner_participant=? "
+            "AND source_refs_complete=1 "
+            "AND (source_privacy_uncertain IS NULL OR source_privacy_uncertain=0) "
+            "AND phase != 'dream' ORDER BY id DESC",
+            (instance, relation, participant),
+        )
+    except sqlite3.OperationalError as exc:
+        logger.warning("cycle phase context unavailable: %s", exc)
         return {"items": items, "status": stats}
     for row in rows:
         data = dict(row)
-        if ("cycle_phase", int(data["id"])) in withheld:
-            stats["correction_withheld"] += 1
-            continue
         try:
             refs = json.loads(data.get("source_refs") or "null")
         except (TypeError, ValueError):
             refs = None
         if not isinstance(refs, list) or not refs:
-            stats["source_unavailable"] += 1
+            continue
+        # Normalization discards malformed entries; never authorize a result
+        # on the strength of a silently reduced or empty set of sources.
+        if phase_sources_may_include_private_dream(db, refs):
+            continue
+        if set(normalize_source_refs(refs)) != set(refs):
             continue
         support = verify_anchor_support(db, refs, agent_instance=instance,
                                         relation_id=relation,
                                         participant_user_id=participant)
         if not support.get("supported"):
-            stats["source_unavailable"] += 1
+            continue
+        # Do not reveal even the existence of a result until all of its
+        # sources establish that the caller can access it.
+        if ("cycle_phase", int(data["id"])) in withheld:
+            stats["correction_withheld"] += 1
             continue
         summary = str(data.get("output_summary") or "")
         if focus and focus.casefold() not in summary.casefold():

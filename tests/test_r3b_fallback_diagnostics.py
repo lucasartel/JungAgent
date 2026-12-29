@@ -176,6 +176,7 @@ def test_will_engine_insufficient_input_does_not_call_llm(tmp_path, monkeypatch)
     assert result["status"] == "fallback"
     assert result["fallback_reason"] == REASON_INSUFFICIENT_INPUT
     assert result["r3b_diagnostics"]["attempt_count"] == 0
+    assert engine.last_phase_source_refs is None
 
 
 def test_will_engine_recovers_on_bounded_retry_and_after_restart_without_zeroing_pressure(

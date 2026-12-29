@@ -37,9 +37,11 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.db.cognitive_provenance import normalize_source_refs
+from core.db.phase_source_lineage import phase_sources_may_include_private_dream
 from core.db.db_lock import db_lock
 
 logger = logging.getLogger(__name__)
@@ -247,7 +249,7 @@ def impacts_for(db: Any, correction_id: int) -> List[Dict[str, Any]]:
 
 
 def blocked_records(
-    db: Any, *, agent_instance: str, origin_relation_id: str
+    db: Any, *, agent_instance: str, origin_relation_id: str, read_only: bool = False
 ) -> BlockedRecords:
     """Registros do escopo com recuperacao bloqueada (`pending`/`retracted`).
 
@@ -255,7 +257,8 @@ def blocked_records(
     bloqueado; decisao `retained` de um pedido nunca desbloqueia o bloqueio
     de outro.
     """
-    ensure_schema(db)
+    if not read_only:
+        ensure_schema(db)
     rows = db.conn.execute(
         "SELECT record_kind, record_id, state FROM derived_correction_impacts"
         " WHERE agent_instance = ? AND origin_relation_id = ?"
@@ -330,6 +333,44 @@ def load_target(
     row = db.conn.execute(
         f"SELECT * FROM {table} WHERE id = ?", (int(target_id),)
     ).fetchone()
+    if target_kind == TARGET_KIND_CYCLE_PHASE:
+        # A phase result can itself be private. Do not distinguish a missing
+        # ID from another Relation, a dream, or an unprovable result.
+        if row is None:
+            raise ValueError("correction_target_not_found")
+        data = dict(row)
+        try:
+            from core.db.relations import require_eligible_relation
+            relation = require_eligible_relation(db, str(origin_relation_id))
+            refs = json.loads(data.get("source_refs") or "null")
+            scoped = (
+                relation is not None
+                and str(relation.get("agent_instance") or "") == str(agent_instance)
+                and str(relation.get("participant_user_id") or "") == str(data.get("source_owner_participant") or "")
+                and str(data.get("agent_instance") or "") == str(agent_instance)
+                and str(data.get("source_owner_relation") or "") == str(origin_relation_id)
+                and data.get("source_refs_complete") == 1
+                and "source_privacy_uncertain" in data
+                and data.get("source_privacy_uncertain") in (None, 0)
+                and data.get("phase") != "dream"
+                and isinstance(refs, list) and bool(refs)
+                and not phase_sources_may_include_private_dream(db, refs)
+                and set(normalize_source_refs(refs)) == set(refs)
+            )
+            if scoped:
+                from core.db.knowledge_question_anchors import verify_anchor_support
+                scoped = verify_anchor_support(
+                    db, refs, agent_instance=str(agent_instance),
+                    relation_id=str(origin_relation_id),
+                    participant_user_id=str(data["source_owner_participant"]),
+                    read_only=True,
+                ).get("supported", False)
+        except (AttributeError, TypeError, ValueError, sqlite3.Error) as exc:
+            logger.warning("cycle phase correction scope unverifiable: %s", exc)
+            scoped = False
+        if not scoped:
+            raise ValueError("correction_target_not_found")
+        return data
     if row is None or (required_col and row[required_col] is None):
         raise ValueError("correction_target_not_found")
     data = dict(row)

@@ -234,6 +234,32 @@ class TestRelationalStateEngine:
         assert len(result["source_refs"]) >= 1
         assert all(r.startswith("conversation#") for r in result["source_refs"])
 
+    def test_refresh_tracks_every_conversation_used_in_cadence(self):
+        db = _make_db()
+        now = datetime.utcnow()
+        rows = [(i, "user_1", (now - timedelta(hours=i)).isoformat(),
+                 "conversa", "resposta", 0.1, 0.2, 0.3) for i in range(1, 9)]
+        _seed_conversations(db, "user_1", rows)
+        result = RelationalStateEngine(db).refresh(user_id="user_1")
+        assert set(result["source_refs"]) == {f"conversation#{i}" for i in range(1, 9)}
+        saved = db.get_latest_relational_state(agent_instance="test_jung", user_id="user_1")
+        assert set(saved["source_refs"]) == set(result["source_refs"])
+
+    def test_refresh_excludes_fetched_conversation_outside_used_windows(self, monkeypatch):
+        db = _make_db()
+        now = datetime.utcnow()
+        engine = RelationalStateEngine(db)
+        rows = [
+            {"id": 1, "timestamp": (now - timedelta(days=20)).isoformat(),
+             "user_input": "old", "ai_response": "", "affective_charge": 0,
+             "intensity_level": 0, "tension_level": 0},
+            {"id": 2, "timestamp": now.isoformat(), "user_input": "new",
+             "ai_response": "", "affective_charge": 0, "intensity_level": 0,
+             "tension_level": 0},
+        ]
+        monkeypatch.setattr(engine, "_recent_conversations", lambda *args, **kwargs: rows)
+        assert engine.refresh(user_id="user_1", baseline_days=7, recent_days=3)["source_refs"] == ["conversation#2"]
+
     def test_refresh_recent_themes_ignore_stopwords(self):
         db = _make_db()
         now = datetime.utcnow()

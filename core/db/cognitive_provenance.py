@@ -15,6 +15,7 @@ SOURCE_REF_PREFIXES: Tuple[str, ...] = (
     "conversation",
     "dream",
     "will",
+    "will_state",
     "meta",
     "rumination_insight",
     "rumination_fragment",

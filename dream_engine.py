@@ -501,6 +501,7 @@ Responda APENAS com um objeto JSON valido:
 
     def generate_dream(self, user_id: str, relation_id: Optional[str] = None) -> bool:
         """Processo principal: analisa fatos, gera sonho e extrai insight onirico."""
+        self.last_phase_source_refs = None
         if not self.llm:
             return False
 
@@ -523,6 +524,9 @@ Responda APENAS com um objeto JSON valido:
             fragments_text=fragments_text,
             chosen_motif=chosen_motif,
         )
+        # Fragment references correspond to the material actually placed in
+        # the prompt. Identity and will inputs are not yet fully traceable.
+        self.last_phase_source_refs = list(source_refs)
         try:
             result_text = self._generate_llm_text(
                 prompt,
