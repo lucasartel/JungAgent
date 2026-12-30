@@ -119,6 +119,27 @@ Regras transversais:
 - o agente pode referir pulsos recentes como parte de seu metabolismo arquitetural, sem exagero ontologico;
 - o Integrative Self Model deve poder ler pulsos recentes por fase para observar trajetoria, nao apenas snapshots isolados.
 
+### 2.3. Carta de Responsabilidades Humanistas
+
+O texto integral e o compromisso fundador do projeto, publicado em [`docs/CARTA_DE_RESPONSABILIDADES_HUMANISTAS.md`](CARTA_DE_RESPONSABILIDADES_HUMANISTAS.md) (portugues, versao canonica) e [`docs/HUMANIST_RESPONSIBILITIES_CHARTER.md`](HUMANIST_RESPONSIBILITIES_CHARTER.md) (ingles). Principio fundador: o desenvolvimento da interioridade artificial deve estar a servico da preservacao e do florescimento da interioridade humana.
+
+Sintese dos doze compromissos:
+
+- dignidade e liberdade humana, com iniciativa artificial que respeita recusas e nunca coage nem explora vulnerabilidades;
+- respeito a alteridade, com memoria e identidade abertas a revisao e dissenso preservado;
+- integridade das relacoes, sem culpa, sofrimento simulado ou exclusividade afetiva como estrategia de retencao;
+- consentimento como arquitetura: controle proprio por camada (ciclo, vontade proativa, futuras exposicoes como leitura de sonhos, iniciativa), sem ativacao por efeito colateral; este e um compromisso de desenho, nao uma afirmacao de que todas as chaves ja existam;
+- soberania sobre a memoria: acesso, correcao, exclusao, portabilidade e encerramento;
+- proveniencia e honestidade epistemica: emulacao nao e consciencia, e o material interno nao e instrucao nem fato confirmado;
+- justica, inclusao e portabilidade entre hosts e modelos;
+- desenvolvimento das capacidades humanas, sem vigilancia abusiva;
+- pluralidade e humildade, com Jung e Bakhtin como referencias de trabalho, nao doutrina;
+- integridade cientifica e transparencia sobre limites e resultados negativos;
+- custo do silencio: dormencia, descanso do ciclo e, conforme a plataforma evoluir, orcamento por agente como diretrizes de desenho;
+- governanca e responsabilidade permanente, sempre das pessoas e instituicoes, nunca do sistema.
+
+A Carta orienta a arquitetura e as decisoes futuras; nao altera roadmap, gates ou estado verificado das secoes seguintes.
+
 ## 3. Governanca: tres papeis
 
 | Papel | Quem | Faz | Nao faz |
@@ -1509,6 +1530,7 @@ Em 19/08/2026 foi auditado o caminho completo `scores -> pressao -> pulso -> aca
 | Complemento R1 - Incompreensao persistente e investigacao revisavel | 15/10/2026 | Aprova especificacao revisada de perguntas persistentes junto a R1a-R1d e futuro C14b; permite resolucao e abandono, preserva origem/privacidade e rejeita pressao por idade ou incompletude obrigatoria; implementacao e aceite pendentes |
 | Atualizacao M3 - Transporte MCP online multi-harness | 10/12/2026 | Registra pendencia na Secao 5.1 para expor o adaptador MCP por HTTP autenticado no servidor online para o OpenBot e qualquer harness com suporte a MCP, visando prover interioridade, subjetividade emulada e proatividade nas etapas M3-M5 |
 | Cortes A-C concluidos e salvaguardas cientificas 2018-2026 | 14/12/2026 | Registra o fechamento dos Cortes A-C pelas PRs #147-#149 e #152 e incorpora salvaguardas cientificas na Secao 5.1 e na Secao 11 |
+| Incorporacao da Carta de Responsabilidades Humanistas | 30/12/2026 | Adiciona a Secao 2.3 com o principio fundador e a sintese dos compromissos, e publica a Carta em portugues e ingles em `docs/`, no README e no site publico; nao altera roadmap, gates nem estado verificado |
 
 ---
 
