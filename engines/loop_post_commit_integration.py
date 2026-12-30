@@ -69,7 +69,7 @@ def _validate(manager, conn, phase_result_id):
 
 def integrate(manager, phase_result_id):
     """Atomically observe, broadcast, audit and mark one normal result integrated."""
-    from consciousness_loop import PHASE_BY_KEY
+    from consciousness_loop import LEGACY_PHASE_BY_KEY as PHASE_BY_KEY  # A0: results of retired phases still integrate
 
     with delivery_connection(manager.db) as conn, atomic(conn):
         queue, result = _validate(manager, conn, phase_result_id)

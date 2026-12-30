@@ -22,6 +22,11 @@ def _phase(db, *, phase, relation, participant="alice", refs=None, status="succe
     return row.lastrowid
 
 
+def assert_retired_phase_hidden(adapter, phase="hobby"):
+    """A0: world/work/hobby left the Core cycle; old rows never show in cycle.status."""
+    assert phase not in adapter.call("cycle.status")["phases"]
+
+
 def test_status_states_privacy_and_read_only(tmp_path):
     db, relation, conversation, _, circuit, adapter, _ = _setup(tmp_path)
     bob = _register(db, "bob", instance=_INSTANCE_A)
@@ -40,9 +45,9 @@ def test_status_states_privacy_and_read_only(tmp_path):
     status = adapter.call("cycle.status")
     db.conn.set_trace_callback(None)
     assert status["phases"]["identity"] == {"state": "available", "source_refs": [ref]}
-    assert status["phases"]["world"] == {"state": "failed"}
-    assert status["phases"]["hobby"] == {"state": "empty", "reason": {"code": "no_world_hobby_seeds"}}
-    assert status["phases"]["work"] == {"state": "withheld"}
+    # A0: world/work/hobby sao fases retiradas do ciclo; linhas historicas sao
+    # ignoradas sem erro e nunca aparecem como falha, vazio ou retida.
+    assert set(status["phases"]) == {"identity", "rumination_intro", "rumination_extro", "will"}
     assert status["phases"]["will"] == {"state": "not_run"}
     assert "dream" not in status["phases"]
     assert all(not sql.lstrip().upper().startswith(
@@ -94,9 +99,8 @@ def test_correction_and_uncertain_provenance_never_expose_sources(tmp_path):
     db.conn.commit()
     phases = adapter.call("cycle.status")["phases"]
     assert phases["identity"] == {"state": "withheld"}
-    assert phases["work"] == {"state": "not_run"}
     assert phases["will"] == {"state": "withheld"}
-    assert phases["world"] == {"state": "not_run"}
+    assert "work" not in phases and "world" not in phases
 
 
 def test_unknown_phase_status_is_not_reported_as_available(tmp_path):
@@ -246,7 +250,10 @@ def test_real_hobby_producer_does_not_resurrect_empty_or_expose_unknown_world(tm
                 "errors": [], "metrics": {}, "raw_result": {}, "source_refs": None}
 
     manager._save_phase_result(manager._run_hobby_phase(result()), register_post_commit=False)
-    assert adapter.call("cycle.status")["phases"]["hobby"]["state"] == "empty"
+    assert_retired_phase_hidden(adapter)
+    assert db.conn.execute("SELECT source_empty_reason FROM consciousness_loop_phase_results "
+                           "WHERE phase='hobby' ORDER BY id DESC LIMIT 1").fetchone()[0] \
+        == '{"code": "no_world_hobby_seeds"}'
     world["hobby_seeds"] = ["synthetic, unversioned world data"]
 
     monkeypatch.setattr(hobby_art_engine, "IMAGE_GENERATION_ENABLED", False)
@@ -263,15 +270,15 @@ def test_real_hobby_producer_does_not_resurrect_empty_or_expose_unknown_world(tm
     assert f"conversation#{bob_conversation}" not in json.loads(saved["source_refs"])
     # A newer owned event must not leave the earlier empty result visible.
     # With unknown world lineage the result is held back, never shown as empty.
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "withheld"}
-    assert bob_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
-    assert carol_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(adapter)
+    assert_retired_phase_hidden(bob_adapter)
+    assert_retired_phase_hidden(carol_adapter)
     assert not [item for item in adapter.call("context.retrieve", claims)["items"]
                 if item.get("item_kind") == "cycle_phase" and item.get("item_id") == saved_id]
 
     # Even an erroneously complete flag must not bypass the privacy marker.
     db.conn.execute("UPDATE consciousness_loop_phase_results SET source_refs_complete=1 WHERE id=?", (saved_id,))
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "withheld"}
+    assert_retired_phase_hidden(adapter)
     assert not [item for item in adapter.call("context.retrieve", claims)["items"]
                 if item.get("item_kind") == "cycle_phase" and item.get("item_id") == saved_id]
 
@@ -315,18 +322,21 @@ def test_real_failed_hobby_run_records_owner_and_reports_only_failure(tmp_path, 
         return real_save(result, **kwargs)
 
     manager._save_phase_result = save
-    manager.execute_phase("hobby", "empty-cycle", trigger_source="test")
-    assert adapter.call("cycle.status")["phases"]["hobby"]["state"] == "empty"
+    manager.execute_phase("hobby", "empty-cycle", trigger_source="test", allow_retired_phase=True)
+    assert_retired_phase_hidden(adapter)
+    assert json.loads(db.conn.execute(
+        "SELECT source_empty_reason FROM consciousness_loop_phase_results WHERE cycle_id='empty-cycle'"
+    ).fetchone()[0]) == {"code": "no_world_hobby_seeds"}
     state["fail"] = True
-    result = manager.execute_phase("hobby", "failed-cycle", trigger_source="test")
+    result = manager.execute_phase("hobby", "failed-cycle", trigger_source="test", allow_retired_phase=True)
     assert result["status"] == "failed"
     row = db.conn.execute(
         "SELECT status,source_owner_relation,source_owner_participant,source_privacy_uncertain "
         "FROM consciousness_loop_phase_results WHERE cycle_id='failed-cycle'"
     ).fetchone()
     assert tuple(row) == ("failed", relation, "alice", 1)
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "failed"}
-    assert bob_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(adapter)
+    assert_retired_phase_hidden(bob_adapter)
 
     # The retry policy also reads previous phase events. Their provenance is
     # uncertain; the failure reports only its status, never refs or reasons.
@@ -337,7 +347,7 @@ def test_real_failed_hobby_run_records_owner_and_reports_only_failure(tmp_path, 
         raise RuntimeError("synthetic constructor failure")
 
     manager._world_fetcher = fail_constructor
-    result = manager.execute_phase("hobby", "constructor-failure", trigger_source="test")
+    result = manager.execute_phase("hobby", "constructor-failure", trigger_source="test", allow_retired_phase=True)
     assert result["status"] == "failed"
     row = db.conn.execute(
         "SELECT source_refs,source_empty_reason,source_refs_complete,source_privacy_uncertain "
@@ -345,17 +355,17 @@ def test_real_failed_hobby_run_records_owner_and_reports_only_failure(tmp_path, 
     ).fetchone()
     assert row["source_refs"] is None and row["source_empty_reason"] is None
     assert (row["source_refs_complete"], row["source_privacy_uncertain"]) == (0, 1)
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "failed"}
-    assert bob_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(adapter)
+    assert_retired_phase_hidden(bob_adapter)
 
     def private_inbox(_phase, result):
         result["metrics"]["working_memory_inbox_present"] = 1
         result["raw_result"]["working_memory_inbox"] = {"focus_summary": "private"}
 
     manager._read_working_memory_inbox = private_inbox
-    manager.execute_phase("hobby", "private-inbox-failure", trigger_source="test")
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "failed"}
-    assert bob_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    manager.execute_phase("hobby", "private-inbox-failure", trigger_source="test", allow_retired_phase=True)
+    assert_retired_phase_hidden(adapter)
+    assert_retired_phase_hidden(bob_adapter)
 
     # A separate instance with no prior phase events and no inbox can prove
     # the constructor failed before consuming any cognitive material.
@@ -379,7 +389,7 @@ def test_real_failed_hobby_run_records_owner_and_reports_only_failure(tmp_path, 
         return fresh_save(result, **kwargs)
 
     fresh._save_phase_result = save_fresh
-    result = fresh.execute_phase("hobby", "initial-failure", trigger_source="test")
+    result = fresh.execute_phase("hobby", "initial-failure", trigger_source="test", allow_retired_phase=True)
     assert result["status"] == "failed"
     row = fresh_db.conn.execute(
         "SELECT source_refs,source_empty_reason,source_refs_complete,source_privacy_uncertain,"
@@ -388,8 +398,8 @@ def test_real_failed_hobby_run_records_owner_and_reports_only_failure(tmp_path, 
     assert json.loads(row["source_refs"]) == []
     assert json.loads(row["source_empty_reason"]) == {"code": "world_source_unavailable"}
     assert (row["source_refs_complete"], row["source_privacy_uncertain"], row["source_owner_relation"]) == (1, 0, fresh_relation)
-    assert fresh_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "failed"}
-    assert fresh_bob_adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(fresh_adapter)
+    assert_retired_phase_hidden(fresh_bob_adapter)
 
 def test_real_empty_hobby_result_is_visible_only_in_owner_relation(tmp_path):
     db, relation, _, _, circuit, adapter, _ = _setup(tmp_path)
@@ -410,19 +420,18 @@ def test_real_empty_hobby_result_is_visible_only_in_owner_relation(tmp_path):
         "warnings": [], "errors": [], "metrics": {}, "raw_result": {}, "source_refs": None,
     }
     manager._save_phase_result(manager._run_hobby_phase(result), register_post_commit=False)
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {
-        "state": "empty", "reason": {"code": "no_world_hobby_seeds"}}
-    assert other.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(adapter)
+    assert_retired_phase_hidden(other)
     # A later owned result with unknown provenance must supersede the empty
     # result, even though it cannot be disclosed as available.
     result.update({"source_refs": None, "source_refs_complete": 0,
                    "source_empty_reason": None, "status": "success"})
     manager._save_phase_result(result, register_post_commit=False)
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "withheld"}
-    assert other.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(adapter)
+    assert_retired_phase_hidden(other)
     result.update({"source_refs": ["dream#1"], "source_refs_complete": 1})
     manager._save_phase_result(result, register_post_commit=False)
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "not_run"}
+    assert_retired_phase_hidden(adapter)
     result.update({"source_refs": ["rumination_fragment#1"]})
     manager._save_phase_result(result, register_post_commit=False)
-    assert adapter.call("cycle.status")["phases"]["hobby"] == {"state": "withheld"}
+    assert_retired_phase_hidden(adapter)

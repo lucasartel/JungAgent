@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 def integrate(manager, receipt_id):
     """WM observation, broadcast, audit, payload and completion marker commit together."""
-    from consciousness_loop import PHASE_BY_KEY
+    from consciousness_loop import LEGACY_PHASE_BY_KEY as PHASE_BY_KEY  # A0: results of retired phases still integrate
 
     with delivery_connection(manager.db) as conn, atomic(conn):
         row = conn.execute("SELECT * FROM will_phase_satisfactions WHERE id = ?", (receipt_id,)).fetchone()

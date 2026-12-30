@@ -64,7 +64,7 @@ def _existing_failure_fragment(manager, conn, phase_result_id, *, has_fragments)
 
 def integrate(manager, phase_result_id):
     """Observe, broadcast, add a failure fragment, audit and mark together."""
-    from consciousness_loop import PHASE_BY_KEY
+    from consciousness_loop import LEGACY_PHASE_BY_KEY as PHASE_BY_KEY  # A0: results of retired phases still integrate
     with delivery_connection(manager.db) as conn, atomic(conn):
         queue, result = _validate(manager, conn, phase_result_id)
         if queue["integration_at"]:

@@ -58,11 +58,10 @@ def test_dashboard_limits_rows_and_fields_to_registered_instance(tmp_path):
     assert not read_instance_cycle(
         db, "agent_alpha", now=now.replace(minute=4), **options
     )["overdue"]
-    assert len(alpha["phases"]) == 8
+    assert len(alpha["phases"]) == 5
     assert {phase["phase"]: phase["status"] for phase in alpha["phases"]} == {
         "dream": "failed", "identity": None, "rumination_intro": None,
-        "world": None, "work": None, "hobby": None, "rumination_extro": None,
-        "will": "placeholder",
+        "rumination_extro": None, "will": "placeholder",
     }
     assert "private" not in repr(alpha)
 
@@ -109,4 +108,4 @@ def test_dashboard_limits_rows_and_fields_to_registered_instance(tmp_path):
         assert "<dt>Última virada registrada</dt><dd>15/12/2026 22:00 UTC-0300</dd>" in html
         assert "Último ciclo completo" not in html
         assert "<td>Falhou</td>" in html
-        assert html.count("<td>Sem registro</td>") == 6
+        assert html.count("<td>Sem registro</td>") == 3

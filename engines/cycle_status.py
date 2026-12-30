@@ -11,8 +11,10 @@ from core.db.phase_source_lineage import phase_sources_include_dream, phase_sour
 from core.db.db_lock import db_lock
 from core.db.knowledge_question_anchors import verify_anchor_support
 
-_PHASES = ("identity", "rumination_intro", "world", "work", "hobby",
-           "rumination_extro", "will")
+# A0 (30/12/2026): o ciclo Core tem 5 fases e o MCP expoe 4 (``dream`` fica
+# atras do gate M5). world/work/hobby foram retiradas do ciclo; linhas
+# historicas dessas fases nunca aparecem aqui nem contam como falha ou atraso.
+_PHASES = ("identity", "rumination_intro", "rumination_extro", "will")
 _EMPTY_REASONS = frozenset({"no_world_hobby_seeds", "world_source_unavailable"})
 _PHASE_STATUSES = frozenset({"success", "partial_success", "completed", "satisfied_by_will", "failed"})
 logger = logging.getLogger(__name__)

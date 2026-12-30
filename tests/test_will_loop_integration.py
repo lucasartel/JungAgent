@@ -52,7 +52,7 @@ def test_integrates_once_with_scoped_source_and_audit(pending):
     item = pending.db.conn.execute("SELECT * FROM working_memory_items").fetchone()
     assert json.loads(item["source_refs_json"]) == [f"loop#{pending.result_id}"]
     assert item["agent_instance"] == pending.manager.agent_instance
-    assert result["raw_result"]["working_memory_broadcast"]["to_phase"] == "work"
+    assert result["raw_result"]["working_memory_broadcast"]["to_phase"] == "rumination_intro"
     assert result["metrics"]["will_loop_event_id"]
     replay = integrate(pending.manager, pending.receipt_id)
     assert replay == result

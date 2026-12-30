@@ -20,7 +20,7 @@ Emulação cognitiva persistente sobre LLM (memória autobiográfica, ruminaçã
 
 | Área | Onde está |
 |---|---|
-| Loop diário (8 fases: dream → identity → rumination intro → world → work → hobby → rumination extro → will) | `consciousness_loop.py` |
+| Loop diário (5 fases Core: dream → identity → rumination intro → rumination extro → will; world/work/hobby fora do ciclo desde o A0, módulos preservados) | `consciousness_loop.py` |
 | Ruminação (fragmentos → tensões → insights; maturidade com `connection_count` e síntese forçada temporal) | `jung_rumination.py` |
 | Vontade (3 drives: saber/relacionar/expressar) | `will_engine.py`, `will_pressure.py` |
 | Sonhos | `dream_engine.py` |

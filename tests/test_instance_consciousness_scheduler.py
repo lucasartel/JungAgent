@@ -171,7 +171,7 @@ def test_execute_phase_skips_telegram_notifications_by_default_and_after_migrati
                 return result
             manager._run_world_phase = _ok
             manager._run_hobby_phase = _ok
-        manager.execute_phase(phase_key, "2026-12-20-cycle", notify_admin=notify_admin)
+        manager.execute_phase(phase_key, "2026-12-20-cycle", notify_admin=notify_admin, allow_retired_phase=True)
         return calls
 
     # Without explicit 1, instances suppress phase, knowledge journal, hobby art, and failure alerts.

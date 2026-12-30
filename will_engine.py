@@ -828,15 +828,10 @@ class WillEngine:
         return dict(row) if row else None
 
     def _latest_world_state(self, world_state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        if world_state:
-            return world_state
-        try:
-            from world_consciousness import world_consciousness
-
-            return world_consciousness.get_world_state(force_refresh=False)
-        except Exception as exc:
-            logger.debug("WillEngine: sem estado de mundo adicional: %s", exc)
-            return {}
+        # A0 (30/12/2026): World deixou o ciclo Core. O Will so consome um
+        # world_state passado explicitamente pelo chamador; nao ha mais leitura
+        # automatica do cache global de mundo (reservado para expressoes do Will).
+        return world_state or {}
 
     def _latest_relational_state(
         self,
@@ -890,11 +885,8 @@ class WillEngine:
             user_id, relation_id=scoped_relation_id, agent_instance=scoped_instance
         )
         meta = self._latest_meta_consciousness(user_id, agent_instance=scoped_instance)
-        hobby = self._latest_hobby(
-            user_id,
-            relation_id=scoped_relation_id,
-            agent_instance=scoped_instance,
-        )
+        # A0 (30/12/2026): hobby/arte nao alimenta mais o payload automatico do
+        # ciclo Core (``_latest_hobby`` continua disponivel para expressoes do Will).
         world = self._latest_world_state(world_state)
         relational = (
             self._latest_relational_state(
@@ -990,7 +982,6 @@ class WillEngine:
             untracked={
                 "dream": bool(dream),
                 "meta_consciousness": bool(meta),
-                "hobby": bool(hobby),
                 "world": bool(world),
                 "pressure_state": bool(pressure_state),
                 "relational_state": bool(relational),
@@ -1052,7 +1043,6 @@ class WillEngine:
                 "epistemic_object": world.get("epistemic_object") or {},
             },
             "meta_consciousness": meta,
-            "hobby": hobby,
             "pressure_state": pressure_state,
             "message_signal_summary": message_signal_summary,
             "global_relation_signal_summary": global_relation_signal_summary,
@@ -1079,7 +1069,6 @@ class WillEngine:
                 "has_dream": 1 if dream else 0,
                 "has_world": 1 if world else 0,
                 "has_meta_consciousness": 1 if meta else 0,
-                "has_hobby": 1 if hobby else 0,
                 "has_pressure_state": 1 if pressure_state else 0,
                 "has_relational_state": 1 if relational else 0,
                 "message_signal_count": message_signal_summary.get("count", 0),

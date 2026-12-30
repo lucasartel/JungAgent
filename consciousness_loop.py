@@ -78,18 +78,34 @@ class LoopPhase:
     placeholder_summary: str
 
 
+# Ciclo circadiano Core (Documento Mestre V2, corte A0, decisao de 30/12/2026):
+# cinco fases, sem sobreposicao e cobrindo as 24h. ``rumination_intro`` absorve
+# a antiga janela diurna (03h-19h) para que ``rumination_extro`` (19h) e
+# ``will`` (22h) mantenham seus horarios de disparo.
 PHASES: List[LoopPhase] = [
     LoopPhase("dream", "Dream", 0, 2, "dream_phase", "Placeholder onirico executado; aguardando integracao nativa do Dream Engine."),
     LoopPhase("identity", "Identity", 2, 3, "identity_phase", "Placeholder identitario executado; aguardando integracao da consolidacao nuclear."),
-    LoopPhase("rumination_intro", "Rumination (I)", 3, 6, "rumination_intro_phase", "Placeholder de ruminacao introvertida executado para manter continuidade do ciclo."),
-    LoopPhase("world", "World Consciousness", 6, 9, "world_phase", "Placeholder de abertura ao mundo executado; aguardando integracao total do estado externo."),
-    LoopPhase("work", "Work/Action", 9, 15, "work_phase", "Fase de acao extrovertida orientada por seeds do mundo; modulo de trabalho ainda nao implementado."),
-    LoopPhase("hobby", "Hobby/Art", 15, 19, "hobby_phase", "Fase de hobby/arte orientada por seeds do mundo; modulo de singularizacao ainda nao implementado."),
+    LoopPhase("rumination_intro", "Rumination (I)", 3, 19, "rumination_intro_phase", "Placeholder de ruminacao introvertida executado para manter continuidade do ciclo."),
     LoopPhase("rumination_extro", "Rumination (II)", 19, 22, "rumination_extro_phase", "Placeholder de ruminacao extrovertida executado para recolher o dia simbolico."),
     LoopPhase("will", "Will", 22, 24, "will_phase", "Placeholder de fechamento volitivo executado; aguardando acoplamento ao Will Engine."),
 ]
 
+# Fases retiradas do ciclo automatico no corte A0. Os modulos (``work/``,
+# ``world_consciousness.py``, ``hobby_art_engine.py``), suas tabelas e rotas
+# admin continuam existindo: ``work`` fica pausado e ``world``/``hobby`` ficam
+# reservados para expressoes futuras do modulo Will. Estas definicoes servem
+# apenas para ler/encerrar registros historicos (resultados, pulsos, config) com
+# as janelas que tinham; nenhuma delas e agendada ou executada pelo loop.
+RETIRED_PHASES: List[LoopPhase] = [
+    LoopPhase("world", "World Consciousness", 6, 9, "world_phase", "Fase retirada do ciclo Core (A0); reservada para expressoes do Will (Saber)."),
+    LoopPhase("work", "Work/Action", 9, 15, "work_phase", "Fase retirada do ciclo Core (A0); modulo Work pausado e preservado."),
+    LoopPhase("hobby", "Hobby/Art", 15, 19, "hobby_phase", "Fase retirada do ciclo Core (A0); reservada para expressoes do Will (Expressar)."),
+]
+
 PHASE_BY_KEY = {phase.key: phase for phase in PHASES}
+RETIRED_PHASE_KEYS = frozenset(phase.key for phase in RETIRED_PHASES)
+# Leitura de historico: fases ativas e aposentadas.
+LEGACY_PHASE_BY_KEY = {**{phase.key: phase for phase in RETIRED_PHASES}, **PHASE_BY_KEY}
 
 
 class ConsciousnessLoopManager:
@@ -352,7 +368,7 @@ class ConsciousnessLoopManager:
 
     def _get_phase_window_minutes(self, phase_key: str) -> int:
         """Return the default duration in minutes configured for a phase."""
-        phase = PHASE_BY_KEY.get(phase_key)
+        phase = LEGACY_PHASE_BY_KEY.get(phase_key)
         if phase is None:
             return 360
         cursor = self.db.conn.cursor()
@@ -746,7 +762,9 @@ class ConsciousnessLoopManager:
         invalidated_ids: List[int] = []
         for row in rows:
             pulse = dict(row)
-            phase = PHASE_BY_KEY.get(pulse.get("phase"))
+            # Fases aposentadas (A0) ainda podem ter pulsos pendentes herdados:
+            # a janela historica permite fecha-los em vez de deixa-los abertos.
+            phase = LEGACY_PHASE_BY_KEY.get(pulse.get("phase"))
             deadline = self._phase_deadline_for_cycle(pulse.get("cycle_id"), phase) if phase else None
             if deadline is None or current < deadline:
                 continue
@@ -855,6 +873,18 @@ class ConsciousnessLoopManager:
                 ) VALUES (?, 1, ?, ?, 2, 10, 1)
                 """,
                 (phase.key, order_index, default_duration_minutes),
+            )
+            # A0: janelas/ordem das fases ativas mudaram; linhas antigas do banco
+            # (INSERT OR IGNORE) precisam acompanhar. pulse_count/retry/cooldown
+            # configurados pelo admin nao sao tocados. Linhas de fases aposentadas
+            # ficam intactas (historico).
+            cursor.execute(
+                """
+                UPDATE consciousness_phase_config
+                SET order_index = ?, default_duration_minutes = ?
+                WHERE phase = ? AND (order_index != ? OR default_duration_minutes != ?)
+                """,
+                (order_index, default_duration_minutes, phase.key, order_index, default_duration_minutes),
             )
         self.db.conn.commit()
 
@@ -1314,6 +1344,14 @@ class ConsciousnessLoopManager:
         result["metrics"]["phase_placeholder"] = 0
 
     def _next_phase_key(self, phase: LoopPhase) -> str:
+        if phase not in PHASES:
+            # Fase aposentada (A0, so via allow_retired_phase): a proxima e a fase
+            # ativa cuja janela contem o fim da janela historica.
+            end_hour = phase.end_hour % 24
+            for candidate in PHASES:
+                if candidate.start_hour <= end_hour < candidate.end_hour:
+                    return candidate.key
+            return PHASES[0].key
         index = PHASES.index(phase)
         return PHASES[(index + 1) % len(PHASES)].key
 
@@ -1694,50 +1732,11 @@ class ConsciousnessLoopManager:
             except Exception as exc:
                 logger.debug("LOOP RUMINATION intro sem estado identitario adicional: %s", exc)
 
-            try:
-                world_state = self._world_fetcher().get_world_state(force_refresh=False)
-                knowledge_decision = world_state.get("knowledge_source_decision")
-                knowledge_gap = (world_state.get("knowledge_gap") or {}).get("gap_question")
-                knowledge_findings = world_state.get("knowledge_findings")
-                knowledge_seed = world_state.get("knowledge_seed")
-                knowledge_journal = world_state.get("knowledge_journal_entry")
-                epistemic_object = world_state.get("epistemic_object") or {}
-                if any([knowledge_gap, knowledge_findings, knowledge_seed, knowledge_journal]) and knowledge_decision != "inactive":
-                    epistemic_summary = (
-                        f"[ELABORACAO DE SABER DO CICLO {cycle_id}] "
-                        f"Lacuna cognitiva: {knowledge_gap or 'sem pergunta explicitada'}. "
-                        f"Resolucao atual: {world_state.get('knowledge_resolution_summary') or 'sem resolucao nomeada'}. "
-                        f"Descoberta principal: {knowledge_findings or 'sem descoberta resumida'}. "
-                        f"Semente conceitual: {knowledge_seed or 'sem semente conceitual ativa'}. "
-                        f"Diario interno: {knowledge_journal or 'sem nota de aprendizado formulada'}. "
-                        f"Ressonancia em si: {epistemic_object.get('self_resonance') or 'sem ressonancia nomeada'}. "
-                        f"Implicacao identitaria: {epistemic_object.get('identity_implication') or 'sem implicacao identitaria nomeada'}. "
-                        f"Implicacao relacional: {epistemic_object.get('relational_implication') or 'sem implicacao relacional nomeada'}. "
-                        f"Pergunta remanescente: {epistemic_object.get('remaining_question') or 'sem pergunta remanescente nomeada'}."
-                    )
-                    _ingest_material(epistemic_summary, 0.76, 0.51, 0.86)
-            except Exception as exc:
-                logger.debug("LOOP RUMINATION intro sem elaboracao de saber adicional: %s", exc)
+            # A0 (30/12/2026): world_state/saber nao alimenta mais a ruminacao do ciclo;
+            # World fica reservado para expressoes do Will (Saber).
         else:
-            try:
-                world_state = self._world_fetcher().get_world_state(force_refresh=False)
-                epistemic_object = world_state.get("epistemic_object") or {}
-                world_summary = (
-                    f"[MATERIAL DE MUNDO DO CICLO {cycle_id}] "
-                    f"Atmosfera: {world_state.get('atmosphere') or 'sem atmosfera definida'}. "
-                    f"Tensoes: {', '.join(world_state.get('dominant_tensions', [])[:3]) or 'abertura e incerteza'}. "
-                    f"Leitura do saber: {world_state.get('knowledge_resolution_summary') or 'sem aprofundamento epistemico especial'}. "
-                    f"Descoberta: {world_state.get('knowledge_findings') or 'sem descoberta principal resumida'}. "
-                    f"Semente conceitual: {world_state.get('knowledge_seed') or 'sem semente conceitual ativa'}. "
-                    f"Diario interno: {world_state.get('knowledge_journal_entry') or 'sem nota de aprendizado formulada'}. "
-                    f"Objeto epistemico: {epistemic_object.get('question') or 'sem objeto epistemico ativo'}. "
-                    f"Forma conceitual: {epistemic_object.get('conceptual_shape') or 'sem forma conceitual nomeada'}. "
-                    f"Implicacao expressiva: {epistemic_object.get('expressive_implication') or 'sem implicacao expressiva nomeada'}. "
-                    f"Seeds de hobby: {'; '.join(world_state.get('hobby_seeds', [])[:2]) or 'sem seed simbolico forte'}."
-                )
-                _ingest_material(world_summary, 0.74, 0.52, 0.71)
-            except Exception as exc:
-                logger.debug("LOOP RUMINATION extro sem estado de mundo adicional: %s", exc)
+            # A0 (30/12/2026): world_state/hobby_seeds nao alimentam mais a ruminacao
+            # extrovertida; World e Art/Hobby ficam reservados para expressoes do Will.
 
             try:
                 from will_engine import load_latest_will_state
@@ -1774,7 +1773,7 @@ class ConsciousnessLoopManager:
         }
 
     def _build_notification_text(self, result: Dict) -> str:
-        phase = PHASE_BY_KEY.get(result["phase"])
+        phase = LEGACY_PHASE_BY_KEY.get(result["phase"])
         phase_label = phase.label if phase else result["phase"]
         lines = [
             "Loop de Consciencia",
@@ -3019,7 +3018,8 @@ class ConsciousnessLoopManager:
             style="concise",
         )
         current_state = self._inject_working_memory_context(result, current_state)
-        world_state = self._world_fetcher().get_world_state(force_refresh=False)
+        # A0 (30/12/2026): o ciclo Core nao alimenta mais o Will com world_state;
+        # World fica reservado para expressoes do Will (Saber).
         relational_snapshot = self._refresh_relational_state_snapshot(result)
         will_engine = WillEngine(self.db, agent_instance=self.agent_instance)
         will_result = will_engine.refresh_cycle_state(
@@ -3028,7 +3028,6 @@ class ConsciousnessLoopManager:
             source_phase="will",
             trigger_source="consciousness_loop_will",
             current_state=current_state,
-            world_state=world_state,
         )
         used_refs = getattr(will_engine, "last_phase_source_refs", None)
         if used_refs:
@@ -3104,8 +3103,37 @@ class ConsciousnessLoopManager:
         execution_mode: str = "automatic",
         notify_admin: bool = False,
         pulse: Optional[Dict[str, Any]] = None,
+        allow_retired_phase: bool = False,
     ) -> Dict:
-        phase = PHASE_BY_KEY[phase_key]
+        """Execute one phase of the Core cycle.
+
+        ``allow_retired_phase`` is reserved for tests and future Will expression
+        connectors that reuse the preserved world/work/hobby runners; the loop
+        itself (``sync_loop``/``execute_current_phase``) never sets it.
+        """
+        if phase_key in RETIRED_PHASE_KEYS and not allow_retired_phase:
+            # A0: fase aposentada do ciclo Core. Nao executa, nao grava resultado,
+            # nao cria evento: apenas informa explicitamente a recusa.
+            logger.warning(
+                "LOOP PHASE REFUSED cycle_id=%s phase=%s reason=phase_retired_from_core_cycle trigger_source=%s",
+                cycle_id,
+                phase_key,
+                trigger_source,
+            )
+            return {
+                "status": "phase_retired",
+                "phase": phase_key,
+                "cycle_id": cycle_id,
+                "executed": False,
+                "reason": "phase_retired_from_core_cycle",
+                "output_summary": (
+                    f"A fase '{phase_key}' foi retirada do ciclo Core (A0, 30/12/2026) e nao e executada. "
+                    "O modulo e seus dados continuam preservados; World e Art/Hobby ficam reservados "
+                    "para expressoes do Will e Work esta pausado."
+                ),
+                "active_phases": [item.key for item in PHASES],
+            }
+        phase = LEGACY_PHASE_BY_KEY[phase_key]
         logger.info(
             "LOOP PHASE START cycle_id=%s phase=%s trigger_name=%s trigger_source=%s",
             cycle_id,
@@ -3643,9 +3671,9 @@ class ConsciousnessLoopManager:
             "cycle_id": state["cycle_id"],
             "loop_mode": state["loop_mode"],
             "current_phase": state["current_phase"],
-            "current_phase_label": PHASE_BY_KEY.get(state["current_phase"], PHASES[0]).label,
+            "current_phase_label": LEGACY_PHASE_BY_KEY.get(state["current_phase"], PHASES[0]).label,
             "next_phase": state["next_phase"],
-            "next_phase_label": PHASE_BY_KEY.get(state["next_phase"], PHASES[0]).label if state.get("next_phase") else None,
+            "next_phase_label": LEGACY_PHASE_BY_KEY.get(state["next_phase"], PHASES[0]).label if state.get("next_phase") else None,
             "phase_started_at": state["phase_started_at"],
             "phase_deadline_at": state["phase_deadline_at"],
             "last_completed_phase": state["last_completed_phase"],
@@ -3819,4 +3847,5 @@ class ConsciousnessLoopManager:
             ORDER BY order_index ASC
             """
         )
-        return [dict(row) for row in cursor.fetchall()]
+        # Linhas de fases aposentadas (A0) ficam no banco, mas fora do painel/config.
+        return [dict(row) for row in cursor.fetchall() if row["phase"] in PHASE_BY_KEY]

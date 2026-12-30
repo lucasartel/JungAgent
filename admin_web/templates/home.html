@@ -698,15 +698,15 @@
         <article class="card"><span class="card-num">[01.4]</span><div class="card-title">Bounded initiative</div><p class="card-copy">Proactivity is separate from memory exchange. A proposal does not grant permission to send messages or take external action.</p></article>
     </div>
     <h2 id="architecture">02 / Architecture &amp; evidence</h2>
-    <p>The existing JungAgent application explores persistent memory, rumination, identity, symbolic dreams and an eight-phase daily cycle. The middleware direction draws on that research while treating each capability as available only when supported by its own evidence.</p>
+    <p>The existing JungAgent application explores persistent memory, rumination, identity, symbolic dreams and a five-phase daily cycle. The middleware direction draws on that research while treating each capability as available only when supported by its own evidence.</p>
     <div class="grid-2x2">
         <article class="card"><div class="card-title">Evidence and revision</div><p class="card-copy">Source anchors, scoped retrieval and correction aim to make continuity inspectable and distinguish records from interpretation.</p></article>
         <article class="card"><div class="card-title">Relationships and boundaries</div><p class="card-copy">Instances and relationships require explicit scope and consent. Isolation is a design and testing goal, not an unconditional claim of zero leakage.</p></article>
     </div>
         <!-- The Circadian Loop Diagram -->
-        <h2 id="metabolism">03 / The Circadian Metabolism (8 Phases)</h2>
+        <h2 id="metabolism">03 / The Circadian Metabolism (5 Phases)</h2>
         <p style="max-width: 64ch; margin-bottom: 24px; color: var(--text);">
-            The existing JungAgent application organizes its internal day into eight phases. Pulses can provide a sequence of observations within a phase; availability in a particular middleware integration must be verified.
+            The existing JungAgent application organizes its internal day into five core phases. Pulses can provide a sequence of observations within a phase; availability in a particular middleware integration must be verified.
         </p>
 
         <div class="diagram-container">
@@ -721,33 +721,21 @@
                 <text x="50" y="105" text-anchor="middle" fill="#C084FC" font-family="monospace" font-size="10">01.DREAM</text>
 
                 <!-- 2. Identity -->
-                <circle cx="144" cy="70" r="12" fill="#131722" stroke="rgba(148, 163, 184, 0.4)" stroke-width="1.5"/>
-                <text x="144" y="105" text-anchor="middle" fill="#64748B" font-family="monospace" font-size="10">02.IDENT</text>
+                <circle cx="215" cy="70" r="12" fill="#131722" stroke="rgba(148, 163, 184, 0.4)" stroke-width="1.5"/>
+                <text x="215" y="105" text-anchor="middle" fill="#64748B" font-family="monospace" font-size="10">02.IDENT</text>
 
                 <!-- 3. Rumination Intro -->
-                <circle cx="238" cy="70" r="12" fill="#131722" stroke="#C084FC" stroke-width="1.5"/>
-                <text x="238" y="105" text-anchor="middle" fill="#C084FC" font-family="monospace" font-size="10">03.RUMIN.I</text>
+                <circle cx="380" cy="70" r="12" fill="#131722" stroke="#C084FC" stroke-width="1.5"/>
+                <text x="380" y="105" text-anchor="middle" fill="#C084FC" font-family="monospace" font-size="10">03.RUMIN.I</text>
 
-                <!-- 4. World -->
-                <circle cx="332" cy="70" r="12" fill="#131722" stroke="#38BDF8" stroke-width="1.5"/>
-                <text x="332" y="105" text-anchor="middle" fill="#38BDF8" font-family="monospace" font-size="10">04.WORLD</text>
+                <!-- 4. Rumination Extro -->
+                <circle cx="545" cy="70" r="12" fill="#131722" stroke="#C084FC" stroke-width="1.5"/>
+                <text x="545" y="105" text-anchor="middle" fill="#C084FC" font-family="monospace" font-size="10">04.RUMIN.II</text>
 
-                <!-- 5. Work -->
-                <circle cx="426" cy="70" r="12" fill="#131722" stroke="rgba(148, 163, 184, 0.4)" stroke-width="1.5"/>
-                <text x="426" y="105" text-anchor="middle" fill="#64748B" font-family="monospace" font-size="10">05.WORK</text>
-
-                <!-- 6. Art / Hobby -->
-                <circle cx="520" cy="70" r="12" fill="#131722" stroke="#F97316" stroke-width="1.5"/>
-                <text x="520" y="105" text-anchor="middle" fill="#F97316" font-family="monospace" font-size="10">06.ART</text>
-
-                <!-- 7. Rumination Extro -->
-                <circle cx="614" cy="70" r="12" fill="#131722" stroke="#C084FC" stroke-width="1.5"/>
-                <text x="614" y="105" text-anchor="middle" fill="#C084FC" font-family="monospace" font-size="10">07.RUMIN.II</text>
-
-                <!-- 8. Will -->
+                <!-- 5. Will -->
                 <circle cx="710" cy="70" r="14" fill="#131722" stroke="#F97316" stroke-width="2"/>
                 <circle cx="710" cy="70" r="4" fill="#F97316"/>
-                <text x="710" y="105" text-anchor="middle" fill="#F97316" font-family="monospace" font-size="10">08.WILL</text>
+                <text x="710" y="105" text-anchor="middle" fill="#F97316" font-family="monospace" font-size="10">05.WILL</text>
             </svg>
             <div class="diagram-caption">
                 <span>&bull; Night-to-Day trajectory with Working Memory broadcasting between adjacent phases</span>
@@ -762,21 +750,24 @@
                 <div class="loop-node-desc">Symbolic narrative formation from psychic residue; core self-model consolidation and contradictions update.</div>
             </div>
             <div class="loop-node">
-                <span class="loop-node-idx">PHASE 03 / 04</span>
-                <div class="loop-node-title">Rumination & World</div>
-                <div class="loop-node-desc">Crystallization of conversation fragments into dialectic tensions; situated world perception through web queries.</div>
+                <span class="loop-node-idx">PHASE 03</span>
+                <div class="loop-node-title">Rumination (I)</div>
+                <div class="loop-node-desc">Crystallization of conversation fragments and dream residue into dialectic tensions during the day.</div>
             </div>
             <div class="loop-node">
-                <span class="loop-node-idx">PHASE 05 / 06</span>
-                <div class="loop-node-title">Work & Art / Hobby</div>
-                <div class="loop-node-desc">Epistemic book reading (Spinoza, Bergson) and symbolic creation (textual artifacts or aesthetic expressions).</div>
+                <span class="loop-node-idx">PHASE 04</span>
+                <div class="loop-node-title">Rumination (II)</div>
+                <div class="loop-node-desc">Evening synthesis of remaining tensions, together with the latest will state.</div>
             </div>
             <div class="loop-node">
-                <span class="loop-node-idx">PHASE 07 / 08</span>
-                <div class="loop-node-title">Evening & Will Arbitrage</div>
-                <div class="loop-node-desc">Final synthesis of remaining tensions; calculation of drive pressures and proposals for initiative, subject to permissions and consent.</div>
+                <span class="loop-node-idx">PHASE 05</span>
+                <div class="loop-node-title">Will Arbitrage</div>
+                <div class="loop-node-desc">Calculation of drive pressures and proposals for initiative, subject to permissions and consent.</div>
             </div>
         </div>
+        <p style="max-width: 64ch; margin: 24px 0; color: var(--text);">
+            World perception and Art / Hobby are no longer scheduled phases of the daily cycle, and Work is paused. They remain in the system as capabilities that the Will can use as expressions of knowing and expressing.
+        </p>
 
         <!-- Will Dynamics -->
         <h2 id="will">04 / Endogenous Will Dynamics</h2>
