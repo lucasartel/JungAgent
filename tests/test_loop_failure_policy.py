@@ -228,18 +228,18 @@ class TestPhasePulses:
         db = _LoopWorkingMemoryDB(loop_db.conn)
         manager = ConsciousnessLoopManager(db)
         tz = ZoneInfo("America/Sao_Paulo")
-        start = datetime(2026, 7, 2, 9, 0, tzinfo=tz)
-        deadline = datetime(2026, 7, 2, 15, 0, tzinfo=tz)
+        start = datetime(2026, 7, 2, 3, 0, tzinfo=tz)
+        deadline = datetime(2026, 7, 2, 19, 0, tzinfo=tz)
         rows = manager._ensure_phase_pulse_agenda(
             cycle_id="2026-07-02",
-            phase=PHASE_BY_KEY["work"],
+            phase=PHASE_BY_KEY["rumination_intro"],
             phase_started_at=start,
             phase_deadline_at=deadline,
         )
-        monkeypatch.setattr(manager, "_run_work_phase", lambda result: result)
+        monkeypatch.setattr(manager, "_run_rumination_phase", lambda result, mode: result)
 
         result = manager.execute_phase(
-            "work",
+            "rumination_intro",
             "2026-07-02",
             trigger_source="pytest",
             execution_mode="automatic",
@@ -558,9 +558,6 @@ EXPECTED_PHASE_KEYS_IN_ORDER = [
     "dream",
     "identity",
     "rumination_intro",
-    "world",
-    "work",
-    "hobby",
     "rumination_extro",
     "will",
 ]
@@ -568,7 +565,7 @@ EXPECTED_PHASE_KEYS_IN_ORDER = [
 
 class TestPhasesStructure:
     def test_phases_count(self):
-        assert len(PHASES) == 8
+        assert len(PHASES) == 5
 
     def test_phase_keys_unique(self):
         keys = [p.key for p in PHASES]
@@ -644,17 +641,17 @@ class TestWorkingMemoryObservation:
         engine = WorkingMemoryEngine(db, agent_instance=manager.agent_instance)
         engine.remember_focus(
             cycle_id="2026-06-29-test",
-            phase="world",
-            title="Foco de mundo",
-            summary="Material ativo que deve chegar ao Work.",
+            phase="identity",
+            title="Foco identitario",
+            summary="Material ativo que deve chegar a ruminacao.",
             source_refs=["loop#77"],
             priority=0.8,
         )
-        inbox_id = engine.broadcast(cycle_id="2026-06-29-test", from_phase="world", to_phase="work")
-        monkeypatch.setattr(manager, "_run_work_phase", lambda result: result)
+        inbox_id = engine.broadcast(cycle_id="2026-06-29-test", from_phase="identity", to_phase="rumination_intro")
+        monkeypatch.setattr(manager, "_run_rumination_phase", lambda result, mode: result)
 
         result = manager.execute_phase(
-            "work",
+            "rumination_intro",
             "2026-06-29-test",
             trigger_source="pytest",
             execution_mode="manual",
@@ -663,20 +660,20 @@ class TestWorkingMemoryObservation:
         candidates = db.list_working_memory_items(
             agent_instance=manager.agent_instance,
             status="active",
-            item_type="candidate",
+            item_type="fringe",
         )
 
         assert result["status"] == "success"
         assert candidates
         assert candidates[0]["cycle_id"] == "2026-06-29-test"
-        assert candidates[0]["phase"] == "work"
+        assert candidates[0]["phase"] == "rumination_intro"
         assert candidates[0]["source_refs"][0].startswith("loop#")
-        assert result["metrics"]["working_memory_candidate_id"] == candidates[0]["id"]
+        assert result["metrics"]["working_memory_item_id"] == candidates[0]["id"]
         assert result["metrics"]["working_memory_inbox_id"] == inbox_id
-        assert result["raw_result"]["working_memory_inbox"]["from_phase"] == "world"
+        assert result["raw_result"]["working_memory_inbox"]["from_phase"] == "identity"
         assert result["metrics"]["working_memory_broadcast_id"] > inbox_id
-        assert result["raw_result"]["working_memory_broadcast"]["from_phase"] == "work"
-        assert result["raw_result"]["working_memory_broadcast"]["to_phase"] == "hobby"
+        assert result["raw_result"]["working_memory_broadcast"]["from_phase"] == "rumination_intro"
+        assert result["raw_result"]["working_memory_broadcast"]["to_phase"] == "rumination_extro"
 
 
 class TestRelationalStateLoopClosure:

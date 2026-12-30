@@ -126,16 +126,17 @@ The admin area includes visual inspection views (`admin_web/routes/research_lab_
 
 ## The daily cycle
 
-The daily cycle (`consciousness_loop.py`) schedules phases across 24 hours, including:
+The daily cycle (`consciousness_loop.py`) schedules five Core phases across 24 hours, with no gaps or overlaps:
 
 | Window | Key | Phase | Behavior |
 |---|---|---|---|
 | `00:00–02:00` | `dream` | Dream | Runs `DreamEngine` on recent material. |
 | `02:00–03:00` | `identity` | Identity | Consolidates identity records from stored interactions and pending experiences. |
-| `03:00–06:00` | `rumination_intro` | Rumination (I) | Runs introverted rumination over fragments, tensions, and insights. |
-| `06:00–09:00` | `world` | World Consciousness | Refreshes external world state and continuity of tracked themes. |
+| `03:00–19:00` | `rumination_intro` | Rumination (I) | Runs introverted rumination over fragments, tensions, and insights. |
 | `19:00–22:00` | `rumination_extro` | Rumination (II) | Runs extroverted rumination collecting material from the day. |
 | `22:00–24:00` | `will` | Will | Updates the three will drives and goal threads. |
+
+**Retired from the automatic cycle (A0, 2026-12-30):** `world`, `work` and `hobby` are no longer scheduled or executed by the cycle, and `execute_phase()` refuses them explicitly. Nothing is deleted: `work/` stays paused, while `world_consciousness.py` and `hobby_art_engine.py` (with their tables, admin routes and history) are reserved as future expression connectors of the Will (World under *Saber*, Art/Hobby under *Expressar*). The Core cycle no longer feeds world state or hobby seeds into rumination or the will payload. The MCP tools `cycle.status` and `cycle.retrieve` expose four phases (`identity`, `rumination_intro`, `rumination_extro`, `will`); historical rows of retired phases are ignored.
 
 Cycle execution mechanics:
 

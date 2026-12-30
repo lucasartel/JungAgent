@@ -3,10 +3,14 @@
 The will producer reads many sources. Only conversations and rumination
 (insights and the fragments behind active tensions) carry a stored lineage the
 reader can verify. Every other consumed input (dream, instance-wide
-meta-consciousness, hobby, world cache, pressure, relational state, message
-signals, the current state or message) is listed as untracked, and a state
+meta-consciousness, pressure, relational state, message signals, the current
+state or message, and a world state only when a caller passes one explicitly)
+is listed as untracked, and a state
 that consumed any of them is never marked complete. Nothing is inferred
 retroactively: rows written before this record existed carry none.
+
+Since A0 (30/12/2026) the Core cycle no longer feeds the world cache or hobby
+artifacts into the will payload; both stay reserved for future Will expressions.
 """
 from __future__ import annotations
 

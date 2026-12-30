@@ -36,7 +36,7 @@ def test_normal_phase_integrates_once_and_records_queue(loop_db):
     assert counts(db) == [1, 1, 1]
     queue = db.conn.execute("SELECT * FROM consciousness_loop_post_commit_effects WHERE phase_result_id = ?", (result_id,)).fetchone()
     assert queue["integration_at"]
-    assert first["raw_result"]["working_memory_broadcast"]["to_phase"] == "hobby"
+    assert first["raw_result"]["working_memory_broadcast"]["to_phase"] == "rumination_intro"  # legacy work row: next active phase
 
 
 @pytest.mark.parametrize("table,operation", [
@@ -77,7 +77,8 @@ def test_execute_phase_uses_post_commit_queue(loop_db, monkeypatch):
     db = _LoopWorkingMemoryDB(loop_db.conn)
     manager = ConsciousnessLoopManager(db)
     monkeypatch.setattr(manager, "_run_work_phase", lambda result: result)
-    result = manager.execute_phase("work", "2026-09-07", trigger_source="pytest", execution_mode="manual")
+    result = manager.execute_phase("work", "2026-09-07", trigger_source="pytest", execution_mode="manual",
+                                 allow_retired_phase=True)
     queue = db.conn.execute("SELECT * FROM consciousness_loop_post_commit_effects").fetchone()
     assert result["metrics"]["working_memory_item_id"]
     assert queue["integration_at"]

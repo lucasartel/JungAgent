@@ -158,7 +158,6 @@ def test_legacy_rows_without_lineage_proof_are_withheld(tmp_path, monkeypatch):
 @pytest.mark.parametrize("flag,patch", [
     ("dream", ("_latest_dream", {"id": 1, "symbolic_theme": "t", "extracted_insight": "i"})),
     ("meta_consciousness", ("_latest_meta_consciousness", {"id": 1, "insight": "x"})),
-    ("hobby", ("_latest_hobby", {"id": 1, "title": "x"})),
 ])
 def test_untracked_inputs_make_the_lineage_incomplete_and_the_state_withheld(
         tmp_path, monkeypatch, flag, patch):

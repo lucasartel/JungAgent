@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import _create_loop_schema
-from consciousness_loop import ConsciousnessLoopManager, PHASE_BY_KEY
+from consciousness_loop import ConsciousnessLoopManager, LEGACY_PHASE_BY_KEY as PHASE_BY_KEY
 from engines.will_delivery_receipt import bind_event
 from engines.will_phase_arbitration import WillPhaseArbitration
 from engines.will_phase_evidence import validate_evidence, world_evidence
@@ -254,7 +254,7 @@ def test_real_loop_preserves_world_content_inbox_and_broadcast(context, monkeypa
     manager = context.manager
     monkeypatch.setattr(manager, "_run_world_phase", lambda _: pytest.fail("must reuse completed work"))
     monkeypatch.setattr(manager, "_read_working_memory_inbox", lambda *args: reads.append(args))
-    result = manager.execute_phase("world", CYCLE, pulse=p)
+    result = manager.execute_phase("world", CYCLE, pulse=p, allow_retired_phase=True)
     assert result["status"] == "satisfied_by_will"
     assert result["metrics"]["phase_placeholder"] == 0
     assert result["metrics"]["artifacts_created_count"] == 1
@@ -263,7 +263,7 @@ def test_real_loop_preserves_world_content_inbox_and_broadcast(context, monkeypa
     assert result["raw_result"]["working_memory_broadcast"]["from_phase"] == "world"
     assert context.db.conn.execute("SELECT COUNT(*) FROM working_memory_broadcasts").fetchone()[0] == 1
     assert result["artifacts_created"][0]["artifact_table"] == "will_expression_receipts"
-    replay = manager.execute_phase("world", CYCLE, pulse=p)
+    replay = manager.execute_phase("world", CYCLE, pulse=p, allow_retired_phase=True)
     assert replay["output_summary"] == result["output_summary"]
     assert len(reads) == 1
     assert context.db.conn.execute("SELECT COUNT(*) FROM working_memory_broadcasts").fetchone()[0] == 1
@@ -283,7 +283,7 @@ def test_real_loop_runs_normally_when_evidence_is_absent(context, monkeypatch):
     monkeypatch.setattr(context.manager, "_read_working_memory_inbox", lambda *args: None)
     monkeypatch.setattr(context.manager, "_observe_phase_for_working_memory", lambda *args: None)
     monkeypatch.setattr(context.manager, "_broadcast_working_memory_to_next_phase", lambda *args: None)
-    assert context.manager.execute_phase("world", CYCLE, pulse=p)["status"] == "success"
+    assert context.manager.execute_phase("world", CYCLE, pulse=p, allow_retired_phase=True)["status"] == "success"
     assert calls == [True]
 
 

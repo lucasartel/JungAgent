@@ -22,7 +22,7 @@ DEFAULT_CYCLES = 3
 MAX_CYCLES = 10
 MAX_SCAN_ROWS = 500
 STATE_PHASES = ("identity", "will")
-ELABORATION_PHASES = ("rumination_intro", "rumination_extro", "work")
+ELABORATION_PHASES = ("rumination_intro", "rumination_extro")
 _REQUIRED = {"id", "cycle_id", "agent_instance", "phase", "status", "output_summary",
              "source_refs", "source_empty_reason", "source_owner_relation",
              "source_owner_participant", "source_refs_complete",
@@ -69,8 +69,10 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
             "FROM consciousness_loop_phase_results WHERE agent_instance=? "
             "AND source_owner_relation=? AND source_owner_participant=? "
             "AND phase != 'dream' AND cycle_id IS NOT NULL"
+            # Historical world/work/hobby rows (A0) must not consume the scan budget.
+            f" AND phase IN ({','.join('?' for _ in PHASES)})"
             + (" AND phase=?" if phase else "") + " ORDER BY id DESC LIMIT ?",
-            (agent_instance, relation_id, participant_user_id)
+            (agent_instance, relation_id, participant_user_id) + tuple(PHASES)
             + ((phase,) if phase else ()) + (MAX_SCAN_ROWS,),
         ).fetchall()
         grouped: Dict[str, Dict[str, Any]] = {}

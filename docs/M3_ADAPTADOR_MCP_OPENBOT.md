@@ -24,6 +24,18 @@ legadas ou incompletas não são reconstruídas e ficam retidas. Quando uma fase
 usa o cache de mundo sem linhagem verificável, sua existência também pode ser
 privada: o resultado não é divulgado e o estado visível permanece `not_run`.
 
+Ciclo Core em 5 fases (A0, 30/12/2026). O ciclo circadiano agora executa
+`dream`, `identity`, `rumination_intro`, `rumination_extro` e `will`. `world`,
+`work` e `hobby` saíram do agendamento: o Work está pausado e World e Art/Hobby
+ficam reservados como conectores de expressão do Will (Saber e Expressar), sem
+apagar módulos, tabelas, rotas admin nem histórico. O MCP expõe só as quatro
+fases visíveis (`identity`, `rumination_intro`, `rumination_extro`, `will`);
+linhas históricas de `world`, `work` e `hobby` são ignoradas por `cycle.status`
+e `cycle.retrieve`, e filtrar por uma fase aposentada devolve
+`invalid_arguments`. O Will deixou de receber hobby e cache global de mundo como
+entradas automáticas; a ruminação não recebe mais material de mundo nem
+sementes de hobby.
+
 O evento mais recente da fase, com titularidade da Relation chamadora, decide o
 estado; um evento anterior nunca é apresentado como atual. O produtor real grava
 a titularidade (Relation e participante-alvo do ciclo, quando verificáveis) em
@@ -98,7 +110,7 @@ Linhagem comprovada (fail-closed). O produtor (`will_engine.py`, via
 `source_lineage` com `version=1`, as referências realmente consumidas
 (conversas da Relation, `rumination_insight#id` e os `rumination_fragment#id`
 dos polos das tensões ativas), `source_refs_complete` e `untracked_inputs`.
-Toda entrada que o produtor não sabe rastrear (sonho, metaconsciência, hobby,
+Toda entrada que o produtor não sabe rastrear (sonho, metaconsciência,
 mundo, pressão, estado relacional, sinais de mensagem, estado corrente e
 mensagem atual) é declarada em `untracked_inputs` e torna a linhagem
 incompleta. O leitor (`engines/will_state_read.py`) só expõe uma linha com
@@ -122,8 +134,10 @@ um registro explícito de objeção o justificaria, e nenhuma fonte o fornece.
 Um estado retido nunca é "atravessado" na comparação.
 
 Limitação conhecida: por ser conservador, a maioria dos estados de vontade
-gerados em produção ficará retida até que metaconsciência, hobby, mundo,
-pressão, estado relacional e sinais passem a registrar linhagem verificável. O
+gerados em produção ficará retida até que metaconsciência, pressão, estado
+relacional e sinais passem a registrar linhagem verificável (hobby e mundo
+deixaram de ser entradas automáticas do Will no A0, mas continuam declarados em
+`untracked_inputs` quando fornecidos explicitamente). O
 caminho limpo hoje é a vontade gerada somente a partir de conversas da Relation
 (e ruminação derivada delas). Os produtores legados em `consciousness_loop.py`
 não foram instrumentados neste corte.

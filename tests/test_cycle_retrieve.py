@@ -47,9 +47,11 @@ def test_isolation_between_relations_and_instances(tmp_path):
     # Wrong participant, no owner and a foreign Relation's owner stamp stay invisible.
     _event(db, "c1", "world", relation, [ref], participant="bob")
     _event(db, "c1", "work", None, [ref])
-    _event(db, "c1", "hobby", bob_rel, [ref], participant="bob")
+    _event(db, "c1", "will", bob_rel, [ref], participant="bob")
+    # A0: historical rows of retired phases are ignored even when valid and owned.
+    _event(db, "c1", "hobby", bob_rel, [f"conversation#{bob_conv}"], participant="bob")
     db.conn.commit()
-    expected = {"alice": ({"identity"}, "alice only"), "bob": ({"identity", "hobby"}, "bob only"),
+    expected = {"alice": ({"identity"}, "alice only"), "bob": ({"identity", "will"}, "bob only"),
                 "carol": ({"identity"}, "carol only")}
     for name, client in (("alice", adapter), ("bob", bob), ("carol", carol)):
         result = client.call("cycle.retrieve")
@@ -57,8 +59,8 @@ def test_isolation_between_relations_and_instances(tmp_path):
         assert [cycle["cycle_id"] for cycle in result["cycles"]] == ["c1"]
         phases = result["cycles"][0]["phases"]
         assert (set(phases), phases["identity"]["summary"]) == expected[name]
-    # Bob's hobby ref belongs to Alice's conversation, so it is withheld, not shown.
-    assert bob.call("cycle.retrieve")["cycles"][0]["phases"]["hobby"] == {"state": "withheld"}
+    # Bob's will ref belongs to Alice's conversation, so it is withheld, not shown.
+    assert bob.call("cycle.retrieve")["cycles"][0]["phases"]["will"] == {"state": "withheld"}
     with pytest.raises(ValueError):
         adapter.call("cycle.retrieve", {"relation_id": bob_rel})
     with pytest.raises(ValueError, match="agent_instance_authentication_mismatch"):
@@ -87,12 +89,17 @@ def test_strict_mode_withholds_and_never_exposes_dream_or_partial_provenance(tmp
     db, relation, conversation, _, circuit, adapter, _ = _setup(tmp_path)
     ref = f"conversation#{conversation}"
     _rumination(db, relation)
-    _event(db, "c1", "identity", relation, [ref], summary="good")
-    _event(db, "c1", "world", relation, [ref], complete=0)
-    corrected = _event(db, "c1", "work", relation, [ref])
-    _event(db, "c1", "hobby", relation, [ref])
+    # Gates are exercised on the visible phases, one cycle each (newest cycle is c1).
+    _event(db, "c-partial", "identity", relation, [ref], complete=0)
+    corrected = _event(db, "c-corrected", "identity", relation, [ref])
+    _event(db, "c-private", "identity", relation, [ref])
     db.conn.execute("UPDATE consciousness_loop_phase_results SET source_privacy_uncertain=1 "
-                    "WHERE phase='hobby'")
+                    "WHERE cycle_id='c-private'")
+    # A0: valid historical rows of retired phases must be ignored, never listed.
+    _event(db, "c1", "world", relation, [ref])
+    _event(db, "c1", "work", relation, [ref])
+    _event(db, "c1", "hobby", relation, [ref])
+    _event(db, "c1", "identity", relation, [ref], summary="good")
     _event(db, "c1", "rumination_intro", relation, ["dream#1"], summary="dream text")
     _event(db, "c1", "rumination_extro", relation, ["rumination_insight#2"], summary="dreamed")
     _event(db, "c1", "will", relation, ["rumination_insight#1"], summary="conversation-derived")
@@ -101,12 +108,14 @@ def test_strict_mode_withholds_and_never_exposes_dream_or_partial_provenance(tmp
     adapter.call("correction.apply", {
         "idempotency_key": "k1", "action": "correction", "target_kind": "cycle_phase",
         "target_id": corrected, "reason": "synthetic", "source_refs": [ref]})
-    phases = adapter.call("cycle.retrieve")["cycles"][0]["phases"]
+    cycles = {c["cycle_id"]: c["phases"] for c in adapter.call("cycle.retrieve", {"limit": 10})["cycles"]}
+    phases = cycles["c1"]
     assert phases["identity"]["state"] == "available" and phases["identity"]["anchor_valid"] is True
     assert phases["will"]["state"] == "available"
-    assert phases["world"] == {"state": "withheld"}   # source_refs_complete != 1
-    assert phases["work"] == {"state": "withheld"}    # correction pending
-    assert phases["hobby"] == {"state": "withheld"}   # privacy uncertain
+    assert cycles["c-partial"]["identity"] == {"state": "withheld"}    # source_refs_complete != 1
+    assert cycles["c-corrected"]["identity"] == {"state": "withheld"}  # correction pending
+    assert cycles["c-private"]["identity"] == {"state": "withheld"}    # privacy uncertain
+    assert not {"world", "work", "hobby"} & set(phases)
     # Dreams and dream lineage are invisible: no phase entry, no metadata, no text.
     assert "rumination_intro" not in phases and "rumination_extro" not in phases
     assert "dream" not in phases
@@ -177,7 +186,10 @@ def test_zero_one_and_many_cycles_factual_comparison(tmp_path):
     assert adapter.call("cycle.retrieve", {"cycle_id": "unknown"})["cycles"] == []
     only = adapter.call("cycle.retrieve", {"phase": "identity"})
     assert all(set(c["phases"]) == {"identity"} for c in only["cycles"])
-    assert all(set(c["phases"]) == set() for c in adapter.call("cycle.retrieve", {"phase": "work"})["cycles"])
+    # A0: retired phases are no longer valid filters.
+    for retired in ("world", "work", "hobby"):
+        with pytest.raises(ValueError, match="invalid_arguments"):
+            adapter.call("cycle.retrieve", {"phase": retired})
 
 
 def test_unverified_side_is_indeterminate_never_regression_or_stability(tmp_path):

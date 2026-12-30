@@ -61,10 +61,10 @@ def test_real_writer_owner_can_read_result_and_other_relation_cannot(tmp_path):
     assert _phase_items(bob_adapter, bob_claims, phase_id) == []
     assert _state(bob_adapter, "identity") == {"state": "not_run"}
     # A source the owner cannot reach never authorizes the result.
-    other_id = _save(manager, "world", refs=[f"conversation#{bob_conversation}"], complete=1)
+    other_id = _save(manager, "identity", refs=[f"conversation#{bob_conversation}"], complete=1)
     assert _phase_items(adapter, claims, other_id) == []
-    assert _state(adapter, "world") == {"state": "withheld"}
-    assert _state(bob_adapter, "world") == {"state": "not_run"}
+    assert _state(adapter, "identity") == {"state": "withheld"}
+    assert _state(bob_adapter, "identity") == {"state": "not_run"}
 
 
 def test_real_writer_latest_execution_decides_the_state(tmp_path):
@@ -128,11 +128,11 @@ def test_indirect_dream_lineage_is_gated_before_a_phase_is_disclosed(tmp_path):
               "rumination_insight#3": False, "rumination_insight#4": False,
               "rumination_insight#5": False}
     for ref, readable in proven.items():
-        phase_id = _save(manager, "world", refs=[ref], complete=1)
+        phase_id = _save(manager, "identity", refs=[ref], complete=1)
         assert bool(_phase_items(adapter, claims, phase_id)) is readable, ref
         expected = ({"state": "available", "source_refs": [ref]} if readable
                     else {"state": "not_run"} if ref in dreamed else {"state": "withheld"})
-        assert _state(adapter, "world") == expected, ref
+        assert _state(adapter, "identity") == expected, ref
 
 
 def test_status_is_read_only_after_real_writes(tmp_path):
