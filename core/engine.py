@@ -16,6 +16,7 @@ from openai import OpenAI
 from core.config import Config
 from core.database import HybridDatabaseManager
 from core.models import ArchetypeInsight, ArchetypeConflict
+from engines.interiority_derived_guard import DERIVED_WILL, exclusion_clause
 from core.conflict_detector import ConflictDetector
 
 logger = logging.getLogger(__name__)
@@ -799,13 +800,20 @@ class JungianEngine:
                 params.append(relation_id)
             else:
                 clauses.append("scope_kind = 'global' AND relation_id IS NULL")
+        # Corte 0: will derived from a pending/retracted experience is withheld.
+        held_sql, held_params = exclusion_clause(
+            self.db,
+            agent_instance=str(getattr(self.db, "agent_instance", Config.AGENT_INSTANCE)),
+            kind=DERIVED_WILL,
+        )
+        params.extend(held_params)
         cursor = self.db.conn.cursor()
         cursor.execute(
             f"""
             SELECT dominant_will, secondary_will, constrained_will,
                    will_conflict, attention_bias_note, daily_text
             FROM agent_will_states
-            WHERE {' AND '.join(clauses)}
+            WHERE {' AND '.join(clauses)}{held_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,

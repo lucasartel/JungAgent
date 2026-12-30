@@ -358,6 +358,20 @@ def _row_to_will_state(row: Any) -> Dict[str, Any]:
     return data
 
 
+def _withhold_blocked_derived(conn: Any, scope: Dict[str, Any], state: Optional[Dict[str, Any]]):
+    """Drop a will state whose source experience has a pending/retracted correction."""
+    if not state:
+        return state
+    from engines.interiority_derived_guard import DERIVED_WILL, is_withheld
+
+    if is_withheld(
+        conn, agent_instance=str(scope.get("agent_instance") or ""),
+        kind=DERIVED_WILL, record_id=state.get("id"),
+    ):
+        return None
+    return state
+
+
 def _merge_pressure_state(base_state: Optional[Dict[str, Any]], pressure_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not base_state and not pressure_state:
         return None
@@ -436,6 +450,7 @@ def load_latest_will_state_from_sqlite(
         cursor.execute(query, tuple(params))
         row = cursor.fetchone()
         state = _row_to_will_state(row) if row else None
+        state = _withhold_blocked_derived(conn, scope, state)
         message_summary = _aggregate_message_signals(
             cursor,
             user_id=user_id,
@@ -508,6 +523,7 @@ def load_latest_will_state(
     cursor.execute(query, tuple(params))
     row = cursor.fetchone()
     state = _row_to_will_state(row) if row else None
+    state = _withhold_blocked_derived(db_manager.conn, scope, state)
     message_summary = _aggregate_message_signals(
         cursor,
         user_id=user_id,
@@ -734,6 +750,18 @@ class WillEngine:
             WHERE user_id = ?
         """
         params: List[Any] = [user_id]
+        from engines.interiority_derived_guard import DERIVED_META, exclusion_clause
+
+        # Derived text of a pending/retracted experience is never resent.
+        withheld_sql, withheld_params = exclusion_clause(
+            self.db,
+            agent_instance=resolve_instance(
+                agent_instance or getattr(self, "agent_instance", None)
+            ),
+            kind=DERIVED_META,
+        )
+        query += withheld_sql
+        params.extend(withheld_params)
         if "agent_instance" in table_columns(cursor, "agent_meta_consciousness"):
             # Mesma politica das conversas (C12g/M2): a leitura nunca mistura
             # leituras metaconscientes de outra instancia; NULL = migracao sem
@@ -937,6 +965,21 @@ class WillEngine:
             "recent_shift": (current_state or {}).get("recent_shift"),
             "working_memory_focus_context": (current_state or {}).get("working_memory_focus_context"),
         }
+        # Admitted experiences enter the model input only after a fail-closed
+        # re-check against the verified admin Relation of this exact scope.
+        # They have no verifiable lineage here, so they are declared untracked.
+        from engines.interiority_assimilation import (
+            CONSUMER_WILL,
+            PAYLOAD_KEY,
+            prepare_consumer,
+        )
+
+        self._assimilation = prepare_consumer(
+            self.db, agent_instance=str(scoped_instance or self.agent_instance),
+            user_id=user_id, consumer=CONSUMER_WILL, cycle_id=cycle_id,
+            current_state=current_state,
+            expected_relation_id=str(scoped_relation_id or ""),
+        )
         # Only conversations and rumination carry verifiable lineage; every
         # other consumed input is declared untracked (never inferred later).
         source_lineage = build_source_lineage(
@@ -955,12 +998,17 @@ class WillEngine:
                 "global_relation_signals": bool(global_relation_signal_summary),
                 "current_state": any(current_snapshot.values()),
                 "current_user_message": bool((current_user_message or "").strip()),
+                "interiority_experiences": bool(self._assimilation),
             },
         )
         # Persisted only; never part of the payload serialized into the LLM prompt.
         self._candidate_source_lineage = source_lineage
 
+        admitted_experiences = (
+            {PAYLOAD_KEY: self._assimilation.payload_items()} if self._assimilation else {}
+        )
         return {
+            **admitted_experiences,
             "will_scope": scope,
             "cycle_id": cycle_id,
             "source_phase": source_phase,
@@ -1279,6 +1327,11 @@ class WillEngine:
         return cursor.lastrowid
 
     def _generate_with_llm(self, payload: Dict[str, Any], source_phase: str) -> Dict[str, Any]:
+        from engines.interiority_assimilation import PAYLOAD_KEY, UNTRUSTED_RULE
+
+        tracker = getattr(self, "_assimilation", None)
+        # The rule appears only when experiences are actually in the payload.
+        experience_rule = "\n" + UNTRUSTED_RULE if payload.get(PAYLOAD_KEY) and tracker else ""
         prompt = f"""
 Voce e o modulo Will do JungAgent.
 Sua tarefa e formular o estado atual de tres vontades emuladas na linguagem:
@@ -1305,7 +1358,7 @@ REGRAS:
 - nao transforme vontade em tragedia metafisica por default
 - favoreca conflito produtivo, nao fatalismo
 - se um eixo estiver repetitivo demais, nomeie isso sem melodrama
-- o texto diario deve soar como leitura viva do organismo, nao como artigo
+- o texto diario deve soar como leitura viva do organismo, nao como artigo{experience_rule}
 
 Fase de origem: {source_phase}
 Material do ciclo:
@@ -1337,7 +1390,10 @@ Material do ciclo:
             base_prompt=prompt,
             temperature=0.45,
             max_tokens=2400,
-            llm_Point=get_llm_response,
+            llm_Point=(
+                tracker.wrap(get_llm_response)
+                if tracker and payload.get(PAYLOAD_KEY) else get_llm_response
+            ),
             validator=_validate_will_json,
             input_sufficient=input_sufficient,
             reasoning_effort="low",
@@ -1458,6 +1514,8 @@ Material do ciclo:
         # Lineage is produced by the payload builder; reset so a stale value
         # from an earlier run (or a custom builder) can never vouch for this one.
         self._candidate_source_lineage = None
+        # Same rule for assimilation: a stale tracker must never vouch for a run.
+        self._assimilation = None
         from engines.fallback_diagnostics import (
             classify_exception_reason,
             compute_table_fallback_telemetry,
@@ -1552,6 +1610,12 @@ Material do ciclo:
             source_summary["source_lineage"] = self._candidate_source_lineage
         source_summary["r3b_diagnostics"] = r3b_diagnostics
 
+        # Only a validated model answer (not the heuristic fallback) counts as
+        # processing; the link is written after the state is persisted.
+        llm_generated = status in {"generated", "preliminary_generated"}
+        tracker = getattr(self, "_assimilation", None)
+        if tracker and llm_generated:
+            tracker.mark_processed()
         state_id = self._save_state(
             user_id=user_id,
             cycle_id=cycle_id,
@@ -1562,6 +1626,8 @@ Material do ciclo:
             source_summary=source_summary,
             scope=scope,
         )
+        if tracker and llm_generated:
+            tracker.link_derived(f"will_state#{state_id}")
         saved = load_latest_will_state(
             self.db,
             user_id=user_id,

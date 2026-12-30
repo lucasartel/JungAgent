@@ -316,11 +316,17 @@ def test_meta_consciousness_fallback_recovery_and_probe_visibility(tmp_path, mon
     assert r2["r3b_diagnostics"]["recovery_reason"] == "recovered_after_fallback_streak:1"
 
     # Probe read-only (query_meta) expoe fallback_telemetry e estatuto epistemico
+    # Meta readings carry the Relation stamp (Corte 0), so the probe reads them
+    # with the relation scope, not the global one.
+    meta_relation = db.conn.execute(
+        "SELECT relation_id FROM agent_relations WHERE participant_user_id = ?",
+        (str(ADMIN_USER_ID),),
+    ).fetchone()["relation_id"]
     args = argparse.Namespace(
         user_id=str(ADMIN_USER_ID),
         agent_instance="jung_v1",
-        relation_id=None,
-        scope_kind="global",
+        relation_id=meta_relation,
+        scope_kind="relation",
         limit=10,
     )
     probe_out = query_meta(db.conn.cursor(), args)

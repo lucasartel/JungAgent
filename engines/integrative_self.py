@@ -5,6 +5,7 @@ import re
 from datetime import date
 from typing import Any, Dict, List, Optional
 
+from engines.interiority_derived_guard import DERIVED_WILL, exclusion_clause
 from instance_config import ADMIN_USER_ID
 
 READ_ONLY_INFLUENCE_MODE = "read_only"
@@ -243,8 +244,11 @@ class IntegrativeSelfModel:
         if self._table_exists("agent_will_states"):
             will_columns = self._table_columns("agent_will_states")
             if {"agent_instance", "relation_id", "scope_kind"}.issubset(will_columns):
+                held_sql, held_params = exclusion_clause(
+                    self.db, agent_instance=self.agent_instance, kind=DERIVED_WILL
+                )
                 row = cursor.execute(
-                """
+                f"""
                 SELECT id, cycle_id, dominant_will, secondary_will,
                        constrained_will, will_conflict, attention_bias_note,
                        created_at
@@ -253,11 +257,11 @@ class IntegrativeSelfModel:
                   AND (
                     (scope_kind = 'relation' AND relation_id = ?)
                     OR (scope_kind = 'global' AND relation_id IS NULL)
-                  )
+                  ){held_sql}
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1
                 """,
-                (self.agent_instance, user_id, relation_id),
+                (self.agent_instance, user_id, relation_id, *held_params),
                 ).fetchone()
             else:
                 # T2-26 (corte E): sem colunas de escopo nao ha como autorizar

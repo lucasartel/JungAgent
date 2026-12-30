@@ -1449,6 +1449,15 @@ class SchemaDatabaseMixin:
         except sqlite3.OperationalError:
             pass
 
+        # Corte 0: a leitura metaconsciente pode carregar texto derivado de
+        # experiencia MCP; o carimbo de Relation (aditivo, NULL legado) a
+        # torna alcancavel pelo expurgo por Relation.
+        try:
+            cursor.execute("ALTER TABLE agent_meta_consciousness ADD COLUMN relation_id TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
         # R1: extend work_projects with deadline, effort and progress tracking
         # so reading tasks (and any long-term project) can have explicit targets.
         for col_def in (

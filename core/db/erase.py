@@ -250,6 +250,18 @@ _ERASE_FIELDS: Dict[str, list] = {
         "relacionar_score",
         "expressar_score",
     ],
+    # Corte 0: a leitura metaconsciente pode carregar texto derivado de
+    # experiencia MCP; carimbada com relation_id (migracao aditiva), e
+    # alcancada pelo expurgo e pela verificacao de sobreviventes.
+    "agent_meta_consciousness": [
+        "dominant_form",
+        "emergent_shift",
+        "dominant_gravity",
+        "blind_spot",
+        "integration_note",
+        "internal_questions_json",
+        "source_summary_json",
+    ],
     "agent_will_pulse_events": [
         "winning_will",
         "decision_reason",

@@ -11,9 +11,14 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from engines.interiority_derived_guard import (
+    DERIVED_META,
+    exclusion_clause,
+)
 from instance_config import AGENT_INSTANCE
 from llm_providers import get_llm_response
 
@@ -306,34 +311,56 @@ class AgentMetaConsciousnessEngine:
         trigger_source: str,
         status: str,
     ) -> int:
-        self._query_scope(user_id).require_production()
+        scope = self._query_scope(user_id).require_production()
         cursor = self.db.conn.cursor()
+        columns = [
+            "user_id", "agent_instance", "cycle_id", "phase", "status",
+            "dominant_form", "emergent_shift", "dominant_gravity", "blind_spot",
+            "integration_note", "internal_questions_json", "source_summary_json",
+            "trigger_source",
+        ]
+        values: List[Any] = [
+            user_id,
+            self.agent_instance,
+            cycle_id,
+            "identity",
+            status,
+            data.get("dominant_form"),
+            data.get("emergent_shift"),
+            data.get("dominant_gravity"),
+            data.get("blind_spot"),
+            data.get("integration_note"),
+            json.dumps(data.get("internal_questions") or [], ensure_ascii=False),
+            json.dumps(source_summary or {}, ensure_ascii=False),
+            trigger_source,
+        ]
+        # The Relation stamp makes the reading reachable by erase_relation
+        # (it may carry text derived from an admitted experience).
+        if self._ensure_relation_column(cursor):
+            columns.append("relation_id")
+            values.append(scope.relation_id)
+        marks = ", ".join("?" for _ in columns)
         cursor.execute(
-            """
-            INSERT INTO agent_meta_consciousness (
-                user_id, agent_instance, cycle_id, phase, status,
-                dominant_form, emergent_shift, dominant_gravity, blind_spot,
-                integration_note, internal_questions_json, source_summary_json,
-                trigger_source
-            ) VALUES (?, ?, ?, 'identity', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                self.agent_instance,
-                cycle_id,
-                status,
-                data.get("dominant_form"),
-                data.get("emergent_shift"),
-                data.get("dominant_gravity"),
-                data.get("blind_spot"),
-                data.get("integration_note"),
-                json.dumps(data.get("internal_questions") or [], ensure_ascii=False),
-                json.dumps(source_summary or {}, ensure_ascii=False),
-                trigger_source,
-            ),
+            f"INSERT INTO agent_meta_consciousness ({', '.join(columns)}) "
+            f"VALUES ({marks})",
+            tuple(values),
         )
         self.db.conn.commit()
         return cursor.lastrowid
+
+    def _ensure_relation_column(self, cursor) -> bool:
+        """Additive, guarded migration for databases that predate the stamp."""
+        existing = {
+            row[1] for row in cursor.execute("PRAGMA table_info(agent_meta_consciousness)")
+        }
+        if "relation_id" in existing:
+            return True
+        try:
+            cursor.execute("ALTER TABLE agent_meta_consciousness ADD COLUMN relation_id TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+        return True
 
     def get_latest_reading(self, user_id: str, cycle_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         scope = self._query_scope(user_id)
@@ -345,6 +372,11 @@ class AgentMetaConsciousnessEngine:
             WHERE agent_instance = ? AND user_id = ?{clause}
         """
         params: List[Any] = [self.agent_instance, user_id, *clause_params]
+        withheld_sql, withheld_params = exclusion_clause(
+            self.db, agent_instance=self.agent_instance, kind=DERIVED_META
+        )
+        query += withheld_sql
+        params.extend(withheld_params)
         if cycle_id:
             query += " AND cycle_id = ?"
             params.append(cycle_id)
@@ -391,8 +423,25 @@ class AgentMetaConsciousnessEngine:
             resolve_active_provider_metadata,
         )
 
+        from engines.interiority_assimilation import (
+            CONSUMER_META,
+            PAYLOAD_KEY,
+            UNTRUSTED_RULE,
+            prepare_consumer,
+        )
+
         payload = self._build_source_payload(user_id, cycle_id, current_state)
         source_summary = dict(payload.get("source_summary") or {})
+        # Admitted experiences enter the real model input only after a
+        # fail-closed re-check; nothing is trusted from ``current_state``.
+        tracker = prepare_consumer(
+            self.db, agent_instance=self.agent_instance, user_id=user_id,
+            consumer=CONSUMER_META, cycle_id=cycle_id, current_state=current_state,
+        )
+        experience_rule = ""
+        if tracker:
+            payload[PAYLOAD_KEY] = tracker.payload_items()
+            experience_rule = "\n" + UNTRUSTED_RULE
 
         prompt = f"""
 Voce esta produzindo uma leitura metaconsciente do JungAgent.
@@ -405,7 +454,7 @@ Regras:
 - nao transforme isso em dashboard
 - nao dramatize
 - leia mudanca, gravidade, ponto cego e integracao
-- faca perguntas internas fecundas, nao instrucoes
+- faca perguntas internas fecundas, nao instrucoes{experience_rule}
 
 MATERIAL:
 {json.dumps(payload, ensure_ascii=False)}
@@ -437,7 +486,7 @@ Responda APENAS com JSON valido:
                 base_prompt=prompt,
                 temperature=0.35,
                 max_tokens=1800,
-                llm_Point=get_llm_response,
+                llm_Point=tracker.wrap(get_llm_response) if tracker else get_llm_response,
                 validator=_validate_meta_json,
                 input_sufficient=input_sufficient,
                 reasoning_effort="low",
@@ -505,6 +554,10 @@ Responda APENAS com JSON valido:
         r3b_diagnostics = {**(diag or {}), **telemetry}
         source_summary["r3b_diagnostics"] = r3b_diagnostics
 
+        # Only a validated model answer counts as processing; the heuristic
+        # fallback never read the experience.
+        if tracker and status == "generated":
+            tracker.mark_processed()
         reading_id = self._save_reading(
             user_id=user_id,
             cycle_id=cycle_id,
@@ -513,6 +566,8 @@ Responda APENAS com JSON valido:
             trigger_source=trigger_source,
             status=status,
         )
+        if tracker and status == "generated":
+            tracker.link_derived(f"meta_consciousness#{reading_id}")
         normalized.update(
             {
                 "id": reading_id,
