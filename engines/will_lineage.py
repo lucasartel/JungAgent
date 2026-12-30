@@ -75,3 +75,27 @@ def build_source_lineage(db: Any, *, conversation_refs: Iterable[str],
         "source_refs_complete": 1 if refs and not missing else 0,
         "untracked_inputs": sorted(missing),
     }
+
+
+EXPERIENCE_INPUT = "interiority_experiences"
+
+
+def with_experience_refs(lineage: Dict[str, Any], experience_refs: Iterable[str]) -> Dict[str, Any]:
+    """Return the lineage with MCP experiences recorded as ``experience#id`` refs.
+
+    Call only when every fed experience is proven (included in the prompt,
+    processed, owned and dream-free). The ``interiority_experiences`` input then
+    stops being untracked; any other untracked input keeps the state incomplete.
+    The lineage never reaches the model prompt: it is stored beside the state.
+    """
+    refs = list(dict.fromkeys(list(experience_refs) + list(lineage.get("source_refs") or [])))
+    missing = {name for name in lineage.get("untracked_inputs") or []
+               if name != EXPERIENCE_INPUT}
+    if len(refs) > MAX_LINEAGE_REFS:
+        refs = refs[:MAX_LINEAGE_REFS]
+        missing.add("lineage_truncated")
+    return {
+        "version": LINEAGE_VERSION, "source_refs": refs,
+        "source_refs_complete": 1 if refs and not missing else 0,
+        "untracked_inputs": sorted(missing),
+    }

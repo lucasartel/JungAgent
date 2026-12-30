@@ -16,6 +16,24 @@ from core.db.knowledge_question_anchors import verify_anchor_support
 # historicas dessas fases nunca aparecem aqui nem contam como falha ou atraso.
 _PHASES = ("identity", "rumination_intro", "rumination_extro", "will")
 _EMPTY_REASONS = frozenset({"no_world_hobby_seeds", "world_source_unavailable"})
+# Core phases that provably ran with no eligible material (A2).
+CORE_EMPTY_REASONS = frozenset({"no_eligible_material"})
+# Closed allowlist of retention reasons. A code is exposed ONLY for an event whose
+# ownership is already proven for the caller (matching owner Relation and
+# participant, no privacy uncertainty); any doubt about ownership stays a bare
+# ``withheld``/``not_run`` and other Relations or dream lineage are never named.
+RETENTION_REASONS = frozenset({
+    "unknown_provenance", "incomplete_provenance", "correction_withheld",
+    "anchor_unsupported",
+})
+
+
+def _withheld(code: str | None = None) -> dict:
+    if code is None:
+        return {"state": "withheld"}
+    if code not in RETENTION_REASONS:  # pragma: no cover - programming error guard
+        raise ValueError("unlisted retention reason")
+    return {"state": "withheld", "reason_code": code}
 _PHASE_STATUSES = frozenset({"success", "partial_success", "completed", "satisfied_by_will", "failed"})
 logger = logging.getLogger(__name__)
 
@@ -81,25 +99,36 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
         ).fetchone()
     except sqlite3.OperationalError as exc:
         logger.warning("cycle.status correction ledger unavailable: %s", exc)
-        return {"state": "withheld"}
-    if blocked or data["status"] not in _PHASE_STATUSES:
-        return {"state": "withheld"}
-    if data["source_refs_complete"] != 1 or data["source_privacy_uncertain"] not in (None, 0):
-        return {"state": "withheld"}
+        return _withheld()
+    if blocked:
+        return _withheld("correction_withheld")
+    if data["status"] not in _PHASE_STATUSES or data["source_privacy_uncertain"] not in (None, 0):
+        return _withheld()
+    if refs is None:
+        # Legacy rows: no recorded sources at all, so no proof either way.
+        return _withheld("unknown_provenance")
+    if data["source_refs_complete"] != 1:
+        return _withheld("incomplete_provenance")
     if refs == []:
         try:
             reason = json.loads(data["source_empty_reason"] or "null")
         except (TypeError, ValueError):
             reason = None
-        if (data["phase"] == "hobby" and isinstance(reason, dict) and set(reason) == {"code"}
-                and reason["code"] in _EMPTY_REASONS
-                and (reason["code"] != "world_source_unavailable" or failed)):
+        legacy_ok = (data["phase"] == "hobby" and isinstance(reason, dict)
+                     and set(reason) == {"code"} and reason["code"] in _EMPTY_REASONS
+                     and (reason["code"] != "world_source_unavailable" or failed))
+        core_ok = (data["phase"] in _PHASES and isinstance(reason, dict)
+                   and set(reason) == {"code"} and reason["code"] in CORE_EMPTY_REASONS
+                   and not failed)
+        if legacy_ok or core_ok:
             return {"state": "failed"} if failed else {"state": "empty", "reason": reason}
-        return {"state": "withheld"}
-    if (not isinstance(refs, list) or not refs
-            or phase_sources_may_include_private_dream(db, refs)
-            or set(normalize_source_refs(refs)) != set(refs)):
-        return {"state": "withheld"}
+        return _withheld("incomplete_provenance")
+    if not isinstance(refs, list) or set(normalize_source_refs(refs)) != set(refs):
+        return _withheld("incomplete_provenance")
+    if phase_sources_may_include_private_dream(
+            db, refs, agent_instance=agent_instance, relation_id=relation_id):
+        # A possible dream ancestor is never explained, not even by a code.
+        return _withheld()
     try:
         support = verify_anchor_support(
             db, refs, agent_instance=agent_instance, relation_id=relation_id,
@@ -107,9 +136,9 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
         )
     except sqlite3.OperationalError as exc:
         logger.warning("cycle.status anchor verification unavailable: %s", exc)
-        return {"state": "withheld"}
+        return _withheld()
     if not support.get("supported"):
-        return {"state": "withheld"}
+        return _withheld("anchor_unsupported")
     return {"state": "failed"} if failed else {"state": "available", "source_refs": refs}
 
 

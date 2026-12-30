@@ -168,10 +168,19 @@ def _advance(db, *, agent_instance: str, consumer: str, experience_id: int,
     # the derived artifact (see ``AssimilationTracker.link_derived``).
     with db_write(db):
         row = db.conn.execute(
-            "SELECT state FROM interiority_assimilation_events "
+            "SELECT state, derived_ref FROM interiority_assimilation_events "
             "WHERE experience_id=? AND agent_instance=? AND consumer=?",
             (experience_id, agent_instance, consumer)).fetchone()
         current = str(row["state"]) if row else STATE_ADMITTED
+        if current == STATE_LINKED and to_state == STATE_LINKED and row is not None:
+            # Compare-and-set: a concurrent run of the same consumer already linked
+            # this experience to ITS artifact. A second artifact must not pass as
+            # linked (it would stay unlinked); the refusal rolls its save back.
+            same = row["derived_ref"] == derived_ref
+            if not same:
+                logger.warning("assimilation link refused: experience#%s already linked "
+                               "for consumer %s", experience_id, consumer)
+            return same
         # A fresh attempt restarts at ``eligible`` (earlier evidence belonged to
         # an attempt that never reached a linked artifact); other moves are monotonic.
         restart = to_state == STATE_ELIGIBLE and current != STATE_LINKED
@@ -226,8 +235,13 @@ class AssimilationTracker:
         self.db, self.agent_instance, self.consumer = db, str(agent_instance), consumer
         self.cycle_id, self.items = cycle_id, items
         self._included: List[int] = []
-        for item in items:
-            self._step(item["id"], STATE_ELIGIBLE)
+        # Experiences that reached the prompt but whose inclusion was refused
+        # (a concurrent run of the same consumer moved them first).
+        self._refused: List[int] = []
+        # An experience another run of this consumer already advanced past
+        # ``eligible`` is not ours to feed: dropping it keeps it out of the
+        # prompt, so no artifact can carry it without a link.
+        self.items = [item for item in items if self._step(item["id"], STATE_ELIGIBLE)]
 
     def _step(self, eid: int, state: str, derived_ref: Optional[str] = None) -> bool:
         return _advance(self.db, agent_instance=self.agent_instance, consumer=self.consumer,
@@ -246,9 +260,13 @@ class AssimilationTracker:
             text = str(prompt)
             for item in self.items:
                 fragment = json.dumps(item["content"], ensure_ascii=False)[1:-1]
-                if item["ref"] in text and fragment in text and self._step(item["id"], STATE_INCLUDED):
+                if item["ref"] not in text or fragment not in text:
+                    continue
+                if self._step(item["id"], STATE_INCLUDED):
                     if item["id"] not in self._included:
                         self._included.append(item["id"])
+                elif item["id"] not in self._refused:
+                    self._refused.append(item["id"])
             return raw
         return _probe
 
@@ -266,6 +284,10 @@ class AssimilationTracker:
         back with it: derived text that carries an experience must never exist
         without the link that lets a retraction withhold it.
         """
+        if self._refused:
+            raise AssimilationLinkError(
+                f"experience#{self._refused[0]} reached the prompt without a recorded "
+                f"inclusion: {derived_ref} cannot be linked")
         for eid in self._included:
             if not self._step(eid, STATE_LINKED, derived_ref):
                 raise AssimilationLinkError(
@@ -284,8 +306,9 @@ def prepare_consumer(db, *, agent_instance: str, user_id: str, consumer: str,
         ids=ids, expected_relation_id=expected_relation_id)
     if not items:
         return None
-    return AssimilationTracker(db, agent_instance=agent_instance, consumer=consumer,
-                               cycle_id=cycle_id, items=items)
+    tracker = AssimilationTracker(db, agent_instance=agent_instance, consumer=consumer,
+                                  cycle_id=cycle_id, items=items)
+    return tracker if tracker.items else None
 
 
 def summarize_states(db, *, agent_instance: str, experience_ids: Iterable[int]) -> Dict[int, Dict[str, Any]]:

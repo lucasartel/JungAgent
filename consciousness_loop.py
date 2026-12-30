@@ -22,6 +22,9 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from payload_storage import sanitize_persisted_payload
+from engines.phase_provenance import (
+    declare_sources, finalize_phase_provenance, insight_retention, max_insight_id,
+)
 from instance_config import AGENT_INSTANCE, ADMIN_USER_ID
 
 logger = logging.getLogger(__name__)
@@ -949,6 +952,9 @@ class ConsciousnessLoopManager:
             # Ownership is the target of the run and holds even when it failed
             # or its sources are partial; it never implies provenance.
             self._bind_phase_owner(result)
+        # A2: completeness is decided here, from what the runner declared and
+        # what can be proven; it is never the default (see engines/phase_provenance).
+        finalize_phase_provenance(self.db, result, agent_instance=self.agent_instance)
         cursor = connection.cursor()
         phase_columns = {row[1] for row in cursor.execute(
             "PRAGMA table_info(consciousness_loop_phase_results)"
@@ -1637,9 +1643,10 @@ class ConsciousnessLoopManager:
         injected_fragments: List[int] = []
         injected_materials: List[str] = []
         used_source_refs: List[str] = []
+        untracked_inputs: List[str] = []
 
         def _ingest_material(summary: str, tension: float, affective: float, depth: float,
-                             source_ref: Optional[str] = None):
+                             source_ref: Optional[str] = None, label: str = "loop_material"):
             nonlocal synthetic_id
             synthetic_id -= 1
             if not summary.strip():
@@ -1663,6 +1670,8 @@ class ConsciousnessLoopManager:
             if fragment_ids:
                 injected_materials.append(summary[:160])
                 injected_fragments.extend(fragment_ids)
+                # Loop material has no verifiable lineage: it keeps the phase incomplete.
+                untracked_inputs.append(label)
                 if source_ref:
                     used_source_refs.append(source_ref)
 
@@ -1699,6 +1708,7 @@ class ConsciousnessLoopManager:
                     0.88,
                     0.91,
                     source_ref=f"dream#{dream_row['id']}",
+                    label="dream_material",
                 )
 
             try:
@@ -1728,7 +1738,8 @@ class ConsciousnessLoopManager:
                     f"Conflito das vontades: {will_conflict or 'sem conflito nomeado'}. "
                     f"Pressao psiquica: {pressure_summary or 'sem pressao destacada'}."
                 )
-                _ingest_material(identity_summary, 0.78, 0.64, 0.82)
+                _ingest_material(identity_summary, 0.78, 0.64, 0.82,
+                                 label="identity_state_material")
             except Exception as exc:
                 logger.debug("LOOP RUMINATION intro sem estado identitario adicional: %s", exc)
 
@@ -1763,6 +1774,7 @@ class ConsciousnessLoopManager:
                     0.72,
                     0.48,
                     0.79,
+                    label="will_material",
                 )
 
         return {
@@ -1770,6 +1782,7 @@ class ConsciousnessLoopManager:
             "fragment_count": len(injected_fragments),
             "material_samples": injected_materials[:3],
             "source_refs": used_source_refs,
+            "untracked_inputs": sorted(set(untracked_inputs)),
         }
 
     def _build_notification_text(self, result: Dict) -> str:
@@ -2402,6 +2415,9 @@ class ConsciousnessLoopManager:
         result["metrics"]["conversations_processed"] = consolidation_result.get("processed_count", 0)
         result["metrics"]["elements_extracted"] = consolidation_result.get("elements_total", 0)
         result["metrics"]["identity_extractions_delta"] = max(0, extractions_after - extractions_before)
+        # The meta-consciousness reading and the current mind state reach a model
+        # without a verifiable lineage: the identity phase is never complete.
+        declare_sources(result, untracked=("meta_consciousness", "current_mind_state"))
         result["metrics"]["meta_consciousness_generated"] = 1
         result["metrics"]["meta_consciousness_question_count"] = len(meta_reading.get("internal_questions") or [])
         result["metrics"]["will_seeded"] = 1
@@ -2827,6 +2843,8 @@ class ConsciousnessLoopManager:
         self._promote_from_placeholder(result)
         ruminator = RuminationEngine(self.db, agent_instance=self.agent_instance)
         ruminator._phase_source_refs = []
+        ruminator._phase_untracked = set()
+        insight_watermark = max_insight_id(self.db)
         before_stats = ruminator.get_stats(self.admin_user_id)
         bridge_metrics = {
             "tensions_to_contradictions": 0,
@@ -2959,6 +2977,34 @@ class ConsciousnessLoopManager:
         if used_refs:
             result["source_refs"] = list(dict.fromkeys((result.get("source_refs") or []) + used_refs))
 
+        untracked = set(injected_materials.get("untracked_inputs") or [])
+        untracked |= set(getattr(ruminator, "_phase_untracked", None) or ())
+        if bridge_metrics["contradictions_to_rumination"]:
+            untracked.add("identity_contradictions")
+        if detection_stats.get("knowledge_tensions_promoted"):
+            untracked.add("knowledge_tensions")
+        # Provable absence: nothing was ingested, detected, digested or delivered.
+        no_material = (
+            injected_materials["material_count"] == 0
+            and not result.get("source_refs")
+            and not digest_stats.get("tensions_processed")
+            and not detection_stats.get("batches_processed")
+            and not detection_stats.get("pending_fragments")
+            and not insights_delta and fragments_delta == 0
+        )
+        declare_sources(result, untracked=untracked, no_material=no_material)
+        resolver = getattr(self.db, "resolve_relation_id", None)
+        try:
+            retention_relation = resolver(
+                agent_instance=self.agent_instance,
+                participant_user_id=str(self.admin_user_id)) if callable(resolver) else None
+        except (ValueError, sqlite3.Error) as exc:
+            logger.warning("LOOP RUMINATION retention relation unavailable: %s", exc)
+            retention_relation = None
+        result["raw_result"]["rumination"]["insight_retention"] = insight_retention(
+            self.db, after_id=insight_watermark, agent_instance=self.agent_instance,
+            relation_id=str(retention_relation) if retention_relation else None)
+
         return result
 
     def _run_action_proposal_cycle(self, result: Dict) -> None:
@@ -3072,6 +3118,14 @@ class ConsciousnessLoopManager:
             reference_only(will_result) if derived_text_possible else will_result
         )
         result["metrics"]["will_states_delta"] = max(0, will_after - will_before)
+        lineage = getattr(will_engine, "last_phase_lineage", None)
+        if isinstance(lineage, dict) and lineage.get("version") == 1:
+            declare_sources(
+                result, refs=lineage.get("source_refs") or [],
+                untracked=lineage.get("untracked_inputs") or [],
+                no_material=not lineage.get("source_refs"))
+        else:
+            declare_sources(result, untracked=("source_lineage",))
         result["metrics"]["saber_score"] = will_result.get("saber_score", 0.0)
         result["metrics"]["relacionar_score"] = will_result.get("relacionar_score", 0.0)
         result["metrics"]["expressar_score"] = will_result.get("expressar_score", 0.0)

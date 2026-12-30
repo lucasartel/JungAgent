@@ -201,5 +201,13 @@ def _chain(newer: Optional[Dict[str, Any]], older: Optional[Dict[str, Any]]) -> 
     }
     uncertainty = [f"missing_link:{name}" for name, item in links.items() if not item["present"]]
     uncertainty += ["causal_link_not_established", "retrospective_interpretation_not_generated"]
-    return {**links, "remaining_uncertainty": uncertainty,
-            "complete": all(item["present"] for item in links.values())}
+    chain = {**links, "remaining_uncertainty": uncertainty,
+             "complete": all(item["present"] for item in links.values())}
+    # Why a visible-but-held phase is missing from the chain: only structured
+    # codes of events already owned by the caller (see ``cycle_status``).
+    retained = {name: item["reason_code"] for name, item in
+                (newer["phases"].items() if newer is not None else ())
+                if item["state"] == "withheld" and item.get("reason_code")}
+    if retained:
+        chain["retained_phases"] = retained
+    return chain

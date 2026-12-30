@@ -60,7 +60,7 @@ def test_isolation_between_relations_and_instances(tmp_path):
         phases = result["cycles"][0]["phases"]
         assert (set(phases), phases["identity"]["summary"]) == expected[name]
     # Bob's will ref belongs to Alice's conversation, so it is withheld, not shown.
-    assert bob.call("cycle.retrieve")["cycles"][0]["phases"]["will"] == {"state": "withheld"}
+    assert bob.call("cycle.retrieve")["cycles"][0]["phases"]["will"] == {"state": "withheld", "reason_code": "anchor_unsupported"}
     with pytest.raises(ValueError):
         adapter.call("cycle.retrieve", {"relation_id": bob_rel})
     with pytest.raises(ValueError, match="agent_instance_authentication_mismatch"):
@@ -112,8 +112,8 @@ def test_strict_mode_withholds_and_never_exposes_dream_or_partial_provenance(tmp
     phases = cycles["c1"]
     assert phases["identity"]["state"] == "available" and phases["identity"]["anchor_valid"] is True
     assert phases["will"]["state"] == "available"
-    assert cycles["c-partial"]["identity"] == {"state": "withheld"}    # source_refs_complete != 1
-    assert cycles["c-corrected"]["identity"] == {"state": "withheld"}  # correction pending
+    assert cycles["c-partial"]["identity"] == {"state": "withheld", "reason_code": "incomplete_provenance"}    # source_refs_complete != 1
+    assert cycles["c-corrected"]["identity"] == {"state": "withheld", "reason_code": "correction_withheld"}  # correction pending
     assert cycles["c-private"]["identity"] == {"state": "withheld"}    # privacy uncertain
     assert not {"world", "work", "hobby"} & set(phases)
     # Dreams and dream lineage are invisible: no phase entry, no metadata, no text.
@@ -131,7 +131,7 @@ def test_newer_hidden_event_never_resurrects_an_older_result(tmp_path):
     db.conn.commit()
     assert adapter.call("cycle.retrieve")["cycles"] == []
     _event(db, "c1", "identity", relation, [ref], complete=0)
-    assert adapter.call("cycle.retrieve")["cycles"][0]["phases"]["identity"] == {"state": "withheld"}
+    assert adapter.call("cycle.retrieve")["cycles"][0]["phases"]["identity"] == {"state": "withheld", "reason_code": "incomplete_provenance"}
 
 
 def test_zero_one_and_many_cycles_factual_comparison(tmp_path):

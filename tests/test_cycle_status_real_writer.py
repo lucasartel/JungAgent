@@ -48,7 +48,7 @@ def test_real_writer_owner_can_read_result_and_other_relation_cannot(tmp_path):
     partial_id = _save(manager, "identity", refs=[f"conversation#{conversation}"])
     # Partial tracking (strict mode): owned and visible as held back, never read.
     assert _phase_items(adapter, claims, partial_id) == []
-    assert _state(adapter, "identity") == {"state": "withheld"}
+    assert _state(adapter, "identity") == {"state": "withheld", "reason_code": "incomplete_provenance"}
     assert _state(bob_adapter, "identity") == {"state": "not_run"}
     phase_id = _save(manager, "identity", refs=[f"conversation#{conversation}"], complete=1)
     owner = db.conn.execute(
@@ -63,7 +63,7 @@ def test_real_writer_owner_can_read_result_and_other_relation_cannot(tmp_path):
     # A source the owner cannot reach never authorizes the result.
     other_id = _save(manager, "identity", refs=[f"conversation#{bob_conversation}"], complete=1)
     assert _phase_items(adapter, claims, other_id) == []
-    assert _state(adapter, "identity") == {"state": "withheld"}
+    assert _state(adapter, "identity") == {"state": "withheld", "reason_code": "anchor_unsupported"}
     assert _state(bob_adapter, "identity") == {"state": "not_run"}
 
 
@@ -74,13 +74,13 @@ def test_real_writer_latest_execution_decides_the_state(tmp_path):
     _save(manager, "will", status="failed")
     assert _state(adapter, "will") == {"state": "failed"}
     _save(manager, "will", refs=ref)
-    assert _state(adapter, "will") == {"state": "withheld"}
+    assert _state(adapter, "will") == {"state": "withheld", "reason_code": "incomplete_provenance"}
     _save(manager, "will", refs=ref, complete=1)
     assert _state(adapter, "will") == {"state": "available", "source_refs": ref}
     _save(manager, "will", status="failed")
     assert _state(adapter, "will") == {"state": "failed"}
     _save(manager, "will", refs=None)
-    assert _state(adapter, "will") == {"state": "withheld"}
+    assert _state(adapter, "will") == {"state": "withheld", "reason_code": "unknown_provenance"}
     assert _state(adapter, "identity") == {"state": "not_run"}
 
 
@@ -96,7 +96,7 @@ def test_real_writer_newer_dream_run_never_leaves_old_result_current(tmp_path):
     _save(manager, "identity", status="failed", refs=["meta#1"])
     assert _state(adapter, "identity") == {"state": "failed"}
     _save(manager, "identity", refs=["conversation#999999"], complete=1)
-    assert _state(adapter, "identity") == {"state": "withheld"}
+    assert _state(adapter, "identity") == {"state": "withheld", "reason_code": "anchor_unsupported"}
 
 
 def _rumination_tables(db, *, fragment_kind="conversation"):

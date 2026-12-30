@@ -1412,6 +1412,7 @@ class RuminationEngine:
         for tension_row in open_tensions:
             tension = dict(tension_row)
             tension_id = tension['id']
+            self._note_phase_sources(refs=self._tension_fragment_refs(tension))
 
             # 1. Buscar novas evidências desde última revisita
             last_revisit = tension.get('last_revisited_at') or tension['first_detected_at']
@@ -1966,6 +1967,31 @@ class RuminationEngine:
             )
             return ""
 
+    def _note_phase_sources(self, refs=(), untracked=()) -> None:
+        """Record what a loop phase actually consumed (provenance only).
+
+        A no-op outside a phase run. ``untracked`` names inputs that reached a
+        model call without a verifiable anchor: they keep the phase incomplete.
+        """
+        phase_refs = getattr(self, "_phase_source_refs", None)
+        if phase_refs is not None:
+            phase_refs.extend(refs)
+        names = getattr(self, "_phase_untracked", None)
+        if names is not None:
+            names.update(untracked)
+
+    def _tension_fragment_refs(self, tension: Dict) -> List[str]:
+        from core.db.phase_source_lineage import parse_fragment_ids
+
+        ids: set = set()
+        for field in ("pole_a_fragment_ids", "pole_b_fragment_ids"):
+            parsed = parse_fragment_ids(tension.get(field))
+            if parsed is None:
+                self._note_phase_sources(untracked=("tension_fragments",))
+            else:
+                ids |= parsed
+        return [f"rumination_fragment#{value}" for value in sorted(ids)]
+
     def _synthesize_tension(self, tension: Dict, relation_id: Optional[str] = None) -> Optional[int]:
         """
         Gera símbolo/insight a partir de tensão madura.
@@ -1990,8 +2016,20 @@ class RuminationEngine:
             for c in recent_convs
         ])
 
+        # Provenance of this synthesis: the tension's fragments and the recent
+        # conversations shown to the model. Living questions carry no anchor.
+        self._note_phase_sources(
+            refs=[*self._tension_fragment_refs(tension),
+                  *(f"conversation#{int(c['id'])}" for c in recent_convs
+                    if str(dict(c).get('id') or '').isdigit())],
+        )
+
         # Calcular dias de maturação
         days = (datetime.now() - datetime.fromisoformat(tension['first_detected_at'])).days
+
+        connected_info = self._living_questions_for_synthesis(user_id, relation_id, tension)
+        if connected_info:
+            self._note_phase_sources(untracked=("knowledge_questions",))
 
         # Montar prompt
         prompt = SYNTHESIS_PROMPT.format(
@@ -2004,9 +2042,7 @@ class RuminationEngine:
             tension_description=tension['tension_description'],
             intensity=tension['intensity'],
             maturity=tension['maturity_score'],
-            connected_info=self._living_questions_for_synthesis(
-                user_id, relation_id, tension
-            ),
+            connected_info=connected_info,
             recent_conversations=recent_text
         )
 
