@@ -164,6 +164,7 @@ def _read_cycle_summary(db, instance_id, *, include_legacy=False):
         "insights_ready": None,
         "insights_delivered": None,
         "last_insight_at": None,
+        "mcp_experiences": _read_mcp_experience_counts(db, instance_id),
     }
     where_clause = (
         "(agent_instance = ? OR agent_instance IS NULL)"
@@ -270,6 +271,36 @@ def _read_cycle_summary(db, instance_id, *, include_legacy=False):
             )
 
     return summary
+
+
+def _read_mcp_experience_counts(db, instance_id):
+    """Integers only: admitted MCP experiences of the loop's own Relation, by state.
+
+    The Relation is the one the identity phase itself bound as owner of its last
+    result (verified again by ``reconciled_counts``); no other Relation of the
+    instance contributes. ``None`` (unavailable) when it cannot be established.
+    """
+    columns = _table_columns(db, "consciousness_loop_phase_results")
+    if not {"source_owner_relation", "source_owner_participant"} <= columns:
+        return None
+    owner = db.conn.execute(
+        """
+        SELECT source_owner_relation, source_owner_participant
+        FROM consciousness_loop_phase_results
+        WHERE agent_instance = ? AND phase = 'identity'
+          AND source_owner_relation IS NOT NULL AND source_owner_participant IS NOT NULL
+        ORDER BY id DESC LIMIT 1
+        """,
+        (instance_id,),
+    ).fetchone()
+    if owner is None:
+        return None
+    from engines.interiority_assimilation import reconciled_counts
+
+    return reconciled_counts(
+        db, agent_instance=instance_id, relation_id=owner["source_owner_relation"],
+        participant_user_id=owner["source_owner_participant"],
+    )
 
 
 def _parse_time(value, *, naive_timezone=LOOP_TIMEZONE):

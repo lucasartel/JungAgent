@@ -13,7 +13,9 @@ import json
 import logging
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+from core.db.db_lock import db_write
 
 from engines.interiority_derived_guard import (
     DERIVED_META,
@@ -310,7 +312,13 @@ class AgentMetaConsciousnessEngine:
         source_summary: Dict[str, Any],
         trigger_source: str,
         status: str,
+        on_saved: Optional[Callable[[int], None]] = None,
     ) -> int:
+        """Insert the reading; ``on_saved(id)`` runs in the SAME transaction.
+
+        The assimilation link is written there, so a failure to link rolls the
+        reading back instead of leaving derived text without retention.
+        """
         scope = self._query_scope(user_id).require_production()
         cursor = self.db.conn.cursor()
         columns = [
@@ -340,13 +348,19 @@ class AgentMetaConsciousnessEngine:
             columns.append("relation_id")
             values.append(scope.relation_id)
         marks = ", ".join("?" for _ in columns)
-        cursor.execute(
-            f"INSERT INTO agent_meta_consciousness ({', '.join(columns)}) "
-            f"VALUES ({marks})",
-            tuple(values),
-        )
-        self.db.conn.commit()
-        return cursor.lastrowid
+        with db_write(self.db) as owned:
+            cursor.execute(
+                f"INSERT INTO agent_meta_consciousness ({', '.join(columns)}) "
+                f"VALUES ({marks})",
+                tuple(values),
+            )
+            reading_id = cursor.lastrowid
+            if on_saved is not None:
+                on_saved(reading_id)
+        if not owned:
+            # Legacy contract: saving a reading always ended in a commit.
+            self.db.conn.commit()
+        return reading_id
 
     def _ensure_relation_column(self, cursor) -> bool:
         """Additive, guarded migration for databases that predate the stamp."""
@@ -565,9 +579,11 @@ Responda APENAS com JSON valido:
             source_summary=source_summary,
             trigger_source=trigger_source,
             status=status,
+            on_saved=(
+                (lambda rid: tracker.link_derived(f"meta_consciousness#{rid}"))
+                if tracker and status == "generated" else None
+            ),
         )
-        if tracker and status == "generated":
-            tracker.link_derived(f"meta_consciousness#{reading_id}")
         normalized.update(
             {
                 "id": reading_id,

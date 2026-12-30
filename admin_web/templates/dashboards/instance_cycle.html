@@ -49,6 +49,9 @@
             <p class="metric-note-v2">Prontos {{ "—" if summary.insights_ready is none else summary.insights_ready }} · Último: {{ summary.last_insight_at or "—" }}</p>
         </article>
     </section>
+    {% if summary.mcp_experiences %}
+    <p class="metric-note-v2">Experiências MCP admitidas (Relation do ciclo): {{ summary.mcp_experiences.total }} · admitidas {{ summary.mcp_experiences.admitted }} · elegíveis {{ summary.mcp_experiences.eligible }} · no input {{ summary.mcp_experiences.included_in_input }} · processadas {{ summary.mcp_experiences.processed }} · com derivado {{ summary.mcp_experiences.derived_linked }} · legado não verificado {{ summary.mcp_experiences.legacy_unverified }}</p>
+    {% endif %}
 
     {% if cycle.loop_status %}
     <section class="panel-v2">

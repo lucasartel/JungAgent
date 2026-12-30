@@ -2475,7 +2475,30 @@ class ConsciousnessLoopManager:
             if linked < len(pending_ids):
                 result["warnings"].append("interiority_experiences_not_fully_assimilated")
 
+        self._record_mcp_experience_reconciliation(
+            result, relation_id=relation_id,
+            legacy_conversations=consolidation_result.get("processed_count", 0))
         return result
+
+    def _record_mcp_experience_reconciliation(self, result: Dict, *, relation_id,
+                                              legacy_conversations: Any = None) -> None:
+        """Put legacy conversations and MCP experiences side by side (A1).
+
+        Integers only, for the verified Relation of the loop's admin participant
+        (``reconciled_counts`` refuses any other scope). ``conversations_processed``
+        keeps meaning "legacy mechanism"; it is no longer the only signal.
+        """
+        from engines.interiority_assimilation import reconciled_counts, reconciliation_metrics
+
+        counts = reconciled_counts(
+            self.db, agent_instance=self.agent_instance, relation_id=relation_id,
+            participant_user_id=str(self.admin_user_id))
+        result["metrics"].update(reconciliation_metrics(counts))
+        result["metrics"]["mcp_experiences_scope_verified"] = 1 if counts is not None else 0
+        reconciliation = {"mcp_experiences": counts}
+        if legacy_conversations is not None:
+            reconciliation["legacy_conversations_processed"] = legacy_conversations
+        result["raw_result"]["interiority_reconciliation"] = reconciliation
 
     def _run_world_phase(self, result: Dict) -> Dict:
         from will_engine import load_latest_will_state
@@ -3002,6 +3025,7 @@ class ConsciousnessLoopManager:
         from agent_identity_context_builder import AgentIdentityContextBuilder
         from will_engine import WillEngine
         self._promote_from_placeholder(result)
+        from engines.interiority_derived_guard import reference_only
         from engines.will_scope import instance_where_clause
 
         cursor = self.db.conn.cursor()
@@ -3036,7 +3060,17 @@ class ConsciousnessLoopManager:
             "agent_will_states", f"user_id = ?{instance_clause}",
             (self.admin_user_id, *instance_params),
         )
-        result["raw_result"]["will_result"] = will_result
+        # Text derived from admitted MCP experiences must not be copied into the
+        # phase result (erase_relation / corrections do not reach it): decided
+        # from the ledger of this cycle and from this engine's own tracker.
+        from engines.interiority_assimilation import cycle_fed_experiences
+
+        fed_experiences = cycle_fed_experiences(
+            self.db, agent_instance=self.agent_instance, cycle_id=result.get("cycle_id"))
+        derived_text_possible = fed_experiences > 0 or getattr(will_engine, "_assimilation", None) is not None
+        result["raw_result"]["will_result"] = (
+            reference_only(will_result) if derived_text_possible else will_result
+        )
         result["metrics"]["will_states_delta"] = max(0, will_after - will_before)
         result["metrics"]["saber_score"] = will_result.get("saber_score", 0.0)
         result["metrics"]["relacionar_score"] = will_result.get("relacionar_score", 0.0)
@@ -3045,6 +3079,15 @@ class ConsciousnessLoopManager:
         result["metrics"]["relacionar_pressure"] = will_result.get("relacionar_pressure", 0.0)
         result["metrics"]["expressar_pressure"] = will_result.get("expressar_pressure", 0.0)
         result["metrics"]["will_with_relational_state"] = 1 if relational_snapshot and relational_snapshot.get("id") else 0
+        resolver = getattr(self.db, "resolve_relation_id", None)
+        if callable(resolver):
+            try:
+                will_relation = resolver(agent_instance=self.agent_instance,
+                                         participant_user_id=str(self.admin_user_id))
+            except (ValueError, sqlite3.Error) as exc:
+                logger.warning("LOOP WILL could not resolve admin Relation for reconciliation: %s", exc)
+                will_relation = None
+            self._record_mcp_experience_reconciliation(result, relation_id=will_relation)
 
         self._record_virtual_artifact(
             result,
@@ -3093,7 +3136,33 @@ class ConsciousnessLoopManager:
         self._run_double_loop_metacognition(result)
         self._run_epistemic_agency_essay(result)
 
+        if derived_text_possible:
+            self._keep_references_only_in_will_result(result, fed_experiences)
+
         return result
+
+    @staticmethod
+    def _keep_references_only_in_will_result(result: Dict, fed_experiences: int) -> None:
+        """Will phase fed by MCP experiences: references and counts, never text.
+
+        Covers every persisted copy the phase makes: ``raw_result`` (action
+        proposals carry model text), artifact summaries and ``output_summary``.
+        """
+        proposals = result["raw_result"].get("action_proposals")
+        if isinstance(proposals, dict):
+            result["raw_result"]["action_proposals"] = {
+                "proposed_count": proposals.get("proposed_count", 0),
+                "proposal_ids": [p.get("id") for p in proposals.get("proposals", [])
+                                 if isinstance(p, dict) and p.get("id") is not None],
+                "redacted": "interiority_derived",
+            }
+        for artifact in result.get("artifacts_created", []):
+            artifact["summary"] = f"{artifact.get('artifact_type')} (referencia)"
+        result["metrics"]["will_interiority_experiences_fed"] = int(fed_experiences)
+        result["output_summary"] = (
+            "Modulo Will consolidou o estado das tres vontades; texto derivado de "
+            f"{int(fed_experiences)} experiencia(s) MCP fica so por referencia."
+        )
 
     def execute_phase(
         self,

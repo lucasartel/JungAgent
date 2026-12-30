@@ -17,8 +17,9 @@ import os
 import re
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from core.db.db_lock import db_write
 from engines.will_lineage import build_source_lineage
 from engines.will_scope import (
     GLOBAL_SCOPE,
@@ -1431,7 +1432,13 @@ Material do ciclo:
         state: Dict[str, Any],
         source_summary: Dict[str, Any],
         scope: Dict[str, Optional[str]],
+        on_saved: Optional[Callable[[int], None]] = None,
     ) -> int:
+        """Insert the state; ``on_saved(id)`` runs in the SAME transaction.
+
+        The assimilation link is written there, so a failure to link rolls the
+        state back instead of leaving derived text without retention.
+        """
         cursor = self.db.conn.cursor()
         columns, values = scoped_insert_columns(
             cursor,
@@ -1475,12 +1482,18 @@ Material do ciclo:
             scope,
         )
         placeholders = ", ".join("?" for _ in columns)
-        cursor.execute(
-            f"INSERT INTO agent_will_states ({', '.join(columns)}) VALUES ({placeholders})",
-            tuple(values),
-        )
-        self.db.conn.commit()
-        return cursor.lastrowid
+        with db_write(self.db) as owned:
+            cursor.execute(
+                f"INSERT INTO agent_will_states ({', '.join(columns)}) VALUES ({placeholders})",
+                tuple(values),
+            )
+            state_id = cursor.lastrowid
+            if on_saved is not None:
+                on_saved(state_id)
+        if not owned:
+            # Legacy contract: saving a state always ended in a commit.
+            self.db.conn.commit()
+        return state_id
 
     def refresh_cycle_state(
         self,
@@ -1614,9 +1627,11 @@ Material do ciclo:
             state=state,
             source_summary=source_summary,
             scope=scope,
+            on_saved=(
+                (lambda sid: tracker.link_derived(f"will_state#{sid}"))
+                if tracker and llm_generated else None
+            ),
         )
-        if tracker and llm_generated:
-            tracker.link_derived(f"will_state#{state_id}")
         saved = load_latest_will_state(
             self.db,
             user_id=user_id,
