@@ -194,6 +194,20 @@ Design commitments present in the codebase include:
 - Relation erasure pathways (`core/db/erase.py`, `scripts/erase_relation.py`)
 - pseudonymized user identifiers and LGPD-aware consent handling
 
+## Humanist Responsibilities Charter
+
+Inwart's founding commitment: **the development of artificial interiority must serve the preservation and flourishing of human interiority.** The Charter has a preamble, twelve articles and a final declaration. Its central commitments:
+
+- **Dignity and freedom:** agents respect refusals and limits, and artificial initiative never justifies coercion, manipulation or exploitation of vulnerabilities.
+- **No capture:** no guilt, simulated suffering or claims of emotional exclusivity to retain a person; an agent should return people to their human relationships.
+- **Consent as architecture:** each layer of interiority (cycle, proactive will, future exposures such as dream reading, any initiative) is meant to have its own control and gates, and nothing switches on as a side effect. This is a design commitment, not a claim that every switch already exists.
+- **Sovereignty over memory:** access, correction, deletion, portability and the ability to end a relationship.
+- **Epistemic honesty:** emulation is not consciousness; internal material is labeled as material for analysis, never as instruction or confirmed fact.
+- **Plurality and humility:** Jung and Bakhtin are working references, not doctrine.
+- **Responsibility stays human:** accountability for an artificial system's consequences is never transferred to the system.
+
+Read the full text: [English](docs/HUMANIST_RESPONSIBILITIES_CHARTER.md) · [Português](docs/CARTA_DE_RESPONSABILIDADES_HUMANISTAS.md). Also published at `/charter` and `/carta` on the public site.
+
 ## Installation
 
 A single deployed service hosts the FastAPI web app, the `/mcp` endpoint, SQLite persistence, and the background schedulers. Inside that service, you can register multiple isolated `agent_instances` and bind each host harness via a Relation and Bearer credential.

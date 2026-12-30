@@ -1,0 +1,205 @@
+{#- Public, read-only page. Context: lang ("en" | "pt"), canonical_url, alternate_url. Text lives in partials/charter_text_<lang>.html. -#}
+{%- set is_pt = (lang == 'pt') -%}
+<!DOCTYPE html>
+<html lang="{{ 'pt-BR' if is_pt else 'en' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ 'Carta de Responsabilidades Humanistas | Inwart' if is_pt else 'Humanist Responsibilities Charter | Inwart' }}</title>
+    <meta name="description" content="{{ 'Compromisso fundador do Inwart: o desenvolvimento da interioridade artificial deve estar a serviço da preservação e do florescimento da interioridade humana.' if is_pt else 'Inwart founding commitment: the development of artificial interiority must serve the preservation and flourishing of human interiority.' }}">
+    <meta name="robots" content="index,follow">
+    <link rel="canonical" href="{{ canonical_url }}">
+    <link rel="alternate" hreflang="en" href="{{ en_url }}">
+    <link rel="alternate" hreflang="pt-BR" href="{{ pt_url }}">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Inwart">
+    <meta property="og:title" content="{{ 'Carta de Responsabilidades Humanistas do Inwart' if is_pt else 'Inwart Humanist Responsibilities Charter' }}">
+    <meta property="og:url" content="{{ canonical_url }}">
+    <meta name="theme-color" content="#1e1e21">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@300;400;500;600;700&display=swap">
+    <style>
+        :root {
+            --bg: #1e1e21;
+            --bg-card: rgba(39, 39, 43, .9);
+            --bg-card-hover: rgba(49, 47, 55, .96);
+            --border: rgba(247, 243, 241, .14);
+            --border-strong: rgba(247, 243, 241, .28);
+            --text: #ddd9d8;
+            --text-bright: #f8f5f3;
+            --text-dim: #b7b1b6;
+            --accent-psyche: #f53c9e;
+            --accent-lucid: #54d2d6;
+            --mono: 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            --selection-bg: #8b2e9b;
+        }
+        * { box-sizing: border-box; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+        html { background: var(--bg); scroll-behavior: smooth; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            font-family: var(--mono);
+            font-size: 13px;
+            line-height: 22px;
+            color: var(--text);
+            overflow-x: hidden;
+            background-color: var(--bg);
+            background-image:
+                radial-gradient(circle at 85% 8%, rgba(237, 35, 151, .10), transparent 25%),
+                radial-gradient(circle at 8% 32%, rgba(0, 189, 199, .07), transparent 25%),
+                linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+            background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+            background-attachment: fixed;
+        }
+        ::selection { background: var(--selection-bg); color: var(--text-bright); }
+        a {
+            color: inherit;
+            text-decoration: underline;
+            text-decoration-thickness: 1px;
+            text-decoration-color: rgba(201, 205, 209, 0.35);
+            text-underline-offset: 4px;
+            transition: all 0.15s ease;
+        }
+        a:hover { color: var(--accent-lucid); text-decoration-color: var(--accent-lucid); }
+        .container { max-width: 880px; margin: 0 auto; padding: 0 28px 120px; }
+        header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 24px;
+            padding: 48px 0 40px;
+            border-bottom: 1px solid var(--border);
+            flex-wrap: wrap;
+        }
+        .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; color: var(--text-bright); font-weight: 600; }
+        .brand img { width: 48px; height: 40px; object-fit: contain; }
+        .brand-name { font-family: system-ui, sans-serif; font-size: 18px; letter-spacing: .23em; font-weight: 650; text-transform: uppercase; }
+        .nav-links { display: flex; gap: 22px; flex-wrap: wrap; }
+        .nav-links a {
+            font-size: 11px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: var(--text-dim);
+            text-decoration: none;
+        }
+        .nav-links a:hover, .nav-links a[aria-current="true"] { color: var(--text-bright); }
+        .hero { padding: 72px 0 24px; }
+        .hero-kicker {
+            font-size: 11px;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: #f587c0;
+            margin-bottom: 20px;
+            display: block;
+        }
+        h1 {
+            margin: 0 0 24px;
+            font-family: system-ui, sans-serif;
+            font-size: clamp(2rem, 4.2vw, 3.4rem);
+            font-weight: 600;
+            line-height: 1.15;
+            letter-spacing: -.045em;
+            color: var(--text-bright);
+        }
+        .hero-desc { max-width: 64ch; font-size: 14px; line-height: 24px; margin: 0 0 32px; }
+        .hero-cta { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
+        .btn-mono {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 20px;
+            font-family: var(--mono);
+            font-size: 12px;
+            text-decoration: none;
+            border-radius: 4px;
+            transition: all 0.15s ease;
+        }
+        .btn-primary { background: var(--text-bright); color: var(--bg); font-weight: 600; border: 1px solid var(--text-bright); }
+        .btn-primary:hover { background: transparent; color: var(--text-bright); }
+        .btn-secondary { background: rgba(255, 255, 255, 0.04); color: var(--text); border: 1px solid var(--border); }
+        .btn-secondary:hover { border-color: var(--border-strong); color: var(--text-bright); }
+        .lang-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+        .lang-switch a { padding: 8px 16px; font-size: 12px; text-decoration: none; color: var(--text-dim); }
+        .lang-switch a[aria-current="true"] { background: var(--text-bright); color: var(--bg); font-weight: 600; }
+        .lang-switch a:not([aria-current="true"]):hover { color: var(--text-bright); background: rgba(255, 255, 255, 0.04); }
+        .charter-article {
+            margin-top: 56px;
+            padding: 26px 26px 10px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: var(--bg-card);
+        }
+        .charter-article:hover { border-color: var(--border-strong); background: var(--bg-card-hover); }
+        .charter-article h2 {
+            margin: 0 0 18px;
+            font-size: 15px;
+            font-weight: 600;
+            line-height: 24px;
+            color: var(--text-bright);
+        }
+        .art-num {
+            display: block;
+            margin-bottom: 6px;
+            font-size: 10px;
+            font-weight: 500;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: var(--accent-psyche);
+        }
+        .charter-article p { margin: 0 0 16px; font-size: 13px; line-height: 23px; }
+        .charter-article p.principle {
+            padding-left: 16px;
+            border-left: 2px solid var(--accent-psyche);
+            color: var(--text-bright);
+            font-weight: 500;
+        }
+        .charter-article p.signature { text-align: right; letter-spacing: .23em; text-transform: uppercase; color: var(--text-bright); }
+        footer {
+            margin-top: 96px;
+            padding-top: 36px;
+            border-top: 1px solid var(--border);
+            font-size: 11.5px;
+            color: var(--text-dim);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 16px;
+        }
+        .footer-links { display: flex; gap: 20px; }
+        @media (max-width: 768px) {
+            .container { padding: 0 18px 80px; }
+            header { padding-top: 28px; }
+            .charter-article { padding: 20px 18px 6px; }
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+<header>
+    <a class="brand" href="/" aria-label="Inwart home"><img src="/static/inwart-mark.png" alt=""><div class="brand-name">inwart</div></a>
+    <nav class="nav-links" aria-label="{{ 'Navegação principal' if is_pt else 'Primary navigation' }}">
+        <a href="/">{{ 'Início' if is_pt else 'Home' }}</a><a href="/#charter">{{ 'Carta' if is_pt else 'Charter' }}</a><a href="https://github.com/lucasartel/JungAgent">GitHub</a>
+    </nav>
+</header>
+<main>
+    <section class="hero">
+        <span class="hero-kicker">// {{ 'Compromisso fundador | Dezembro de 2026' if is_pt else 'Founding commitment | December 2026' }}</span>
+        <h1>{{ 'Carta de Responsabilidades Humanistas do Inwart' if is_pt else 'Inwart Humanist Responsibilities Charter' }}</h1>
+        <p class="hero-desc">{{ 'O desenvolvimento da interioridade artificial deve estar a serviço da preservação e do florescimento da interioridade humana. Um preâmbulo, doze artigos e uma declaração final.' if is_pt else 'The development of artificial interiority must serve the preservation and flourishing of human interiority. A preamble, twelve articles and a final declaration.' }}</p>
+        <div class="hero-cta">
+            <div class="lang-switch" role="group" aria-label="Language">
+                <a href="{{ en_url }}" hreflang="en" lang="en"{% if not is_pt %} aria-current="true"{% endif %}>English</a><a href="{{ pt_url }}" hreflang="pt-BR" lang="pt-BR"{% if is_pt %} aria-current="true"{% endif %}>Português</a>
+            </div>
+            <a href="/" class="btn-mono btn-secondary">&larr; {{ 'Voltar ao início' if is_pt else 'Back to home' }}</a>
+            <a href="{{ github_url }}" class="btn-mono btn-secondary">{{ 'Texto no GitHub' if is_pt else 'Text on GitHub' }}</a>
+        </div>
+    </section>
+    {% if is_pt %}{% include "partials/charter_text_pt.html" %}{% else %}{% include "partials/charter_text_en.html" %}{% endif %}
+</main>
+<footer><div>&copy; 2026 Inwart / JungAgent Project &middot; Lucas Pedro</div><div class="footer-links"><a href="/">{{ 'Início' if is_pt else 'Home' }}</a><a href="{{ github_url }}">GitHub</a><a href="mailto:contato@lucaspedro.com.br">{{ 'Contato' if is_pt else 'Contact' }}</a></div></footer>
+</div>
+</body>
+</html>

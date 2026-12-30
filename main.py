@@ -523,6 +523,37 @@ async def root(request: Request):
     )
 
 
+CHARTER_GITHUB_URLS = {
+    "en": "https://github.com/lucasartel/JungAgent/blob/main/docs/HUMANIST_RESPONSIBILITIES_CHARTER.md",
+    "pt": "https://github.com/lucasartel/JungAgent/blob/main/docs/CARTA_DE_RESPONSABILIDADES_HUMANISTAS.md",
+}
+
+
+def _charter_response(request: Request, lang: str):
+    """Pagina publica somente leitura da Carta (sem banco, sem efeitos colaterais)."""
+    return templates.TemplateResponse(
+        "charter.html",
+        {
+            "request": request,
+            "lang": lang,
+            "canonical_url": f"{PUBLIC_SITE_URL}/{'carta' if lang == 'pt' else 'charter'}",
+            "en_url": "/charter",
+            "pt_url": "/carta",
+            "github_url": CHARTER_GITHUB_URLS[lang],
+        },
+    )
+
+
+@app.get("/charter")
+async def charter_en(request: Request):
+    return _charter_response(request, "en")
+
+
+@app.get("/carta")
+async def charter_pt(request: Request):
+    return _charter_response(request, "pt")
+
+
 def _blog_conn():
     """Conexao de bot_state para os loaders do feed (None quando indisponivel)."""
     return getattr(getattr(bot_state, "db", None), "conn", None)
