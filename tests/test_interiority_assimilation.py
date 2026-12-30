@@ -262,7 +262,8 @@ def test_transitions_cannot_skip_steps(rig):
                                       cycle_id="c", items=items)
     tracker._included = [eid]  # forged: never passed through the inference boundary
     tracker.mark_processed()
-    tracker.link_derived("will_state#1")
+    with pytest.raises(asm.AssimilationLinkError):  # a refused link is loud, never silent
+        tracker.link_derived("will_state#1")
     assert rig.states([eid])[eid]["consumers"] == {"will": "eligible"}
 
 

@@ -1193,6 +1193,27 @@ def fetch_latest_saber_event(cursor: sqlite3.Cursor, args: argparse.Namespace) -
     return dict(row) if row else None
 
 
+def _relation_stamped_withheld(cursor: sqlite3.Cursor, table: str, args: argparse.Namespace) -> Optional[int]:
+    """Count (never content) of Relation-stamped rows the global scope withholds.
+
+    Since Corte 0 each new meta reading carries the Relation stamp, so the global
+    scope (``relation_id IS NULL``) correctly stops listing it. Without this
+    count the default probe looked as if no new readings existed. Read-only; the
+    rows stay unreadable here: use ``--scope-kind relation --relation-id``.
+    """
+    columns = set(table_columns(cursor, table))
+    if (getattr(args, "scope_kind", "global") != "global"
+            or "relation_id" not in columns or "scope_kind" in columns):
+        return None
+    clauses = ["user_id = ?", "relation_id IS NOT NULL"]
+    params: List[Any] = [args.user_id]
+    if "agent_instance" in columns:
+        clauses.append("agent_instance = ?")
+        params.append(getattr(args, "agent_instance", DEFAULT_AGENT_INSTANCE))
+    cursor.execute(f"SELECT COUNT(*) AS count FROM {table} WHERE {' AND '.join(clauses)}", tuple(params))
+    return int(cursor.fetchone()["count"])
+
+
 def query_meta(cursor: sqlite3.Cursor, args: argparse.Namespace) -> Dict[str, Any]:
     rows = []
     scope_where = ""
@@ -1304,13 +1325,22 @@ def query_meta(cursor: sqlite3.Cursor, args: argparse.Namespace) -> Dict[str, An
             r["epistemic_status"] = r["provenance"].get("epistemic_status", "heuristic_reading")
             r["self_validated"] = bool(r["provenance"].get("self_validated", False))
 
-    return {
+    result = {
         "probe": "meta",
         "user_id": args.user_id,
         "fallback_telemetry": telemetry,
         "rows": rows,
         "double_loop_evaluations": double_loop_rows,
     }
+    withheld = (
+        _relation_stamped_withheld(cursor, "agent_meta_consciousness", args)
+        if table_exists(cursor, "agent_meta_consciousness") else None
+    )
+    if withheld is not None:
+        result["relation_scoped_readings_withheld"] = withheld
+        if withheld:
+            result["scope_hint"] = "global scope withholds Relation-stamped readings; use --scope-kind relation --relation-id <id>"
+    return result
 
 
 def query_world(cursor: sqlite3.Cursor, args: argparse.Namespace) -> Dict[str, Any]:
