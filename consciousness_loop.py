@@ -3646,6 +3646,15 @@ class ConsciousnessLoopManager:
             return self.sync_loop(trigger_source=trigger_source, notify_admin=notify_admin)
 
         state = dict(state_row)
+        if state["current_phase"] in RETIRED_PHASE_KEYS:
+            # A0: the persisted state may still point at a phase retired from the
+            # Core cycle. Realign to the phase active now: the transition runs
+            # that phase once, so nothing is executed twice and nothing is refused.
+            logger.info(
+                "LOOP CURRENT PHASE RETIRED phase=%s resync trigger_source=%s",
+                state["current_phase"], trigger_source,
+            )
+            return self.sync_loop(trigger_source=trigger_source, notify_admin=notify_admin)
         return self.execute_phase(
             state["current_phase"],
             state["cycle_id"],

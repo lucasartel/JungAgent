@@ -147,6 +147,36 @@ def test_state_labels_survive_a_retired_current_phase(tmp_path):
     assert state["current_phase_label"] == LEGACY_PHASE_BY_KEY["hobby"].label
 
 
+def test_run_current_phase_resyncs_when_state_points_at_a_retired_phase(tmp_path, monkeypatch):
+    from tests.m2_transport_identity_support import _db
+
+    db = _db(tmp_path)
+    manager = ConsciousnessLoopManager(db, agent_instance=_INSTANCE_A)
+    manager._ensure_phase_config()
+    db.conn.execute(
+        "INSERT INTO consciousness_loop_state (agent_instance, status, cycle_id, loop_mode, current_phase, "
+        "next_phase) VALUES (?, 'active', '2026-12-20', 'automatic', 'hobby', 'rumination_extro')",
+        (_INSTANCE_A,),
+    )
+    db.conn.commit()
+    calls = []
+
+    def fake_execute(phase_key, cycle_id, **kwargs):
+        calls.append((phase_key, kwargs.get("execution_mode")))
+        return {"status": "success", "phase": phase_key, "cycle_id": cycle_id}
+
+    monkeypatch.setattr(manager, "execute_phase", fake_execute)
+    result = manager.execute_current_phase(trigger_source="manual_admin_trigger")
+    assert result["action"] == "phase_transition"
+    assert result["current_phase"] in PHASE_BY_KEY
+    assert [call[0] for call in calls] == [result["current_phase"]]  # runs once, never refused
+    persisted = db.conn.execute(
+        "SELECT current_phase FROM consciousness_loop_state WHERE agent_instance=?", (_INSTANCE_A,)
+    ).fetchone()
+    assert persisted["current_phase"] == result["current_phase"]
+    assert manager.get_state()["current_phase"] in PHASE_BY_KEY
+
+
 def test_historical_world_work_hobby_rows_do_not_break_cycle_status_or_retrieve(tmp_path):
     db, relation, conversation, _, _, adapter, _ = _setup(tmp_path)
     ref = f"conversation#{conversation}"
