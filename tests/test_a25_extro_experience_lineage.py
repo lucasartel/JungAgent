@@ -282,20 +282,83 @@ def test_authorized_mcp_reads_write_nothing(world):
     assert counts() == before
 
 
-def test_untracked_will_material_still_keeps_the_phase_incomplete(world, monkeypatch):
-    """Honest tracking: loop material with no verifiable lineage is never hidden."""
+def _populate_will_state(world, cycle="r1"):
+    """A real ``agent_will_states`` row for this instance/cycle (no monkeypatching)."""
+    world.db.conn.execute(
+        "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, "
+        "dominant_will, daily_text) VALUES ('alice',?,'will','generated',?,'saber','t')",
+        (cycle, _INSTANCE_A))
+    world.db.conn.commit()
+
+
+def _spy_will_state_reads(monkeypatch):
+    """A2.6: extro must not even read the will state (a raise would be swallowed)."""
     import will_engine
 
-    world.echo_for = ("RELATO DE EXPERIENCIA", "MATERIAL VOLITIVO")
-    monkeypatch.setattr(will_engine, "load_latest_will_state",
-                        lambda *_a, **_k: {"dominant_will": "saber", "daily_text": "t"})
-    world.admit()
+    calls = []
+    real = will_engine.load_latest_will_state
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("cycle_id"))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", spy)
+    return calls
+
+
+def test_will_state_never_reaches_extro_and_the_phase_closes_available(world, monkeypatch):
+    """A2.6: a populated will state no longer withholds extro (A2.5 kept it incomplete)."""
+    from will_engine import load_latest_will_state
+
+    eid = world.admit()
+    _populate_will_state(world)
+    # Precondition: the state really exists and the real loader sees it.
+    assert load_latest_will_state(world.db, "alice", cycle_id="r1",
+                                  agent_instance=_INSTANCE_A)["dominant_will"] == "saber"
+    reads = _spy_will_state_reads(monkeypatch)
     result, phase_id = world.run("extro")
+    assert reads == []
+
+    assert not [p for p in world.prompts if "MATERIAL VOLITIVO" in p]
+    (prompt,) = world.extro_prompts()
+    assert f"experience#{eid}" in prompt
+    injected = result["raw_result"]["rumination"]["injected_materials"]
+    assert injected["untracked_inputs"] == [] and injected["material_count"] == 0
     row = world.row(phase_id)
-    assert row["source_refs_complete"] == 0
-    assert result["raw_result"]["rumination"]["injected_materials"]["untracked_inputs"] == [
-        "will_material"]
-    assert world.phases()["rumination_extro"]["state"] == "withheld"
+    assert row["source_refs_complete"] == 1
+    assert json.loads(row["source_refs"]) == [f"experience#{eid}"]
+    assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments "
+                                 "WHERE source_kind='loop_material'").fetchone()[0] == 0
+
+    status = world.phases()["rumination_extro"]
+    assert status["state"] == "available" and status["source_refs"] == [f"experience#{eid}"]
+    chain = world.adapter.call("cycle.retrieve")["transformation_chain"]
+    assert chain["experience_and_sources"] == {"present": True, "evidence": [f"experience#{eid}"]}
+    items = world.adapter.call("context.retrieve", world.claims)["items"]
+    phase_item = next(i for i in items if i["item_kind"] == "cycle_phase")
+    assert phase_item["source_refs"] == [f"experience#{eid}"]
+    assert any(i["item_kind"] == "experience" and i["item_id"] == eid for i in items)
+    _no_leak(world, phase_id, SRC, ECHO, "MATERIAL VOLITIVO")
+
+
+def test_will_state_without_an_admitted_experience_adds_no_input_and_no_llm_call(world, monkeypatch):
+    _populate_will_state(world)
+    reads = _spy_will_state_reads(monkeypatch)
+    result, _ = world.run("extro")
+    assert reads == []
+    assert world.prompts == []  # no extra LLM call: will_material ingest is gone
+    injected = result["raw_result"]["rumination"]["injected_materials"]
+    assert injected["untracked_inputs"] == [] and injected["material_count"] == 0
+    assert injected["fragment_count"] == 0
+    assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments").fetchone()[0] == 0
+
+
+def test_intro_still_receives_the_identity_and_volitional_state(world):
+    _populate_will_state(world)
+    result, _ = world.run("intro")
+    assert any("ESTADO IDENTITARIO DO CICLO" in p and "Vontade dominante" in p
+               for p in world.prompts)
+    assert not [p for p in world.prompts if "MATERIAL VOLITIVO" in p]
+    assert world.extro_prompts() == []
 
 
 def test_insight_born_from_an_experience_is_recorded_by_reference_only(world):

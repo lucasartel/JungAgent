@@ -1749,37 +1749,12 @@ class ConsciousnessLoopManager:
 
             # A0 (30/12/2026): world_state/saber nao alimenta mais a ruminacao do ciclo;
             # World fica reservado para expressoes do Will (Saber).
-        else:
-            # A0 (30/12/2026): world_state/hobby_seeds nao alimentam mais a ruminacao
-            # extrovertida; World e Art/Hobby ficam reservados para expressoes do Will.
-
-            try:
-                from will_engine import load_latest_will_state
-
-                will_row = load_latest_will_state(
-                    self.db,
-                    self.admin_user_id,
-                    cycle_id=cycle_id,
-                    agent_instance=self.agent_instance,
-                )
-            except Exception:
-                will_row = None
-            if will_row:
-                _ingest_material(
-                    (
-                        f"[MATERIAL VOLITIVO DO CICLO {cycle_id}] "
-                        f"Dominante: {will_row.get('dominant_will') or 'nao nomeada'}. "
-                        f"Constrita: {will_row.get('constrained_will') or 'nao nomeada'}. "
-                        f"Conflito: {(will_row.get('will_conflict') or '')[:220]}. "
-                        f"Leitura: {(will_row.get('daily_text') or '')[:260]}. "
-                        f"Pressao atual: {(will_row.get('pressure_summary') or '')[:220]}. "
-                        f"Ultima catarse: {will_row.get('last_release_will') or 'nenhuma'} ({will_row.get('last_action_status') or 'sem status'})."
-                    ),
-                    0.72,
-                    0.48,
-                    0.79,
-                    label="will_material",
-                )
+        # Extro (phase_mode != "intro"):
+        # A0 (30/12/2026): world_state/hobby_seeds nao alimentam mais a ruminacao
+        # extrovertida; World e Art/Hobby ficam reservados para expressoes do Will.
+        # A2.6: will_material tambem saiu daqui. rumination_extro foca nas experiencias
+        # externas admitidas (experience#id); rumination_intro mantem o estado
+        # identitario/volitivo e a fase will integra as vontades no fim do ciclo.
 
         return {
             "material_count": len(injected_materials),

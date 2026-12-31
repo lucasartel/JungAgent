@@ -203,20 +203,21 @@ def test_actual_reference_walk_respects_depth(world):
     assert trace_phase_sources(world.db, ref, **kwargs).proven is True
 
 
-# -- will_material tracked even without fragments --------------------------------------
+# -- will_material no longer feeds extro (A2.6) ---------------------------------------
 
-def test_will_material_without_fragments_is_still_tracked(world, monkeypatch):
-    import will_engine
-    monkeypatch.setattr(will_engine, "load_latest_will_state",
-                        lambda *_a, **_k: {"dominant_will": "saber", "daily_text": "texto sintetico"})
+def test_extro_does_not_ingest_will_material_even_with_a_populated_will_state(world):
+    world.db.conn.execute(
+        "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, "
+        "dominant_will, daily_text) VALUES ('alice','r1','will','generated',?,'saber',"
+        "'texto sintetico')", (_INSTANCE_A,))
+    world.db.conn.commit()
     world.admit()
     result, phase_id = world.run("extro")
-    assert any("MATERIAL VOLITIVO" in p for p in world.prompts)
+    assert not any("MATERIAL VOLITIVO" in p for p in world.prompts)
     assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments "
                                  "WHERE source_kind='loop_material'").fetchone()[0] == 0
-    assert result["raw_result"]["rumination"]["injected_materials"]["untracked_inputs"] == [
-        "will_material"]
-    assert world.row(phase_id)["source_refs_complete"] == 0
+    assert result["raw_result"]["rumination"]["injected_materials"]["untracked_inputs"] == []
+    assert world.row(phase_id)["source_refs_complete"] == 1
 
 
 # -- reads without writes --------------------------------------------------------------
