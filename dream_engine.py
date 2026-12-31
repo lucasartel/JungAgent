@@ -415,14 +415,19 @@ Responda APENAS com um objeto JSON valido:
                 scope_sql = "(agent_instance = ? OR agent_instance IS NULL) AND relation_id IS NULL"
                 scope_params = [agent_instance]
             cursor = self.db.conn.cursor()
+            # A2.5: dreams never draw on MCP-experience material (M5 gate intact).
+            from engines import rumination_experience_retention as retention
+
+            held_sql, held_params = retention.reader_exclusion(
+                self.db, agent_instance, "fragments", scope=retention.SCOPE_ALL)
             cursor.execute(
                 f"""
                 SELECT id, content, tension_level, emotional_weight
                 FROM rumination_fragments
-                WHERE user_id = ? AND {scope_sql}
+                WHERE user_id = ? AND {scope_sql}{held_sql}
                   AND created_at >= datetime('now', '-{hours} hours')
                 """,
-                [user_id, *scope_params],
+                [user_id, *scope_params, *held_params],
             )
 
             fragments = cursor.fetchall()
@@ -433,11 +438,11 @@ Responda APENAS com um objeto JSON valido:
                     """
                     SELECT id, content, tension_level, emotional_weight
                     FROM rumination_fragments
-                    WHERE user_id = ? AND {scope_sql}
+                    WHERE user_id = ? AND {scope_sql}{held_sql}
                     ORDER BY created_at DESC
                     LIMIT 5
-                    """.format(scope_sql=scope_sql),
-                    [user_id, *scope_params],
+                    """.format(scope_sql=scope_sql, held_sql=held_sql),
+                    [user_id, *scope_params, *held_params],
                 )
                 fragments = cursor.fetchall()
 

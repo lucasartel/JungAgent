@@ -16,6 +16,7 @@ not reachable from here; experience-derived rows are never synced to them.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from typing import Any, Dict, List, Set, Tuple
@@ -168,3 +169,62 @@ def reader_exclusion(db: Any, agent_instance: str, kind: str, *, column: str = "
 def not_deliverable_insights(db: Any, agent_instance: str) -> Set[int]:
     """Insights derived from experiences: never pushed to the admin chat."""
     return derived_ids(db, agent_instance, blocked_only=False)["insights"]
+
+
+# ---------------------------------------------------------------------------
+# Readers that consumed derivatives (Will states, meta readings)
+# ---------------------------------------------------------------------------
+
+SUMMARY_REFS_KEY = "rumination_derivative_refs"
+_REF_PREFIX = {"insights": "rumination_insight", "tensions": "rumination_tension"}
+_REF_KIND = {prefix: kind for kind, prefix in _REF_PREFIX.items()}
+
+
+def derivative_refs(db: Any, agent_instance: str, kind: str, ids: Any) -> List[str]:
+    """``rumination_<kind>#id`` refs, only for ids that derive from experiences.
+
+    Stored outside the model prompt (in the reader row's ``source_summary_json``)
+    so a later retraction can withhold the Will state or meta reading that read
+    them. Ids only, never text.
+    """
+    wanted = {int(i) for i in ids if str(i).isdigit()}
+    if not wanted:
+        return []
+    derived = derived_ids(db, agent_instance, blocked_only=False)[kind]
+    return sorted(f"{_REF_PREFIX[kind]}#{i}" for i in wanted & derived)
+
+
+def withheld_readers(db: Any, agent_instance: str, table: str) -> Set[int]:
+    """Ids of ``table`` rows (will/meta) that read a now-blocked derivative.
+
+    Unreadable recorded refs are unknown ancestry: the row is withheld.
+    """
+    conn = _conn(db)
+    if not _has(conn, table, "id", "source_summary_json"):
+        return set()
+    scoped = _has(conn, table, "agent_instance")
+    where = "agent_instance=? AND " if scoped else ""
+    params: List[Any] = [str(agent_instance)] if scoped else []
+    rows = conn.execute(
+        f"SELECT id, source_summary_json FROM {table} "
+        f"WHERE {where}source_summary_json LIKE ?", (*params, f"%{SUMMARY_REFS_KEY}%")
+    ).fetchall()
+    if not rows:
+        return set()
+    blocked = derived_ids(db, agent_instance, blocked_only=True)
+    held: Set[int] = set()
+    for row_id, raw in rows:
+        try:
+            refs = (json.loads(raw) or {}).get(SUMMARY_REFS_KEY) or []
+        except (TypeError, ValueError, AttributeError):
+            refs = None
+        if not isinstance(refs, list):
+            held.add(int(row_id))
+            continue
+        for ref in refs:
+            prefix, _, tail = str(ref).partition("#")
+            kind = _REF_KIND.get(prefix)
+            if kind is None or not tail.isdigit() or int(tail) in blocked[kind]:
+                held.add(int(row_id))
+                break
+    return held

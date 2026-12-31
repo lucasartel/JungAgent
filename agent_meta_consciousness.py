@@ -35,6 +35,7 @@ class AgentMetaConsciousnessEngine:
             or (getattr(db_manager, "agent_instance", None) or "").strip()
             or AGENT_INSTANCE
         ).strip()
+        self._rumination_derivative_refs: set = set()
 
     def _query_scope(self, user_id: str):
         from core.db.relation_scope import resolve_relation_query_scope
@@ -118,17 +119,27 @@ class AgentMetaConsciousnessEngine:
         instance_clause, instance_params = self._instance_read_scope(
             cursor, "rumination_insights"
         )
+        # A2.5: insights derived from a retracted/corrected/erased MCP experience
+        # never enter the meta prompt; the ids of the experience-derived ones that
+        # do are kept (outside the prompt) so a later retraction withholds the reading.
+        from engines import rumination_experience_retention as retention
+
+        held_sql, held_params = retention.reader_exclusion(
+            self.db, self.agent_instance, "insights")
         cursor.execute(
             f"""
-            SELECT full_message
+            SELECT id, full_message
             FROM rumination_insights
-            WHERE user_id = ?{instance_clause}{clause}
+            WHERE user_id = ?{instance_clause}{clause}{held_sql}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (user_id, *instance_params, *clause_params, limit),
+            (user_id, *instance_params, *clause_params, *held_params, limit),
         )
-        return [self._truncate(row["full_message"], 200) for row in cursor.fetchall() if row["full_message"]]
+        rows = [row for row in cursor.fetchall() if row["full_message"]]
+        self._rumination_derivative_refs.update(retention.derivative_refs(
+            self.db, self.agent_instance, "insights", [row["id"] for row in rows]))
+        return [self._truncate(row["full_message"], 200) for row in rows]
 
     def _recent_artworks(self, user_id: str, limit: int = 3) -> List[Dict[str, Any]]:
         """
@@ -236,6 +247,7 @@ class AgentMetaConsciousnessEngine:
 
     def _build_source_payload(self, user_id: str, cycle_id: str, current_state: Dict[str, Any]) -> Dict[str, Any]:
         conversations = self._recent_conversations(user_id, limit=3)
+        self._rumination_derivative_refs = set()
         rumination = self._recent_rumination_insights(user_id, limit=3)
         will_state = self._latest_will(user_id)
         loop_results = self._recent_loop_results(limit=6)
@@ -567,6 +579,11 @@ Responda APENAS com JSON valido:
         )
         r3b_diagnostics = {**(diag or {}), **telemetry}
         source_summary["r3b_diagnostics"] = r3b_diagnostics
+        read_refs = sorted(self._rumination_derivative_refs)
+        if read_refs:
+            from engines.rumination_experience_retention import SUMMARY_REFS_KEY
+
+            source_summary[SUMMARY_REFS_KEY] = read_refs
 
         # Only a validated model answer counts as processing; the heuristic
         # fallback never read the experience.

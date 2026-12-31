@@ -23,6 +23,10 @@ DERIVED_META = "meta_consciousness"
 DERIVED_WILL = "will_state"
 
 _BLOCKING = ("pending", "retracted")
+_READER_TABLES = {
+    DERIVED_META: "agent_meta_consciousness",
+    DERIVED_WILL: "agent_will_states",
+}
 _CHUNK = 400
 
 
@@ -45,8 +49,18 @@ def withheld_derived_ids(db_or_conn: Any, *, agent_instance: str, kind: str) -> 
     """Ids de derivados ``kind`` cuja experiencia de origem esta bloqueada."""
     conn = _conn(db_or_conn)
     instance = str(agent_instance or "").strip()
-    if not instance or not _tables_present(conn):
+    if not instance:
         return set()
+    # A2.5: a Will state / meta reading that read a retracted rumination
+    # derivative (recorded as ids in its summary) is withheld as well.
+    table = _READER_TABLES.get(kind)
+    held: Set[int] = set()
+    if table:
+        from engines.rumination_experience_retention import withheld_readers
+
+        held = withheld_readers(conn, instance, table)
+    if not _tables_present(conn):
+        return held
     placeholders = ",".join("?" for _ in _BLOCKING)
     blocked = [
         int(row[0])
@@ -57,7 +71,7 @@ def withheld_derived_ids(db_or_conn: Any, *, agent_instance: str, kind: str) -> 
             (instance, *_BLOCKING),
         )
     ]
-    withheld: Set[int] = set()
+    withheld: Set[int] = set(held)
     prefix = f"{kind}#"
     for start in range(0, len(blocked), _CHUNK):
         chunk = blocked[start:start + _CHUNK]

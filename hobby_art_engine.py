@@ -238,6 +238,11 @@ class HobbyArtEngine:
         clause, clause_params = self._source_scope_clause(
             cursor, "rumination_insights", user_id, scope=scope
         )
+        # A2.5: a retracted/corrected/erased experience's insights stay out.
+        from engines import rumination_experience_retention as retention
+
+        held_sql, held_params = retention.reader_exclusion(
+            self.db, self.agent_instance, "insights")
         cursor.execute(
             f"""
             SELECT
@@ -246,11 +251,11 @@ class HobbyArtEngine:
                 question_content AS core_image,
                 full_message
             FROM rumination_insights
-            WHERE user_id = ?{clause}
+            WHERE user_id = ?{clause}{held_sql}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (user_id, *clause_params, limit),
+            (user_id, *clause_params, *held_params, limit),
         )
         return [dict(row) for row in cursor.fetchall()]
 

@@ -724,9 +724,15 @@ class WillEngine:
         from engines import rumination_experience_retention as retention
 
         instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
-        derived = retention.derived_ids(self.db, instance, blocked_only=False)[kind]
-        read = sum(1 for row in rows if row.get("id") in derived)
-        self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + read
+        refs = retention.derivative_refs(
+            self.db, instance, kind, [row.get("id") for row in rows])
+        # Ids only (never text): stored with the state, outside the prompt, so a
+        # later retraction can withhold what this run read.
+        held = getattr(self, "experience_derivative_refs", None)
+        if held is None:
+            held = self.experience_derivative_refs = set()
+        held.update(refs)
+        self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + len(refs)
 
     def _rumination_retention(self, kind: str, agent_instance: Optional[str]):
         from engines import rumination_experience_retention as retention
@@ -1567,6 +1573,7 @@ Material do ciclo:
         self.last_phase_source_refs = None
         # A2.5: experience-derived rumination rows read by THIS run.
         self.experience_derivatives_read = 0
+        self.experience_derivative_refs = set()
         # A custom payload builder may not report provenance. Reset both
         # traces each run so an earlier invocation cannot authorize this one.
         self._candidate_phase_source_refs = None
@@ -1681,6 +1688,11 @@ Material do ciclo:
             source_summary["source_lineage"] = lineage
             self.last_phase_lineage = lineage
         source_summary["r3b_diagnostics"] = r3b_diagnostics
+        read_refs = sorted(getattr(self, "experience_derivative_refs", None) or ())
+        if read_refs:
+            from engines.rumination_experience_retention import SUMMARY_REFS_KEY
+
+            source_summary[SUMMARY_REFS_KEY] = read_refs
         if tracker and llm_generated:
             tracker.mark_processed()
         state_id = self._save_state(

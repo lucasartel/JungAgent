@@ -314,15 +314,22 @@ class ScholarEngine:
                 )
             )
 
+        # A2.5: derivatives of a retracted/corrected/erased experience stay out.
+        from engines import rumination_experience_retention as retention
+
+        held_i_sql, held_i_params = retention.reader_exclusion(
+            self.db, self.agent_instance, "insights")
+        held_t_sql, held_t_params = retention.reader_exclusion(
+            self.db, self.agent_instance, "tensions")
         cursor.execute(
             f"""
             SELECT symbol_content, question_content, full_message
             FROM rumination_insights
-            WHERE user_id = ? AND {private_scope}
+            WHERE user_id = ? AND {private_scope}{held_i_sql}
             ORDER BY id DESC
             LIMIT 2
             """,
-            [user_id, *private_params],
+            [user_id, *private_params, *held_i_params],
         )
         rumination_rows = cursor.fetchall()
         if rumination_rows:
@@ -340,7 +347,7 @@ class ScholarEngine:
             f"""
             SELECT tension_type, pole_a_content, pole_b_content, tension_description, status, maturity_score
             FROM rumination_tensions
-            WHERE user_id = ? AND {private_scope}
+            WHERE user_id = ? AND {private_scope}{held_t_sql}
               AND status IN ('open', 'maturing', 'ready_for_synthesis', 'synthesized')
             ORDER BY
                 CASE status
@@ -355,7 +362,7 @@ class ScholarEngine:
                 id DESC
             LIMIT 3
             """,
-            [user_id, *private_params],
+            [user_id, *private_params, *held_t_params],
         )
         tension_rows = cursor.fetchall()
         if tension_rows:
@@ -796,15 +803,19 @@ Responda APENAS com JSON valido:
                 "selection_mode": "ressonancia",
             }
 
+        from engines import rumination_experience_retention as retention
+
+        held_sql, held_params = retention.reader_exclusion(
+            self.db, self.agent_instance, "insights")
         cursor.execute(
-            """
+            f"""
             SELECT symbol_content, question_content, full_message
             FROM rumination_insights
-            WHERE user_id = ?
+            WHERE user_id = ?{held_sql}
             ORDER BY id DESC
             LIMIT 1
             """,
-            (user_id,),
+            (user_id, *held_params),
         )
         insight = cursor.fetchone()
         if insight:

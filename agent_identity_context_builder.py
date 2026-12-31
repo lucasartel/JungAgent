@@ -318,17 +318,23 @@ class AgentIdentityContextBuilder:
                 rum_scope, rum_params = self._rumination_visibility_scope(
                     cursor, "rumination_insights", user_id
                 )
+                # A2.5: identity never reuses experience-derived insights.
+                from engines import rumination_experience_retention as retention
+
+                held_sql, held_params = retention.reader_exclusion(
+                    self.db, self.agent_instance, "insights",
+                    scope=retention.SCOPE_ALL)
                 cursor.execute(
                     f"""
                     SELECT id, insight_type, symbol_content, question_content,
                            full_message, crystallized_at
                     FROM rumination_insights
                     WHERE user_id = ?
-                      AND {rum_scope}
+                      AND {rum_scope}{held_sql}
                     ORDER BY crystallized_at DESC, id DESC
                     LIMIT 1
                     """,
-                    (user_id, *rum_params),
+                    (user_id, *rum_params, *held_params),
                 )
                 row = cursor.fetchone()
                 if row:
