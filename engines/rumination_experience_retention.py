@@ -48,7 +48,10 @@ def safe_record_id(value: Any) -> Optional[int]:
         return None
     if isinstance(value, int):
         number = value
-    elif isinstance(value, str) and value.isascii() and value.isdigit():
+    elif (isinstance(value, str) and len(value) <= len(str(SQLITE_MAX_ID))
+          and value.isascii() and value.isdigit()):
+        # Length first: ``int`` on thousands of digits raises ValueError
+        # (``int_max_str_digits``), which would abort the whole instance read.
         number = int(value)
     else:
         return None

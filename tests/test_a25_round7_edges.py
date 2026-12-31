@@ -131,6 +131,20 @@ def test_safe_record_id_accepts_only_positive_sqlite_ints():
     assert not any(safe_record_id(v) for v in (*BAD_IDS, True, 1.0, None, 2 ** 63, -3, b"1"))
 
 
+def test_giant_digit_ref_does_not_abort_the_instance_read(world):
+    eid, ref = _derivative(world)
+    giant = "9" * 5000
+    assert safe_record_id(giant) is None and safe_record_id("0" * 5000 + "1") is None
+    good = _will(world, {SUMMARY_REFS_KEY: [ref]})
+    bad = _will(world, {SUMMARY_REFS_KEY: [f"rumination_insight#{giant}"]})
+    good_meta = _meta(world, {DEPENDENCY_KEY: [f"will_state#{good}"]})
+    bad_meta = _meta(world, {DEPENDENCY_KEY: [f"will_state#{giant}"]})
+    assert _held(world, DERIVED_WILL) == {bad} and _held(world, DERIVED_META) == {bad_meta}
+    assert good not in _held(world, DERIVED_WILL) and good_meta not in _held(world, DERIVED_META)
+    world.correct(eid, "retraction")
+    assert _held(world, DERIVED_WILL) == {good, bad}
+
+
 def test_malformed_ref_ids_withhold_only_the_affected_record(world):
     eid, ref = _derivative(world)
     good_will = _will(world, {SUMMARY_REFS_KEY: [ref]})
