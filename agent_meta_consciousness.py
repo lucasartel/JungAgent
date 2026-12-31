@@ -36,6 +36,7 @@ class AgentMetaConsciousnessEngine:
             or AGENT_INSTANCE
         ).strip()
         self._rumination_derivative_refs: set = set()
+        self._derived_dependency_refs: set = set()
 
     def _query_scope(self, user_id: str):
         from core.db.relation_scope import resolve_relation_query_scope
@@ -236,6 +237,10 @@ class AgentMetaConsciousnessEngine:
         )
         if not state:
             return None
+        # Ids only, outside the prompt: a retained Will state also withholds the
+        # reading that read it (derived-guard propagation).
+        if state.get("id") is not None:
+            self._derived_dependency_refs.add(f"will_state#{state['id']}")
         return {
             "dominant_will": state.get("dominant_will"),
             "constrained_will": state.get("constrained_will"),
@@ -248,6 +253,7 @@ class AgentMetaConsciousnessEngine:
     def _build_source_payload(self, user_id: str, cycle_id: str, current_state: Dict[str, Any]) -> Dict[str, Any]:
         conversations = self._recent_conversations(user_id, limit=3)
         self._rumination_derivative_refs = set()
+        self._derived_dependency_refs = set()
         rumination = self._recent_rumination_insights(user_id, limit=3)
         will_state = self._latest_will(user_id)
         loop_results = self._recent_loop_results(limit=6)
@@ -584,6 +590,11 @@ Responda APENAS com JSON valido:
             from engines.rumination_experience_retention import SUMMARY_REFS_KEY
 
             source_summary[SUMMARY_REFS_KEY] = read_refs
+        dependency_refs = sorted(self._derived_dependency_refs)
+        if dependency_refs:
+            from engines.interiority_derived_guard import DEPENDENCY_KEY
+
+            source_summary[DEPENDENCY_KEY] = dependency_refs
 
         # Only a validated model answer counts as processing; the heuristic
         # fallback never read the experience.

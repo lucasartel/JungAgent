@@ -807,15 +807,24 @@ Responda APENAS com JSON valido:
 
         held_sql, held_params = retention.reader_exclusion(
             self.db, self.agent_instance, "insights")
+        # Same tenancy as the other Scholar rumination readers: this instance
+        # and the user's Relation (or the Relation-less admin scope).
+        resolved_relation = self._resolve_relation(user_id, None)
+        if resolved_relation:
+            scope_sql = "agent_instance = ? AND relation_id = ?"
+            scope_params: List[Any] = [self.agent_instance, resolved_relation]
+        else:
+            scope_sql = "(agent_instance = ? OR agent_instance IS NULL) AND relation_id IS NULL"
+            scope_params = [self.agent_instance]
         cursor.execute(
             f"""
             SELECT symbol_content, question_content, full_message
             FROM rumination_insights
-            WHERE user_id = ?{held_sql}
+            WHERE user_id = ? AND {scope_sql}{held_sql}
             ORDER BY id DESC
             LIMIT 1
             """,
-            (user_id, *held_params),
+            (user_id, *scope_params, *held_params),
         )
         insight = cursor.fetchone()
         if insight:

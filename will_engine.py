@@ -786,7 +786,7 @@ class WillEngine:
     ) -> Optional[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
         query = """
-            SELECT dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json, created_at
+            SELECT id, dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json, created_at
             FROM agent_meta_consciousness
             WHERE user_id = ?
         """
@@ -820,6 +820,11 @@ class WillEngine:
         row = cursor.fetchone()
         if not row:
             return None
+        # Ids only, outside the prompt: a later retention of this reading also
+        # withholds the Will state that read it (derived-guard propagation).
+        refs = getattr(self, "derived_dependency_refs", None)
+        if refs is not None and row["id"] is not None:
+            refs.add(f"meta_consciousness#{row['id']}")
         return {
             "dominant_form": row["dominant_form"],
             "emergent_shift": row["emergent_shift"],
@@ -1574,6 +1579,7 @@ Material do ciclo:
         # A2.5: experience-derived rumination rows read by THIS run.
         self.experience_derivatives_read = 0
         self.experience_derivative_refs = set()
+        self.derived_dependency_refs = set()
         # A custom payload builder may not report provenance. Reset both
         # traces each run so an earlier invocation cannot authorize this one.
         self._candidate_phase_source_refs = None
@@ -1693,6 +1699,11 @@ Material do ciclo:
             from engines.rumination_experience_retention import SUMMARY_REFS_KEY
 
             source_summary[SUMMARY_REFS_KEY] = read_refs
+        dependency_refs = sorted(getattr(self, "derived_dependency_refs", None) or ())
+        if dependency_refs:
+            from engines.interiority_derived_guard import DEPENDENCY_KEY
+
+            source_summary[DEPENDENCY_KEY] = dependency_refs
         if tracker and llm_generated:
             tracker.mark_processed()
         state_id = self._save_state(

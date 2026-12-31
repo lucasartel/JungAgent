@@ -338,13 +338,19 @@ class JungianEngine:
             from instance_config import ADMIN_USER_ID as _ADMIN_ID
             if user_id == _ADMIN_ID:
                 _ri_cursor = self.db.conn.cursor()
-                _ri_cursor.execute("""
+                # A2.5: the chat never reuses experience-derived insights.
+                from engines import rumination_experience_retention as _ret
+
+                _held_sql, _held_params = _ret.reader_exclusion(
+                    self.db, str(Config.AGENT_INSTANCE), "insights",
+                    scope=_ret.SCOPE_ALL)
+                _ri_cursor.execute(f"""
                     SELECT full_message, symbol_content
                     FROM rumination_insights
-                    WHERE user_id = ?
+                    WHERE user_id = ?{_held_sql}
                     ORDER BY crystallized_at DESC
                     LIMIT 2
-                """, (user_id,))
+                """, (user_id, *_held_params))
                 _ri_rows = _ri_cursor.fetchall()
                 if _ri_rows:
                     _ri_lines = ["\n[INFLUÊNCIA DE SEUS ÚLTIMOS INSIGHTS DE RUMINAÇÃO:]"]
@@ -689,15 +695,20 @@ class JungianEngine:
         if not allowed:
             return []
         scope_sql = "".join(f" AND {clause}" for clause in clauses)
+        # A2.5: the chat never reuses experience-derived insights.
+        from engines import rumination_experience_retention as retention
+
+        held_sql, held_params = retention.reader_exclusion(
+            self.db, str(Config.AGENT_INSTANCE), "insights", scope=retention.SCOPE_ALL)
         cursor.execute(
             f"""
             SELECT full_message, symbol_content
             FROM rumination_insights
-            WHERE user_id = ?{scope_sql}
+            WHERE user_id = ?{scope_sql}{held_sql}
             ORDER BY crystallized_at DESC
             LIMIT ?
             """,
-            (user_id, *scope_params, limit),
+            (user_id, *scope_params, *held_params, limit),
         )
         items = []
         for row in cursor.fetchall():

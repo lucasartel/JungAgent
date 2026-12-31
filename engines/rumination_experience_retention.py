@@ -197,7 +197,9 @@ def derivative_refs(db: Any, agent_instance: str, kind: str, ids: Any) -> List[s
 def withheld_readers(db: Any, agent_instance: str, table: str) -> Set[int]:
     """Ids of ``table`` rows (will/meta) that read a now-blocked derivative.
 
-    Unreadable recorded refs are unknown ancestry: the row is withheld.
+    Fail-closed: a recorded ref that is invalid (``null``, wrong type, unknown
+    kind), whose key holds no list, or that points to a derivative that no
+    longer exists is unknown ancestry, so the row stays withheld.
     """
     conn = _conn(db)
     if not _has(conn, table, "id", "source_summary_json"):
@@ -212,19 +214,22 @@ def withheld_readers(db: Any, agent_instance: str, table: str) -> Set[int]:
     if not rows:
         return set()
     blocked = derived_ids(db, agent_instance, blocked_only=True)
+    existing = derived_ids(db, agent_instance, blocked_only=False)
     held: Set[int] = set()
     for row_id, raw in rows:
         try:
-            refs = (json.loads(raw) or {}).get(SUMMARY_REFS_KEY) or []
-        except (TypeError, ValueError, AttributeError):
+            summary = json.loads(raw)
+            refs = summary.get(SUMMARY_REFS_KEY) if isinstance(summary, dict) else None
+        except (TypeError, ValueError):
             refs = None
         if not isinstance(refs, list):
             held.add(int(row_id))
             continue
         for ref in refs:
-            prefix, _, tail = str(ref).partition("#")
+            prefix, _, tail = ref.partition("#") if isinstance(ref, str) else ("", "", "")
             kind = _REF_KIND.get(prefix)
-            if kind is None or not tail.isdigit() or int(tail) in blocked[kind]:
+            if (kind is None or not tail.isdigit() or int(tail) in blocked[kind]
+                    or int(tail) not in existing[kind]):
                 held.add(int(row_id))
                 break
     return held
