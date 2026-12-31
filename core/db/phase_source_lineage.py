@@ -30,6 +30,26 @@ logger = logging.getLogger(__name__)
 
 _DIRECT_TYPES = frozenset({"conversation", "mcp_host"})
 _MAX_LINEAGE_IDS = 500
+# A2.5: experience fragments a detection call received (ids only, additive column).
+INPUT_FRAGMENTS_COLUMN = "experience_input_fragment_ids"
+
+
+def tension_fragment_ids(row: Any, columns: Iterable[str]) -> Optional[set]:
+    """Every fragment a tension stands on: both poles plus the recorded inputs.
+
+    ``None`` when any recorded list is unreadable (unknown ancestry, fail closed).
+    """
+    first = _fragment_ids(row["pole_a_fragment_ids"])
+    second = _fragment_ids(row["pole_b_fragment_ids"])
+    if first is None or second is None:
+        return None
+    ids = first | second
+    if INPUT_FRAGMENTS_COLUMN in columns and row[INPUT_FRAGMENTS_COLUMN]:
+        inputs = _fragment_ids(row[INPUT_FRAGMENTS_COLUMN])
+        if inputs is None:
+            return None
+        ids |= inputs
+    return ids
 
 
 def _fragment_ids(raw: Any) -> set[int] | None:
@@ -282,16 +302,17 @@ class _Trace:
         """Every fragment of the source tension must be among the recorded inputs."""
         if "pole_a_fragment_ids" not in self.columns("rumination_tensions"):
             return False
+        columns = self.columns("rumination_tensions")
+        extra = f", {INPUT_FRAGMENTS_COLUMN}" if INPUT_FRAGMENTS_COLUMN in columns else ""
         row = self.cursor.execute(
-            "SELECT pole_a_fragment_ids, pole_b_fragment_ids FROM rumination_tensions "
+            f"SELECT pole_a_fragment_ids, pole_b_fragment_ids{extra} FROM rumination_tensions "
             "WHERE id=?", (tension_id,)).fetchone()
         if row is None:
             return False
-        first = _fragment_ids(row["pole_a_fragment_ids"])
-        second = _fragment_ids(row["pole_b_fragment_ids"])
-        if first is None or second is None:
+        fragments = tension_fragment_ids(row, columns)
+        if fragments is None:
             return False
-        return {f"rumination_fragment#{value}" for value in first | second} <= recorded
+        return {f"rumination_fragment#{value}" for value in fragments} <= recorded
 
     def tension(self, tension_id: Any, depth: int) -> Optional[bool]:
         key = f"tension#{tension_id}"
@@ -317,18 +338,17 @@ class _Trace:
                 "pole_b_fragment_ids"} <= columns:
             return self.fail(REASON_UNREADABLE)
         select = "agent_instance, relation_id, pole_a_fragment_ids, pole_b_fragment_ids" + (
-            ", connected_tension_ids" if "connected_tension_ids" in columns else "")
+            ", connected_tension_ids" if "connected_tension_ids" in columns else "") + (
+            f", {INPUT_FRAGMENTS_COLUMN}" if INPUT_FRAGMENTS_COLUMN in columns else "")
         row = self.cursor.execute(
             f"SELECT {select} FROM rumination_tensions WHERE id=?", (tension_id,)).fetchone()
         if row is None:
             return self.fail(REASON_UNKNOWN)
         if not self.in_scope(row, "agent_instance", "relation_id"):
             return False
-        first = _fragment_ids(row["pole_a_fragment_ids"])
-        second = _fragment_ids(row["pole_b_fragment_ids"])
-        if first is None or second is None:
+        fragments = tension_fragment_ids(row, columns)
+        if fragments is None:
             return self.fail(REASON_UNREADABLE)
-        fragments = first | second
         if not fragments:
             return self.fail(REASON_UNKNOWN)
         results = [self.node(f"rumination_fragment#{value}", depth + 1) for value in sorted(fragments)]

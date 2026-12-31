@@ -20,15 +20,13 @@ import logging
 import sqlite3
 from typing import Any, Dict, List, Set, Tuple
 
-from core.db.phase_source_lineage import parse_fragment_ids
+from core.db.phase_source_lineage import INPUT_FRAGMENTS_COLUMN, parse_fragment_ids
 
 logger = logging.getLogger(__name__)
 
 EXPERIENCE_KIND = "experience"
 EXPERIENCE_TABLE = "interiority_experiences"
 _BLOCKING = ("pending", "retracted")
-# Ids of experience fragments a detection call received (additive column).
-INPUT_FRAGMENTS_COLUMN = "experience_input_fragment_ids"
 
 
 def _conn(db: Any) -> sqlite3.Connection:

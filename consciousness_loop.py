@@ -2404,7 +2404,12 @@ class ConsciousnessLoopManager:
         # Experiences handed to the engines this cycle may have echoed into
         # their text. Phase results/artifacts/events are not reached by
         # erase_relation nor by a correction, so they keep references only.
-        derived_text_possible = bool(pending_ids)
+        # A2.5: also what the preliminary Will really read from experiences of
+        # earlier cycles (no pending experience in this cycle does not mean no text).
+        read_derivatives = int(getattr(will_engine, "experience_derivatives_read", 0) or 0)
+        derived_text_possible = bool(pending_ids) or read_derivatives > 0
+        if read_derivatives:
+            result["metrics"]["will_interiority_derivatives_read"] = read_derivatives
         result["raw_result"]["identity_consolidation"] = consolidation_result
         result["raw_result"]["current_mind_state"] = (
             safe_mind_state(current_state) if derived_text_possible else current_state

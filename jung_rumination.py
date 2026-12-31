@@ -2103,28 +2103,42 @@ class RuminationEngine:
     def _tension_fragment_refs(self, tension: Dict) -> List[str]:
         from core.db.phase_source_lineage import parse_fragment_ids
 
+        ids = self._tension_input_ids(tension)
+        if ids is None:
+            self._note_phase_sources(untracked=("tension_fragments",))
+            ids = set()
+        return [f"rumination_fragment#{value}" for value in sorted(ids)]
+
+    def _tension_input_ids(self, tension: Dict) -> Optional[set]:
+        """Poles plus the experience fragments detection recorded (A2.5); ``None`` if unreadable."""
+        from core.db.phase_source_lineage import INPUT_FRAGMENTS_COLUMN, parse_fragment_ids
+
         ids: set = set()
         for field in ("pole_a_fragment_ids", "pole_b_fragment_ids"):
             parsed = parse_fragment_ids(tension.get(field))
             if parsed is None:
-                self._note_phase_sources(untracked=("tension_fragments",))
-            else:
-                ids |= parsed
-        return [f"rumination_fragment#{value}" for value in sorted(ids)]
+                return None
+            ids |= parsed
+        raw = tension.get(INPUT_FRAGMENTS_COLUMN)
+        if raw is None and tension.get("id") is not None:
+            columns = {row[1] for row in self.db.conn.execute("PRAGMA table_info(rumination_tensions)")}
+            if INPUT_FRAGMENTS_COLUMN in columns:
+                row = self.db.conn.execute(
+                    f"SELECT {INPUT_FRAGMENTS_COLUMN} FROM rumination_tensions WHERE id=?",
+                    (tension["id"],)).fetchone()
+                raw = row[0] if row else None
+        if raw:
+            recorded = parse_fragment_ids(raw)
+            if recorded is None:
+                return None
+            ids |= recorded
+        return ids
 
-    @staticmethod
-    def _synthesis_sources_record(tension: Dict, conversation_ids, living_questions_used: bool) -> str:
+    def _synthesis_sources_record(self, tension: Dict, conversation_ids, living_questions_used: bool) -> str:
         """Persist every input the synthesis read, or why the record is incomplete."""
-        from core.db.phase_source_lineage import parse_fragment_ids
         from engines.insight_sources import build_record
 
-        fragment_ids: Optional[set] = set()
-        for field in ("pole_a_fragment_ids", "pole_b_fragment_ids"):
-            parsed = parse_fragment_ids(tension.get(field))
-            if parsed is None:
-                fragment_ids = None
-                break
-            fragment_ids |= parsed
+        fragment_ids = self._tension_input_ids(tension)
         return build_record(
             tension_id=tension.get("id"), fragment_ids=fragment_ids,
             conversation_ids=conversation_ids, living_questions_used=living_questions_used)
