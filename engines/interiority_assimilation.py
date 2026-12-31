@@ -317,7 +317,7 @@ class AssimilationTracker:
         return _probe
 
     def _still_authorized(self, item: Dict[str, Any]) -> bool:
-        """Re-read, fail-closed: still admitted, reviewed, in scope, not corrected."""
+        """Re-read, fail-closed: admitted, reviewed, in scope, not corrected, Relation eligible."""
         relation, user = item.get("relation_id"), item.get("user_id")
         if not relation or not user:
             return False
@@ -329,7 +329,15 @@ class AssimilationTracker:
                 "AND origin_relation_id=? AND user_id=? AND lifecycle_state='admitted' "
                 "AND pending_review=0", (item["id"], self.agent_instance, str(relation),
                                          str(user))).fetchone()
-        return row is not None
+        if row is None:
+            return False
+        # The Relation must still be eligible (active, consent granted): a
+        # revocation that landed while the model worked stops persistence.
+        from engines.circadian_interiority_bridge import verified_eligible_relation
+
+        return verified_eligible_relation(
+            self.db, agent_instance=self.agent_instance, relation_id=str(relation),
+            participant_user_id=str(user)) is not None
 
     def revalidate(self) -> bool:
         """True only if every experience that reached the model is still authorized.

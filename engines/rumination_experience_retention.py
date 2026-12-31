@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 EXPERIENCE_KIND = "experience"
 EXPERIENCE_TABLE = "interiority_experiences"
 _BLOCKING = ("pending", "retracted")
+# Ids of experience fragments a detection call received (additive column).
+INPUT_FRAGMENTS_COLUMN = "experience_input_fragment_ids"
 
 
 def _conn(db: Any) -> sqlite3.Connection:
@@ -88,13 +90,19 @@ def derived_ids(db: Any, agent_instance: str, *, blocked_only: bool) -> Dict[str
             "pole_b_fragment_ids"):
         return out
     has_links = _has(conn, "rumination_tensions", "connected_tension_ids")
-    links = ", connected_tension_ids" if has_links else ""
+    has_inputs = _has(conn, "rumination_tensions", INPUT_FRAGMENTS_COLUMN)
+    links = ", connected_tension_ids" if has_links else ", NULL"
+    inputs = f", {INPUT_FRAGMENTS_COLUMN}" if has_inputs else ""
     unknown: Set[int] = set()
     edges: Dict[int, Set[int]] = {}
     for row in conn.execute(
-            f"SELECT id, pole_a_fragment_ids, pole_b_fragment_ids{links} "
+            f"SELECT id, pole_a_fragment_ids, pole_b_fragment_ids{links}{inputs} "
             "FROM rumination_tensions WHERE agent_instance=?", (str(agent_instance),)):
         parsed = [parse_fragment_ids(row[1]), parse_fragment_ids(row[2])]
+        # Conservative ancestry: every experience fragment the detection call
+        # received, even when the model cited only ordinary fragment ids.
+        if has_inputs and row[4]:
+            parsed.append(parse_fragment_ids(row[4]))
         # An unreadable pole is unknown ancestry: withhold when it could matter.
         if any(p is None for p in parsed) or any(p & out["fragments"] for p in parsed):
             out["tensions"].add(int(row[0]))

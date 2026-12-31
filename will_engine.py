@@ -708,7 +708,25 @@ class WillEngine:
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         cursor.execute(query, tuple(params))
-        return [dict(row) for row in cursor.fetchall()]
+        rows = [dict(row) for row in cursor.fetchall()]
+        self._note_experience_derivatives("insights", rows, agent_instance)
+        return rows
+
+    def _note_experience_derivatives(self, kind: str, rows: List[Dict[str, Any]],
+                                     agent_instance: Optional[str]) -> None:
+        """Count rumination rows actually read that derive from MCP experiences.
+
+        The loop uses it to keep references (never text) in the phase result
+        even when the experience was admitted in an earlier cycle (A2.5).
+        """
+        if not rows:
+            return
+        from engines import rumination_experience_retention as retention
+
+        instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
+        derived = retention.derived_ids(self.db, instance, blocked_only=False)[kind]
+        read = sum(1 for row in rows if row.get("id") in derived)
+        self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + read
 
     def _rumination_retention(self, kind: str, agent_instance: Optional[str]):
         from engines import rumination_experience_retention as retention
@@ -750,7 +768,9 @@ class WillEngine:
             query += " ORDER BY maturity_score DESC, intensity DESC, id DESC LIMIT ?"
             params.append(limit)
             cursor.execute(query, tuple(params))
-            return [dict(row) for row in cursor.fetchall()]
+            rows = [dict(row) for row in cursor.fetchall()]
+            self._note_experience_derivatives("tensions", rows, agent_instance)
+            return rows
         except Exception as exc:
             logger.debug("WillEngine: sem tensoes ruminativas ativas: %s", exc)
             return []
@@ -1545,6 +1565,8 @@ Material do ciclo:
         scope_kind: Optional[str] = None,
     ) -> Dict[str, Any]:
         self.last_phase_source_refs = None
+        # A2.5: experience-derived rumination rows read by THIS run.
+        self.experience_derivatives_read = 0
         # A custom payload builder may not report provenance. Reset both
         # traces each run so an earlier invocation cannot authorize this one.
         self._candidate_phase_source_refs = None

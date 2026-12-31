@@ -273,6 +273,12 @@ class RuminationEngine:
         except sqlite3.OperationalError:
             pass
 
+        # A2.5 (additive, guarded): experience fragments a detection call received.
+        tension_columns = {row[1] for row in cursor.execute("PRAGMA table_info(rumination_tensions)")}
+        if "experience_input_fragment_ids" not in tension_columns:
+            cursor.execute(
+                "ALTER TABLE rumination_tensions ADD COLUMN experience_input_fragment_ids TEXT")
+
         self.db.conn.commit()
         logger.info("✅ Tabelas de ruminação criadas/verificadas")
 
@@ -639,6 +645,13 @@ class RuminationEngine:
             or not has_overlaid_words(fragment[2])
         ]
 
+        # A2.5: inputs of this call, revalidated before anything is written.
+        from engines.rumination_write_guard import RuminationWriteGuard
+
+        provided_ids = [row[0] for row in (*recent_fragments, *historical_fragments)]
+        guard = RuminationWriteGuard(self, user_id, relation_id, fragment_ids=provided_ids)
+        experience_inputs = self._experience_fragment_ids(provided_ids)
+
         # Formatar para o prompt
         recent_text = self._format_fragments_for_prompt(recent_fragments)
         historical_text = self._format_fragments_for_prompt(historical_fragments)
@@ -665,72 +678,20 @@ class RuminationEngine:
 
             tensions = result.get('tensions', [])
 
-            if not tensions:
-                logger.info("   ℹ️  Nenhuma tensão detectada")
-                # Marcar fragmentos como processados mesmo assim
-                frag_ids = [f[0] for f in recent_fragments]
-                self._register_detection_attempts(cursor, frag_ids)
-                self.db.conn.commit()
-                self._last_detection_outcome = "no_tensions"
-                return []
-
-            # Salvar tensões
-            tension_ids = []
-            saved_tensions = []
-
-            for tens in tensions:
-                # Verificar intensidade mínima
-                if tens.get('intensity', 0) < MIN_INTENSITY_FOR_TENSION:
-                    continue
-
-                cursor.execute("""
-                    INSERT INTO rumination_tensions (
-                        user_id, agent_instance, relation_id, tension_type,
-                        pole_a_content, pole_a_fragment_ids,
-                        pole_b_content, pole_b_fragment_ids,
-                        tension_description, intensity,
-                        evidence_count, last_evidence_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    user_id,
-                    self._agent_instance(),
-                    relation_id,
-                    tens['type'],
-                    tens['pole_a']['content'],
-                    json.dumps(tens['pole_a']['fragment_ids']),
-                    tens['pole_b']['content'],
-                    json.dumps(tens['pole_b']['fragment_ids']),
-                    tens['description'],
-                    tens['intensity'],
-                    len(tens['pole_a']['fragment_ids']) + len(tens['pole_b']['fragment_ids']),
-                    datetime.now().isoformat()
-                ))
-
-                tension_ids.append(cursor.lastrowid)
-                saved_tensions.append(tens)
-
-            if not tension_ids:
-                frag_ids = [f[0] for f in recent_fragments]
-                self._register_detection_attempts(cursor, frag_ids)
-                self.db.conn.commit()
-                self._last_detection_outcome = "no_valid_tensions"
-                return []
-
-            used_fragment_ids = self._extract_used_fragment_ids(saved_tensions)
-            recent_fragment_ids = {f[0] for f in recent_fragments}
-            leftover_fragment_ids = sorted(recent_fragment_ids - used_fragment_ids)
-
-            if used_fragment_ids:
-                self._register_detection_attempts(
-                    cursor,
-                    sorted(used_fragment_ids),
-                    mark_processed=True
-                )
-
-            if leftover_fragment_ids:
-                self._register_detection_attempts(cursor, leftover_fragment_ids)
-
+            # A2.5: revalidated in the write transaction itself; an erase, a
+            # correction or a consent revocation that landed while the model
+            # worked drops the answer before anything is written.
+            with db_write(self.db):
+                if not guard.still_valid():
+                    self._last_detection_outcome = "inputs_revoked"
+                    return []
+                tension_ids, outcome = self._store_detections(
+                    cursor, user_id, relation_id, tensions, recent_fragments,
+                    experience_inputs)
             self.db.conn.commit()
+            if outcome != "ok":
+                self._last_detection_outcome = outcome
+                return []
 
             logger.info(f"   ⚡ {len(tension_ids)} tensões detectadas")
 
@@ -751,6 +712,87 @@ class RuminationEngine:
             self._last_detection_outcome = f"error:{type(e).__name__}"
             logger.error(f"❌ Erro na detecção: {e}")
             return []
+
+    def _experience_fragment_ids(self, fragment_ids: List[int]) -> List[int]:
+        """Ids among ``fragment_ids`` born from an MCP experience (A2.5)."""
+        ids = sorted({int(i) for i in fragment_ids})
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        rows = self.db.conn.execute(
+            f"SELECT id FROM rumination_fragments WHERE source_kind = 'experience' "
+            f"AND id IN ({marks})", ids).fetchall()
+        return sorted(int(row[0]) for row in rows)
+
+    def _store_detections(self, cursor, user_id, relation_id, tensions,
+                          recent_fragments, experience_inputs):
+        """Persist detected tensions and detection attempts; returns (ids, outcome).
+
+        A2.5: ``experience_inputs`` (every experience fragment the call received)
+        is recorded in the tension's ancestry even when the model cited only
+        ordinary fragment ids, so a retraction or erasure always reaches it.
+        """
+        if not tensions:
+            logger.info("   ℹ️  Nenhuma tensão detectada")
+            # Marcar fragmentos como processados mesmo assim
+            self._register_detection_attempts(cursor, [f[0] for f in recent_fragments])
+            return [], "no_tensions"
+
+        from engines.rumination_experience_retention import INPUT_FRAGMENTS_COLUMN
+
+        has_inputs = INPUT_FRAGMENTS_COLUMN in {
+            row[1] for row in self.db.conn.execute("PRAGMA table_info(rumination_tensions)")}
+        tension_ids = []
+        saved_tensions = []
+
+        for tens in tensions:
+            # Verificar intensidade mínima
+            if tens.get('intensity', 0) < MIN_INTENSITY_FOR_TENSION:
+                continue
+
+            columns = ("user_id, agent_instance, relation_id, tension_type, "
+                       "pole_a_content, pole_a_fragment_ids, pole_b_content, "
+                       "pole_b_fragment_ids, tension_description, intensity, "
+                       "evidence_count, last_evidence_at")
+            values = [
+                user_id,
+                self._agent_instance(),
+                relation_id,
+                tens['type'],
+                tens['pole_a']['content'],
+                json.dumps(tens['pole_a']['fragment_ids']),
+                tens['pole_b']['content'],
+                json.dumps(tens['pole_b']['fragment_ids']),
+                tens['description'],
+                tens['intensity'],
+                len(tens['pole_a']['fragment_ids']) + len(tens['pole_b']['fragment_ids']),
+                datetime.now().isoformat(),
+            ]
+            if has_inputs and experience_inputs:
+                columns += f", {INPUT_FRAGMENTS_COLUMN}"
+                values.append(json.dumps(experience_inputs))
+            cursor.execute(
+                f"INSERT INTO rumination_tensions ({columns}) "
+                f"VALUES ({', '.join('?' for _ in values)})", values)
+
+            tension_ids.append(cursor.lastrowid)
+            saved_tensions.append(tens)
+
+        if not tension_ids:
+            self._register_detection_attempts(cursor, [f[0] for f in recent_fragments])
+            return [], "no_valid_tensions"
+
+        used_fragment_ids = self._extract_used_fragment_ids(saved_tensions)
+        recent_fragment_ids = {f[0] for f in recent_fragments}
+        leftover_fragment_ids = sorted(recent_fragment_ids - used_fragment_ids)
+
+        if used_fragment_ids:
+            self._register_detection_attempts(
+                cursor, sorted(used_fragment_ids), mark_processed=True)
+
+        if leftover_fragment_ids:
+            self._register_detection_attempts(cursor, leftover_fragment_ids)
+        return tension_ids, "ok"
 
     def promote_pending_knowledge_tensions(
         self,
@@ -2132,6 +2174,16 @@ class RuminationEngine:
         if connected_info:
             self._note_phase_sources(untracked=("knowledge_questions",))
 
+        # A2.5: what the model reads here must still stand when its answer is saved.
+        from core.db.phase_source_lineage import parse_fragment_ids
+        from engines.rumination_write_guard import RuminationWriteGuard
+
+        pole_ids: set = set()
+        for field in ("pole_a_fragment_ids", "pole_b_fragment_ids"):
+            pole_ids |= parse_fragment_ids(tension.get(field)) or set()
+        guard = RuminationWriteGuard(
+            self, user_id, relation_id, tension_id=tension["id"], fragment_ids=pole_ids)
+
         # Montar prompt
         prompt = SYNTHESIS_PROMPT.format(
             user_name=user_name,
@@ -2179,31 +2231,35 @@ class RuminationEngine:
                 self.db.conn.commit()
                 return None
 
-            # Salvar insight
+            # Salvar insight (A2.5: revalidado na propria transacao de gravacao;
+            # erase/correcao/revogacao durante a chamada descartam a resposta)
             cursor = self.db.conn.cursor()
-            cursor.execute("""
-                INSERT INTO rumination_insights (
-                    user_id, agent_instance, relation_id, source_tension_id,
-                    symbol_content, question_content, full_message,
-                    depth_score, novelty_score, maturation_days,
-                    synthesis_refs_json, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')
-            """, (
-                user_id,
-                self._agent_instance(),
-                relation_id,
-                tension['id'],
-                result.get('core_image', ''),
-                result.get('internal_question', ''),
-                internal_thought,
-                result.get('depth_score', 0.5),
-                result.get('novelty_score', 0.8),
-                days,
-                self._synthesis_sources_record(
-                    tension, used_conversation_ids, bool(connected_info)),
-            ))
+            with db_write(self.db):
+                if not guard.still_valid():
+                    return None
+                cursor.execute("""
+                    INSERT INTO rumination_insights (
+                        user_id, agent_instance, relation_id, source_tension_id,
+                        symbol_content, question_content, full_message,
+                        depth_score, novelty_score, maturation_days,
+                        synthesis_refs_json, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')
+                """, (
+                    user_id,
+                    self._agent_instance(),
+                    relation_id,
+                    tension['id'],
+                    result.get('core_image', ''),
+                    result.get('internal_question', ''),
+                    internal_thought,
+                    result.get('depth_score', 0.5),
+                    result.get('novelty_score', 0.8),
+                    days,
+                    self._synthesis_sources_record(
+                        tension, used_conversation_ids, bool(connected_info)),
+                ))
 
-            insight_id = cursor.lastrowid
+                insight_id = cursor.lastrowid
             self.db.conn.commit()
 
             logger.info(f"   💎 Insight {insight_id} criado (depth: {result.get('depth_score', 0)})")

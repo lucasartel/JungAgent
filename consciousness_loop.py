@@ -3147,7 +3147,10 @@ class ConsciousnessLoopManager:
 
         fed_experiences = cycle_fed_experiences(
             self.db, agent_instance=self.agent_instance, cycle_id=result.get("cycle_id"))
-        derived_text_possible = fed_experiences > 0 or getattr(will_engine, "_assimilation", None) is not None
+        # A2.5: also what the engine really read from earlier cycles' experiences.
+        read_derivatives = int(getattr(will_engine, "experience_derivatives_read", 0) or 0)
+        derived_text_possible = (fed_experiences > 0 or read_derivatives > 0
+                                 or getattr(will_engine, "_assimilation", None) is not None)
         result["raw_result"]["will_result"] = (
             reference_only(will_result) if derived_text_possible else will_result
         )
@@ -3225,12 +3228,13 @@ class ConsciousnessLoopManager:
         self._run_epistemic_agency_essay(result)
 
         if derived_text_possible:
-            self._keep_references_only_in_will_result(result, fed_experiences)
+            self._keep_references_only_in_will_result(result, fed_experiences, read_derivatives)
 
         return result
 
     @staticmethod
-    def _keep_references_only_in_will_result(result: Dict, fed_experiences: int) -> None:
+    def _keep_references_only_in_will_result(result: Dict, fed_experiences: int,
+                                             read_derivatives: int = 0) -> None:
         """Will phase fed by MCP experiences: references and counts, never text.
 
         Covers every persisted copy the phase makes: ``raw_result`` (action
@@ -3247,9 +3251,11 @@ class ConsciousnessLoopManager:
         for artifact in result.get("artifacts_created", []):
             artifact["summary"] = f"{artifact.get('artifact_type')} (referencia)"
         result["metrics"]["will_interiority_experiences_fed"] = int(fed_experiences)
+        result["metrics"]["will_interiority_derivatives_read"] = int(read_derivatives)
         result["output_summary"] = (
             "Modulo Will consolidou o estado das tres vontades; texto derivado de "
-            f"{int(fed_experiences)} experiencia(s) MCP fica so por referencia."
+            f"{int(fed_experiences)} experiencia(s) MCP e {int(read_derivatives)} "
+            "derivado(s) lido(s) fica so por referencia."
         )
 
     def execute_phase(

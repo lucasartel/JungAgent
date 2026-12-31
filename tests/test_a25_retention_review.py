@@ -281,3 +281,177 @@ def test_extro_caps_ingestions_per_pass(world):
     world.run("extro", "second")
     assert len(world.extro_prompts()) == 5
     assert sum(world.state(eid) == asm.STATE_LINKED for eid in ids) == 5
+
+# -- round 3: transactional revalidation, conservative ancestry, later Will ---------
+
+def test_erase_during_synthesis_does_not_restore_content(world, monkeypatch):
+    import jung_rumination
+
+    world.admit()
+    world.run("extro")
+    _tension(world, [_fragment_id(world)], status="ready_for_synthesis", text=ECHO)
+    tension = world.db.conn.execute("SELECT * FROM rumination_tensions").fetchone()
+    called = []
+
+    def finish(_provider, _prompt, **_kwargs):
+        called.append(True)
+        erase_relation(world.db.conn, world.relation)
+        assert verify_relation_erase(world.db.conn, world.relation) == {}
+        return json.dumps({"internal_thought": ECHO})
+
+    monkeypatch.setattr(jung_rumination, "_call_rumination_llm", finish)
+    world.engine._synthesize_tension(dict(tension))
+    assert called
+    assert verify_relation_erase(world.db.conn, world.relation) == {}
+
+
+def test_erase_during_detection_does_not_restore_content(world, monkeypatch):
+    import jung_rumination
+
+    world.admit()
+    world.run("extro")
+    fragment = _fragment_id(world)
+    _recent(world)
+    called = []
+
+    def finish(_provider, _prompt, **_kwargs):
+        called.append(True)
+        erase_relation(world.db.conn, world.relation)
+        assert verify_relation_erase(world.db.conn, world.relation) == {}
+        pole = {"content": ECHO, "fragment_ids": [fragment]}
+        return json.dumps({"tensions": [{"type": "existential", "pole_a": pole,
+                                         "pole_b": pole, "description": ECHO,
+                                         "intensity": 0.95}]})
+
+    monkeypatch.setattr(jung_rumination, "_call_rumination_llm", finish)
+    world.engine.detect_tensions("alice", relation_id=world.relation)
+    assert called
+    assert verify_relation_erase(world.db.conn, world.relation) == {}
+
+
+def test_consent_revoked_while_ingesting_stops_persistence(world, monkeypatch):
+    import jung_rumination
+    from engines.circadian_interiority_bridge import verified_eligible_relation
+
+    original = jung_rumination._call_rumination_llm
+    eid = world.admit()
+
+    def finish(provider, prompt, **kwargs):
+        answer = original(provider, prompt, **kwargs)
+        if "RELATO DE EXPERIENCIA" in prompt:
+            world.db.conn.execute(
+                "UPDATE agent_relations SET consent_status='revoked' WHERE relation_id=?",
+                (world.relation,),
+            )
+            world.db.conn.commit()
+            assert verified_eligible_relation(
+                world.db, agent_instance=world.manager.agent_instance,
+                relation_id=world.relation, participant_user_id="alice",
+            ) is None
+        return answer
+
+    monkeypatch.setattr(jung_rumination, "_call_rumination_llm", finish)
+    world.run("extro")
+    assert world.state(eid) != "derived_linked"
+    assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments").fetchone()[0] == 0
+
+
+def test_later_will_phase_keeps_experience_derivative_reference_only(world, monkeypatch):
+    from engines.interiority_assimilation import cycle_fed_experiences
+    from tests.test_a25_retention_review import _insight
+    from will_engine import WillEngine
+
+    world.admit()
+    world.run("extro", "earlier_cycle")
+    tension = _tension(world, [_fragment_id(world)], text=ECHO)
+    _insight(world, tension, ECHO)
+    observed = []
+
+    def generate(self, payload, source_phase):
+        state = self._fallback_state(payload, source_phase)
+        observed.extend(payload["rumination"])
+        state["daily_text"] = next(item["message"] for item in observed if item["message"] == ECHO)
+        return state
+
+    monkeypatch.setattr(WillEngine, "_generate_with_llm", generate)
+    monkeypatch.setattr(world.manager, "_count_rows", lambda *_a, **_k: 0)
+    for name in ("_run_action_proposal_cycle", "_generate_integrative_self_snapshot",
+                 "_run_double_loop_metacognition", "_run_epistemic_agency_essay"):
+        monkeypatch.setattr(world.manager, name, lambda _result: None)
+
+    result = world.result("later_cycle", "will")
+    assert cycle_fed_experiences(
+        world.db, agent_instance=world.manager.agent_instance, cycle_id="later_cycle"
+    ) == 0
+    world.manager._run_will_phase(result)
+    assert any(item["message"] == ECHO for item in observed)
+    assert ECHO not in json.dumps(result["raw_result"]) and ECHO not in result["output_summary"]
+
+
+def test_detection_preserves_all_experience_inputs_in_tension_ancestry(world, monkeypatch):
+    import jung_rumination
+    from engines import rumination_experience_retention as retention
+
+    world.admit()
+    world.run("extro")
+    _recent(world)
+    normal = [row[0] for row in world.db.conn.execute(
+        "SELECT id FROM rumination_fragments WHERE source_kind='conversation' ORDER BY id"
+    )]
+
+    def finish(_provider, prompt, **_kwargs):
+        assert ECHO in prompt
+        return json.dumps({"tensions": [{
+            "type": "existential",
+            "pole_a": {"content": ECHO, "fragment_ids": [normal[0]]},
+            "pole_b": {"content": "segundo polo", "fragment_ids": [normal[1]]},
+            "description": ECHO,
+            "intensity": 0.95,
+        }]})
+
+    monkeypatch.setattr(jung_rumination, "_call_rumination_llm", finish)
+    tension_ids = world.engine.detect_tensions("alice", relation_id=world.relation)
+    assert tension_ids
+    assert set(tension_ids) <= retention.derived_ids(
+        world.db, world.manager.agent_instance, blocked_only=False
+    )["tensions"]
+
+
+def test_conservative_ancestry_blocks_intro_and_follows_a_correction(world, monkeypatch):
+    """The experience input recorded by detection is ancestry for every phase."""
+    import jung_rumination
+
+    eid = world.admit()
+    world.run("extro")
+    _recent(world)
+    normal = [row[0] for row in world.db.conn.execute(
+        "SELECT id FROM rumination_fragments WHERE source_kind='conversation' ORDER BY id")]
+    pole = lambda i: {"content": "polo comum", "fragment_ids": [i]}  # noqa: E731
+    monkeypatch.setattr(jung_rumination, "_call_rumination_llm", lambda *_a, **_k: json.dumps({
+        "tensions": [{"type": "existential", "pole_a": pole(normal[0]),
+                      "pole_b": pole(normal[1]), "description": "d", "intensity": 0.95}]}))
+    (tension,) = world.engine.detect_tensions("alice", relation_id=world.relation)
+    stored = world.db.conn.execute(
+        "SELECT experience_input_fragment_ids FROM rumination_tensions WHERE id=?",
+        (tension,)).fetchone()[0]
+    assert json.loads(stored) == [_fragment_id(world)]
+    assert tension in retention.withheld(world.db, _INSTANCE_A, "tensions", retention.SCOPE_ALL)
+    assert tension not in retention.withheld(world.db, _INSTANCE_A, "tensions")
+    world.correct(eid, "retraction")
+    assert tension in retention.withheld(world.db, _INSTANCE_A, "tensions")
+
+
+def test_detection_without_experience_inputs_records_no_extra_ancestry(world, monkeypatch):
+    import jung_rumination
+
+    _recent(world)
+    ids = [row[0] for row in world.db.conn.execute("SELECT id FROM rumination_fragments")]
+    pole = lambda i: {"content": "polo", "fragment_ids": [i]}  # noqa: E731
+    monkeypatch.setattr(jung_rumination, "_call_rumination_llm", lambda *_a, **_k: json.dumps({
+        "tensions": [{"type": "existential", "pole_a": pole(ids[0]), "pole_b": pole(ids[1]),
+                      "description": "d", "intensity": 0.95}]}))
+    (tension,) = world.engine.detect_tensions("alice", relation_id=world.relation)
+    assert world.db.conn.execute(
+        "SELECT experience_input_fragment_ids FROM rumination_tensions WHERE id=?",
+        (tension,)).fetchone()[0] is None
+    assert not retention.withheld(world.db, _INSTANCE_A, "tensions", retention.SCOPE_ALL)
