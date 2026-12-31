@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from core.db.db_lock import db_write
-from engines.will_lineage import build_source_lineage
+from engines.will_lineage import build_source_lineage, with_experience_refs
 from engines.will_scope import (
     GLOBAL_SCOPE,
     RELATION_SCOPE,
@@ -1495,6 +1495,28 @@ Material do ciclo:
             self.db.conn.commit()
         return state_id
 
+    def _lineage_with_experiences(self, lineage, tracker, *, agent_instance, relation_id):
+        """Record MCP experiences in the stored lineage only when each is proven.
+
+        Proven means: it reached the model prompt in this run, is owned by this
+        Relation and traces to verifiable origins with no dream ancestor. The
+        link to the saved state is written in the same transaction as the state
+        (``on_saved``), so a refused link rolls the whole row back. Otherwise
+        ``interiority_experiences`` stays untracked and the state incomplete.
+        """
+        from core.db.phase_source_lineage import trace_phase_sources
+
+        refs = [item["ref"] for item in tracker.items]
+        if (not refs or tracker._refused or len(tracker._included) != len(tracker.items)
+                or not agent_instance or not relation_id):
+            return lineage
+        verdict = trace_phase_sources(
+            self.db, refs, agent_instance=agent_instance, relation_id=relation_id)
+        if not verdict.proven:
+            logger.info("will lineage: experiences not proven (%s)", verdict.reason)
+            return lineage
+        return with_experience_refs(lineage, refs)
+
     def refresh_cycle_state(
         self,
         user_id: str,
@@ -1516,6 +1538,8 @@ Material do ciclo:
         # Lineage is produced by the payload builder; reset so a stale value
         # from an earlier run (or a custom builder) can never vouch for this one.
         self._candidate_source_lineage = None
+        # Lineage the phase writer may cite for THIS run only (never the prompt).
+        self.last_phase_lineage = None
         # Same rule for assimilation: a stale tracker must never vouch for a run.
         self._assimilation = None
         from engines.fallback_diagnostics import (
@@ -1608,14 +1632,19 @@ Material do ciclo:
         )
         r3b_diagnostics = {**diag, **telemetry}
         source_summary = dict(payload.get("source_summary") or {})
-        if getattr(self, "_candidate_source_lineage", None):
-            source_summary["source_lineage"] = self._candidate_source_lineage
-        source_summary["r3b_diagnostics"] = r3b_diagnostics
-
         # Only a validated model answer (not the heuristic fallback) counts as
         # processing; the link is written after the state is persisted.
         llm_generated = status in {"generated", "preliminary_generated"}
         tracker = getattr(self, "_assimilation", None)
+        lineage = getattr(self, "_candidate_source_lineage", None)
+        if lineage and tracker and llm_generated:
+            lineage = self._lineage_with_experiences(
+                lineage, tracker, agent_instance=scope.get("agent_instance"),
+                relation_id=scope.get("relation_id"))
+        if lineage:
+            source_summary["source_lineage"] = lineage
+            self.last_phase_lineage = lineage
+        source_summary["r3b_diagnostics"] = r3b_diagnostics
         if tracker and llm_generated:
             tracker.mark_processed()
         state_id = self._save_state(

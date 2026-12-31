@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, List, Optional
+import sys
+from typing import Any, Callable, Dict, List, Optional
 
 from core.db.db_lock import db_lock
 from core.db.interiority_store import MAX_CONTEXT_CONTENT_CHARS
@@ -21,6 +22,7 @@ from engines.transformation_outcome import (
 DEFAULT_CYCLES = 3
 MAX_CYCLES = 10
 MAX_SCAN_ROWS = 500
+PAGE_ROWS = 100
 STATE_PHASES = ("identity", "will")
 ELABORATION_PHASES = ("rumination_intro", "rumination_extro")
 _REQUIRED = {"id", "cycle_id", "agent_instance", "phase", "status", "output_summary",
@@ -54,37 +56,54 @@ def validate_arguments(phase: Any, cycle_id: Any, limit: Any) -> int:
     return limit
 
 
+_COLUMNS = ("id, cycle_id, phase, status, output_summary, source_refs, "
+            "source_empty_reason, source_refs_complete, source_privacy_uncertain, created_at")
+_OWNER = ("agent_instance=? AND source_owner_relation=? AND source_owner_participant=?")
+MAX_ATTEMPTS = 3
+
+
+class CycleReadContended(RuntimeError):
+    """The history kept changing during the read; nothing was served (retry later)."""
+
+
 def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
                    participant_user_id: str, phase: Optional[str] = None,
-                   cycle_id: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+                   cycle_id: Optional[str] = None, limit: Optional[int] = None,
+                   confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """Scan in short lock sections, then prove the answer is still current.
+
+    The history is read page by page (the lock is free between pages), so a
+    correction or a newer result written meanwhile could change what an event
+    is. In one final locked section every returned event is classified again and
+    no newer owned row may exist; otherwise the read restarts (a bounded number
+    of times, then it fails closed with ``CycleReadContended``: a transient,
+    retryable refusal, never a stale answer and never one long locked sweep).
+    ``confirm`` (the caller's
+    admission check) runs in that same section, so nothing is served for a
+    credential or consent revoked meanwhile.
+    """
     cycles_limit = validate_arguments(phase, cycle_id, limit)
     with db_lock(db):
         columns = {row[1] for row in db.conn.execute(
             "PRAGMA table_info(consciousness_loop_phase_results)")}
-        if not _REQUIRED.issubset(columns):
-            return _empty("no_cycles")
-        rows = db.conn.execute(
-            "SELECT id, cycle_id, phase, status, output_summary, source_refs, "
-            "source_empty_reason, source_refs_complete, source_privacy_uncertain, created_at "
-            "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-            "AND source_owner_relation=? AND source_owner_participant=? "
-            "AND phase != 'dream' AND cycle_id IS NOT NULL"
-            # Historical world/work/hobby rows (A0) must not consume the scan budget.
-            f" AND phase IN ({','.join('?' for _ in PHASES)})"
-            + (" AND phase=?" if phase else "") + " ORDER BY id DESC LIMIT ?",
-            (agent_instance, relation_id, participant_user_id) + tuple(PHASES)
-            + ((phase,) if phase else ()) + (MAX_SCAN_ROWS,),
-        ).fetchall()
-        grouped: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            data = dict(row)
-            cycle = grouped.setdefault(str(data["cycle_id"]), {})
-            if data["phase"] in PHASES and data["phase"] not in cycle:
-                # The newest owned event of the phase inside the cycle decides.
-                cycle[data["phase"]] = _read_event(
-                    db, data, agent_instance=agent_instance,
-                    relation_id=relation_id, participant_user_id=participant_user_id)
-    ordered = [(name, phases) for name, phases in grouped.items()
+    if not _REQUIRED.issubset(columns):
+        return _empty("no_cycles")
+    owner = dict(agent_instance=agent_instance, relation_id=relation_id,
+                 participant_user_id=participant_user_id)
+    for _ in range(MAX_ATTEMPTS):
+        scan = _scan(db, phase, **owner)
+        response, returned = _respond(scan, cycle_id, cycles_limit)
+        with db_lock(db):
+            if _is_current(db, scan, returned, phase, **owner):
+                if confirm is not None:
+                    confirm()
+                return response
+    # Real contention: fail closed and fast. Never one long locked sweep, never stale data.
+    raise CycleReadContended("cycle_retrieve_contended")
+
+
+def _respond(scan: "_Scan", cycle_id: Optional[str], cycles_limit: int):
+    ordered = [(name, phases) for name, phases in scan.grouped.items()
                if any(item["state"] != "not_run" for item in phases.values())]
     if cycle_id is not None:
         names = [name for name, _ in ordered]
@@ -93,7 +112,105 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
     cycles = [{"cycle_id": name, "phases": {key: value for key, value in phases.items()
                                             if value["state"] != "not_run"}}
               for name, phases in ordered]
-    return _assemble(cycles, truncated=len(rows) >= MAX_SCAN_ROWS)
+    returned = [(name, key) for name, phases in ordered for key, value in phases.items()
+                if value["state"] != "not_run"]
+    return _assemble(cycles, truncated=scan.truncated), returned
+
+
+def _is_current(db: Any, scan: "_Scan", returned: list, phase: Optional[str], *, agent_instance: str,
+                relation_id: str, participant_user_id: str) -> bool:
+    """True when no owned row is newer than the scan and every returned event is unchanged.
+
+    The newness probe has exactly the scope of the scan (same ``phase`` filter,
+    same index), so a stable history never looks newer than it is.
+    """
+    owner = (agent_instance, relation_id, participant_user_id)
+    if db.conn.execute(
+            f"SELECT 1 FROM consciousness_loop_phase_results WHERE {_OWNER}"
+            + (" AND phase=?" if phase else "") + " AND id > ? LIMIT 1",
+            owner + ((phase,) if phase else ()) + (scan.top_id,)).fetchone():
+        return False
+    for key in returned:
+        row = db.conn.execute(
+            f"SELECT {_COLUMNS} FROM consciousness_loop_phase_results WHERE id=? AND {_OWNER}",
+            (scan.row_ids[key],) + owner).fetchone()
+        if row is None:
+            return False
+        again = _read_event(db, dict(row), agent_instance=agent_instance,
+                            relation_id=relation_id, participant_user_id=participant_user_id)
+        if again != scan.grouped[key[0]][key[1]]:
+            return False
+    return True
+
+
+def page_query(phase: Optional[str]) -> str:
+    """One page of a holder's results, newest first, straight off an owner index.
+
+    No other filter: retired phases and rows without a cycle are dropped in
+    Python inside the page, so one page never examines more than ``PAGE_ROWS``
+    rows. With a phase filter ``idx_phase_results_owner_phase_id`` serves it,
+    without one ``idx_phase_results_owner_id`` does; neither needs a sort.
+    """
+    return (f"SELECT {_COLUMNS} FROM consciousness_loop_phase_results WHERE {_OWNER}"
+            + (" AND phase=?" if phase else "") + " AND id < ? ORDER BY id DESC LIMIT ?")
+
+
+class _Scan:
+    def __init__(self) -> None:
+        self.grouped: Dict[str, Dict[str, Any]] = {}
+        self.row_ids: Dict[tuple, int] = {}
+        self.truncated = False
+        self.top_id = 0
+
+
+def _scan(db: Any, phase: Optional[str], *, agent_instance: str, relation_id: str,
+          participant_user_id: str) -> "_Scan":
+    """Newest owned events first; hidden ones are invisible to everything but supersession.
+
+    The newest owned event of a phase inside a cycle decides, so an older result
+    never stands in for a newer hidden one. A hidden (``not_run``) event creates
+    no cycle, takes no place in the ordering, spends none of the scan budget and
+    feeds no ``retained_phases``: the response (items, ``truncated``,
+    ``retained_phases``, older cycles) is the same with or without hidden rows.
+
+    The history is read in small keyset pages (``id < last``): the shared
+    database lock is held for one page at a time and released between pages, so
+    a long, mostly hidden history never blocks concurrent writers. Memory is one
+    small ``(cycle, phase)`` key per decided event.
+    """
+    scan, decided = _Scan(), {}
+    counted, last_id, first = 0, sys.maxsize, True
+    sql = page_query(phase)
+    params = (agent_instance, relation_id, participant_user_id) + ((phase,) if phase else ())
+    while True:
+        with db_lock(db):
+            page = [dict(row) for row in db.conn.execute(
+                sql, params + (last_id, PAGE_ROWS)).fetchall()]
+            if first and page:
+                scan.top_id = page[0]["id"]
+            first = False
+            for data in page:
+                if data["cycle_id"] is None or data["phase"] not in PHASES:
+                    continue  # retired phases and orphan rows spend nothing
+                key = (str(data["cycle_id"]), data["phase"])
+                if key in decided:
+                    counted += 1 if decided[key] else 0
+                else:
+                    event = _read_event(
+                        db, data, agent_instance=agent_instance, relation_id=relation_id,
+                        participant_user_id=participant_user_id)
+                    decided[key] = event["state"] != "not_run"
+                    if not decided[key]:
+                        continue
+                    scan.grouped.setdefault(key[0], {})[key[1]] = event
+                    scan.row_ids[key] = data["id"]
+                    counted += 1
+                if counted >= MAX_SCAN_ROWS:
+                    scan.truncated = True
+                    return scan
+        if len(page) < PAGE_ROWS:
+            return scan
+        last_id = page[-1]["id"]
 
 
 def _read_event(db: Any, data: dict, *, agent_instance: str, relation_id: str,
@@ -201,5 +318,13 @@ def _chain(newer: Optional[Dict[str, Any]], older: Optional[Dict[str, Any]]) -> 
     }
     uncertainty = [f"missing_link:{name}" for name, item in links.items() if not item["present"]]
     uncertainty += ["causal_link_not_established", "retrospective_interpretation_not_generated"]
-    return {**links, "remaining_uncertainty": uncertainty,
-            "complete": all(item["present"] for item in links.values())}
+    chain = {**links, "remaining_uncertainty": uncertainty,
+             "complete": all(item["present"] for item in links.values())}
+    # Why a visible-but-held phase is missing from the chain: only structured
+    # codes of events already owned by the caller (see ``cycle_status``).
+    retained = {name: item["reason_code"] for name, item in
+                (newer["phases"].items() if newer is not None else ())
+                if item["state"] == "withheld" and item.get("reason_code")}
+    if retained:
+        chain["retained_phases"] = retained
+    return chain

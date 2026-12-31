@@ -354,7 +354,10 @@ def load_target(
                 and data.get("source_privacy_uncertain") in (None, 0)
                 and data.get("phase") != "dream"
                 and isinstance(refs, list) and bool(refs)
-                and not phase_sources_may_include_private_dream(db, refs)
+                and not phase_sources_may_include_private_dream(
+                    db, refs, agent_instance=str(agent_instance),
+                    relation_id=str(origin_relation_id),
+                    participant_user_id=str(data.get("source_owner_participant") or ""))
                 and set(normalize_source_refs(refs)) == set(refs)
             )
             if scoped:

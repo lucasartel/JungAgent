@@ -9,21 +9,12 @@ import json
 
 import pytest
 
+from tests import rumination_lineage_support as rl
 from tests.test_m3_mcp_adapter import _setup
 from tests.m2_transport_identity_support import _INSTANCE_A
 from will_engine import WillEngine
 
-_TABLES = (
-    "CREATE TABLE IF NOT EXISTS rumination_fragments (id INTEGER PRIMARY KEY, user_id TEXT, "
-    "relation_id TEXT, agent_instance TEXT, source_kind TEXT)",
-    "CREATE TABLE IF NOT EXISTS rumination_tensions (id INTEGER PRIMARY KEY, user_id TEXT, "
-    "tension_type TEXT, pole_a_content TEXT, pole_b_content TEXT, tension_description TEXT, "
-    "intensity REAL, maturity_score REAL, status TEXT, relation_id TEXT, agent_instance TEXT, "
-    "pole_a_fragment_ids TEXT, pole_b_fragment_ids TEXT)",
-    "CREATE TABLE IF NOT EXISTS rumination_insights (id INTEGER PRIMARY KEY, user_id TEXT, "
-    "symbol_content TEXT, question_content TEXT, full_message TEXT, crystallized_at TEXT, "
-    "relation_id TEXT, agent_instance TEXT, source_tension_id INTEGER)",
-)
+_TABLES = rl.TABLES
 
 
 def _rig(tmp_path, monkeypatch, *, world=False):
@@ -42,26 +33,15 @@ def _rig(tmp_path, monkeypatch, *, world=False):
 
 
 def _fragment(db, relation, kind):
-    return db.conn.execute(
-        "INSERT INTO rumination_fragments (user_id,relation_id,agent_instance,source_kind) "
-        "VALUES ('alice',?,?,?)", (relation, _INSTANCE_A, kind)).lastrowid
+    return rl.fragment(db, relation, kind)
 
 
 def _tension(db, relation, fragments, status="open"):
-    ids = json.dumps(fragments)
-    return db.conn.execute(
-        "INSERT INTO rumination_tensions (user_id,tension_type,pole_a_content,pole_b_content,"
-        "tension_description,intensity,maturity_score,status,relation_id,agent_instance,"
-        "pole_a_fragment_ids,pole_b_fragment_ids) VALUES ('alice','t','a','b','d',0.5,0.5,?,?,?,?,?)",
-        (status, relation, _INSTANCE_A, ids, ids)).lastrowid
+    return rl.tension(db, relation, fragments, status)
 
 
 def _insight(db, relation, tension_id):
-    return db.conn.execute(
-        "INSERT INTO rumination_insights (user_id,symbol_content,question_content,full_message,"
-        "crystallized_at,relation_id,agent_instance,source_tension_id) "
-        "VALUES ('alice','sym','q','msg','2026-01-01',?,?,?)",
-        (relation, _INSTANCE_A, tension_id)).lastrowid
+    return rl.insight(db, relation, tension_id)
 
 
 def _refresh(engine, db, relation, cycle="c1", **kwargs):

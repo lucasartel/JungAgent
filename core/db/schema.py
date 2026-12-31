@@ -1032,6 +1032,19 @@ class SchemaDatabaseMixin:
             cursor.execute(
                 "ALTER TABLE consciousness_loop_phase_results ADD COLUMN source_privacy_uncertain INTEGER"
             )
+        # Owner-ordered reads (cycle.status / cycle.retrieve) walk one holder's
+        # results newest first without a temporary sort. Created only after the
+        # owner columns above are guaranteed to exist (additive, idempotent).
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_phase_results_owner_id ON "
+            "consciousness_loop_phase_results"
+            "(agent_instance, source_owner_relation, source_owner_participant, id DESC)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_phase_results_owner_phase_id ON "
+            "consciousness_loop_phase_results"
+            "(agent_instance, source_owner_relation, source_owner_participant, phase, id DESC)"
+        )
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS consciousness_loop_artifacts (

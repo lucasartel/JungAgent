@@ -44,7 +44,9 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             continue
         # Normalization discards malformed entries; never authorize a result
         # on the strength of a silently reduced or empty set of sources.
-        if phase_sources_may_include_private_dream(db, refs):
+        if phase_sources_may_include_private_dream(
+                db, refs, agent_instance=instance, relation_id=relation,
+                participant_user_id=participant):
             continue
         if set(normalize_source_refs(refs)) != set(refs):
             continue

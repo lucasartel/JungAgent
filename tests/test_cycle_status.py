@@ -98,8 +98,8 @@ def test_correction_and_uncertain_provenance_never_expose_sources(tmp_path):
     )
     db.conn.commit()
     phases = adapter.call("cycle.status")["phases"]
-    assert phases["identity"] == {"state": "withheld"}
-    assert phases["will"] == {"state": "withheld"}
+    assert phases["identity"] == {"state": "withheld", "reason_code": "correction_withheld"}
+    assert phases["will"] == {"state": "withheld", "reason_code": "unknown_provenance"}
     assert "work" not in phases and "world" not in phases
 
 
@@ -121,13 +121,14 @@ def test_registered_host_anchor_is_a_direct_scoped_source(tmp_path):
 
 
 @pytest.mark.parametrize("marker", [1, 2, "invalid"])
-def test_uncertain_or_invalid_privacy_marker_withholds_phase_everywhere(tmp_path, marker):
+def test_uncertain_or_invalid_privacy_marker_is_absent_everywhere(tmp_path, marker):
     db, relation, conversation, _, _, adapter, claims = _setup(tmp_path)
     ref = f"conversation#{conversation}"
     phase_id = _phase(db, phase="identity", relation=relation, refs=[ref])
     db.conn.execute("UPDATE consciousness_loop_phase_results SET source_privacy_uncertain=? WHERE id=?",
                     (marker, phase_id))
-    assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "withheld"}
+    # Uncertain privacy: the phase answers exactly like one that never ran.
+    assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "not_run"}
     assert not [item for item in adapter.call("context.retrieve", claims)["items"]
                 if item.get("item_kind") == "cycle_phase" and item.get("item_id") == phase_id]
     with pytest.raises(ValueError, match="correction_target_not_found"):
@@ -148,8 +149,15 @@ def test_newer_private_execution_never_resurrects_old_available_result(tmp_path,
     assert adapter.call("cycle.status")["phases"]["identity"] == (
         {"state": "not_run"} if private_ref == "dream#1" else {"state": "failed"})
     _phase(db, phase="identity", relation=relation, refs=[private_ref])
-    assert adapter.call("cycle.status")["phases"]["identity"] == (
-        {"state": "not_run"} if private_ref == "dream#1" else {"state": "withheld"})
+    held = adapter.call("cycle.status")["phases"]["identity"]
+    if private_ref == "dream#1":
+        assert held == {"state": "not_run"}
+    else:
+        # Owned and held back: only the closed vocabulary may explain why.
+        assert held["state"] == "withheld"
+        assert set(held) <= {"state", "reason_code"}
+        assert held.get("reason_code", "anchor_unsupported") in {
+            "anchor_unsupported", "incomplete_provenance"}
 
 
 def test_verified_derived_anchor_does_not_bypass_dream_gate(tmp_path):
@@ -165,7 +173,8 @@ def test_verified_derived_anchor_does_not_bypass_dream_gate(tmp_path):
     assert verify_anchor_support(db, [ref], agent_instance=_INSTANCE_A, relation_id=relation,
                                  participant_user_id="alice", read_only=True)["supported"]
     phase_id = _phase(db, phase="identity", relation=relation, refs=[ref])
-    assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "withheld"}
+    # Dream-derived: exactly like a phase that never ran.
+    assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "not_run"}
     assert not [item for item in adapter.call("context.retrieve", claims)["items"]
                 if item.get("item_kind") == "cycle_phase" and item.get("item_id") == phase_id]
     with pytest.raises(ValueError, match="correction_target_not_found"):

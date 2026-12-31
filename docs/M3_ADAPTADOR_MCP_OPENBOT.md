@@ -53,10 +53,143 @@ Regras, em modo estrito (fail-closed):
 - `not_run`: nenhum evento visível ao escopo, ou o evento mais recente é de
   sonho ou derivado comprovado de sonho (gate M5: nada é revelado).
 
-Nenhum produtor real marca ainda `source_refs_complete=1` em fases com
-entradas não rastreadas; por decisão do mantenedor, essas fases ficam retidas
-(`withheld`) e fora de `context.retrieve` até que os motores sejam
-instrumentados em cortes separados.
+Proveniência real das fases Core (A2). As quatro fases visíveis passam a
+registrar as fontes realmente consumidas e o escritor real
+(`engines/phase_provenance.py`, chamado por `_save_phase_result`) decide a
+completude; nenhum produtor a declara por conta própria:
+
+- `source_refs_complete=1` só quando a linhagem inteira é comprovável: Relation
+  e participante-alvo ligados e sem incerteza de privacidade, nenhuma entrada
+  não rastreada declarada pela fase, cada fonte rastreada de forma transitiva
+  até conversas ou âncoras de host da própria Relation (`rumination_insight` ->
+  tensão -> fragmento, com guarda de ciclo e profundidade limitada), âncoras
+  sustentadas por `verify_anchor_support(read_only=True)` e nenhuma correção
+  pendente/retratada.
+- Sem material elegível comprovado, a fase grava `source_refs=[]`, o motivo
+  estruturado `{"code": "no_eligible_material"}` e completude 1 (`empty`).
+- Qualquer outro caso fica com completude 0. Hoje isso é o normal na
+  `identity` (metaconsciência e estado corrente sem linhagem) e no `will`
+  quando consome entradas ainda não rastreadas (metaconsciência, pressão,
+  estado relacional, sinais de mensagem, estado corrente, mensagem atual sem
+  âncora): essas lacunas pertencem aos cortes A3/A4 e não são fingidas aqui.
+  A ruminação fecha completa só quando não ingeriu material de loop
+  (sonho, identidade, vontade), não sintetizou com perguntas de conhecimento e
+  todos os fragmentos e conversas vêm de conversa.
+- Uma experiência MCP autorizada, `derived_linked` e dona da Relation entra no
+  Will como `experience#id` (e o motor deixa de declarar
+  `interiority_experiences` como não rastreada) só quando todas as raízes dela
+  são conversas ou âncoras de host da mesma Relation, sem sonho. O bloco
+  `source_lineage` continua fora do prompt do LLM. Resultado: um estado de
+  vontade gerado só com fontes comprovadas da titular, inclusive experiências
+  MCP vinculadas, é `available` em `cycle.status`, `cycle.retrieve` e
+  `will.state`, e a cadeia `previous_state -> experience_and_sources ->
+  verifiable_elaboration -> posterior_state` fica visível, com elos ausentes
+  marcados. Efeitos colaterais da fase (meta, ação, snapshot, ensaio) não fazem
+  parte do resultado divulgado e não entram na linhagem.
+
+### Motivos de retenção estruturados (A2) e fronteira de privacidade
+
+Para fases cuja titularidade já é comprovada para a Relation chamadora,
+`cycle.status` e `cycle.retrieve` acrescentam um `reason_code` de vocabulário
+fechado ao estado `withheld`, e `cycle.retrieve` resume os motivos da fase mais
+recente em `transformation_chain.retained_phases` (`{fase: código}`):
+
+| Estado | Código | Quando |
+|---|---|---|
+| `withheld` | `unknown_provenance` | linha legada sem fontes registradas (NULL) |
+| `withheld` | `incomplete_provenance` | `source_refs_complete != 1`, fontes inválidas ou lista vazia sem motivo estruturado |
+| `withheld` | `anchor_unsupported` | âncora ausente, de outra Relation, ou sob correção pendente da própria fonte |
+| `withheld` | `correction_withheld` | correção pendente/retratada sobre o próprio resultado de fase |
+| `empty` | `reason.code = no_eligible_material` | a fase provou que não havia material elegível |
+| `failed` | (nenhum) | a fase falhou; só o estado é revelado |
+
+**Trava de privacidade inviolável.** O motivo só é exposto quando a titularidade
+do evento já pertence, de forma comprovada, à Relation chamadora. Antes de
+revelar qualquer estado ou `reason_code`, o leitor valida escopo, incerteza de
+privacidade e ausência de ancestral de sonho. Resultado de outra Relation, de
+titularidade incerta ou ausente, de sonho ou derivado de sonho, ou com marcador
+de privacidade incerto, é indistinguível de uma fase que nunca rodou, em todas
+as projeções e também quando a fase falhou (`failed`) ou foi corrigida
+(`correction_withheld`): em `cycle.status` vira `{"state": "not_run"}`; em
+`cycle.retrieve` é ignorado antes de ordenação, truncamento e
+`retained_phases` (não cria ciclo, não ocupa posição, não gasta orçamento de
+varredura), mas ainda substitui resultados anteriores da mesma fase para que um
+resultado antigo nunca ressuscite. O código nunca inclui fontes, texto ou
+identificadores. Leituras autorizadas não gravam; o motivo também fica na
+telemetria administrativa já existente (`raw_result.provenance` e
+`raw_result.rumination.insight_retention`, apenas códigos e contagens), sem novo
+canal, ferramenta MCP ou painel. Insights cristalizados e não entregues ficam
+internos: ou são rastreáveis até conversas ou registram o motivo da retenção
+(`unproven_origin`, `dream_ancestor`, `insight_sources_incomplete`).
+
+**Rastreio transitivo estrito.** `core/db/phase_source_lineage.py` valida
+instância, Relation, participante e validade em cada salto e ramo; nunca confia
+em prefixo ou `source_kind` sozinhos. Folhas `conversation#` e `mcp_host#` só
+valem se `verify_anchor_support(..., read_only=True)` as comprova na Relation da
+titular; fragmento `conversation` precisa citar uma conversa real da titular.
+Ciclos sem raiz (`A -> B -> A`) não provam nada (`rootless_cycle`): o nó na
+pilha ativa é distinguido do nó já provado, e só raiz real prova. Sob dúvida o
+rastreio falha fechado, e isso se reflete em `context.retrieve` e nas correções
+derivadas.
+
+**Fontes completas do insight.** Cada insight de ruminação grava, na coluna
+aditiva `rumination_insights.synthesis_refs_json` (com guarda de existência),
+todas as fontes usadas na síntese (fragmentos da tensão, conversas recentes) ou
+um marcador explícito de incompletude (por exemplo perguntas vivas ou
+fragmentos não rastreados), sem alterar nenhum prompt de julgamento.
+`WillEngine` e o rastreador conferem esse registro ao reler: insight antigo ou
+incompleto continua retido (`insight_sources_incomplete`), mas completude e
+opacidade são perguntas separadas: o rastreio percorre a tensão original e os
+ramos registrados mesmo de insight legado ou incompleto, de modo que um
+ancestral de sonho, de outra Relation ou de escopo indeterminado continua
+tornando a fase opaca (`not_run` / omitida), inclusive sob `failed` e
+`correction_withheld`. Escopo indeterminado significa `agent_instance` ou
+`relation_id` NULL em qualquer ancestral (fragmento, tensão, insight ou
+experiência): o resultado é privado (`scope_undetermined`). Um insight legado
+cujo próprio escopo é comprovadamente o do titular, sem ancestral de sonho nem de
+escopo NULL/alheio, e que só carece de `synthesis_refs_json`, segue visível como
+`withheld`.
+O expurgo (`erase_relation`) remove o texto do insight e mantém
+`synthesis_refs_json` como metadado de auditoria (somente ids e nomes de
+entradas; o sufixo `_refs_json` o classifica como campo preservado).
+
+Orçamento de varredura de `cycle.retrieve`. Linhas ocultas (privadas, incertas,
+de sonho, de outra Relation, falhas ou corrigidas) não consomem nenhum teto:
+nem o orçamento de linhas visíveis (`MAX_SCAN_ROWS`) nem outro limite de
+exame. Itens, `truncated`, `retained_phases` e ciclos mais antigos são os mesmos
+com ou sem linhas ocultas; um resultado oculto mais recente ainda suprime o
+resultado antigo da mesma fase.
+
+Leitura limitada sob a guarda do banco. Dois índices aditivos
+(`idx_phase_results_owner_id` sobre `agent_instance`, `source_owner_relation`,
+`source_owner_participant`, `id DESC`, e `idx_phase_results_owner_phase_id`, que
+inclui `phase` antes de `id DESC`; ambos com `IF NOT EXISTS`, depois das colunas
+de dono) servem as consultas sem ordenação temporária (`EXPLAIN QUERY PLAN` sem
+`USE TEMP B-TREE`). `cycle.status` faz exatamente um lookup indexado `LIMIT 1`
+por fase Core: o evento mais recente do titular decide, e o custo não depende do
+tamanho do histórico nem de fases que nunca rodaram. `cycle.retrieve` lê em
+páginas por chave (`id < último`, `PAGE_ROWS` = 100) direto do índice, com
+`phase=?` quando há filtro e sem nenhum outro filtro fora do índice (fases
+aposentadas e linhas sem ciclo são descartadas em Python dentro da página): cada
+aquisição da guarda examina no máximo uma página e a guarda é solta entre
+páginas. Mantém uma chave `(cycle_id, fase)` por evento decidido. Antes de
+responder, uma seção final sob a guarda confirma que a resposta continua atual:
+nenhuma linha do titular mais nova que a varredura e cada evento devolvido
+reclassificado com o mesmo resultado (correções pendentes ou retratadas
+incluídas), no mesmo escopo da varredura (mesmo filtro `phase`, mesmo índice);
+se algo mudou, a leitura recomeça até 3 vezes e, sob contenção real, falha
+fechada e rápida (`CycleReadContended`, que o transporte devolve como
+`operation_failed`, repetível sem efeito), nunca com uma varredura inteira sob uma
+única trava nem com dado desatualizado. A conferência de admissão da credencial (`confirm`) roda
+nessa mesma seção, então nada é entregue após revogação, correção ou novo
+resultado concorrente.
+
+Concorrência do mesmo consumidor (A2). Duas execuções simultâneas do mesmo
+consumidor (`meta` ou `will`) sobre a mesma experiência não podem mais deixar a
+segunda gravar um artefato derivado sem vínculo: o passo para `derived_linked`
+é comparar-e-trocar sobre `derived_ref`; uma execução ultrapassada ou cuja
+inclusão foi recusada falha em `AssimilationLinkError`, o que desfaz o
+artefato na mesma transação (`engines/interiority_assimilation.py`).
 
 ## Diário de transformação (Lado A, etapa 2)
 
@@ -108,8 +241,9 @@ e nada é liberado em outbox, envio ou sonho.
 Linhagem comprovada (fail-closed). O produtor (`will_engine.py`, via
 `engines/will_lineage.py`) grava em `source_summary_json` um bloco
 `source_lineage` com `version=1`, as referências realmente consumidas
-(conversas da Relation, `rumination_insight#id` e os `rumination_fragment#id`
-dos polos das tensões ativas), `source_refs_complete` e `untracked_inputs`.
+(conversas da Relation, `rumination_insight#id`, os `rumination_fragment#id`
+dos polos das tensões ativas e, a partir do A2, `experience#id` de experiências
+MCP provadas), `source_refs_complete` e `untracked_inputs`.
 Toda entrada que o produtor não sabe rastrear (sonho, metaconsciência,
 mundo, pressão, estado relacional, sinais de mensagem, estado corrente e
 mensagem atual) é declarada em `untracked_inputs` e torna a linhagem
@@ -118,8 +252,11 @@ incompleta. O leitor (`engines/will_state_read.py`) só expõe uma linha com
 (`source_refs_complete` inteiro 1, `untracked_inputs` vazio), referências
 normalizadas e verificadas por `verify_anchor_support(read_only=True)` na
 Relation e participante do chamador, sem correção `pending`/`retracted` e sem
-linhagem de sonho (`core/db/phase_source_lineage.py`: insight de ruminação só
-conta se a tensão de origem descende apenas de conversas). Qualquer outra linha,
+linhagem de sonho (`core/db/phase_source_lineage.py`: o rastreio é transitivo,
+com guarda de ciclo e profundidade limitada; insight, tensão, fragmento e
+experiência só contam se todos os ancestrais chegam a conversas ou âncoras de
+host da titular, e qualquer ancestral `dream#`, origem desconhecida ou apoio
+ausente bloqueia). Qualquer outra linha,
 inclusive legada ou sem prova, vira `{"state": "withheld"}` uniforme, sem motivo,
 pontuações nem `cycle_id`; `current` nunca é substituído por um anterior.
 `epistemic_status` e `status` só saem de vocabulários fechados; qualquer outro
