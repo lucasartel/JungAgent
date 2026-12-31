@@ -76,6 +76,9 @@ LOOP_MATERIAL = "loop_material"
 WORK = "work"
 WORK_READING = "work_reading"
 RETENTION_PURGE = "retention_purge"
+# A2.5: relato de experiencia MCP admitida (``experience#id``), ruminado na fase
+# ``rumination_extro``. Origem nao e propriedade: a Relation segue na linha.
+EXPERIENCE = "experience"
 
 CONTENT_SOURCE_KINDS: FrozenSet[str] = frozenset(
     {
@@ -86,6 +89,7 @@ CONTENT_SOURCE_KINDS: FrozenSet[str] = frozenset(
         WORK,
         WORK_READING,
         RETENTION_PURGE,
+        EXPERIENCE,
     }
 )
 
@@ -190,7 +194,7 @@ def validate_gap_source_kind(
 # agora unidades via a rota publica do F-5. Origem NUNCA autoriza propriedade:
 # ``ownership_class``/``origin_class`` seguem sendo os donos dessa decisao.
 KNOWLEDGE_UNIT_SOURCE_KINDS: FrozenSet[str] = frozenset(
-    (CONTENT_SOURCE_KINDS - AUDIT_EVENT_SOURCE_KINDS) | {WORLD_GAP}
+    (CONTENT_SOURCE_KINDS - AUDIT_EVENT_SOURCE_KINDS - {EXPERIENCE}) | {WORLD_GAP}
 )
 
 

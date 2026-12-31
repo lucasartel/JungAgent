@@ -1,0 +1,118 @@
+"""A2.5: retention of rumination derived from admitted MCP experiences.
+
+A fragment born from ``experience#id`` (``source_kind='experience'``) carries
+text derived from that experience. Tensions built on such a fragment and the
+insights built on those tensions carry it further. Read-only and scoped by
+agent instance; it never decides a correction, it only names the derived rows
+that must stay out of later prompts, syntheses and deliveries.
+
+* ``blocked``: the source experience has a ``pending``/``retracted`` correction
+  (or is no longer ``admitted``). The derived row is withheld everywhere.
+* ``any``: every experience-derived row. Used to keep these insights out of the
+  admin Telegram delivery (a new outward-facing channel is a maintainer call).
+
+Known limit: text the identity bridge already copied into identity tables is
+not reachable from here; experience-derived rows are never synced to them.
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+from typing import Any, Dict, List, Set, Tuple
+
+from core.db.phase_source_lineage import parse_fragment_ids
+
+logger = logging.getLogger(__name__)
+
+EXPERIENCE_KIND = "experience"
+EXPERIENCE_TABLE = "interiority_experiences"
+_BLOCKING = ("pending", "retracted")
+
+
+def _conn(db: Any) -> sqlite3.Connection:
+    return getattr(db, "conn", db)
+
+
+def _has(conn: sqlite3.Connection, table: str, *columns: str) -> bool:
+    try:
+        found = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error as exc:
+        logger.warning("retention schema read failed for %s: %s", table, exc)
+        return False
+    return bool(found) and set(columns) <= found
+
+
+def blocked_experience_ids(db: Any, agent_instance: str) -> Set[int]:
+    """Experiences under a blocking correction or no longer admitted."""
+    conn = _conn(db)
+    blocked: Set[int] = set()
+    if _has(conn, "derived_correction_impacts", "agent_instance", "record_kind",
+            "record_id", "state"):
+        marks = ",".join("?" for _ in _BLOCKING)
+        for row in conn.execute(
+                "SELECT DISTINCT record_id FROM derived_correction_impacts "
+                f"WHERE agent_instance=? AND record_kind='experience' AND state IN ({marks})",
+                (str(agent_instance), *_BLOCKING)):
+            if str(row[0]).isdigit():
+                blocked.add(int(row[0]))
+    if _has(conn, EXPERIENCE_TABLE, "agent_instance", "lifecycle_state", "pending_review"):
+        for row in conn.execute(
+                f"SELECT id FROM {EXPERIENCE_TABLE} WHERE agent_instance=? "
+                "AND (lifecycle_state!='admitted' OR pending_review!=0)",
+                (str(agent_instance),)):
+            blocked.add(int(row[0]))
+    return blocked
+
+
+def derived_ids(db: Any, agent_instance: str, *, blocked_only: bool) -> Dict[str, Set[int]]:
+    """Fragment, tension and insight ids derived from experiences."""
+    out: Dict[str, Set[int]] = {"fragments": set(), "tensions": set(), "insights": set()}
+    conn = _conn(db)
+    if not _has(conn, "rumination_fragments", "agent_instance", "source_kind", "source_id"):
+        return out
+    blocked = blocked_experience_ids(db, agent_instance) if blocked_only else None
+    for row in conn.execute(
+            "SELECT id, source_id FROM rumination_fragments "
+            "WHERE agent_instance=? AND source_kind=?",
+            (str(agent_instance), EXPERIENCE_KIND)):
+        source = str(row[1] or "")
+        if blocked is None or not source.isdigit() or int(source) in blocked:
+            out["fragments"].add(int(row[0]))
+    if not out["fragments"] or not _has(
+            conn, "rumination_tensions", "agent_instance", "pole_a_fragment_ids",
+            "pole_b_fragment_ids"):
+        return out
+    for row in conn.execute(
+            "SELECT id, pole_a_fragment_ids, pole_b_fragment_ids FROM rumination_tensions "
+            "WHERE agent_instance=?", (str(agent_instance),)):
+        parsed = [parse_fragment_ids(row[1]), parse_fragment_ids(row[2])]
+        # An unreadable pole is unknown ancestry: withhold when it could matter.
+        if any(p is None for p in parsed) or any(p & out["fragments"] for p in parsed):
+            out["tensions"].add(int(row[0]))
+    if out["tensions"] and _has(conn, "rumination_insights", "agent_instance",
+                                "source_tension_id", "connected_tension_ids"):
+        for row in conn.execute(
+                "SELECT id, source_tension_id, connected_tension_ids FROM rumination_insights "
+                "WHERE agent_instance=?", (str(agent_instance),)):
+            linked = parse_fragment_ids(row[2]) if row[2] else set()
+            if row[1] in out["tensions"] or (linked or set()) & out["tensions"]:
+                out["insights"].add(int(row[0]))
+    return out
+
+
+def exclusion(ids: Set[int], column: str = "id") -> Tuple[str, List[Any]]:
+    """`` AND <column> NOT IN (...)`` for the engines' SQL readers."""
+    if not ids:
+        return "", []
+    ordered = sorted(ids)
+    return f" AND {column} NOT IN ({','.join('?' for _ in ordered)})", ordered
+
+
+def withheld(db: Any, agent_instance: str, kind: str) -> Set[int]:
+    """Blocked-experience derivatives of ``kind`` (fragments|tensions|insights)."""
+    return derived_ids(db, agent_instance, blocked_only=True)[kind]
+
+
+def not_deliverable_insights(db: Any, agent_instance: str) -> Set[int]:
+    """Insights derived from experiences: never pushed to the admin chat."""
+    return derived_ids(db, agent_instance, blocked_only=False)["insights"]

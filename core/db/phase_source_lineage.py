@@ -207,9 +207,13 @@ class _Trace:
         needed = {"agent_instance", "relation_id", "source_kind", "source_conversation_id"}
         if not needed <= columns:
             return self.fail(REASON_UNREADABLE)
+        origin_cols = "".join(
+            f", {name}" if name in columns else f", NULL AS {name}"
+            for name in ("source_table", "source_id"))
         row = self.cursor.execute(
-            "SELECT agent_instance, relation_id, source_kind, source_conversation_id "
-            "FROM rumination_fragments WHERE id=?", (fragment_id,)).fetchone()
+            "SELECT agent_instance, relation_id, source_kind, source_conversation_id"
+            f"{origin_cols} FROM rumination_fragments WHERE id=?",
+            (fragment_id,)).fetchone()
         if row is None:
             return self.fail(REASON_UNKNOWN)
         kind = str(row["source_kind"] or "")
@@ -218,6 +222,15 @@ class _Trace:
             return self.fail(REASON_DREAM)
         if not self.in_scope(row, "agent_instance", "relation_id"):
             return False
+        if kind == "experience":
+            # A2.5: the fragment came from an admitted MCP experience. The
+            # label alone proves nothing: the real ``experience#id`` must
+            # verify (scope, admission, correction, root) at the next hop.
+            exp_id = row["source_id"]
+            if row["source_table"] != "interiority_experiences" or isinstance(exp_id, bool) \
+                    or not str(exp_id or "").isdigit():
+                return self.fail(REASON_UNPROVEN)
+            return self.node(f"experience#{int(exp_id)}", 0)
         origin = row["source_conversation_id"]
         if kind != "conversation" or isinstance(origin, bool) or not str(origin or "").isdigit():
             return self.fail(REASON_UNPROVEN)

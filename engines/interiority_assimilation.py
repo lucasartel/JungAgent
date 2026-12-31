@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 CONSUMER_META = "meta_consciousness"
 CONSUMER_WILL = "will"
 CONSUMERS = (CONSUMER_META, CONSUMER_WILL)
+# A2.5: rumination_extro assimilates the same admitted experiences, but it is an
+# EXTRA consumer: it never counts toward sealing the legacy marker (that stays
+# the Corte 0 pair) nor toward the aggregate state / reconciliation buckets.
+CONSUMER_RUMINATION_EXTRO = "rumination_extro"
+ALL_CONSUMERS = CONSUMERS + (CONSUMER_RUMINATION_EXTRO,)
 
 STATE_ADMITTED = "admitted"
 STATE_ELIGIBLE = "eligible"
@@ -101,6 +106,26 @@ def _legacy_ids(db, agent_instance: str, ids: Iterable[int]) -> set:
     return {int(row["experience_id"]) for row in rows}
 
 
+def _unverified_legacy_ids(db, agent_instance: str, ids: Iterable[int]) -> set:
+    """Legacy marker rows WITHOUT a verified assimilation (``state`` NULL) only.
+
+    Experiences sealed by a verified meta+will link stay available to the
+    extra consumers; unverified legacy ones remain hidden.
+    """
+    ids = list(ids)
+    if not ids:
+        return set()
+    marks = ",".join("?" for _ in ids)
+    with db_lock(db):
+        rows = db.conn.execute(
+            f"SELECT experience_id FROM interiority_loop_feed_state "
+            f"WHERE agent_instance=? AND assimilation_state IS NULL "
+            f"AND experience_id IN ({marks})",
+            (str(agent_instance), *ids),
+        ).fetchall()
+    return {int(row["experience_id"]) for row in rows}
+
+
 def _blocked_experience_ids(db, agent_instance: str, relation_id: str) -> set:
     from core.db.derived_corrections import blocked_records
 
@@ -120,7 +145,7 @@ def load_authorized_experiences(
     scope mismatch, already linked, legacy marker) yields nothing for that id.
     """
     wanted = [int(i) for i in dict.fromkeys(ids) if int(i) > 0]
-    if not wanted or consumer not in CONSUMERS:
+    if not wanted or consumer not in ALL_CONSUMERS:
         return []
     try:
         relation_id = db.resolve_relation_id(
@@ -140,9 +165,14 @@ def load_authorized_experiences(
     from core.db.interiority_store import ensure_schema as ensure_interiority_schema
     ensure_interiority_schema(db)
     blocked = _blocked_experience_ids(db, str(agent_instance), str(relation))
+    # rumination_extro reads each experience ONCE: a validated answer that kept
+    # nothing (``processed`` without link) is not asked again every cycle.
+    finished = (STATE_LINKED,) if consumer in CONSUMERS else (STATE_PROCESSED, STATE_LINKED)
     done = {eid for eid, st in _consumer_states(db, agent_instance, consumer).items()
-            if st == STATE_LINKED}
-    skip = blocked | done | _legacy_ids(db, agent_instance, wanted)
+            if st in finished}
+    legacy = (_legacy_ids if consumer in CONSUMERS else _unverified_legacy_ids)(
+        db, agent_instance, wanted)
+    skip = blocked | done | legacy
     wanted = [i for i in wanted if i not in skip]
     if not wanted:
         return []
@@ -252,14 +282,19 @@ class AssimilationTracker:
         return [{"ref": i["ref"], "epistemic_class": "untrusted_source_report",
                  "content": i["content"]} for i in self.items]
 
-    def wrap(self, llm_fn: Callable[..., str]) -> Callable[..., str]:
-        """Record inclusion only after the real call returned for that prompt."""
+    def wrap(self, llm_fn: Callable[..., str], *, raw_text: bool = False) -> Callable[..., str]:
+        """Record inclusion only after the real call returned for that prompt.
+
+        ``raw_text`` matches the content as plain prompt text (a prompt that
+        interpolates it) instead of as a JSON-escaped payload fragment.
+        """
         @functools.wraps(llm_fn)
         def _probe(prompt, *args, **kwargs):
             raw = llm_fn(prompt, *args, **kwargs)
             text = str(prompt)
             for item in self.items:
-                fragment = json.dumps(item["content"], ensure_ascii=False)[1:-1]
+                fragment = item["content"] if raw_text else \
+                    json.dumps(item["content"], ensure_ascii=False)[1:-1]
                 if item["ref"] not in text or fragment not in text:
                     continue
                 if self._step(item["id"], STATE_INCLUDED):
@@ -269,6 +304,11 @@ class AssimilationTracker:
                     self._refused.append(item["id"])
             return raw
         return _probe
+
+    @property
+    def included(self) -> List[int]:
+        """Experiences whose inclusion in a real model prompt was recorded."""
+        return list(self._included)
 
     def mark_processed(self) -> None:
         """Call only after a validated, non-fallback model answer."""

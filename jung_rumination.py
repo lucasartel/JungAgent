@@ -20,7 +20,10 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 import sqlite3
+from contextlib import nullcontext
 
+from core.db.db_lock import db_write
+from engines.interiority_assimilation import AssimilationLinkError
 from rumination_config import *
 from rumination_prompts import *
 from engines.text_quality import has_overlaid_words
@@ -377,9 +380,14 @@ class RuminationEngine:
     # FASE 1: INGESTÃO
     # ========================================
 
-    def ingest(self, conversation_data: Dict) -> List[int]:
+    def ingest(self, conversation_data: Dict, assimilation=None) -> List[int]:
         """
         Extrai fragmentos significativos de uma conversa.
+
+        ``assimilation`` (A2.5, opcional): ``AssimilationTracker`` do consumidor
+        ``rumination_extro``. Registra a inclusao no prompt, o processamento e
+        liga o derivado na MESMA transacao que grava os fragmentos. Sem ele o
+        comportamento e o de sempre.
 
         Args:
             conversation_data: {
@@ -439,7 +447,13 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
-            response = _call_rumination_llm(claude, prompt, temperature=0.3, max_tokens=3000)
+            if assimilation is None:
+                response = _call_rumination_llm(claude, prompt, temperature=0.3, max_tokens=3000)
+            else:
+                # The tracker watches the prompt that really reaches the model.
+                response = assimilation.wrap(
+                    lambda text, **kw: _call_rumination_llm(claude, text, **kw), raw_text=True,
+                )(prompt, temperature=0.3, max_tokens=3000)
 
             # Parse JSON
             result = self._parse_json_response(response)
@@ -448,42 +462,57 @@ class RuminationEngine:
 
             if not fragments:
                 logger.info("   ℹ️  Nenhum fragmento significativo encontrado")
+                if assimilation is not None and isinstance(result.get('fragments'), list):
+                    # Validated answer with nothing to keep: processed, nothing derived.
+                    assimilation.mark_processed()
                 return []
 
-            # Salvar fragmentos no banco
+            # Salvar fragmentos no banco (com ``assimilation``: gravacao e ligacao
+            # do derivado numa transacao so; falha desfaz tudo, nada fica sem elo).
             fragment_ids = []
             cursor = self.db.conn.cursor()
+            write_scope = db_write(self.db) if assimilation is not None else nullcontext()
 
-            for frag in fragments[:MAX_FRAGMENTS_PER_CONVERSATION]:
-                # Verificar peso emocional mínimo
-                if frag.get('emotional_weight', 0) < MIN_EMOTIONAL_WEIGHT:
-                    continue
+            with write_scope:
+                for frag in fragments[:MAX_FRAGMENTS_PER_CONVERSATION]:
+                    # Verificar peso emocional mínimo
+                    if frag.get('emotional_weight', 0) < MIN_EMOTIONAL_WEIGHT:
+                        continue
 
-                cursor.execute("""
-                    INSERT INTO rumination_fragments (
-                        user_id, agent_instance, relation_id, fragment_type, content, context,
-                        source_conversation_id, source_quote,
-                        source_kind, source_table, source_id, source_metadata_json,
-                        emotional_weight, tension_level
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    user_id,
-                    self._agent_instance(),
-                    relation_id,
-                    frag['type'],
-                    frag['content'],
-                    frag.get('context', ''),
-                    conversation_data['conversation_id'],
-                    frag['quote'],
-                    source_kind,
-                    source_table,
-                    str(source_id) if source_id is not None else None,
-                    source_metadata_json,
-                    frag['emotional_weight'],
-                    max(tension, activation_score)
-                ))
+                    cursor.execute("""
+                        INSERT INTO rumination_fragments (
+                            user_id, agent_instance, relation_id, fragment_type, content, context,
+                            source_conversation_id, source_quote,
+                            source_kind, source_table, source_id, source_metadata_json,
+                            emotional_weight, tension_level
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        user_id,
+                        self._agent_instance(),
+                        relation_id,
+                        frag['type'],
+                        frag['content'],
+                        frag.get('context', ''),
+                        conversation_data['conversation_id'],
+                        frag['quote'],
+                        source_kind,
+                        source_table,
+                        str(source_id) if source_id is not None else None,
+                        source_metadata_json,
+                        frag['emotional_weight'],
+                        max(tension, activation_score)
+                    ))
 
-                fragment_ids.append(cursor.lastrowid)
+                    fragment_ids.append(cursor.lastrowid)
+
+                if assimilation is not None:
+                    if fragment_ids and not assimilation.included:
+                        # Derived text without a proven inclusion could never be
+                        # withheld on a retraction: refuse it (rolls back).
+                        raise AssimilationLinkError("fragments without a recorded inclusion")
+                    assimilation.mark_processed()
+                    if fragment_ids:
+                        assimilation.link_derived(f"rumination_fragment#{fragment_ids[0]}")
 
             self.db.conn.commit()
             logger.info(f"   Activation score da ruminacao: {activation_score:.2f}")
@@ -535,12 +564,15 @@ class RuminationEngine:
             "rumination_fragments", user_id, relation_id
         )
 
+        # A2.5: fragmento derivado de experiencia bloqueada nao entra em prompt.
+        held_sql, held_params = self._withheld_exclusion("fragments")
+
         # Buscar fragmentos não processados
         cursor.execute(f"""
             SELECT id, fragment_type, content, source_quote, emotional_weight,
                    COALESCE(detection_attempts, 0) AS detection_attempts
             FROM rumination_fragments
-            WHERE user_id = ?{relation_clause}
+            WHERE user_id = ?{relation_clause}{held_sql}
               AND processed = 0
               AND COALESCE(detection_attempts, 0) < ?
             ORDER BY
@@ -554,7 +586,7 @@ class RuminationEngine:
                 created_at DESC,
                 id DESC,
                 COALESCE(detection_attempts, 0) ASC
-        """, (user_id, *relation_params, MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION))
+        """, (user_id, *relation_params, *held_params, MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION))
 
         raw_seen = 0
         recent_fragments = []
@@ -1399,11 +1431,12 @@ class RuminationEngine:
         )
 
         # Buscar tensões abertas ou amadurecendo
+        held_sql, held_params = self._withheld_exclusion("tensions")
         cursor.execute(f"""
             SELECT * FROM rumination_tensions
-            WHERE user_id = ?{relation_clause} AND status IN ('open', 'maturing')
+            WHERE user_id = ?{relation_clause}{held_sql} AND status IN ('open', 'maturing')
             ORDER BY first_detected_at ASC
-        """, (user_id, *relation_params))
+        """, (user_id, *relation_params, *held_params))
 
         open_tensions = cursor.fetchall()
 
@@ -1427,12 +1460,13 @@ class RuminationEngine:
             _resolved_relation, fragment_clause, fragment_params = self._relation_scope(
                 "rumination_fragments", user_id, relation_id
             )
+            frag_held_sql, frag_held_params = self._withheld_exclusion("fragments")
             cursor.execute(f"""
                 SELECT id FROM rumination_fragments
-                WHERE user_id = ?{fragment_clause} AND created_at > ?
+                WHERE user_id = ?{fragment_clause}{frag_held_sql} AND created_at > ?
                 ORDER BY created_at DESC
                 LIMIT 20
-            """, (user_id, *fragment_params, last_revisit))
+            """, (user_id, *fragment_params, *frag_held_params, last_revisit))
 
             new_fragments = cursor.fetchall()
 
@@ -1987,6 +2021,15 @@ class RuminationEngine:
         if names is not None:
             names.update(untracked)
 
+    def _withheld_exclusion(self, kind: str, deliverable: bool = False):
+        """SQL fragment hiding experience-derived rows (A2.5 retention)."""
+        from engines import rumination_experience_retention as retention
+
+        instance = self._agent_instance()
+        ids = (retention.not_deliverable_insights(self.db, instance) if deliverable
+               else retention.withheld(self.db, instance, kind))
+        return retention.exclusion(ids)
+
     def _tension_fragment_refs(self, tension: Dict) -> List[str]:
         from core.db.phase_source_lineage import parse_fragment_ids
 
@@ -2246,12 +2289,16 @@ class RuminationEngine:
         _resolved_relation, relation_clause, relation_params = self._relation_scope(
             "rumination_insights", user_id, relation_id
         )
+        # A2.5: insight born from an MCP experience is never pushed to the admin
+        # chat (a new outward channel is the maintainer's call); blocked ones
+        # are withheld everywhere.
+        held_sql, held_params = self._withheld_exclusion("insights", deliverable=True)
         cursor.execute(f"""
             SELECT * FROM rumination_insights
-            WHERE user_id = ?{relation_clause} AND status = 'ready'
+            WHERE user_id = ?{relation_clause}{held_sql} AND status = 'ready'
             ORDER BY depth_score DESC, crystallized_at ASC
             LIMIT 1
-        """, (user_id, *relation_params))
+        """, (user_id, *relation_params, *held_params))
 
         insight_row = cursor.fetchone()
 

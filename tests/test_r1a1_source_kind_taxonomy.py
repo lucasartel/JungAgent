@@ -67,6 +67,7 @@ class TestTaxonomyContract:
                 "work",
                 "work_reading",
                 "retention_purge",
+                "experience",
             }
         )
 

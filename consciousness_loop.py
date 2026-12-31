@@ -2824,8 +2824,17 @@ class ConsciousnessLoopManager:
             """,
             (self.admin_user_id, *ownership_params, limit),
         )
+        # A2.5: an insight born from an MCP experience is recorded by reference
+        # only; its text never reaches the phase result (retraction-safe).
+        from engines.rumination_experience_retention import derived_ids
+
+        experience_insights = derived_ids(
+            self.db, getattr(self, "agent_instance", None) or "",
+            blocked_only=False)["insights"]
         for row in cursor.fetchall():
             summary = (row["full_message"] or "").strip()
+            if row["id"] in experience_insights:
+                summary = ""
             if len(summary) > 140:
                 summary = summary[:137].rstrip(" ,.;:") + "..."
             self._record_virtual_artifact(
@@ -2852,6 +2861,21 @@ class ConsciousnessLoopManager:
             "fragments_to_possible_selves": 0,
             "contradictions_to_rumination": 0,
         }
+
+        # A2.5: admitted MCP experiences feed ONLY the extro phase, with lineage.
+        from engines.rumination_experience_feed import empty_summary, feed_rumination_extro
+
+        experience_feed = empty_summary()
+        if phase_mode == "extro":
+            try:
+                experience_feed = feed_rumination_extro(
+                    self.db, ruminator, agent_instance=self.agent_instance,
+                    user_id=self.admin_user_id, cycle_id=result["cycle_id"])
+            except (sqlite3.Error, ValueError) as exc:
+                logger.warning("LOOP RUMINATION experience feed failed: %s", exc)
+                result["warnings"].append("rumination_experience_feed_error")
+            if experience_feed["refs"]:
+                ruminator._note_phase_sources(refs=experience_feed["refs"])
 
         injected_materials = self._ingest_loop_materials_to_rumination(
             ruminator=ruminator,
@@ -2912,6 +2936,7 @@ class ConsciousnessLoopManager:
             "after_stats": after_stats,
             "bridge_metrics": bridge_metrics,
             "injected_materials": injected_materials,
+            "mcp_experiences": experience_feed,
             "detection_stats": detection_stats,
             "delivery_suppressed": phase_mode != "extro",
             "delivered_insight_id": delivered_insight_id,
@@ -2936,6 +2961,8 @@ class ConsciousnessLoopManager:
                 "detected_tensions_created": detection_stats.get("tensions_created", 0),
                 "knowledge_tensions_promoted": detection_stats.get("knowledge_tensions_promoted", 0),
                 "pending_detection_fragments": detection_stats.get("pending_fragments", 0),
+                "mcp_experiences_fed": experience_feed["fed"],
+                "mcp_experiences_linked": experience_feed["linked"],
                 "injected_material_count": injected_materials["material_count"],
                 "injected_fragment_count": injected_materials["fragment_count"],
                 "bridge_tensions_synced": bridge_metrics["tensions_to_contradictions"],
