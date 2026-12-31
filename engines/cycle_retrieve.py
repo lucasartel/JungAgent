@@ -62,6 +62,10 @@ _OWNER = ("agent_instance=? AND source_owner_relation=? AND source_owner_partici
 MAX_ATTEMPTS = 3
 
 
+class CycleReadContended(RuntimeError):
+    """The history kept changing during the read; nothing was served (retry later)."""
+
+
 def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
                    participant_user_id: str, phase: Optional[str] = None,
                    cycle_id: Optional[str] = None, limit: Optional[int] = None,
@@ -72,7 +76,9 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
     correction or a newer result written meanwhile could change what an event
     is. In one final locked section every returned event is classified again and
     no newer owned row may exist; otherwise the read restarts (a bounded number
-    of times, then it runs once under a single lock). ``confirm`` (the caller's
+    of times, then it fails closed with ``CycleReadContended``: a transient,
+    retryable refusal, never a stale answer and never one long locked sweep).
+    ``confirm`` (the caller's
     admission check) runs in that same section, so nothing is served for a
     credential or consent revoked meanwhile.
     """
@@ -88,16 +94,12 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
         scan = _scan(db, phase, **owner)
         response, returned = _respond(scan, cycle_id, cycles_limit)
         with db_lock(db):
-            if _is_current(db, scan, returned, **owner):
+            if _is_current(db, scan, returned, phase, **owner):
                 if confirm is not None:
                     confirm()
                 return response
-    with db_lock(db):  # contended history: one consistent section
-        scan = _scan(db, phase, **owner)
-        response, _ = _respond(scan, cycle_id, cycles_limit)
-        if confirm is not None:
-            confirm()
-        return response
+    # Real contention: fail closed and fast. Never one long locked sweep, never stale data.
+    raise CycleReadContended("cycle_retrieve_contended")
 
 
 def _respond(scan: "_Scan", cycle_id: Optional[str], cycles_limit: int):
@@ -115,12 +117,18 @@ def _respond(scan: "_Scan", cycle_id: Optional[str], cycles_limit: int):
     return _assemble(cycles, truncated=scan.truncated), returned
 
 
-def _is_current(db: Any, scan: "_Scan", returned: list, *, agent_instance: str,
+def _is_current(db: Any, scan: "_Scan", returned: list, phase: Optional[str], *, agent_instance: str,
                 relation_id: str, participant_user_id: str) -> bool:
-    """True when no owned row is newer than the scan and every returned event is unchanged."""
+    """True when no owned row is newer than the scan and every returned event is unchanged.
+
+    The newness probe has exactly the scope of the scan (same ``phase`` filter,
+    same index), so a stable history never looks newer than it is.
+    """
     owner = (agent_instance, relation_id, participant_user_id)
-    if db.conn.execute(f"SELECT 1 FROM consciousness_loop_phase_results WHERE {_OWNER} "
-                       "AND id > ? LIMIT 1", owner + (scan.top_id,)).fetchone():
+    if db.conn.execute(
+            f"SELECT 1 FROM consciousness_loop_phase_results WHERE {_OWNER}"
+            + (" AND phase=?" if phase else "") + " AND id > ? LIMIT 1",
+            owner + ((phase,) if phase else ()) + (scan.top_id,)).fetchone():
         return False
     for key in returned:
         row = db.conn.execute(

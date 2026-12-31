@@ -176,8 +176,11 @@ páginas. Mantém uma chave `(cycle_id, fase)` por evento decidido. Antes de
 responder, uma seção final sob a guarda confirma que a resposta continua atual:
 nenhuma linha do titular mais nova que a varredura e cada evento devolvido
 reclassificado com o mesmo resultado (correções pendentes ou retratadas
-incluídas); se algo mudou, a leitura recomeça (até 3 vezes, depois uma única
-seção consistente). A conferência de admissão da credencial (`confirm`) roda
+incluídas), no mesmo escopo da varredura (mesmo filtro `phase`, mesmo índice);
+se algo mudou, a leitura recomeça até 3 vezes e, sob contenção real, falha
+fechada e rápida (`CycleReadContended`, que o transporte devolve como
+`operation_failed`, repetível sem efeito), nunca com uma varredura inteira sob uma
+única trava nem com dado desatualizado. A conferência de admissão da credencial (`confirm`) roda
 nessa mesma seção, então nada é entregue após revogação, correção ou novo
 resultado concorrente.
 

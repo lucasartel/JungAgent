@@ -157,3 +157,53 @@ def test_final_confirmation_runs_in_the_same_section_as_the_currency_proof(env):
         cycle_retrieve.cycle_retrieve(
             db, agent_instance=_INSTANCE_A, relation_id=relation, participant_user_id="alice",
             limit=3, confirm=lambda: (_ for _ in ()).throw(RuntimeError("revoked")))
+
+
+def _count_scans(monkeypatch):
+    """Count the complete scans (one per attempt) of ``cycle_retrieve``."""
+    original, calls = cycle_retrieve._scan, []
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cycle_retrieve, "_scan", counting)
+    return calls
+
+
+def test_stable_filtered_read_finishes_on_the_first_attempt(env, monkeypatch):
+    db, relation, conversation, adapter = env
+    _history(db, relation, conversation)
+    # A newer row of ANOTHER phase must not make a stable `will` read look stale.
+    _event(db, "v3", "identity", relation, [f"conversation#{conversation}"])
+    db.conn.commit()
+    calls = _count_scans(monkeypatch)
+    assert adapter.call("cycle.retrieve", {"phase": "will", "limit": 3})["cycles"]
+    assert len(calls) == 1
+    assert adapter.call("cycle.retrieve", {"limit": 3})["cycles"]
+    assert len(calls) == 2
+
+
+def test_real_contention_fails_closed_without_a_single_lock_sweep(env, monkeypatch):
+    from core.db import db_lock as lock_module
+    db, relation, conversation, adapter = env
+    _history(db, relation, conversation)
+    original, calls, held_during = cycle_retrieve._scan, [], []
+
+    def churning(*args, **kwargs):
+        calls.append(1)
+        held_during.append(bool(getattr(lock_module._local, "held", [])))
+        scan = original(*args, **kwargs)
+        # A new owned result lands right after every scan: the answer is never current.
+        _event(db, f"churn-{len(calls)}", "will", relation, ["dream#1"])
+        db.conn.commit()
+        return scan
+
+    monkeypatch.setattr(cycle_retrieve, "_scan", churning)
+    with pytest.raises(cycle_retrieve.CycleReadContended):
+        adapter.call("cycle.retrieve", {"limit": 3})
+    assert len(calls) == cycle_retrieve.MAX_ATTEMPTS  # no fourth, whole-history attempt
+    assert held_during == [False] * cycle_retrieve.MAX_ATTEMPTS  # never scanned under one lock
+    # Once the history is quiet again the same call succeeds.
+    monkeypatch.setattr(cycle_retrieve, "_scan", original)
+    assert adapter.call("cycle.retrieve", {"limit": 3})["cycles"]
