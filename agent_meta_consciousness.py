@@ -36,6 +36,8 @@ class AgentMetaConsciousnessEngine:
             or AGENT_INSTANCE
         ).strip()
         self._rumination_derivative_refs: set = set()
+        self.experience_derivatives_read = 0
+        self._inherited_derivatives = 0
         self._derived_dependency_refs: set = set()
 
     def _query_scope(self, user_id: str):
@@ -241,6 +243,11 @@ class AgentMetaConsciousnessEngine:
         # reading that read it (derived-guard propagation).
         if state.get("id") is not None:
             self._derived_dependency_refs.add(f"will_state#{state['id']}")
+            from engines.interiority_derived_guard import DERIVED_WILL, experience_derived_ids
+
+            if state["id"] in experience_derived_ids(
+                    self.db, agent_instance=self.agent_instance, kind=DERIVED_WILL):
+                self._inherited_derivatives += 1
         return {
             "dominant_will": state.get("dominant_will"),
             "constrained_will": state.get("constrained_will"),
@@ -254,8 +261,12 @@ class AgentMetaConsciousnessEngine:
         conversations = self._recent_conversations(user_id, limit=3)
         self._rumination_derivative_refs = set()
         self._derived_dependency_refs = set()
+        self._inherited_derivatives = 0
         rumination = self._recent_rumination_insights(user_id, limit=3)
         will_state = self._latest_will(user_id)
+        # Text derived from experiences, read directly or through the Will state.
+        self.experience_derivatives_read = (
+            len(self._rumination_derivative_refs) + self._inherited_derivatives)
         loop_results = self._recent_loop_results(limit=6)
         artworks = self._recent_artworks(user_id, limit=2)
         return {

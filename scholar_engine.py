@@ -717,6 +717,35 @@ Responda APENAS com JSON valido:
             logger.warning("Scholar caiu em fallback heuristico para triade de vontades: %s", exc)
             return fallback
 
+    def _fallback_insight_scope(self, user_id: str):
+        """(sql, params) of the Relation scope for the fallback topic, or None.
+
+        Same consent/eligibility gate as the main reads: a Relation that is not
+        eligible (pending consent, revoked) or a non-admin without a Relation
+        yields no insight at all (fail-closed).
+        """
+        resolved_relation = self._resolve_relation(user_id, None)
+        if not resolved_relation and hasattr(self.db, "resolve_relation_id"):
+            from instance_config import ADMIN_USER_ID
+
+            if str(user_id) != str(ADMIN_USER_ID):
+                return None
+        if resolved_relation:
+            if callable(getattr(self.db, "get_agent_relation", None)):
+                try:
+                    require_eligible_relation(self.db, resolved_relation)
+                except ValueError as exc:
+                    logger.warning(
+                        "Scholar fallback de tema recusado user_id=%s instance=%s "
+                        "relation=%s motivo=%s",
+                        user_id, self.agent_instance, resolved_relation, exc,
+                    )
+                    return None
+            return ("agent_instance = ? AND relation_id = ?",
+                    [self.agent_instance, resolved_relation])
+        return ("(agent_instance = ? OR agent_instance IS NULL) AND relation_id IS NULL",
+                [self.agent_instance])
+
     def _derive_fallback_topic(
         self,
         user_id: str,
@@ -809,24 +838,21 @@ Responda APENAS com JSON valido:
             self.db, self.agent_instance, "insights")
         # Same tenancy as the other Scholar rumination readers: this instance
         # and the user's Relation (or the Relation-less admin scope).
-        resolved_relation = self._resolve_relation(user_id, None)
-        if resolved_relation:
-            scope_sql = "agent_instance = ? AND relation_id = ?"
-            scope_params: List[Any] = [self.agent_instance, resolved_relation]
-        else:
-            scope_sql = "(agent_instance = ? OR agent_instance IS NULL) AND relation_id IS NULL"
-            scope_params = [self.agent_instance]
-        cursor.execute(
-            f"""
+        scope = self._fallback_insight_scope(user_id)
+        insight = None
+        if scope is not None:
+            scope_sql, scope_params = scope
+            cursor.execute(
+                f"""
             SELECT symbol_content, question_content, full_message
             FROM rumination_insights
             WHERE user_id = ? AND {scope_sql}{held_sql}
             ORDER BY id DESC
             LIMIT 1
             """,
-            (user_id, *scope_params, *held_params),
-        )
-        insight = cursor.fetchone()
+                (user_id, *scope_params, *held_params),
+            )
+            insight = cursor.fetchone()
         if insight:
             seed_text = " ".join(
                 filter(

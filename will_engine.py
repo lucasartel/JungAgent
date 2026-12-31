@@ -734,6 +734,19 @@ class WillEngine:
         held.update(refs)
         self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + len(refs)
 
+    def _note_inherited_derivative(self, meta_id: Any, agent_instance: Optional[str]) -> None:
+        """Count a meta reading read here that may carry experience-derived text.
+
+        It may have inherited the text through the Will it read (or the other
+        way round), so the phase keeps references only (A2.5, indirect edge).
+        """
+        from engines.interiority_derived_guard import DERIVED_META, experience_derived_ids
+
+        instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
+        derived = experience_derived_ids(self.db, agent_instance=instance, kind=DERIVED_META)
+        if meta_id in derived:
+            self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + 1
+
     def _rumination_retention(self, kind: str, agent_instance: Optional[str]):
         from engines import rumination_experience_retention as retention
 
@@ -825,6 +838,7 @@ class WillEngine:
         refs = getattr(self, "derived_dependency_refs", None)
         if refs is not None and row["id"] is not None:
             refs.add(f"meta_consciousness#{row['id']}")
+            self._note_inherited_derivative(row["id"], agent_instance)
         return {
             "dominant_form": row["dominant_form"],
             "emergent_shift": row["emergent_shift"],

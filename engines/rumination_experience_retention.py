@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.db.phase_source_lineage import INPUT_FRAGMENTS_COLUMN, parse_fragment_ids
 
@@ -32,6 +32,27 @@ _BLOCKING = ("pending", "retracted")
 
 def _conn(db: Any) -> sqlite3.Connection:
     return getattr(db, "conn", db)
+
+
+SQLITE_MAX_ID = 2 ** 63 - 1
+
+
+def safe_record_id(value: Any) -> Optional[int]:
+    """Positive id inside SQLite's 64-bit range, or None (never raises).
+
+    Accepts ASCII-digit text or a real int; rejects bool, floats, other-script
+    digits (``"\u00b2".isdigit()`` is True but ``int`` fails) and ids that
+    would make sqlite3 raise ``OverflowError`` when bound.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit():
+        number = int(value)
+    else:
+        return None
+    return number if 1 <= number <= SQLITE_MAX_ID else None
 
 
 def _has(conn: sqlite3.Connection, table: str, *columns: str) -> bool:
@@ -54,8 +75,9 @@ def blocked_experience_ids(db: Any, agent_instance: str) -> Set[int]:
                 "SELECT DISTINCT record_id FROM derived_correction_impacts "
                 f"WHERE agent_instance=? AND record_kind='experience' AND state IN ({marks})",
                 (str(agent_instance), *_BLOCKING)):
-            if str(row[0]).isdigit():
-                blocked.add(int(row[0]))
+            record = safe_record_id(row[0])
+            if record is not None:
+                blocked.add(record)
     if _has(conn, EXPERIENCE_TABLE, "agent_instance", "lifecycle_state", "pending_review"):
         for row in conn.execute(
                 f"SELECT id FROM {EXPERIENCE_TABLE} WHERE agent_instance=? "
@@ -82,7 +104,8 @@ def derived_ids(db: Any, agent_instance: str, *, blocked_only: bool) -> Dict[str
             "WHERE agent_instance=? AND source_kind=?",
             (str(agent_instance), EXPERIENCE_KIND)):
         source = str(row[1] or "")
-        if blocked is None or not source.isdigit() or int(source) in blocked:
+        source_id = safe_record_id(source)
+        if blocked is None or source_id is None or source_id in blocked:
             out["fragments"].add(int(row[0]))
     if not out["fragments"] or not _has(
             conn, "rumination_tensions", "agent_instance", "pole_a_fragment_ids",
@@ -187,49 +210,80 @@ def derivative_refs(db: Any, agent_instance: str, kind: str, ids: Any) -> List[s
     so a later retraction can withhold the Will state or meta reading that read
     them. Ids only, never text.
     """
-    wanted = {int(i) for i in ids if str(i).isdigit()}
+    wanted = {i for i in map(safe_record_id, ids) if i is not None}
     if not wanted:
         return []
     derived = derived_ids(db, agent_instance, blocked_only=False)[kind]
     return sorted(f"{_REF_PREFIX[kind]}#{i}" for i in wanted & derived)
 
 
-def withheld_readers(db: Any, agent_instance: str, table: str) -> Set[int]:
-    """Ids of ``table`` rows (will/meta) that read a now-blocked derivative.
-
-    Fail-closed: a recorded ref that is invalid (``null``, wrong type, unknown
-    kind), whose key holds no list, or that points to a derivative that no
-    longer exists is unknown ancestry, so the row stays withheld.
-    """
-    conn = _conn(db)
+def _reader_rows(conn: sqlite3.Connection, instance: str, table: str):
+    """(id, source_summary_json) of rows that recorded rumination refs."""
     if not _has(conn, table, "id", "source_summary_json"):
-        return set()
+        return []
+    # NULL stamp = pre-migration row: readers still serve it, so it is checked too.
     scoped = _has(conn, table, "agent_instance")
-    where = "agent_instance=? AND " if scoped else ""
-    params: List[Any] = [str(agent_instance)] if scoped else []
-    rows = conn.execute(
+    where = "(agent_instance=? OR agent_instance IS NULL) AND " if scoped else ""
+    params: List[Any] = [str(instance)] if scoped else []
+    return conn.execute(
         f"SELECT id, source_summary_json FROM {table} "
         f"WHERE {where}source_summary_json LIKE ?", (*params, f"%{SUMMARY_REFS_KEY}%")
     ).fetchall()
+
+
+def _parse_refs(raw: Any) -> Optional[List[Tuple[str, int]]]:
+    """``(kind, id)`` of the recorded refs; None = unreadable (fail-closed)."""
+    try:
+        summary = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    refs = summary.get(SUMMARY_REFS_KEY) if isinstance(summary, dict) else None
+    if not isinstance(refs, list):
+        return None
+    out: List[Tuple[str, int]] = []
+    for ref in refs:
+        prefix, _, tail = ref.partition("#") if isinstance(ref, str) else ("", "", "")
+        kind, record = _REF_KIND.get(prefix), safe_record_id(tail)
+        if kind is None or record is None:
+            return None
+        out.append((kind, record))
+    return out
+
+
+def withheld_readers(db: Any, agent_instance: str, table: str) -> Set[int]:
+    """Ids of ``table`` rows (will/meta) that read a now-blocked derivative.
+
+    Fail-closed per row: a recorded ref that is invalid (``null``, wrong type,
+    unknown kind, malformed or out-of-range id), whose key holds no list, or
+    that points to a derivative that no longer exists is unknown ancestry, so
+    only that row stays withheld; the read never raises.
+    """
+    conn = _conn(db)
+    rows = _reader_rows(conn, agent_instance, table)
     if not rows:
         return set()
     blocked = derived_ids(db, agent_instance, blocked_only=True)
     existing = derived_ids(db, agent_instance, blocked_only=False)
     held: Set[int] = set()
     for row_id, raw in rows:
-        try:
-            summary = json.loads(raw)
-            refs = summary.get(SUMMARY_REFS_KEY) if isinstance(summary, dict) else None
-        except (TypeError, ValueError):
-            refs = None
-        if not isinstance(refs, list):
+        refs = _parse_refs(raw)
+        if refs is None or any(
+                record in blocked[kind] or record not in existing[kind]
+                for kind, record in refs):
             held.add(int(row_id))
-            continue
-        for ref in refs:
-            prefix, _, tail = ref.partition("#") if isinstance(ref, str) else ("", "", "")
-            kind = _REF_KIND.get(prefix)
-            if (kind is None or not tail.isdigit() or int(tail) in blocked[kind]
-                    or int(tail) not in existing[kind]):
-                held.add(int(row_id))
-                break
     return held
+
+
+def derived_readers(db: Any, agent_instance: str, table: str) -> Set[int]:
+    """Ids of ``table`` rows that read ANY experience derivative (any state).
+
+    Refs are only recorded for experience-derived rows, so a non-empty list (or
+    an unreadable one) means the row may carry derived text.
+    """
+    conn = _conn(db)
+    found: Set[int] = set()
+    for row_id, raw in _reader_rows(conn, agent_instance, table):
+        refs = _parse_refs(raw)
+        if refs is None or refs:
+            found.add(int(row_id))
+    return found

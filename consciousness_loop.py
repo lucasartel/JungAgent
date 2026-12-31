@@ -2406,7 +2406,10 @@ class ConsciousnessLoopManager:
         # erase_relation nor by a correction, so they keep references only.
         # A2.5: also what the preliminary Will really read from experiences of
         # earlier cycles (no pending experience in this cycle does not mean no text).
-        read_derivatives = int(getattr(will_engine, "experience_derivatives_read", 0) or 0)
+        # Also the indirect edge: text the meta reading or the Will inherited
+        # from an experience through the other one (Will <-> meta refs).
+        read_derivatives = int(getattr(will_engine, "experience_derivatives_read", 0) or 0) + int(
+            getattr(meta_engine, "experience_derivatives_read", 0) or 0)
         derived_text_possible = bool(pending_ids) or read_derivatives > 0
         if read_derivatives:
             result["metrics"]["will_interiority_derivatives_read"] = read_derivatives
