@@ -4,6 +4,7 @@ Real admission (``experience.intake``), the real extro runner and writer; only
 the LLM is stubbed. No phase row is inserted by hand. Offline, synthetic, $0.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,7 @@ FRAGMENT = json.dumps({"fragments": [{
     "type": "thought", "content": f"{ECHO} fragmento", "context": "ctx",
     "quote": "q", "emotional_weight": 0.8}]})
 EXTRO = asm.CONSUMER_RUMINATION_EXTRO
+_IDENTITY_MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "006_agent_identity_nuclear.sql"
 
 
 class World(Producers):
@@ -352,13 +354,53 @@ def test_will_state_without_an_admitted_experience_adds_no_input_and_no_llm_call
     assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments").fetchone()[0] == 0
 
 
+def _populate_identity_dream_and_will(world, cycle="r1"):
+    """Real identity tables, eligible dream and relation-scoped will state for the intro."""
+    conn = world.db.conn
+    # The identity tables come from the real nuclear-identity migration (the world
+    # fixture does not create them, so without this the intro state stays empty).
+    conn.executescript(_IDENTITY_MIGRATION.read_text(encoding="utf-8"))
+    conn.execute(
+        "INSERT INTO agent_identity_core (agent_instance, attribute_type, content, certainty, "
+        "stability_score, is_current) VALUES (?,'trait','SYNTHETIC_IDENTITY_TRAIT',0.9,0.8,1)",
+        (_INSTANCE_A,))
+    conn.execute(
+        # Eligible for the intro: relation-less rows of this instance (legacy quarantine).
+        "INSERT INTO agent_dreams (user_id, agent_instance, origin_relation_id, dream_content, "
+        "symbolic_theme, extracted_insight, status) "
+        "VALUES ('alice',?,NULL,'conteudo','SYNTHETIC_DREAM_THEME','SYNTHETIC_DREAM_RESIDUE',"
+        "'delivered')",
+        (_INSTANCE_A,))
+    conn.execute(
+        "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, "
+        "scope_kind, relation_id, dominant_will, constrained_will) "
+        "VALUES ('alice',?,'will','generated',?,'relation',?,'saber','expressar')",
+        (cycle, _INSTANCE_A, world.relation))
+    conn.commit()
+
+
 def test_intro_still_receives_the_identity_and_volitional_state(world):
-    _populate_will_state(world)
-    result, _ = world.run("intro")
-    assert any("ESTADO IDENTITARIO DO CICLO" in p and "Vontade dominante" in p
-               for p in world.prompts)
+    _populate_identity_dream_and_will(world)
+    world.run("intro")
+    dream = [p for p in world.prompts if "MATERIAL ONIRICO DO CICLO" in p]
+    state = [p for p in world.prompts if "ESTADO IDENTITARIO DO CICLO" in p]
+    assert dream and "SYNTHETIC_DREAM_THEME" in dream[0] and "SYNTHETIC_DREAM_RESIDUE" in dream[0]
+    assert state and "Vontade dominante: saber" in state[0]
+    assert "Vontade constrita: expressar" in state[0]
     assert not [p for p in world.prompts if "MATERIAL VOLITIVO" in p]
     assert world.extro_prompts() == []
+
+
+def test_extro_with_an_admitted_experience_does_not_warn_of_missing_external_material(world):
+    world.admit()
+    result, _ = world.run("extro")
+    assert "rumination_extro_no_external_material" not in result["warnings"]
+    assert result["raw_result"]["rumination"]["mcp_experiences"]["fed"] == 1
+
+
+def test_extro_without_any_external_material_still_warns(world):
+    result, _ = world.run("extro")
+    assert "rumination_extro_no_external_material" in result["warnings"]
 
 
 def test_insight_born_from_an_experience_is_recorded_by_reference_only(world):

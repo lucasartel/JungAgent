@@ -2987,7 +2987,8 @@ class ConsciousnessLoopManager:
             result["warnings"].append("rumination_delivery_error")
         elif phase_mode == "extro" and after_stats.get("insights_ready", 0) > 0 and not delivered_insight_id:
             result["warnings"].append("rumination_delivery_deferred")
-        if injected_materials["material_count"] == 0:
+        # A2.6: admitted MCP experiences fed to extro are external material too.
+        if injected_materials["material_count"] == 0 and not experience_feed["fed"]:
             result["warnings"].append(f"rumination_{phase_mode}_no_external_material")
 
         used_refs = getattr(ruminator, "_phase_source_refs", None) or []
