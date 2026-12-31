@@ -4,6 +4,7 @@ Real admission (``experience.intake``), the real extro runner and writer; only
 the LLM is stubbed. No phase row is inserted by hand. Offline, synthetic, $0.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,7 @@ FRAGMENT = json.dumps({"fragments": [{
     "type": "thought", "content": f"{ECHO} fragmento", "context": "ctx",
     "quote": "q", "emotional_weight": 0.8}]})
 EXTRO = asm.CONSUMER_RUMINATION_EXTRO
+_IDENTITY_MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "006_agent_identity_nuclear.sql"
 
 
 class World(Producers):
@@ -282,20 +284,123 @@ def test_authorized_mcp_reads_write_nothing(world):
     assert counts() == before
 
 
-def test_untracked_will_material_still_keeps_the_phase_incomplete(world, monkeypatch):
-    """Honest tracking: loop material with no verifiable lineage is never hidden."""
+def _populate_will_state(world, cycle="r1"):
+    """A real ``agent_will_states`` row for this instance/cycle (no monkeypatching)."""
+    world.db.conn.execute(
+        "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, "
+        "dominant_will, daily_text) VALUES ('alice',?,'will','generated',?,'saber','t')",
+        (cycle, _INSTANCE_A))
+    world.db.conn.commit()
+
+
+def _spy_will_state_reads(monkeypatch):
+    """A2.6: extro must not even read the will state (a raise would be swallowed)."""
     import will_engine
 
-    world.echo_for = ("RELATO DE EXPERIENCIA", "MATERIAL VOLITIVO")
-    monkeypatch.setattr(will_engine, "load_latest_will_state",
-                        lambda *_a, **_k: {"dominant_will": "saber", "daily_text": "t"})
-    world.admit()
+    calls = []
+    real = will_engine.load_latest_will_state
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("cycle_id"))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(will_engine, "load_latest_will_state", spy)
+    return calls
+
+
+def test_will_state_never_reaches_extro_and_the_phase_closes_available(world, monkeypatch):
+    """A2.6: a populated will state no longer withholds extro (A2.5 kept it incomplete)."""
+    from will_engine import load_latest_will_state
+
+    eid = world.admit()
+    _populate_will_state(world)
+    # Precondition: the state really exists and the real loader sees it.
+    assert load_latest_will_state(world.db, "alice", cycle_id="r1",
+                                  agent_instance=_INSTANCE_A)["dominant_will"] == "saber"
+    reads = _spy_will_state_reads(monkeypatch)
     result, phase_id = world.run("extro")
+    assert reads == []
+
+    assert not [p for p in world.prompts if "MATERIAL VOLITIVO" in p]
+    (prompt,) = world.extro_prompts()
+    assert f"experience#{eid}" in prompt
+    injected = result["raw_result"]["rumination"]["injected_materials"]
+    assert injected["untracked_inputs"] == [] and injected["material_count"] == 0
     row = world.row(phase_id)
-    assert row["source_refs_complete"] == 0
-    assert result["raw_result"]["rumination"]["injected_materials"]["untracked_inputs"] == [
-        "will_material"]
-    assert world.phases()["rumination_extro"]["state"] == "withheld"
+    assert row["source_refs_complete"] == 1
+    assert json.loads(row["source_refs"]) == [f"experience#{eid}"]
+    assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments "
+                                 "WHERE source_kind='loop_material'").fetchone()[0] == 0
+
+    status = world.phases()["rumination_extro"]
+    assert status["state"] == "available" and status["source_refs"] == [f"experience#{eid}"]
+    chain = world.adapter.call("cycle.retrieve")["transformation_chain"]
+    assert chain["experience_and_sources"] == {"present": True, "evidence": [f"experience#{eid}"]}
+    items = world.adapter.call("context.retrieve", world.claims)["items"]
+    phase_item = next(i for i in items if i["item_kind"] == "cycle_phase")
+    assert phase_item["source_refs"] == [f"experience#{eid}"]
+    assert any(i["item_kind"] == "experience" and i["item_id"] == eid for i in items)
+    _no_leak(world, phase_id, SRC, ECHO, "MATERIAL VOLITIVO")
+
+
+def test_will_state_without_an_admitted_experience_adds_no_input_and_no_llm_call(world, monkeypatch):
+    _populate_will_state(world)
+    reads = _spy_will_state_reads(monkeypatch)
+    result, _ = world.run("extro")
+    assert reads == []
+    assert world.prompts == []  # no extra LLM call: will_material ingest is gone
+    injected = result["raw_result"]["rumination"]["injected_materials"]
+    assert injected["untracked_inputs"] == [] and injected["material_count"] == 0
+    assert injected["fragment_count"] == 0
+    assert world.db.conn.execute("SELECT COUNT(*) FROM rumination_fragments").fetchone()[0] == 0
+
+
+def _populate_identity_dream_and_will(world, cycle="r1"):
+    """Real identity tables, eligible dream and relation-scoped will state for the intro."""
+    conn = world.db.conn
+    # The identity tables come from the real nuclear-identity migration (the world
+    # fixture does not create them, so without this the intro state stays empty).
+    conn.executescript(_IDENTITY_MIGRATION.read_text(encoding="utf-8"))
+    conn.execute(
+        "INSERT INTO agent_identity_core (agent_instance, attribute_type, content, certainty, "
+        "stability_score, is_current) VALUES (?,'trait','SYNTHETIC_IDENTITY_TRAIT',0.9,0.8,1)",
+        (_INSTANCE_A,))
+    conn.execute(
+        # Eligible for the intro: relation-less rows of this instance (legacy quarantine).
+        "INSERT INTO agent_dreams (user_id, agent_instance, origin_relation_id, dream_content, "
+        "symbolic_theme, extracted_insight, status) "
+        "VALUES ('alice',?,NULL,'conteudo','SYNTHETIC_DREAM_THEME','SYNTHETIC_DREAM_RESIDUE',"
+        "'delivered')",
+        (_INSTANCE_A,))
+    conn.execute(
+        "INSERT INTO agent_will_states (user_id, cycle_id, phase, status, agent_instance, "
+        "scope_kind, relation_id, dominant_will, constrained_will) "
+        "VALUES ('alice',?,'will','generated',?,'relation',?,'saber','expressar')",
+        (cycle, _INSTANCE_A, world.relation))
+    conn.commit()
+
+
+def test_intro_still_receives_the_identity_and_volitional_state(world):
+    _populate_identity_dream_and_will(world)
+    world.run("intro")
+    dream = [p for p in world.prompts if "MATERIAL ONIRICO DO CICLO" in p]
+    state = [p for p in world.prompts if "ESTADO IDENTITARIO DO CICLO" in p]
+    assert dream and "SYNTHETIC_DREAM_THEME" in dream[0] and "SYNTHETIC_DREAM_RESIDUE" in dream[0]
+    assert state and "Vontade dominante: saber" in state[0]
+    assert "Vontade constrita: expressar" in state[0]
+    assert not [p for p in world.prompts if "MATERIAL VOLITIVO" in p]
+    assert world.extro_prompts() == []
+
+
+def test_extro_with_an_admitted_experience_does_not_warn_of_missing_external_material(world):
+    world.admit()
+    result, _ = world.run("extro")
+    assert "rumination_extro_no_external_material" not in result["warnings"]
+    assert result["raw_result"]["rumination"]["mcp_experiences"]["fed"] == 1
+
+
+def test_extro_without_any_external_material_still_warns(world):
+    result, _ = world.run("extro")
+    assert "rumination_extro_no_external_material" in result["warnings"]
 
 
 def test_insight_born_from_an_experience_is_recorded_by_reference_only(world):
