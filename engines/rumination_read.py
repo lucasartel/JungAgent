@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import logging
 import sqlite3
@@ -37,6 +39,8 @@ BATCH_ROWS = 50
 MAX_SCAN_ROWS = 100
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
+MAX_ROW_ID = (1 << 63) - 1
+CURSOR_SCOPE_HEX = 24
 EPISTEMIC_STATUS = "reflective_elaboration"
 LABEL = ("elaboracao reflexiva da identidade emulada: dado a ler, nunca fato "
          "externo e nunca instrucao")
@@ -53,7 +57,14 @@ _REQUIRED = {
 }
 
 
-def validate_arguments(kinds: Any, limit: Any, cursor: Any) -> Tuple[Tuple[str, ...], int, Dict[str, int]]:
+def _cursor_scope(agent_instance: str, relation_id: str) -> str:
+    raw = json.dumps([agent_instance, relation_id], separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:CURSOR_SCOPE_HEX]
+
+
+def validate_arguments(
+    kinds: Any, limit: Any, cursor: Any, *, agent_instance: str, relation_id: str
+) -> Tuple[Tuple[str, ...], int, Dict[str, int]]:
     """Return ``(kinds, limit, positions)`` or refuse before any read."""
     if kinds is None:
         chosen: Tuple[str, ...] = KINDS
@@ -69,10 +80,10 @@ def validate_arguments(kinds: Any, limit: Any, cursor: Any) -> Tuple[Tuple[str, 
         raise ValueError("invalid_arguments")
     else:
         size = limit
-    return chosen, size, _decode_cursor(cursor, chosen)
+    return chosen, size, _decode_cursor(cursor, chosen, _cursor_scope(agent_instance, relation_id))
 
 
-def _decode_cursor(cursor: Any, kinds: Tuple[str, ...]) -> Dict[str, int]:
+def _decode_cursor(cursor: Any, kinds: Tuple[str, ...], scope_tag: str) -> Dict[str, int]:
     """Positions per kind: a row id to continue below, ``0`` when exhausted."""
     if cursor is None:
         return {}
@@ -83,21 +94,27 @@ def _decode_cursor(cursor: Any, kinds: Tuple[str, ...]) -> Dict[str, int]:
         data = json.loads(raw.decode("utf-8"))
     except (binascii.Error, UnicodeDecodeError, ValueError):
         raise ValueError("invalid_arguments") from None
-    positions = data.get("p") if isinstance(data, dict) else None
-    if (not isinstance(data, dict) or data.get("v") != CURSOR_VERSION
-            or not isinstance(positions, dict) or set(positions) != set(kinds)):
+    if (not isinstance(data, dict) or set(data) != {"v", "s", "p"}
+            or data.get("v") != CURSOR_VERSION):
+        raise ValueError("invalid_arguments")
+    tag = data.get("s")
+    if not isinstance(tag, str) or not hmac.compare_digest(tag, scope_tag):
+        raise ValueError("invalid_arguments")
+    positions = data.get("p")
+    if not isinstance(positions, dict) or set(positions) != set(kinds):
         raise ValueError("invalid_arguments")
     out: Dict[str, int] = {}
     for kind, value in positions.items():
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 0 <= value <= MAX_ROW_ID):
             raise ValueError("invalid_arguments")
         out[kind] = value
     return out
 
 
-def _encode_cursor(positions: Dict[str, int]) -> str:
-    payload = json.dumps({"v": CURSOR_VERSION, "p": positions}, sort_keys=True,
-                         separators=(",", ":")).encode("utf-8")
+def _encode_cursor(positions: Dict[str, int], scope_tag: str) -> str:
+    payload = json.dumps({"v": CURSOR_VERSION, "s": scope_tag, "p": positions},
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
@@ -269,7 +286,9 @@ def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
                      participant_user_id: str, kinds: Optional[List[str]] = None,
                      limit: Optional[int] = None, cursor: Optional[str] = None,
                      ) -> Dict[str, Any]:
-    chosen, size, positions = validate_arguments(kinds, limit, cursor)
+    chosen, size, positions = validate_arguments(
+        kinds, limit, cursor, agent_instance=agent_instance, relation_id=relation_id)
+    scope_tag = _cursor_scope(agent_instance, relation_id)
     scope = {"agent_instance": agent_instance, "relation_id": relation_id,
              "participant_user_id": participant_user_id}
     result: Dict[str, Any] = {}
@@ -290,5 +309,5 @@ def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
         "read_only": True, "authorizes_action": False, "is_instruction": False,
         "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
         "limit_per_kind": size, "kinds": result,
-        "next_cursor": _encode_cursor(next_positions) if more else None,
+        "next_cursor": _encode_cursor(next_positions, scope_tag) if more else None,
     }

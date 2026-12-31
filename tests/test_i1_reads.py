@@ -169,6 +169,8 @@ def test_malformed_arguments_are_refused(world, args):
 
 
 def test_foreign_or_mismatched_cursors_are_refused(world):
+    from engines.rumination_read import MAX_ROW_ID, _cursor_scope
+
     for n in range(4):
         world.fragment(f"C{n}")
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
@@ -177,22 +179,40 @@ def test_foreign_or_mismatched_cursors_are_refused(world):
 
     def forge(payload):
         return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-    for payload in ({"v": 2, "p": {"fragments": 1}}, {"v": 1, "p": {"fragments": -1}},
-                    {"v": 1, "p": {"fragments": "1"}}, {"v": 1, "p": {"fragments": True}},
-                    {"v": 1, "p": {"fragments": 1, "tensions": 1}}, [1]):
+    own_scope = _cursor_scope(_INSTANCE_A, world.relation)
+    for payload in ({"v": 2, "s": own_scope, "p": {"fragments": 1}},
+                    {"v": 1, "p": {"fragments": 1}},
+                    {"v": 1, "s": "0" * len(own_scope), "p": {"fragments": 1}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": -1}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": MAX_ROW_ID + 1}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": 10 ** 30}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": "1"}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": True}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": 1, "tensions": 1}},
+                    {"v": 1, "s": own_scope, "p": {"fragments": 1}, "extra": 1}, [1]):
         with pytest.raises(ValueError, match="invalid_arguments"):
             world.read("rumination.query", {"kinds": ["fragments"], "cursor": forge(payload)})
+    # Upper SQLite signed 64-bit bound is accepted cleanly without OverflowError.
+    edge = forge({"v": 1, "s": own_scope, "p": {"fragments": MAX_ROW_ID}})
+    assert len(items(world.read("rumination.query", {"kinds": ["fragments"], "limit": 1, "cursor": edge}),
+                     "fragments")) == 1
 
 
-def test_cursor_cannot_widen_the_scope(world):
+def test_cursor_cannot_be_reused_across_relations_or_instances(world):
     for n in range(3):
         world.fragment(f"A{n}")
     world.fragment("CAROLS", relation=world.rel_carol, conversation=world.conv_carol, user="carol")
+    world.fragment("OTHER_B", relation=world.rel_b, conversation=world.conv_b,
+                   instance=_INSTANCE_B)
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
     carol, claims = world.other_adapter("carol", world.rel_carol)
-    page = carol.call("rumination.query", {**claims, "kinds": ["fragments"], "limit": 5,
-                                           "cursor": out["next_cursor"]})
-    assert "A0" not in blob(page) and "A1" not in blob(page)
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        carol.call("rumination.query", {**claims, "kinds": ["fragments"], "limit": 5,
+                                        "cursor": out["next_cursor"]})
+    other, other_claims = world.other_adapter("alice", world.rel_b, instance=_INSTANCE_B)
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        other.call("rumination.query", {**other_claims, "kinds": ["fragments"], "limit": 5,
+                                        "cursor": out["next_cursor"]})
 
 
 # -- identity.read --------------------------------------------------------------------
@@ -265,6 +285,18 @@ def test_identity_bridge_contradiction_resolves_to_its_tension(world):
     shown = {i["id"]: i for i in out["contradictions"]["items"]}
     assert shown[own]["source_refs"] == [f"rumination_tension#{tension}"]
     assert other not in shown  # the poles do not match that tension
+
+
+def test_identity_read_reports_truncation_past_scan_cap(world):
+    from engines.identity_read import MAX_SCAN_ROWS
+
+    # First MAX_SCAN_ROWS rows have higher certainty but unproven sources; valid item sits after cap.
+    for n in range(MAX_SCAN_ROWS):
+        world.core(f"HIDDEN_{n}", refs=[], certainty=0.95)
+    world.core("VALID_AFTER_CAP", certainty=0.1)
+    core = _no_writes(world, "identity.read", {"limit": 5})["core"]
+    assert core["items"] == []
+    assert core["truncated"] is True
 
 
 def test_identity_read_limit_and_validation(world):

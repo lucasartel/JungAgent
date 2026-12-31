@@ -354,9 +354,10 @@ declara entradas não rastreadas, hoje ela costuma sair `withheld`
 
 **`rumination.query`** (`kinds` entre `fragments`, `tensions`, `insights`;
 `limit` por tipo, padrão 5, máximo 20; `cursor`). Paginação por chave
-(`id` decrescente) com cursor opaco: `next_cursor` deve ser reenviado com os
-mesmos `kinds`; um cursor malformado, de outra lista de tipos ou de versão
-diferente é recusado (`invalid_arguments`) e `next_cursor` é `null` quando tudo
+(`id` decrescente) com cursor opaco: `next_cursor` deve ser reenviado na mesma instância e Relation com os
+mesmos `kinds`; um cursor malformado, de outra instância/Relation, de outra
+lista de tipos, com ID fora do intervalo SQLite ou de versão diferente é
+recusado (`invalid_arguments`) e `next_cursor` é `null` quando tudo
 foi percorrido. Cada página varre no máximo 100 linhas por tipo. Escopo estrito
 por `(agent_instance, relation_id)`; cada item só é servido se
 `core/db/phase_source_lineage.py` prova a linhagem até conversas ou

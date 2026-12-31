@@ -423,9 +423,12 @@ def _read_scope_context(
         db, instance=str(scope.get("instance") or ""),
         relation=str(scope.get("relation") or ""),
         participant=participant_user_id, focus=str(focus or "").strip())
-    reserve = min(len(influence["items"]), max_items // 2)
-    total = len(items) + len(influence["items"])
-    items = items[:max_items - reserve] + influence["items"][:reserve]
+    signals = influence["items"]
+    total = len(items) + len(signals)
+    reserve = min(len(signals), max_items // 2)
+    base_take = min(len(items), max_items - reserve)
+    signal_take = min(len(signals), max_items - base_take)
+    items = items[:base_take] + signals[:signal_take]
 
     # Calculado sobre o total buscado (antes do recorte): qualquer item alem
     # de `max_items` — mesmo vindo de uma unica categoria — declara o corte.
