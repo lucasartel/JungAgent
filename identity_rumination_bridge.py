@@ -95,6 +95,13 @@ class IdentityRuminationBridge:
             require_eligible_relation(self.db, resolved_relation)
         return instance, resolved_relation
 
+    def _experience_derived_exclusion(self, instance: str, kind: str):
+        """`` AND id NOT IN (...)`` for rumination rows born from MCP experiences."""
+        from engines import rumination_experience_retention as retention
+
+        derived = retention.derived_ids(self.db, instance, blocked_only=False)
+        return retention.exclusion(derived[kind])
+
     def _ensure_identity_provenance(self, cursor) -> None:
         for table in (
             "agent_identity_core",
@@ -199,6 +206,10 @@ class IdentityRuminationBridge:
                 logger.warning("⚠️ Tabela rumination_tensions não existe - pulando sync")
                 return 0
 
+            # A2.5: texto derivado de experiencia MCP nunca e copiado para a
+            # identidade (a copia nao poderia ser retirada numa retratacao).
+            held_sql, held_params = self._experience_derived_exclusion(instance, "tensions")
+
             # Buscar tensões maduras (schema real: pole_a_content, pole_b_content)
             cursor.execute("""
                 SELECT id, pole_a_content, pole_b_content, tension_type, intensity,
@@ -209,7 +220,8 @@ class IdentityRuminationBridge:
                   AND COALESCE(relation_id, '') = COALESCE(?, '')
                   AND maturity_score > 0.6
                   AND status IN ('open', 'maturing', 'ready_for_synthesis')
-            """, (str(ADMIN_USER_ID), instance, relation_id))
+                  {held_sql}
+            """.format(held_sql=held_sql), (str(ADMIN_USER_ID), instance, relation_id, *held_params))
 
             tensions = cursor.fetchall()
 
@@ -417,6 +429,7 @@ class IdentityRuminationBridge:
                 if optional_col in insight_columns:
                     select_cols.append(optional_col)
 
+            held_sql, held_params = self._experience_derived_exclusion(instance, "insights")
             cursor.execute(
                 f"""
                 SELECT {', '.join(select_cols)}
@@ -426,8 +439,8 @@ class IdentityRuminationBridge:
                   AND COALESCE(relation_id, '') = COALESCE(?, '')
                   AND status IN ('ready', 'delivered')
                   AND COALESCE(identity_sync_status, '') != 'synced'
-                """,
-                (participant, instance, resolved_relation),
+                """ + held_sql,
+                (participant, instance, resolved_relation, *held_params),
             )
 
             insights = cursor.fetchall()
@@ -660,6 +673,8 @@ class IdentityRuminationBridge:
                 logger.warning("⚠️ Tabela rumination_fragments não existe - pulando sync")
                 return 0
 
+            held_sql, held_params = self._experience_derived_exclusion(instance, "fragments")
+
             # Buscar fragmentos recorrentes (schema real: content, emotional_weight, created_at)
             cursor.execute("""
                 SELECT content, AVG(emotional_weight) as avg_charge,
@@ -670,10 +685,11 @@ class IdentityRuminationBridge:
                   AND agent_instance = ?
                   AND COALESCE(relation_id, '') = COALESCE(?, '')
                   AND processed = 1
+                  {held_sql}
                 GROUP BY content
                 HAVING COUNT(*) >= 3
                    AND AVG(emotional_weight) > 0.6
-            """, (str(ADMIN_USER_ID), instance, relation_id))
+            """.format(held_sql=held_sql), (str(ADMIN_USER_ID), instance, relation_id, *held_params))
 
             fragments = cursor.fetchall()
 

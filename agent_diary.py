@@ -1261,18 +1261,23 @@ Evidencias:
         instance_clause, instance_params = instance_where_clause(
             self.conn.cursor(), "rumination_insights", self.agent_instance
         )
+        # A2.5: a retracted/corrected/erased experience's insights stay out.
+        from engines import rumination_experience_retention as retention
+
+        held_sql, held_params = retention.reader_exclusion(
+            self.conn, self.agent_instance, "insights")
         return self._fetch_all(
             f"""
             SELECT id, source_tension_id, insight_type, symbol_content,
                    question_content, full_message, depth_score, novelty_score,
                    status, crystallized_at, delivered_at
             FROM rumination_insights
-            WHERE user_id = ?{instance_clause}{clause}
+            WHERE user_id = ?{instance_clause}{clause}{held_sql}
               AND date(COALESCE(crystallized_at, delivered_at)) = date(?)
             ORDER BY COALESCE(crystallized_at, delivered_at) ASC, id ASC
             LIMIT 12
             """,
-            (self.user_id, *instance_params, *clause_params, cycle_id),
+            (self.user_id, *instance_params, *clause_params, *held_params, cycle_id),
         )
 
     def _work_tenancy_clause(self, table: str, *, alias: str = "") -> Tuple[str, List[Any]]:

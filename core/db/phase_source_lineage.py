@@ -30,6 +30,26 @@ logger = logging.getLogger(__name__)
 
 _DIRECT_TYPES = frozenset({"conversation", "mcp_host"})
 _MAX_LINEAGE_IDS = 500
+# A2.5: experience fragments a detection call received (ids only, additive column).
+INPUT_FRAGMENTS_COLUMN = "experience_input_fragment_ids"
+
+
+def tension_fragment_ids(row: Any, columns: Iterable[str]) -> Optional[set]:
+    """Every fragment a tension stands on: both poles plus the recorded inputs.
+
+    ``None`` when any recorded list is unreadable (unknown ancestry, fail closed).
+    """
+    first = _fragment_ids(row["pole_a_fragment_ids"])
+    second = _fragment_ids(row["pole_b_fragment_ids"])
+    if first is None or second is None:
+        return None
+    ids = first | second
+    if INPUT_FRAGMENTS_COLUMN in columns and row[INPUT_FRAGMENTS_COLUMN]:
+        inputs = _fragment_ids(row[INPUT_FRAGMENTS_COLUMN])
+        if inputs is None:
+            return None
+        ids |= inputs
+    return ids
 
 
 def _fragment_ids(raw: Any) -> set[int] | None:
@@ -160,7 +180,7 @@ class _Trace:
         if kind in _DIRECT_TYPES:
             return self.root(kind, number)
         if kind == "rumination_fragment":
-            return self.fragment(number)
+            return self.fragment(number, depth)
         if kind == "rumination_insight":
             return self.insight(number, depth)
         if kind == "experience":
@@ -202,14 +222,18 @@ class _Trace:
                 return self.fail(REASON_SCOPE)
         return True
 
-    def fragment(self, fragment_id: int) -> Optional[bool]:
+    def fragment(self, fragment_id: int, depth: int = 0) -> Optional[bool]:
         columns = self.columns("rumination_fragments")
         needed = {"agent_instance", "relation_id", "source_kind", "source_conversation_id"}
         if not needed <= columns:
             return self.fail(REASON_UNREADABLE)
+        origin_cols = "".join(
+            f", {name}" if name in columns else f", NULL AS {name}"
+            for name in ("source_table", "source_id"))
         row = self.cursor.execute(
-            "SELECT agent_instance, relation_id, source_kind, source_conversation_id "
-            "FROM rumination_fragments WHERE id=?", (fragment_id,)).fetchone()
+            "SELECT agent_instance, relation_id, source_kind, source_conversation_id"
+            f"{origin_cols} FROM rumination_fragments WHERE id=?",
+            (fragment_id,)).fetchone()
         if row is None:
             return self.fail(REASON_UNKNOWN)
         kind = str(row["source_kind"] or "")
@@ -218,11 +242,20 @@ class _Trace:
             return self.fail(REASON_DREAM)
         if not self.in_scope(row, "agent_instance", "relation_id"):
             return False
+        if kind == "experience":
+            # A2.5: the fragment came from an admitted MCP experience. The
+            # label alone proves nothing: the real ``experience#id`` must
+            # verify (scope, admission, correction, root) at the next hop.
+            exp_id = row["source_id"]
+            if row["source_table"] != "interiority_experiences" or isinstance(exp_id, bool) \
+                    or not str(exp_id or "").isdigit():
+                return self.fail(REASON_UNPROVEN)
+            return self.node(f"experience#{int(exp_id)}", depth + 1)
         origin = row["source_conversation_id"]
         if kind != "conversation" or isinstance(origin, bool) or not str(origin or "").isdigit():
             return self.fail(REASON_UNPROVEN)
         # Never the label alone: the real origin conversation must verify here.
-        return self.node(f"conversation#{int(origin)}", 0)
+        return self.node(f"conversation#{int(origin)}", depth + 1)
 
     def insight(self, insight_id: int, depth: int) -> Optional[bool]:
         columns = self.columns("rumination_insights")
@@ -269,16 +302,17 @@ class _Trace:
         """Every fragment of the source tension must be among the recorded inputs."""
         if "pole_a_fragment_ids" not in self.columns("rumination_tensions"):
             return False
+        columns = self.columns("rumination_tensions")
+        extra = f", {INPUT_FRAGMENTS_COLUMN}" if INPUT_FRAGMENTS_COLUMN in columns else ""
         row = self.cursor.execute(
-            "SELECT pole_a_fragment_ids, pole_b_fragment_ids FROM rumination_tensions "
+            f"SELECT pole_a_fragment_ids, pole_b_fragment_ids{extra} FROM rumination_tensions "
             "WHERE id=?", (tension_id,)).fetchone()
         if row is None:
             return False
-        first = _fragment_ids(row["pole_a_fragment_ids"])
-        second = _fragment_ids(row["pole_b_fragment_ids"])
-        if first is None or second is None:
+        fragments = tension_fragment_ids(row, columns)
+        if fragments is None:
             return False
-        return {f"rumination_fragment#{value}" for value in first | second} <= recorded
+        return {f"rumination_fragment#{value}" for value in fragments} <= recorded
 
     def tension(self, tension_id: Any, depth: int) -> Optional[bool]:
         key = f"tension#{tension_id}"
@@ -304,18 +338,17 @@ class _Trace:
                 "pole_b_fragment_ids"} <= columns:
             return self.fail(REASON_UNREADABLE)
         select = "agent_instance, relation_id, pole_a_fragment_ids, pole_b_fragment_ids" + (
-            ", connected_tension_ids" if "connected_tension_ids" in columns else "")
+            ", connected_tension_ids" if "connected_tension_ids" in columns else "") + (
+            f", {INPUT_FRAGMENTS_COLUMN}" if INPUT_FRAGMENTS_COLUMN in columns else "")
         row = self.cursor.execute(
             f"SELECT {select} FROM rumination_tensions WHERE id=?", (tension_id,)).fetchone()
         if row is None:
             return self.fail(REASON_UNKNOWN)
         if not self.in_scope(row, "agent_instance", "relation_id"):
             return False
-        first = _fragment_ids(row["pole_a_fragment_ids"])
-        second = _fragment_ids(row["pole_b_fragment_ids"])
-        if first is None or second is None:
+        fragments = tension_fragment_ids(row, columns)
+        if fragments is None:
             return self.fail(REASON_UNREADABLE)
-        fragments = first | second
         if not fragments:
             return self.fail(REASON_UNKNOWN)
         results = [self.node(f"rumination_fragment#{value}", depth + 1) for value in sorted(fragments)]

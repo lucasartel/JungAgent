@@ -700,10 +700,58 @@ class WillEngine:
         if "agent_instance" in table_columns(cursor, "rumination_insights"):
             query += " AND (agent_instance = ? OR agent_instance IS NULL)"
             params.append(agent_instance or getattr(self, "agent_instance", None))
+        # A2.5: insights derived from a retracted/corrected/erased MCP experience
+        # (any earlier cycle) are never read back into the Will prompt.
+        held_sql, held_params = self._rumination_retention("insights", agent_instance)
+        query += held_sql
+        params.extend(held_params)
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         cursor.execute(query, tuple(params))
-        return [dict(row) for row in cursor.fetchall()]
+        rows = [dict(row) for row in cursor.fetchall()]
+        self._note_experience_derivatives("insights", rows, agent_instance)
+        return rows
+
+    def _note_experience_derivatives(self, kind: str, rows: List[Dict[str, Any]],
+                                     agent_instance: Optional[str]) -> None:
+        """Count rumination rows actually read that derive from MCP experiences.
+
+        The loop uses it to keep references (never text) in the phase result
+        even when the experience was admitted in an earlier cycle (A2.5).
+        """
+        if not rows:
+            return
+        from engines import rumination_experience_retention as retention
+
+        instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
+        refs = retention.derivative_refs(
+            self.db, instance, kind, [row.get("id") for row in rows])
+        # Ids only (never text): stored with the state, outside the prompt, so a
+        # later retraction can withhold what this run read.
+        held = getattr(self, "experience_derivative_refs", None)
+        if held is None:
+            held = self.experience_derivative_refs = set()
+        held.update(refs)
+        self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + len(refs)
+
+    def _note_inherited_derivative(self, meta_id: Any, agent_instance: Optional[str]) -> None:
+        """Count a meta reading read here that may carry experience-derived text.
+
+        It may have inherited the text through the Will it read (or the other
+        way round), so the phase keeps references only (A2.5, indirect edge).
+        """
+        from engines.interiority_derived_guard import DERIVED_META, experience_derived_ids
+
+        instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
+        derived = experience_derived_ids(self.db, agent_instance=instance, kind=DERIVED_META)
+        if meta_id in derived:
+            self.experience_derivatives_read = getattr(self, "experience_derivatives_read", 0) + 1
+
+    def _rumination_retention(self, kind: str, agent_instance: Optional[str]):
+        from engines import rumination_experience_retention as retention
+
+        instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
+        return retention.reader_exclusion(self.db, instance, kind)
 
     def _active_rumination_tensions(
         self,
@@ -733,10 +781,15 @@ class WillEngine:
                     params.append(
                         agent_instance or getattr(self, "agent_instance", None)
                     )
+            held_sql, held_params = self._rumination_retention("tensions", agent_instance)
+            query += held_sql
+            params.extend(held_params)
             query += " ORDER BY maturity_score DESC, intensity DESC, id DESC LIMIT ?"
             params.append(limit)
             cursor.execute(query, tuple(params))
-            return [dict(row) for row in cursor.fetchall()]
+            rows = [dict(row) for row in cursor.fetchall()]
+            self._note_experience_derivatives("tensions", rows, agent_instance)
+            return rows
         except Exception as exc:
             logger.debug("WillEngine: sem tensoes ruminativas ativas: %s", exc)
             return []
@@ -746,7 +799,7 @@ class WillEngine:
     ) -> Optional[Dict[str, Any]]:
         cursor = self.db.conn.cursor()
         query = """
-            SELECT dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json, created_at
+            SELECT id, dominant_form, emergent_shift, dominant_gravity, integration_note, internal_questions_json, created_at
             FROM agent_meta_consciousness
             WHERE user_id = ?
         """
@@ -780,6 +833,12 @@ class WillEngine:
         row = cursor.fetchone()
         if not row:
             return None
+        # Ids only, outside the prompt: a later retention of this reading also
+        # withholds the Will state that read it (derived-guard propagation).
+        refs = getattr(self, "derived_dependency_refs", None)
+        if refs is not None and row["id"] is not None:
+            refs.add(f"meta_consciousness#{row['id']}")
+            self._note_inherited_derivative(row["id"], agent_instance)
         return {
             "dominant_form": row["dominant_form"],
             "emergent_shift": row["emergent_shift"],
@@ -1531,6 +1590,10 @@ Material do ciclo:
         scope_kind: Optional[str] = None,
     ) -> Dict[str, Any]:
         self.last_phase_source_refs = None
+        # A2.5: experience-derived rumination rows read by THIS run.
+        self.experience_derivatives_read = 0
+        self.experience_derivative_refs = set()
+        self.derived_dependency_refs = set()
         # A custom payload builder may not report provenance. Reset both
         # traces each run so an earlier invocation cannot authorize this one.
         self._candidate_phase_source_refs = None
@@ -1645,6 +1708,16 @@ Material do ciclo:
             source_summary["source_lineage"] = lineage
             self.last_phase_lineage = lineage
         source_summary["r3b_diagnostics"] = r3b_diagnostics
+        read_refs = sorted(getattr(self, "experience_derivative_refs", None) or ())
+        if read_refs:
+            from engines.rumination_experience_retention import SUMMARY_REFS_KEY
+
+            source_summary[SUMMARY_REFS_KEY] = read_refs
+        dependency_refs = sorted(getattr(self, "derived_dependency_refs", None) or ())
+        if dependency_refs:
+            from engines.interiority_derived_guard import DEPENDENCY_KEY
+
+            source_summary[DEPENDENCY_KEY] = dependency_refs
         if tracker and llm_generated:
             tracker.mark_processed()
         state_id = self._save_state(

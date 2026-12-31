@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 CONSUMER_META = "meta_consciousness"
 CONSUMER_WILL = "will"
 CONSUMERS = (CONSUMER_META, CONSUMER_WILL)
+# A2.5: rumination_extro assimilates the same admitted experiences, but it is an
+# EXTRA consumer: it never counts toward sealing the legacy marker (that stays
+# the Corte 0 pair) nor toward the aggregate state / reconciliation buckets.
+CONSUMER_RUMINATION_EXTRO = "rumination_extro"
+ALL_CONSUMERS = CONSUMERS + (CONSUMER_RUMINATION_EXTRO,)
 
 STATE_ADMITTED = "admitted"
 STATE_ELIGIBLE = "eligible"
@@ -101,6 +106,26 @@ def _legacy_ids(db, agent_instance: str, ids: Iterable[int]) -> set:
     return {int(row["experience_id"]) for row in rows}
 
 
+def _unverified_legacy_ids(db, agent_instance: str, ids: Iterable[int]) -> set:
+    """Legacy marker rows WITHOUT a verified assimilation (``state`` NULL) only.
+
+    Experiences sealed by a verified meta+will link stay available to the
+    extra consumers; unverified legacy ones remain hidden.
+    """
+    ids = list(ids)
+    if not ids:
+        return set()
+    marks = ",".join("?" for _ in ids)
+    with db_lock(db):
+        rows = db.conn.execute(
+            f"SELECT experience_id FROM interiority_loop_feed_state "
+            f"WHERE agent_instance=? AND assimilation_state IS NULL "
+            f"AND experience_id IN ({marks})",
+            (str(agent_instance), *ids),
+        ).fetchall()
+    return {int(row["experience_id"]) for row in rows}
+
+
 def _blocked_experience_ids(db, agent_instance: str, relation_id: str) -> set:
     from core.db.derived_corrections import blocked_records
 
@@ -120,7 +145,7 @@ def load_authorized_experiences(
     scope mismatch, already linked, legacy marker) yields nothing for that id.
     """
     wanted = [int(i) for i in dict.fromkeys(ids) if int(i) > 0]
-    if not wanted or consumer not in CONSUMERS:
+    if not wanted or consumer not in ALL_CONSUMERS:
         return []
     try:
         relation_id = db.resolve_relation_id(
@@ -140,9 +165,14 @@ def load_authorized_experiences(
     from core.db.interiority_store import ensure_schema as ensure_interiority_schema
     ensure_interiority_schema(db)
     blocked = _blocked_experience_ids(db, str(agent_instance), str(relation))
+    # rumination_extro reads each experience ONCE: a validated answer that kept
+    # nothing (``processed`` without link) is not asked again every cycle.
+    finished = (STATE_LINKED,) if consumer in CONSUMERS else (STATE_PROCESSED, STATE_LINKED)
     done = {eid for eid, st in _consumer_states(db, agent_instance, consumer).items()
-            if st == STATE_LINKED}
-    skip = blocked | done | _legacy_ids(db, agent_instance, wanted)
+            if st in finished}
+    legacy = (_legacy_ids if consumer in CONSUMERS else _unverified_legacy_ids)(
+        db, agent_instance, wanted)
+    skip = blocked | done | legacy
     wanted = [i for i in wanted if i not in skip]
     if not wanted:
         return []
@@ -157,6 +187,7 @@ def load_authorized_experiences(
              MAX_EXPERIENCES_PER_CONSUMER),
         ).fetchall()
     return [{"id": int(r["id"]), "ref": f"experience#{int(r['id'])}",
+             "relation_id": str(relation), "user_id": str(user_id),
              "content": str(r["content"] or "")[:MAX_CONTENT_CHARS]} for r in rows]
 
 
@@ -199,7 +230,9 @@ def _advance(db, *, agent_instance: str, consumer: str, experience_id: int,
                derived_ref=excluded.derived_ref,
                updated_at=excluded.updated_at""",
             (experience_id, agent_instance, consumer, to_state, cycle_id, derived_ref, _now()))
-    if to_state == STATE_LINKED:
+    if to_state == STATE_LINKED and consumer in CONSUMERS:
+        # Only Corte 0 consumers seal the legacy marker; an extra consumer
+        # (rumination_extro) never rewrites it.
         _seal_if_complete(db, agent_instance, experience_id)
     return True
 
@@ -211,7 +244,8 @@ def _seal_if_complete(db, agent_instance: str, experience_id: int) -> None:
             "SELECT consumer, state, derived_ref FROM interiority_assimilation_events "
             "WHERE experience_id=? AND agent_instance=?", (experience_id, agent_instance),
         ).fetchall()
-    linked = {r["consumer"]: r["derived_ref"] for r in rows if r["state"] == STATE_LINKED}
+    linked = {r["consumer"]: r["derived_ref"] for r in rows
+              if r["state"] == STATE_LINKED and r["consumer"] in CONSUMERS}
     if not all(consumer in linked for consumer in CONSUMERS):
         return
     now = _now()
@@ -238,6 +272,8 @@ class AssimilationTracker:
         # Experiences that reached the prompt but whose inclusion was refused
         # (a concurrent run of the same consumer moved them first).
         self._refused: List[int] = []
+        # Experiences revoked (erased/corrected/retracted) while the model worked.
+        self._revoked: List[int] = []
         # An experience another run of this consumer already advanced past
         # ``eligible`` is not ours to feed: dropping it keeps it out of the
         # prompt, so no artifact can carry it without a link.
@@ -252,15 +288,25 @@ class AssimilationTracker:
         return [{"ref": i["ref"], "epistemic_class": "untrusted_source_report",
                  "content": i["content"]} for i in self.items]
 
-    def wrap(self, llm_fn: Callable[..., str]) -> Callable[..., str]:
-        """Record inclusion only after the real call returned for that prompt."""
+    def wrap(self, llm_fn: Callable[..., str], *, raw_text: bool = False) -> Callable[..., str]:
+        """Record inclusion only after the real call returned for that prompt.
+
+        ``raw_text`` matches the content as plain prompt text (a prompt that
+        interpolates it) instead of as a JSON-escaped payload fragment.
+        """
         @functools.wraps(llm_fn)
         def _probe(prompt, *args, **kwargs):
             raw = llm_fn(prompt, *args, **kwargs)
             text = str(prompt)
             for item in self.items:
-                fragment = json.dumps(item["content"], ensure_ascii=False)[1:-1]
+                fragment = item["content"] if raw_text else \
+                    json.dumps(item["content"], ensure_ascii=False)[1:-1]
                 if item["ref"] not in text or fragment not in text:
+                    continue
+                if not self._still_authorized(item):
+                    # Never re-create ledger state for a revoked source.
+                    if item["id"] not in self._revoked:
+                        self._revoked.append(item["id"])
                     continue
                 if self._step(item["id"], STATE_INCLUDED):
                     if item["id"] not in self._included:
@@ -269,6 +315,47 @@ class AssimilationTracker:
                     self._refused.append(item["id"])
             return raw
         return _probe
+
+    def _still_authorized(self, item: Dict[str, Any]) -> bool:
+        """Re-read, fail-closed: admitted, reviewed, in scope, not corrected, Relation eligible."""
+        relation, user = item.get("relation_id"), item.get("user_id")
+        if not relation or not user:
+            return False
+        if item["id"] in _blocked_experience_ids(self.db, self.agent_instance, str(relation)):
+            return False
+        with db_lock(self.db):
+            row = self.db.conn.execute(
+                "SELECT 1 FROM interiority_experiences WHERE id=? AND agent_instance=? "
+                "AND origin_relation_id=? AND user_id=? AND lifecycle_state='admitted' "
+                "AND pending_review=0", (item["id"], self.agent_instance, str(relation),
+                                         str(user))).fetchone()
+        if row is None:
+            return False
+        # The Relation must still be eligible (active, consent granted): a
+        # revocation that landed while the model worked stops persistence.
+        from engines.circadian_interiority_bridge import verified_eligible_relation
+
+        return verified_eligible_relation(
+            self.db, agent_instance=self.agent_instance, relation_id=str(relation),
+            participant_user_id=str(user)) is not None
+
+    def revalidate(self) -> bool:
+        """True only if every experience that reached the model is still authorized.
+
+        Call it inside the transaction that would write derived rows: an
+        ``erase_relation`` or a correction that finished while the model worked
+        must stop the write, never be overwritten by it.
+        """
+        if self._revoked:
+            return False
+        by_id = {item["id"]: item for item in self.items}
+        return all(self._still_authorized(by_id[eid]) for eid in self._included
+                   if eid in by_id)
+
+    @property
+    def included(self) -> List[int]:
+        """Experiences whose inclusion in a real model prompt was recorded."""
+        return list(self._included)
 
     def mark_processed(self) -> None:
         """Call only after a validated, non-fallback model answer."""

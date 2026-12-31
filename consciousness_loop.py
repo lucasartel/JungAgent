@@ -1674,6 +1674,10 @@ class ConsciousnessLoopManager:
                 untracked_inputs.append(label)
                 if source_ref:
                     used_source_refs.append(source_ref)
+            elif phase_mode == "extro" and getattr(ruminator, "_last_ingest_reached_model", False):
+                # A2.5: in extro the model read this material even though no
+                # fragment was kept: it still counts as an untracked input.
+                untracked_inputs.append(label)
 
         cursor = self.db.conn.cursor()
         from core.db.relation_scope import legacy_quarantine_clause
@@ -2400,7 +2404,15 @@ class ConsciousnessLoopManager:
         # Experiences handed to the engines this cycle may have echoed into
         # their text. Phase results/artifacts/events are not reached by
         # erase_relation nor by a correction, so they keep references only.
-        derived_text_possible = bool(pending_ids)
+        # A2.5: also what the preliminary Will really read from experiences of
+        # earlier cycles (no pending experience in this cycle does not mean no text).
+        # Also the indirect edge: text the meta reading or the Will inherited
+        # from an experience through the other one (Will <-> meta refs).
+        read_derivatives = int(getattr(will_engine, "experience_derivatives_read", 0) or 0) + int(
+            getattr(meta_engine, "experience_derivatives_read", 0) or 0)
+        derived_text_possible = bool(pending_ids) or read_derivatives > 0
+        if read_derivatives:
+            result["metrics"]["will_interiority_derivatives_read"] = read_derivatives
         result["raw_result"]["identity_consolidation"] = consolidation_result
         result["raw_result"]["current_mind_state"] = (
             safe_mind_state(current_state) if derived_text_possible else current_state
@@ -2824,8 +2836,17 @@ class ConsciousnessLoopManager:
             """,
             (self.admin_user_id, *ownership_params, limit),
         )
+        # A2.5: an insight born from an MCP experience is recorded by reference
+        # only; its text never reaches the phase result (retraction-safe).
+        from engines.rumination_experience_retention import derived_ids
+
+        experience_insights = derived_ids(
+            self.db, getattr(self, "agent_instance", None) or "",
+            blocked_only=False)["insights"]
         for row in cursor.fetchall():
             summary = (row["full_message"] or "").strip()
+            if row["id"] in experience_insights:
+                summary = ""
             if len(summary) > 140:
                 summary = summary[:137].rstrip(" ,.;:") + "..."
             self._record_virtual_artifact(
@@ -2844,6 +2865,9 @@ class ConsciousnessLoopManager:
         ruminator = RuminationEngine(self.db, agent_instance=self.agent_instance)
         ruminator._phase_source_refs = []
         ruminator._phase_untracked = set()
+        # A2.5: experience derivatives are for the extro phase only; the intro
+        # phase never reads them (central retention filter, scope ``all``).
+        ruminator._retention_scope = "all" if phase_mode == "intro" else "blocked"
         insight_watermark = max_insight_id(self.db)
         before_stats = ruminator.get_stats(self.admin_user_id)
         bridge_metrics = {
@@ -2852,6 +2876,21 @@ class ConsciousnessLoopManager:
             "fragments_to_possible_selves": 0,
             "contradictions_to_rumination": 0,
         }
+
+        # A2.5: admitted MCP experiences feed ONLY the extro phase, with lineage.
+        from engines.rumination_experience_feed import empty_summary, feed_rumination_extro
+
+        experience_feed = empty_summary()
+        if phase_mode == "extro":
+            try:
+                experience_feed = feed_rumination_extro(
+                    self.db, ruminator, agent_instance=self.agent_instance,
+                    user_id=self.admin_user_id, cycle_id=result["cycle_id"])
+            except (sqlite3.Error, ValueError) as exc:
+                logger.warning("LOOP RUMINATION experience feed failed: %s", exc)
+                result["warnings"].append("rumination_experience_feed_error")
+            if experience_feed["refs"]:
+                ruminator._note_phase_sources(refs=experience_feed["refs"])
 
         injected_materials = self._ingest_loop_materials_to_rumination(
             ruminator=ruminator,
@@ -2912,6 +2951,7 @@ class ConsciousnessLoopManager:
             "after_stats": after_stats,
             "bridge_metrics": bridge_metrics,
             "injected_materials": injected_materials,
+            "mcp_experiences": experience_feed,
             "detection_stats": detection_stats,
             "delivery_suppressed": phase_mode != "extro",
             "delivered_insight_id": delivered_insight_id,
@@ -2936,6 +2976,8 @@ class ConsciousnessLoopManager:
                 "detected_tensions_created": detection_stats.get("tensions_created", 0),
                 "knowledge_tensions_promoted": detection_stats.get("knowledge_tensions_promoted", 0),
                 "pending_detection_fragments": detection_stats.get("pending_fragments", 0),
+                "mcp_experiences_fed": experience_feed["fed"],
+                "mcp_experiences_linked": experience_feed["linked"],
                 "injected_material_count": injected_materials["material_count"],
                 "injected_fragment_count": injected_materials["fragment_count"],
                 "bridge_tensions_synced": bridge_metrics["tensions_to_contradictions"],
@@ -3113,7 +3155,10 @@ class ConsciousnessLoopManager:
 
         fed_experiences = cycle_fed_experiences(
             self.db, agent_instance=self.agent_instance, cycle_id=result.get("cycle_id"))
-        derived_text_possible = fed_experiences > 0 or getattr(will_engine, "_assimilation", None) is not None
+        # A2.5: also what the engine really read from earlier cycles' experiences.
+        read_derivatives = int(getattr(will_engine, "experience_derivatives_read", 0) or 0)
+        derived_text_possible = (fed_experiences > 0 or read_derivatives > 0
+                                 or getattr(will_engine, "_assimilation", None) is not None)
         result["raw_result"]["will_result"] = (
             reference_only(will_result) if derived_text_possible else will_result
         )
@@ -3191,12 +3236,13 @@ class ConsciousnessLoopManager:
         self._run_epistemic_agency_essay(result)
 
         if derived_text_possible:
-            self._keep_references_only_in_will_result(result, fed_experiences)
+            self._keep_references_only_in_will_result(result, fed_experiences, read_derivatives)
 
         return result
 
     @staticmethod
-    def _keep_references_only_in_will_result(result: Dict, fed_experiences: int) -> None:
+    def _keep_references_only_in_will_result(result: Dict, fed_experiences: int,
+                                             read_derivatives: int = 0) -> None:
         """Will phase fed by MCP experiences: references and counts, never text.
 
         Covers every persisted copy the phase makes: ``raw_result`` (action
@@ -3213,9 +3259,11 @@ class ConsciousnessLoopManager:
         for artifact in result.get("artifacts_created", []):
             artifact["summary"] = f"{artifact.get('artifact_type')} (referencia)"
         result["metrics"]["will_interiority_experiences_fed"] = int(fed_experiences)
+        result["metrics"]["will_interiority_derivatives_read"] = int(read_derivatives)
         result["output_summary"] = (
             "Modulo Will consolidou o estado das tres vontades; texto derivado de "
-            f"{int(fed_experiences)} experiencia(s) MCP fica so por referencia."
+            f"{int(fed_experiences)} experiencia(s) MCP e {int(read_derivatives)} "
+            "derivado(s) lido(s) fica so por referencia."
         )
 
     def execute_phase(
