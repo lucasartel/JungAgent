@@ -28,6 +28,12 @@ from engines.cycle_retrieve import MAX_CYCLES as CYCLE_RETRIEVE_MAX
 from engines.cycle_status import PHASES as CYCLE_PHASES
 from engines.will_state_read import DEFAULT_CYCLES as WILL_STATE_DEFAULT
 from engines.will_state_read import MAX_CYCLES as WILL_STATE_MAX
+from engines.identity_read import DEFAULT_LIMIT as IDENTITY_DEFAULT
+from engines.identity_read import MAX_LIMIT as IDENTITY_MAX
+from engines.rumination_read import DEFAULT_LIMIT as RUMINATION_DEFAULT
+from engines.rumination_read import KINDS as RUMINATION_KINDS
+from engines.rumination_read import MAX_LIMIT as RUMINATION_MAX
+from engines.interiority_influence import MAX_SIGNALS as REFLECTIVE_MAX_SIGNALS
 from engines.interiority_mcp_errors import (
     CALL_ERROR_ALLOWLIST,
     TOOL_DESCRIPTIONS,
@@ -38,7 +44,8 @@ from engines.transport_identity import admit_transport_request
 COMPOSE_TIMEOUT_SECONDS = 28.0
 # Authorized calls to these tools never write; refusals stay audited by the
 # transport (not by the adapter's own event table).
-READ_ONLY_TOOLS = frozenset({"cycle.status", "cycle.retrieve", "will.state"})
+READ_ONLY_TOOLS = frozenset({"cycle.status", "cycle.retrieve", "will.state",
+                             "identity.read", "rumination.query"})
 # Reads that walk a long history and take the database lock page by page themselves.
 PAGED_READ_TOOLS = frozenset({"cycle.retrieve"})
 logger = logging.getLogger(__name__)
@@ -179,6 +186,8 @@ class InteriorityMCPAdapter:
             "cycle.status": self._cycle_status,
             "cycle.retrieve": self._cycle_retrieve,
             "will.state": self._will_state,
+            "identity.read": self._identity_read,
+            "rumination.query": self._rumination_query,
             "observability.query": self._observability_query,
             "will.outbox.poll": self._will_outbox_poll,
             "will.outbox.ack": self._will_outbox_ack,
@@ -193,6 +202,9 @@ class InteriorityMCPAdapter:
             "cycle_status_read_only": True,
             "cycle_retrieve_read_only": True,
             "will_state_read_only": True,
+            "identity_read_read_only": True,
+            "rumination_query_read_only": True,
+            "reflective_context_in_retrieval": True,
             "explicit_turn_capture": True,
             "automatic_turn_capture": False,
             "automatic_prompt_injection": False,
@@ -213,6 +225,11 @@ class InteriorityMCPAdapter:
                 "cycle_retrieve_max_cycles": CYCLE_RETRIEVE_MAX,
                 "will_state_default_cycles": WILL_STATE_DEFAULT,
                 "will_state_max_cycles": WILL_STATE_MAX,
+                "identity_read_default_limit": IDENTITY_DEFAULT,
+                "identity_read_max_limit": IDENTITY_MAX,
+                "rumination_query_default_limit": RUMINATION_DEFAULT,
+                "rumination_query_max_limit": RUMINATION_MAX,
+                "reflective_context_max_signals": REFLECTIVE_MAX_SIGNALS,
             },
         }
 
@@ -319,6 +336,20 @@ class InteriorityMCPAdapter:
             "will.state": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": WILL_STATE_MAX,
                           "description": f"Cycles to return; default {WILL_STATE_DEFAULT}."},
+            },
+            "identity.read": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": IDENTITY_MAX,
+                          "description": f"Items per section; default {IDENTITY_DEFAULT}."},
+            },
+            "rumination.query": {
+                "kinds": {"type": "array", "minItems": 1, "maxItems": len(RUMINATION_KINDS),
+                          "uniqueItems": True,
+                          "items": {"type": "string", "enum": list(RUMINATION_KINDS)},
+                          "description": "Kinds to read; default all three."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": RUMINATION_MAX,
+                          "description": f"Items per kind and page; default {RUMINATION_DEFAULT}."},
+                "cursor": {"type": "string", "minLength": 1, "maxLength": 200,
+                           "description": "Opaque next_cursor of the previous page with the same kinds."},
             },
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
@@ -525,6 +556,23 @@ class InteriorityMCPAdapter:
                           relation_id=relation_id,
                           participant_user_id=participant_user_id, limit=limit)
 
+    def _identity_read(self, *, agent_instance: str, relation_id: str,
+                       participant_user_id: str, limit: Optional[int] = None) -> Dict[str, Any]:
+        from engines.identity_read import identity_read
+        return identity_read(self.db, agent_instance=agent_instance,
+                             relation_id=relation_id,
+                             participant_user_id=participant_user_id, limit=limit)
+
+    def _rumination_query(self, *, agent_instance: str, relation_id: str,
+                          participant_user_id: str, kinds: Optional[list] = None,
+                          limit: Optional[int] = None,
+                          cursor: Optional[str] = None) -> Dict[str, Any]:
+        from engines.rumination_read import rumination_query
+        return rumination_query(self.db, agent_instance=agent_instance,
+                                relation_id=relation_id,
+                                participant_user_id=participant_user_id,
+                                kinds=kinds, limit=limit, cursor=cursor)
+
     @staticmethod
     def _refusal_code(result: Any) -> Optional[str]:
         """Return only a stable refusal marker, never envelope content."""
@@ -670,9 +718,29 @@ class InteriorityMCPAdapter:
             "identity_reflection": identity_reflection,
         }
 
-    def _compose(self, *, user_input: str, idempotency_key: str,
-                 chat_history=None, agent_instance: str,
-                 participant_user_id: str, relation_id: str, **_) -> Dict[str, Any]:
+    def _compose(self, *, user_input: str, idempotency_key: str, chat_history=None,
+                 agent_instance: str, participant_user_id: str, relation_id: str,
+                 **_) -> Dict[str, Any]:
+        """Idempotent composition plus a fresh, never stored reflective block.
+
+        The stored package is the one produced at first call; the verified
+        identity/rumination signals are recomputed on every call (first and
+        replay), so a later correction, retraction or erasure applies at once.
+        """
+        package = self._compose_stored(
+            user_input=user_input, idempotency_key=idempotency_key, chat_history=chat_history,
+            agent_instance=agent_instance, participant_user_id=participant_user_id,
+            relation_id=relation_id)
+        from engines.interiority_influence import reflective_context
+        with db_lock(self.db):
+            reflective = reflective_context(
+                self.db, instance=agent_instance, relation=relation_id,
+                participant=participant_user_id)
+        return {**package, "reflective_context": reflective}
+
+    def _compose_stored(self, *, user_input: str, idempotency_key: str,
+                        chat_history=None, agent_instance: str,
+                        participant_user_id: str, relation_id: str, **_) -> Dict[str, Any]:
         """Compose scoped prompt blocks without generating a host response."""
         if not isinstance(user_input, str) or not user_input.strip() or len(user_input) > 4000:
             raise ValueError("conversation_compose_input_invalid")

@@ -448,6 +448,35 @@ def trace_phase_sources(
         return TraceResult(False, False, REASON_UNREADABLE)
 
 
+def trace_rumination_tension(
+    db: Any,
+    tension_id: Any,
+    *,
+    agent_instance: str,
+    relation_id: str,
+    participant_user_id: str,
+) -> TraceResult:
+    """Same verdict as :func:`trace_phase_sources`, for one tension row.
+
+    Tensions have no public ``type#id`` ref in the canonical grammar, so readers
+    that serve tensions (``rumination.query``) trace them through this handle.
+    """
+    if isinstance(tension_id, bool) or not isinstance(tension_id, int) or tension_id < 1:
+        return TraceResult(False, False, REASON_INVALID)
+    try:
+        trace = _Trace(db, agent_instance, relation_id, participant_user_id,
+                       MAX_TRACE_DEPTH, MAX_TRACE_NODES)
+        verdict = trace.tension(tension_id, 0)
+        proven = trace.scoped and verdict is True
+        reason = None
+        if not proven:
+            reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
+        return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private)
+    except (sqlite3.Error, TypeError, ValueError) as exc:
+        logger.warning("tension lineage unverifiable: %s", exc)
+        return TraceResult(False, False, REASON_UNREADABLE)
+
+
 def _participant_of(db: Any, agent_instance: str, relation_id: str) -> str | None:
     row = db.conn.execute(
         "SELECT participant_user_id FROM agent_relations WHERE relation_id=? AND agent_instance=?",

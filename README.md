@@ -38,7 +38,7 @@ Capabilities are treated as available only when supported by code and evidence i
 
 - **Implemented in this repository:**
   - Multi-instance registry (`agent_instances` with `host_kind` values `native`, `openbot`, `claude_code`, `codex`, `mcp_client`, `other`) and orthogonal Relation-level consent/scoping with per-Relation Bearer transport credentials.
-  - Authenticated MCP middleware server (`POST /mcp` JSON-RPC 2.0, MCP protocol `2024-11-05`, contract version `0.1`, plus a local `stdio` host) exposing 18 explicit tools including `will.outbox.poll` and `will.outbox.ack` (`engines/interiority_mcp_adapter.py`, `engines/interiority_mcp_server.py`, `admin_web/routes/interiority_mcp_routes.py`).
+  - Authenticated MCP middleware server (`POST /mcp` JSON-RPC 2.0, MCP protocol `2024-11-05`, contract version `0.1`, plus a local `stdio` host) exposing 23 explicit tools including `identity.read`, `rumination.query`, `will.outbox.poll` and `will.outbox.ack` (`engines/interiority_mcp_adapter.py`, `engines/interiority_mcp_server.py`, `admin_web/routes/interiority_mcp_routes.py`).
   - Daily cycle (`consciousness_loop.py`) with configurable pulses (up to 8 per phase), retry/cooldown policies, per-instance opt-in (`consciousness_loop_enabled`), and durable scheduler leases (`engines/instance_consciousness_scheduler.py`).
   - Computational subsystems for rumination, dream generation, identity tracking, world context, and will dynamics with an instance-scoped delivery outbox.
   - FastAPI admin dashboard (including `/admin/instances`, `/admin/relations`, `/admin/instance/setup`, identity, rumination, dreams, world consciousness, will, and visual map).
@@ -154,7 +154,7 @@ Host harnesses connect to Inwart through JSON-RPC 2.0 over HTTP (`POST /mcp`, ma
 
 - **Protocol:** MCP `2024-11-05`, Inwart contract version `0.1`
 - **Authentication:** `Authorization: Bearer <token>` bound to an active Relation (issued in `/admin/relations`). Optional `agent_instance`, `participant_user_id`, and `relation_id` arguments may be omitted; if sent, they must match the credential (except `conversation.compose`, which rejects caller-supplied identity fields).
-- **Exposed tools (18):**
+- **Exposed tools (23):**
 
 | Area | Tools |
 |---|---|
@@ -163,7 +163,8 @@ Host harnesses connect to Inwart through JSON-RPC 2.0 over HTTP (`POST /mcp`, ma
 | Context & conversation | `context.retrieve`, `conversation.exchange`, `conversation.compose` |
 | Questions & elaboration | `question.propose`, `question.query`, `question.revise`, `elaboration.elaborate` |
 | Corrections & export | `correction.apply`, `correction.reconcile`, `export.export` |
-| Cycles & observability | `cycle.record_intention`, `cycle.record_result`, `observability.query` |
+| Cycles, will & observability | `cycle.record_intention`, `cycle.record_result`, `observability.query`, `cycle.status`, `cycle.retrieve`, `will.state` (the last three read-only) |
+| Identity & rumination (read-only) | `identity.read`, `rumination.query` |
 | Will outbox | `will.outbox.poll`, `will.outbox.ack` |
 
 Guides in this repository (currently in Portuguese):

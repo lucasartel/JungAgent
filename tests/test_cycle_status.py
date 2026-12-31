@@ -69,7 +69,7 @@ def test_status_states_privacy_and_read_only(tmp_path):
         "question.revise", "elaboration.elaborate", "context.retrieve",
         "correction.apply", "correction.reconcile", "export.export",
         "cycle.record_intention", "cycle.record_result", "cycle.status",
-        "cycle.retrieve", "will.state",
+        "cycle.retrieve", "will.state", "identity.read", "rumination.query",
         "observability.query", "will.outbox.poll", "will.outbox.ack", "capabilities",
     }
     with pytest.raises(ValueError):

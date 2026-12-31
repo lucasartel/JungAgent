@@ -416,9 +416,20 @@ def _read_scope_context(
     )
     items.extend(phase_context["items"])
 
+    # Sinais reflexivos verificados (identidade e ruminacao): orcamento fixo e
+    # vagas reservadas para que o recorte nunca os deixe de fora por completo.
+    from engines.interiority_influence import influence_items
+    influence = influence_items(
+        db, instance=str(scope.get("instance") or ""),
+        relation=str(scope.get("relation") or ""),
+        participant=participant_user_id, focus=str(focus or "").strip())
+    reserve = min(len(influence["items"]), max_items // 2)
+    total = len(items) + len(influence["items"])
+    items = items[:max_items - reserve] + influence["items"][:reserve]
+
     # Calculado sobre o total buscado (antes do recorte): qualquer item alem
     # de `max_items` — mesmo vindo de uma unica categoria — declara o corte.
-    truncated = len(items) > max_items
+    truncated = total > max_items
     out_of_scope = {
         table: count_out_of_personal_scope(
             db.conn,
@@ -446,6 +457,7 @@ def _read_scope_context(
         "out_of_personal_scope": out_of_scope,
         "correction_withheld": withheld,
         "cycle_phase_status": phase_context["status"],
+        "reflective_signals": influence["status"],
         "note": (
             "recorte limitado e rotulado por escopo; ausencia aqui NAO "
             "significa ausencia fora do escopo (ver out_of_personal_scope); "

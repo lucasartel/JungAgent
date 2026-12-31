@@ -116,7 +116,12 @@ def test_admitted_experience_reaches_extro_with_complete_lineage(world):
     phase_item = next(i for i in items if i["item_kind"] == "cycle_phase")
     assert phase_item["source_refs"] == [f"experience#{eid}"]
     assert any(i["item_kind"] == "experience" and i["item_id"] == eid for i in items)
-    assert ECHO not in json.dumps(items)
+    # I1: the verified derivative may now reach the encounter, but only as a labelled
+    # reflective signal that keeps its experience ref; never as another kind of item.
+    carriers = [i for i in items if ECHO in json.dumps(i)]
+    assert carriers and all(i["item_kind"] == "rumination_signal" for i in carriers)
+    assert all(i["epistemic_class"] == "reflective_elaboration"
+               and f"experience#{eid}" in i["source_refs"] for i in carriers)
 
 
 def test_lineage_walks_fragment_to_experience_to_the_host_root(world):

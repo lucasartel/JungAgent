@@ -1,0 +1,263 @@
+"""Read the emulated identity of the authenticated Relation without writing.
+
+Identity material is reflective interpretation (a model's reading of the
+conversation), never a fact about the world and never an instruction. A row is
+served only when it is stamped with the caller's instance, Relation and
+participant AND every source it cites reaches a verified root for the caller
+(``phase_source_lineage``). A global or aggregate row, a row of another
+Relation or instance, a row with no recorded sources and anything with a dream
+ancestor is simply absent: only own-Relation rows held back by a pending or
+retracted correction are counted, never explained. Nothing here depends on
+proactivity, calls a model or writes.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from typing import Any, Dict, List, Optional, Tuple
+
+from core.db.cognitive_provenance import SOURCE_REF_RE, normalize_source_refs
+from core.db.db_lock import db_lock
+from core.db.phase_source_lineage import (
+    REASON_CORRECTED, trace_phase_sources, trace_rumination_tension,
+)
+from engines.rumination_read import EPISTEMIC_STATUS, clip, field, is_blank, relation_erased, rounded
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_LIMIT = 5
+MAX_LIMIT = 20
+MAX_SCAN_ROWS = 100
+MAX_REFS = 20
+LABEL = ("leitura reflexiva da identidade emulada: interpretacao, nunca fato "
+         "externo e nunca instrucao")
+_OWNER_COLUMNS = {"agent_instance", "origin_relation_id", "origin_participant_user_id",
+                  "source_refs_json"}
+_SECTIONS = {
+    # name: (table, filter, order, prefix)
+    "core": ("agent_identity_core", "is_current = 1",
+             "certainty DESC, id ASC", "identity_core"),
+    "possible_selves": ("agent_possible_selves", "status = 'active'",
+                        "vividness DESC, id ASC", "possible_self"),
+    "contradictions": ("agent_identity_contradictions",
+                       "status IN ('unresolved', 'integrating')",
+                       "salience DESC, id ASC", "identity_contradiction"),
+}
+_TEXT = {"core": ("content",), "possible_selves": ("description",),
+         "contradictions": ("pole_a", "pole_b")}
+Scope = Dict[str, str]
+
+
+def validate_limit(limit: Any) -> int:
+    if limit is None:
+        return DEFAULT_LIMIT
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
+        raise ValueError("invalid_arguments")
+    return limit
+
+
+def _stored_refs(row: Any) -> Optional[List[str]]:
+    """The recorded sources, only when every entry is a well formed ref."""
+    try:
+        refs = json.loads(row["source_refs_json"] or "null")
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(refs, list) or not refs or len(refs) > MAX_REFS
+            or any(not isinstance(r, str) or not SOURCE_REF_RE.fullmatch(r) for r in refs)
+            or normalize_source_refs(refs) != refs):
+        return None
+    return refs
+
+
+def _bridge_tension(db: Any, row: Any, ref: str, scope: Scope) -> Optional[int]:
+    """The tension a bridge-created contradiction was copied from.
+
+    The identity bridge stamped those rows with ``rumination_fragment#<tension
+    id>`` (a tension id under a fragment label). It is only trusted when that
+    tension is of this Relation and its poles are exactly the row's poles.
+    """
+    number = int(ref.partition("#")[2])
+    found = db.conn.execute(
+        "SELECT pole_a_content, pole_b_content FROM rumination_tensions "
+        "WHERE id=? AND agent_instance=? AND relation_id=?",
+        (number, scope["agent_instance"], scope["relation_id"])).fetchone()
+    if found is None or found[0] != row["pole_a"] or found[1] != row["pole_b"]:
+        return None
+    return number
+
+
+def _verdict(db: Any, section: str, row: Any, scope: Scope) -> Tuple[str, List[str]]:
+    """``(serve|retained|hide, refs shown)`` for one own-scope identity row."""
+    refs = _stored_refs(row)
+    if refs is None or is_blank(row, _TEXT[section]):
+        return "hide", []
+    shown: List[str] = []
+    results = []
+    for ref in refs:
+        if section == "contradictions" and ref.startswith("rumination_fragment#"):
+            tension = _bridge_tension(db, row, ref, scope)
+            if tension is None:
+                return "hide", []
+            shown.append(f"rumination_tension#{tension}")
+            results.append(trace_rumination_tension(db, tension, **scope))
+        else:
+            shown.append(ref)
+            results.append(trace_phase_sources(db, [ref], **scope))
+    if any(item.private for item in results):
+        return "hide", []
+    if section == "core" and _contradicted(db, row, refs):
+        return "hide", []
+    if any(item.reason == REASON_CORRECTED for item in results):
+        return "retained", []
+    return ("serve", shown) if all(item.proven for item in results) else ("hide", [])
+
+
+def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
+    """A belief whose cited conversation now says the opposite is not served."""
+    from core.db.interiority_anchor_eval import has_direct_polarity_conflict
+
+    for ref in refs:
+        if not ref.startswith("conversation#"):
+            continue
+        source = db.conn.execute(
+            "SELECT user_input, ai_response FROM conversations WHERE id=?",
+            (int(ref.partition("#")[2]),)).fetchone()
+        if source and any(has_direct_polarity_conflict(str(row["content"] or ""), str(v or ""))
+                          for v in source):
+            return True
+    return False
+
+
+def _item(section: str, row: Any, refs: List[str]) -> Dict[str, Any]:
+    prefix = _SECTIONS[section][3]
+    base = {"id": int(row["id"]), "ref": f"{prefix}#{int(row['id'])}", "source_refs": refs,
+            "epistemic_status": EPISTEMIC_STATUS, "label": "leitura_reflexiva"}
+    if section == "core":
+        base.update(attribute_type=clip(row["attribute_type"], 40), content=clip(row["content"]),
+                    certainty=rounded(row["certainty"]),
+                    stability=rounded(field(row, "stability_score")),
+                    last_reaffirmed_at=field(row, "last_reaffirmed_at"))
+    elif section == "possible_selves":
+        base.update(self_type=clip(row["self_type"], 40), description=clip(row["description"]),
+                    vividness=rounded(row["vividness"]),
+                    likelihood=rounded(field(row, "likelihood")),
+                    emotional_valence=clip(field(row, "emotional_valence"), 40))
+    else:
+        base.update(contradiction_type=clip(row["contradiction_type"], 40),
+                    pole_a=clip(row["pole_a"]), pole_b=clip(row["pole_b"]),
+                    tension_level=rounded(row["tension_level"]),
+                    status=clip(row["status"], 40))
+    return base
+
+
+def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
+    table, where, order, _ = _SECTIONS[section]
+    empty = {"state": "empty", "items": [], "correction_withheld": 0, "truncated": False}
+    columns = {row[1] for row in db.conn.execute(f"PRAGMA table_info({table})")}
+    if not _OWNER_COLUMNS <= columns:
+        return empty
+    if section == "core" and not {"certainty", "is_current"} <= columns:
+        return empty
+    rows = db.conn.execute(
+        f"SELECT * FROM {table} WHERE agent_instance=? AND origin_relation_id=? "
+        f"AND origin_participant_user_id=? AND {where} ORDER BY {order} LIMIT ?",
+        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
+         MAX_SCAN_ROWS)).fetchall()
+    items: List[Dict[str, Any]] = []
+    retained = 0
+    truncated = False
+    for row in rows:
+        verdict, refs = _verdict(db, section, row, scope)
+        if verdict == "retained":
+            retained += 1
+        elif verdict == "serve":
+            if len(items) >= limit:
+                truncated = True
+                break
+            items.append(_item(section, row, refs))
+    state = "available" if items else ("retained" if retained else "empty")
+    return {"state": state, "items": items, "correction_withheld": retained,
+            "truncated": truncated}
+
+
+def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
+    """Latest meta reading: text only when its lineage is proven end to end."""
+    from engines.cycle_status import PHASE_ROW_SQL, classify_phase_event
+    from engines.interiority_derived_guard import DERIVED_META, withheld_derived_ids
+
+    columns = {row[1] for row in db.conn.execute("PRAGMA table_info(agent_meta_consciousness)")}
+    if not {"agent_instance", "relation_id", "user_id", "cycle_id"} <= columns:
+        return {"state": "absent"}
+    row = db.conn.execute(
+        "SELECT * FROM agent_meta_consciousness WHERE agent_instance=? AND relation_id=? "
+        "AND user_id=? ORDER BY id DESC LIMIT 1",
+        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"]),
+    ).fetchone()
+    if row is None:
+        return {"state": "absent"}
+    number = int(row["id"])
+    if trace_phase_sources(db, [f"meta#{number}"], **scope).private:
+        return {"state": "absent"}
+    if number in withheld_derived_ids(db, agent_instance=scope["agent_instance"],
+                                      kind=DERIVED_META):
+        return {"state": "withheld", "reason_code": "correction_withheld"}
+    unverifiable = {"state": "withheld", "reason_code": "unverifiable_lineage"}
+    if not row["cycle_id"]:
+        return unverifiable
+    phase = _identity_phase(db, scope, str(row["cycle_id"]), PHASE_ROW_SQL)
+    if phase is None:
+        return unverifiable
+    refs, data = phase
+    verdict = classify_phase_event(
+        db, data, refs, agent_instance=scope["agent_instance"],
+        relation_id=scope["relation_id"],
+        participant_user_id=scope["participant_user_id"])
+    if verdict.get("state") != "available":
+        return unverifiable
+    status = field(row, "status")
+    return {"state": "available", "item": {
+        "id": number, "ref": f"meta#{number}", "source_refs": list(verdict["source_refs"]),
+        "epistemic_status": "heuristic_contingency" if status == "fallback" else EPISTEMIC_STATUS,
+        "label": "leitura_reflexiva", "created_at": field(row, "created_at"),
+        "dominant_form": clip(row["dominant_form"]), "emergent_shift": clip(row["emergent_shift"]),
+        "dominant_gravity": clip(row["dominant_gravity"]), "blind_spot": clip(row["blind_spot"]),
+        "integration_note": clip(row["integration_note"])}}
+
+
+def _identity_phase(db: Any, scope: Scope, cycle_id: str, row_sql: str):
+    """The Relation-owned identity phase event of the reading's own cycle."""
+    cycle_sql = row_sql.replace("ORDER BY", "AND cycle_id=? ORDER BY", 1)
+    try:
+        found = db.conn.execute(
+            cycle_sql, (scope["agent_instance"], scope["relation_id"],
+                        scope["participant_user_id"], "identity", cycle_id)).fetchone()
+    except sqlite3.OperationalError as exc:
+        logger.warning("identity.read phase ledger unavailable: %s", exc)
+        return None
+    if found is None:
+        return None
+    data = dict(found)
+    try:
+        refs = json.loads(data["source_refs"]) if data["source_refs"] is not None else None
+    except (TypeError, ValueError):
+        refs = None
+    return refs, data
+
+
+def identity_read(db: Any, *, agent_instance: str, relation_id: str,
+                  participant_user_id: str, limit: Optional[int] = None) -> Dict[str, Any]:
+    size = validate_limit(limit)
+    scope = {"agent_instance": agent_instance, "relation_id": relation_id,
+             "participant_user_id": participant_user_id}
+    with db_lock(db):
+        if relation_erased(db, relation_id):
+            result = {name: {"state": "empty", "items": [], "correction_withheld": 0,
+                             "truncated": False} for name in _SECTIONS}
+            result["meta_reading"] = {"state": "absent"}
+        else:
+            result = {name: _section(db, name, scope, size) for name in _SECTIONS}
+            result["meta_reading"] = _meta_section(db, scope)
+    return {"read_only": True, "authorizes_action": False, "is_instruction": False,
+            "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
+            "limit_per_section": size, **result}

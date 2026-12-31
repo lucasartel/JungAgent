@@ -315,7 +315,7 @@ def test_dream_and_dream_derived_results_stay_fully_opaque(env):
     assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "not_run"}
 
 
-def test_the_same_21_tools_remain(env):
+def test_the_same_23_tools_remain(env):
     *_, adapter, _ = env
-    assert len(adapter.tools) == 21
+    assert len(adapter.tools) == 23
     assert {"cycle.status", "cycle.retrieve", "will.state"} <= set(adapter.tools)

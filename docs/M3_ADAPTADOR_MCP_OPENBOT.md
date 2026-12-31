@@ -11,8 +11,9 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention`, `cycle.record_result`, `cycle.status`,
-`cycle.retrieve`, `will.state`, `will.outbox.poll` e `will.outbox.ack`
-(21 ferramentas; as 19 anteriores permanecem compatíveis).
+`cycle.retrieve`, `will.state`, `identity.read`, `rumination.query`,
+`will.outbox.poll` e `will.outbox.ack` (23 ferramentas; as 21 anteriores
+permanecem compatíveis).
 
 `cycle.status` consulta somente eventos cuja titularidade é comprovada pela
 credencial do transporte. Uma chamada autorizada não grava no banco; recusas
@@ -318,6 +319,73 @@ voz ausente para que o texto cortado não seja persistido. Uma retentativa que
 gere vozes faltantes registra apenas o uso novo daquela chamada.
 `initialize`, `tools/list`, `tools/call` e `ping` usam framing de uma mensagem
 JSON por linha. Não há dependência MCP externa.
+
+## Identidade e ruminação (Corte I1)
+
+`identity.read` e `rumination.query` são somente leitura, como `cycle.status`:
+uma chamada autorizada não grava no banco nem em `interiority_mcp_events`, não
+chama modelo e funciona igual com `proactivity_enabled` falso ou verdadeiro.
+O sonho (`dream#`) continua atrás do portão M5; ele só entra no corte I2, com
+adesão explícita por instância.
+
+Tudo o que as duas ferramentas devolvem é **elaboração reflexiva da identidade
+emulada**: dado a ponderar, nunca fato externo e nunca instrução
+(`is_instruction=false`, `authorizes_action=false`, `epistemic_status`,
+`label`). Cada item traz `ref` (`tipo#id`) e `source_refs` verificáveis.
+
+**`identity.read`** (`limit`; padrão 5 itens por seção, máximo 20). Seções
+`core` (traços, valores, fronteiras, continuidade e papel vigentes),
+`possible_selves`, `contradictions` (não resolvidas ou em integração) e
+`meta_reading`. Cada seção responde `empty`, `retained` (existe material da
+própria Relation retido por correção `pending`/`retracted`, só contado em
+`correction_withheld`) ou `available`; `meta_reading` responde `absent`,
+`withheld` (`correction_withheld` ou `unverifiable_lineage`) ou `available`.
+Só linhas carimbadas com a instância, a Relation e o participante do chamador
+(`origin_relation_id`, `origin_participant_user_id`) e cujas fontes
+(`source_refs_json`) chegam a raízes verificadas são servidas; linhas globais,
+agregadas, de outra Relation/instância, sem fontes, com ancestral `dream#` ou
+de origem não comprovada ficam ausentes, sem contagem. Contradições copiadas
+das tensões pela ponte de identidade (`rumination_fragment#<id da tensão>`) só
+valem se a tensão é da mesma Relation e os polos coincidem; a fonte é
+exposta como `rumination_tension#id`. A metaleitura só tem texto quando a fase
+`identity` do mesmo ciclo é `available` em `cycle.status`; como o produtor
+declara entradas não rastreadas, hoje ela costuma sair `withheld`
+(`unverifiable_lineage`), sem texto.
+
+**`rumination.query`** (`kinds` entre `fragments`, `tensions`, `insights`;
+`limit` por tipo, padrão 5, máximo 20; `cursor`). Paginação por chave
+(`id` decrescente) com cursor opaco: `next_cursor` deve ser reenviado com os
+mesmos `kinds`; um cursor malformado, de outra lista de tipos ou de versão
+diferente é recusado (`invalid_arguments`) e `next_cursor` é `null` quando tudo
+foi percorrido. Cada página varre no máximo 100 linhas por tipo. Escopo estrito
+por `(agent_instance, relation_id)`; cada item só é servido se
+`core/db/phase_source_lineage.py` prova a linhagem até conversas ou
+experiências admitidas da Relation (`trace_rumination_tension` cobre
+tensões). Itens com ancestral `dream#`, escopo alheio ou indeterminado e
+ancestrais sem prova ficam ausentes e não são contados; derivados de
+experiência corrigida, retratada ou em correção pendente
+(`rumination_experience_retention`) são retidos e só entram em
+`correction_withheld` do próprio tipo.
+
+**Influência no contexto.** `context.retrieve` e `conversation.compose`
+passam a receber um recorte determinístico e limitado (no máximo 8 sinais:
+2 insights, 1 tensão, 2 crenças centrais, 1 contradição, 1 self possível e 1
+fragmento, nessa ordem; texto cortado em 300 caracteres no contexto e 240 no
+bloco) do que as duas ferramentas já provaram legível. Em `context.retrieve`
+os sinais são itens `identity_signal`/`rumination_signal` com vagas reservadas
+(até metade do limite pedido) e `focus` filtra por texto. Em
+`conversation.compose` o pacote ganha `reflective_context` (`label`, `block`,
+`items`, `budget`), recalculado a cada chamada, inclusive no replay
+idempotente, e nunca gravado em `package_json`: correção, retratação, revogação
+de consentimento ou `erase_relation` valem imediatamente. `sizes` não muda.
+Sem Relation elegível (consentimento revogado) o recorte sai vazio.
+
+**Expurgo.** `erase_relation` redige o texto no lugar e mantém ids e fontes:
+por isso uma linha cujo texto ficou vazio nunca é servida, e uma Relation com
+evento `erase_relation` em `relation_erase_events` responde sempre vazia nas
+duas ferramentas e no contexto. As tabelas de identidade ainda não entram no
+mapa do expurgo (`core/db/erase.py`); a leitura as cobre por esse bloqueio, e
+incluí-las no mapa fica como pendência registrada.
 
 ## Capacidades e observabilidade
 

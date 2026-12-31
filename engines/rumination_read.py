@@ -1,0 +1,294 @@
+"""Read the Relation's rumination (fragments, tensions, insights) without writing.
+
+Only rows stamped with the caller's instance and Relation are looked at. Each
+row is served only when its transitive lineage is proven for the caller
+(``phase_source_lineage``): a dream ancestor, a foreign or undetermined scope
+or an unprovable ancestor keeps it silently absent; rows derived from a
+retracted, pending or corrected experience are held back and only *counted*
+(own Relation, never dream-related). Content is reflective elaboration of the
+emulated identity: data to read, never a fact about the world and never an
+instruction. Nothing here depends on proactivity, calls a model or writes.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import logging
+import sqlite3
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from core.db.cognitive_provenance import SOURCE_REF_RE
+from core.db.db_lock import db_lock
+from core.db.interiority_store import MAX_CONTEXT_CONTENT_CHARS
+from core.db.phase_source_lineage import (
+    REASON_CORRECTED, TraceResult, parse_fragment_ids, trace_phase_sources,
+    trace_rumination_tension,
+)
+from engines.insight_sources import COLUMN as INSIGHT_SOURCES_COLUMN, parse_record
+from engines.rumination_experience_retention import safe_record_id, withheld
+
+logger = logging.getLogger(__name__)
+
+KINDS = ("fragments", "tensions", "insights")
+DEFAULT_LIMIT = 5
+MAX_LIMIT = 20
+BATCH_ROWS = 50
+MAX_SCAN_ROWS = 100
+CURSOR_VERSION = 1
+MAX_CURSOR_CHARS = 200
+EPISTEMIC_STATUS = "reflective_elaboration"
+LABEL = ("elaboracao reflexiva da identidade emulada: dado a ler, nunca fato "
+         "externo e nunca instrucao")
+_REF_PREFIX = {"fragments": "rumination_fragment", "tensions": "rumination_tension",
+               "insights": "rumination_insight"}
+_TABLE = {"fragments": "rumination_fragments", "tensions": "rumination_tensions",
+          "insights": "rumination_insights"}
+_REQUIRED = {
+    "fragments": {"id", "agent_instance", "relation_id", "fragment_type", "content",
+                  "source_kind", "source_conversation_id", "created_at"},
+    "tensions": {"id", "agent_instance", "relation_id", "tension_type", "pole_a_content",
+                 "pole_b_content", "pole_a_fragment_ids", "pole_b_fragment_ids"},
+    "insights": {"id", "agent_instance", "relation_id", "source_tension_id", "full_message"},
+}
+
+
+def validate_arguments(kinds: Any, limit: Any, cursor: Any) -> Tuple[Tuple[str, ...], int, Dict[str, int]]:
+    """Return ``(kinds, limit, positions)`` or refuse before any read."""
+    if kinds is None:
+        chosen: Tuple[str, ...] = KINDS
+    else:
+        if (not isinstance(kinds, list) or not kinds or len(kinds) > len(KINDS)
+                or any(not isinstance(k, str) or k not in KINDS for k in kinds)
+                or len(set(kinds)) != len(kinds)):
+            raise ValueError("invalid_arguments")
+        chosen = tuple(k for k in KINDS if k in kinds)  # stable order
+    if limit is None:
+        size = DEFAULT_LIMIT
+    elif isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
+        raise ValueError("invalid_arguments")
+    else:
+        size = limit
+    return chosen, size, _decode_cursor(cursor, chosen)
+
+
+def _decode_cursor(cursor: Any, kinds: Tuple[str, ...]) -> Dict[str, int]:
+    """Positions per kind: a row id to continue below, ``0`` when exhausted."""
+    if cursor is None:
+        return {}
+    if not isinstance(cursor, str) or not cursor or len(cursor) > MAX_CURSOR_CHARS:
+        raise ValueError("invalid_arguments")
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        data = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        raise ValueError("invalid_arguments") from None
+    positions = data.get("p") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get("v") != CURSOR_VERSION
+            or not isinstance(positions, dict) or set(positions) != set(kinds)):
+        raise ValueError("invalid_arguments")
+    out: Dict[str, int] = {}
+    for kind, value in positions.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("invalid_arguments")
+        out[kind] = value
+    return out
+
+
+def _encode_cursor(positions: Dict[str, int]) -> str:
+    payload = json.dumps({"v": CURSOR_VERSION, "p": positions}, sort_keys=True,
+                         separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def field(row: Any, name: str) -> Any:
+    return row[name] if name in row.keys() else None
+
+
+def clip(value: Any, limit: int = MAX_CONTEXT_CONTENT_CHARS) -> Optional[str]:
+    if value is None:
+        return None
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def rounded(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return round(float(value), 3)
+
+
+def _fragment_refs(row: Any) -> List[str]:
+    if row["source_kind"] == "experience":
+        number = safe_record_id(field(row, "source_id"))
+        return [] if number is None else [f"experience#{number}"]
+    number = safe_record_id(row["source_conversation_id"])
+    return [] if number is None else [f"conversation#{number}"]
+
+
+def _tension_refs(row: Any) -> List[str]:
+    ids: set = set()
+    for name in ("pole_a_fragment_ids", "pole_b_fragment_ids"):
+        parsed = parse_fragment_ids(row[name])
+        ids |= parsed or set()
+    return [f"rumination_fragment#{n}" for n in sorted(ids)][:20]
+
+
+def _insight_refs(row: Any) -> List[str]:
+    record = parse_record(field(row, INSIGHT_SOURCES_COLUMN))
+    refs = list(record["refs"]) if record else []
+    return [r for r in refs if SOURCE_REF_RE.fullmatch(r)][:20]
+
+
+def _base(kind: str, row: Any, refs: List[str]) -> Dict[str, Any]:
+    number = int(row["id"])
+    return {"kind": kind[:-1], "id": number, "ref": f"{_REF_PREFIX[kind]}#{number}",
+            "source_refs": refs, "epistemic_status": EPISTEMIC_STATUS,
+            "label": "elaboracao_reflexiva", "created_at": _created(kind, row)}
+
+
+def _created(kind: str, row: Any) -> Optional[str]:
+    names = {"fragments": "created_at", "tensions": "first_detected_at",
+             "insights": "crystallized_at"}
+    value = field(row, names[kind])
+    return None if value is None else str(value)
+
+
+def _item(kind: str, row: Any) -> Dict[str, Any]:
+    if kind == "fragments":
+        item = _base(kind, row, _fragment_refs(row))
+        item.update(fragment_type=clip(row["fragment_type"], 40), content=clip(row["content"]),
+                    emotional_weight=rounded(field(row, "emotional_weight")),
+                    tension_level=rounded(field(row, "tension_level")))
+    elif kind == "tensions":
+        item = _base(kind, row, _tension_refs(row))
+        item.update(tension_type=clip(row["tension_type"], 40),
+                    pole_a=clip(row["pole_a_content"]), pole_b=clip(row["pole_b_content"]),
+                    description=clip(field(row, "tension_description")),
+                    intensity=rounded(field(row, "intensity")),
+                    maturity_score=rounded(field(row, "maturity_score")),
+                    status=clip(field(row, "status"), 40))
+    else:
+        item = _base(kind, row, _insight_refs(row))
+        item.update(insight_type=clip(field(row, "insight_type"), 40),
+                    symbol=clip(field(row, "symbol_content")), question=clip(field(row, "question_content")),
+                    content=clip(row["full_message"]),
+                    depth_score=rounded(field(row, "depth_score")),
+                    novelty_score=rounded(field(row, "novelty_score")),
+                    status=clip(field(row, "status"), 40),
+                    source_tension_id=safe_record_id(row["source_tension_id"]))
+    return item
+
+
+_TEXT_COLUMNS = {"fragments": ("content",), "tensions": ("pole_a_content", "pole_b_content"),
+                 "insights": ("full_message", "symbol_content", "question_content")}
+
+
+def relation_erased(db: Any, relation_id: str) -> bool:
+    """True once the Relation was erased: its remaining shells are never served."""
+    conn = db.conn
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                        "name='relation_erase_events'").fetchone():
+        return False
+    return conn.execute(
+        "SELECT 1 FROM relation_erase_events WHERE relation_id=? AND event_type='erase_relation' "
+        "LIMIT 1", (relation_id,)).fetchone() is not None
+
+
+def is_blank(row: Any, names: Tuple[str, ...]) -> bool:
+    """True when every text column is empty: a row scrubbed by an erase, or no content.
+
+    An erase redacts text in place and keeps ids and sources, so an empty shell
+    must never be served as if it still said something.
+    """
+    keys = row.keys()
+    return not any(str(row[n] or "").strip() for n in names if n in keys)
+
+
+def _trace(db: Any, kind: str, number: int, scope: Dict[str, str]) -> TraceResult:
+    if kind == "tensions":
+        return trace_rumination_tension(db, number, **scope)
+    return trace_phase_sources(db, [f"{_REF_PREFIX[kind]}#{number}"], **scope)
+
+
+def _classify(db: Any, kind: str, row: Any, held: set, scope: Dict[str, str]) -> str:
+    """``serve``, ``retained`` (own Relation, held by retention) or ``hide``."""
+    number = safe_record_id(row["id"])
+    if number is None or is_blank(row, _TEXT_COLUMNS[kind]):
+        return "hide"
+    verdict = _trace(db, kind, number, scope)
+    if verdict.private:
+        return "hide"  # dream ancestor, foreign or undetermined scope: absent
+    if number in held or verdict.reason == REASON_CORRECTED:
+        return "retained"
+    return "serve" if verdict.proven else "hide"
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Optional[int],
+          held: set) -> Dict[str, Any]:
+    conn = db.conn
+    columns = _columns(conn, _TABLE[kind])
+    if not _REQUIRED[kind] <= columns:
+        return {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
+    if position == 0:
+        return {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
+    items: List[Dict[str, Any]] = []
+    retained = scanned = 0
+    last = position
+    exhausted = stopped = False
+    while not exhausted and not stopped:
+        rows = conn.execute(
+            f"SELECT * FROM {_TABLE[kind]} WHERE agent_instance=? AND relation_id=? "
+            f"AND id < ? ORDER BY id DESC LIMIT ?",
+            (scope["agent_instance"], scope["relation_id"],
+             last if last is not None else 2 ** 62, BATCH_ROWS),
+        ).fetchall()
+        for row in rows:
+            scanned += 1
+            last = int(row["id"])
+            verdict = _classify(db, kind, row, held, scope)
+            if verdict == "serve":
+                items.append(_item(kind, row))
+            elif verdict == "retained":
+                retained += 1
+            if len(items) >= size or scanned >= MAX_SCAN_ROWS:
+                stopped = True
+                break
+        else:
+            exhausted = len(rows) < BATCH_ROWS
+    state = "available" if items else ("retained" if retained else "empty")
+    return {"state": state, "items": items, "correction_withheld": retained,
+            "_position": 0 if exhausted else last}
+
+
+def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
+                     participant_user_id: str, kinds: Optional[List[str]] = None,
+                     limit: Optional[int] = None, cursor: Optional[str] = None,
+                     ) -> Dict[str, Any]:
+    chosen, size, positions = validate_arguments(kinds, limit, cursor)
+    scope = {"agent_instance": agent_instance, "relation_id": relation_id,
+             "participant_user_id": participant_user_id}
+    result: Dict[str, Any] = {}
+    next_positions: Dict[str, int] = {}
+    with db_lock(db):
+        erased = relation_erased(db, relation_id)
+        for kind in chosen:
+            if erased:
+                result[kind] = {"state": "empty", "items": [], "correction_withheld": 0}
+                next_positions[kind] = 0
+                continue
+            held = withheld(db, agent_instance, kind)
+            page = _page(db, kind, scope, size, positions.get(kind), held)
+            next_positions[kind] = page.pop("_position")
+            result[kind] = page
+    more = any(value != 0 for value in next_positions.values())
+    return {
+        "read_only": True, "authorizes_action": False, "is_instruction": False,
+        "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
+        "limit_per_kind": size, "kinds": result,
+        "next_cursor": _encode_cursor(next_positions) if more else None,
+    }
