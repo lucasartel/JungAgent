@@ -133,6 +133,14 @@ def _anchors_currently_valid(support: Dict[str, Any]) -> bool:
     return bool(refs) and all(verdict == "verified" for verdict in refs.values())
 
 
+def _context_slot_budget(base_count: int, signal_count: int, max_items: int) -> tuple[int, int]:
+    """Return ``(base_take, signal_take)`` reserving up to half for signals without gaps."""
+    reserve = min(signal_count, max_items // 2)
+    base_take = min(base_count, max_items - reserve)
+    signal_take = min(signal_count, max_items - base_take)
+    return base_take, signal_take
+
+
 def _refused(max_items: int, reason: str = SCOPE_REQUIRED) -> Dict[str, Any]:
     """Envelope fechado de leitura: nada lido, nada afirmado (M2)."""
     return {
@@ -425,9 +433,7 @@ def _read_scope_context(
         participant=participant_user_id, focus=str(focus or "").strip())
     signals = influence["items"]
     total = len(items) + len(signals)
-    reserve = min(len(signals), max_items // 2)
-    base_take = min(len(items), max_items - reserve)
-    signal_take = min(len(signals), max_items - base_take)
+    base_take, signal_take = _context_slot_budget(len(items), len(signals), max_items)
     items = items[:base_take] + signals[:signal_take]
 
     # Calculado sobre o total buscado (antes do recorte): qualquer item alem

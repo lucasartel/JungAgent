@@ -14,7 +14,11 @@ from core.db.knowledge_questions import (
     search_knowledge_questions,
 )
 from core.db.knowledge_unit_index import search_tokens
-from engines.interiority_context import _anchors_currently_valid, _current_anchor_support
+from engines.interiority_context import (
+    _anchors_currently_valid,
+    _context_slot_budget,
+    _current_anchor_support,
+)
 
 
 def focus_meta(focus: str) -> Tuple[str, str, bool]:
@@ -228,7 +232,19 @@ def measure_questions_window(
         )
         anchor_validity[qid] = _anchors_currently_valid(support)
 
-    context_slice = ranked_window[:context_limit]
+    from engines.interiority_influence import collect_signals
+
+    signal_count = len(
+        collect_signals(
+            db,
+            instance=agent_instance,
+            relation=relation_id,
+            participant=participant_user_id,
+            focus=focus_text,
+        )["signals"]
+    )
+    question_limit, _ = _context_slot_budget(len(ranked_window), signal_count, context_limit)
+    context_slice = ranked_window[:question_limit]
     query_slice = ranked_window[:question_query_limit]
 
     in_context_window = len(context_slice)

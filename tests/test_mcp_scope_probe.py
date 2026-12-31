@@ -302,10 +302,11 @@ def test_probe_counts_isolation_window_limits_and_zero_private_text(tmp_path: Pa
     assert q_win["eligible_invalid_anchors"] == 1
     assert q_win["excluded_by_focus"] == 0
     assert q_win["withheld_by_correction"] == 1
-    assert q_win["in_mcp_context_window"] == 5
-    assert q_win["in_mcp_context_window_with_text"] == 5
+    # I1 reserves 2 of 5 slots in context.retrieve for the 2 verified identity signals seeded above.
+    assert q_win["in_mcp_context_window"] == 3
+    assert q_win["in_mcp_context_window_with_text"] == 3
     assert q_win["in_mcp_context_window_without_text"] == 0
-    assert q_win["truncated_in_context_window"] == 8
+    assert q_win["truncated_in_context_window"] == 10
     assert q_win["context_window_truncated"] is True
     assert q_win["in_mcp_question_query_window"] == 10
     assert q_win["truncated_in_question_query_window"] == 3
