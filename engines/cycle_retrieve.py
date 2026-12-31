@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from typing import Any, Dict, List, Optional
 
 from core.db.db_lock import db_lock
@@ -21,6 +22,7 @@ from engines.transformation_outcome import (
 DEFAULT_CYCLES = 3
 MAX_CYCLES = 10
 MAX_SCAN_ROWS = 500
+PAGE_ROWS = 100
 STATE_PHASES = ("identity", "will")
 ELABORATION_PHASES = ("rumination_intro", "rumination_extro")
 _REQUIRED = {"id", "cycle_id", "agent_instance", "phase", "status", "output_summary",
@@ -61,11 +63,11 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
     with db_lock(db):
         columns = {row[1] for row in db.conn.execute(
             "PRAGMA table_info(consciousness_loop_phase_results)")}
-        if not _REQUIRED.issubset(columns):
-            return _empty("no_cycles")
-        grouped, truncated = _scan(
-            db, phase, agent_instance=agent_instance, relation_id=relation_id,
-            participant_user_id=participant_user_id)
+    if not _REQUIRED.issubset(columns):
+        return _empty("no_cycles")
+    grouped, truncated = _scan(
+        db, phase, agent_instance=agent_instance, relation_id=relation_id,
+        participant_user_id=participant_user_id)
     ordered = [(name, phases) for name, phases in grouped.items()
                if any(item["state"] != "not_run" for item in phases.values())]
     if cycle_id is not None:
@@ -78,6 +80,19 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
     return _assemble(cycles, truncated=truncated)
 
 
+def page_query(phase: Optional[str]) -> str:
+    """One page of a holder's results, newest first, by the owner index (no sort)."""
+    return (
+        "SELECT id, cycle_id, phase, status, output_summary, source_refs, "
+        "source_empty_reason, source_refs_complete, source_privacy_uncertain, created_at "
+        "FROM consciousness_loop_phase_results WHERE agent_instance=? "
+        "AND source_owner_relation=? AND source_owner_participant=? AND id < ? "
+        "AND phase != 'dream' AND cycle_id IS NOT NULL"
+        # Historical world/work/hobby rows (A0) must not consume the scan budget.
+        f" AND phase IN ({','.join('?' for _ in PHASES)})"
+        + (" AND phase=?" if phase else "") + " ORDER BY id DESC LIMIT ?")
+
+
 def _scan(db: Any, phase: Optional[str], *, agent_instance: str, relation_id: str,
           participant_user_id: str):
     """Newest owned events first; hidden ones are invisible to everything but supersession.
@@ -85,43 +100,42 @@ def _scan(db: Any, phase: Optional[str], *, agent_instance: str, relation_id: st
     The newest owned event of a phase inside a cycle decides, so an older result
     never stands in for a newer hidden one. A hidden (``not_run``) event creates
     no cycle, takes no place in the ordering, spends none of the scan budget and
-    feeds no ``retained_phases``. Nothing hidden counts against any ceiling, so
-    the response (items, ``truncated``, ``retained_phases``, older cycles) is the
-    same with or without hidden rows; the scan is bounded by the visible budget
-    and, beyond it, by the caller's own rows only (the query is owner-scoped).
+    feeds no ``retained_phases``: the response (items, ``truncated``,
+    ``retained_phases``, older cycles) is the same with or without hidden rows.
+
+    The history is read in small keyset pages (``id < last``): the shared
+    database lock is held for one page at a time and released between pages, so
+    a long, mostly hidden history never blocks concurrent writers. Memory is one
+    small ``(cycle, phase)`` key per decided event.
     """
-    cursor = db.conn.execute(
-        "SELECT id, cycle_id, phase, status, output_summary, source_refs, "
-        "source_empty_reason, source_refs_complete, source_privacy_uncertain, created_at "
-        "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-        "AND source_owner_relation=? AND source_owner_participant=? "
-        "AND phase != 'dream' AND cycle_id IS NOT NULL"
-        # Historical world/work/hobby rows (A0) must not consume the scan budget.
-        f" AND phase IN ({','.join('?' for _ in PHASES)})"
-        + (" AND phase=?" if phase else "") + " ORDER BY id DESC",
-        (agent_instance, relation_id, participant_user_id) + tuple(PHASES)
-        + ((phase,) if phase else ()),
-    )
     grouped: Dict[str, Dict[str, Any]] = {}
     decided: Dict[tuple, bool] = {}
-    counted = 0
-    for row in cursor:
-        data = dict(row)
-        key = (str(data["cycle_id"]), data["phase"])
-        if key in decided:
-            counted += 1 if decided[key] else 0
-        else:
-            event = _read_event(
-                db, data, agent_instance=agent_instance, relation_id=relation_id,
-                participant_user_id=participant_user_id)
-            decided[key] = event["state"] != "not_run"
-            if not decided[key]:
-                continue
-            grouped.setdefault(key[0], {})[key[1]] = event
-            counted += 1
-        if counted >= MAX_SCAN_ROWS:
-            return grouped, True
-    return grouped, False
+    counted, last_id = 0, sys.maxsize
+    sql = page_query(phase)
+    params = (agent_instance, relation_id, participant_user_id)
+    tail = tuple(PHASES) + ((phase,) if phase else ())
+    while True:
+        with db_lock(db):
+            page = [dict(row) for row in db.conn.execute(
+                sql, params + (last_id,) + tail + (PAGE_ROWS,)).fetchall()]
+            for data in page:
+                key = (str(data["cycle_id"]), data["phase"])
+                if key in decided:
+                    counted += 1 if decided[key] else 0
+                else:
+                    event = _read_event(
+                        db, data, agent_instance=agent_instance, relation_id=relation_id,
+                        participant_user_id=participant_user_id)
+                    decided[key] = event["state"] != "not_run"
+                    if not decided[key]:
+                        continue
+                    grouped.setdefault(key[0], {})[key[1]] = event
+                    counted += 1
+                if counted >= MAX_SCAN_ROWS:
+                    return grouped, True
+        if len(page) < PAGE_ROWS:
+            return grouped, False
+        last_id = page[-1]["id"]
 
 
 def _read_event(db: Any, data: dict, *, agent_instance: str, relation_id: str,

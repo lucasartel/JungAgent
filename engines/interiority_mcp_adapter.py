@@ -39,6 +39,8 @@ COMPOSE_TIMEOUT_SECONDS = 28.0
 # Authorized calls to these tools never write; refusals stay audited by the
 # transport (not by the adapter's own event table).
 READ_ONLY_TOOLS = frozenset({"cycle.status", "cycle.retrieve", "will.state"})
+# Reads that walk a long history and take the database lock page by page themselves.
+PAGED_READ_TOOLS = frozenset({"cycle.retrieve"})
 logger = logging.getLogger(__name__)
 
 
@@ -414,26 +416,21 @@ class InteriorityMCPAdapter:
             if set(args) - allowed:
                 raise ValueError("invalid_arguments")
             if _is_read_only(name):
+                if name in PAGED_READ_TOOLS:
+                    # A history scan takes the database lock one short page at a
+                    # time (never across the whole walk). Admission is checked
+                    # before it and again after it, in one guarded section:
+                    # a result is never served after a concurrent revocation.
+                    identity = self._admit_read_only(args)
+                    safe_args = {k: v for k, v in args.items()
+                                 if k not in ("agent_instance", "participant_user_id", "relation_id")}
+                    result = self.tools[name](**identity.claims(), **safe_args)
+                    self._admit_read_only(args)
+                    return result
                 # Keep credential, consent, corrections and source checks in
                 # one guarded read to avoid serving after concurrent revocation.
                 with db_lock(self.db):
-                    identity = admit_transport_request(
-                        self.db, credential=self._credential, read_only=True,
-                        claimed_instance=args.get("agent_instance"),
-                        claimed_participant=args.get("participant_user_id"),
-                        claimed_relation_id=args.get("relation_id"),
-                    )
-                    bound_instance = getattr(self.circuit, "_instance", None)
-                    if not bound_instance or identity.agent_instance != bound_instance:
-                        from engines.transport_identity import _record_denied
-                        _record_denied(
-                            self.db, "agent_instance_authentication_mismatch",
-                            credential_id=identity.credential_id,
-                            claimed_instance=bool(args.get("agent_instance")),
-                            claimed_participant=bool(args.get("participant_user_id")),
-                            claimed_relation_id=bool(args.get("relation_id")),
-                        )
-                        raise ValueError("agent_instance_authentication_mismatch")
+                    identity = self._admit_read_only(args)
                     safe_args = {k: v for k, v in args.items()
                                  if k not in ("agent_instance", "participant_user_id", "relation_id")}
                     return self.tools[name](**identity.claims(), **safe_args)
@@ -480,6 +477,28 @@ class InteriorityMCPAdapter:
             return {}
         metrics = getattr(getattr(self.circuit, "voice_generator", None), "last_metrics", None)
         return metrics if isinstance(metrics, dict) else {}
+
+    def _admit_read_only(self, args: Dict[str, Any]):
+        """Admit one read-only call under the database lock (credential, consent, instance)."""
+        with db_lock(self.db):
+            identity = admit_transport_request(
+                self.db, credential=self._credential, read_only=True,
+                claimed_instance=args.get("agent_instance"),
+                claimed_participant=args.get("participant_user_id"),
+                claimed_relation_id=args.get("relation_id"),
+            )
+            bound_instance = getattr(self.circuit, "_instance", None)
+            if not bound_instance or identity.agent_instance != bound_instance:
+                from engines.transport_identity import _record_denied
+                _record_denied(
+                    self.db, "agent_instance_authentication_mismatch",
+                    credential_id=identity.credential_id,
+                    claimed_instance=bool(args.get("agent_instance")),
+                    claimed_participant=bool(args.get("participant_user_id")),
+                    claimed_relation_id=bool(args.get("relation_id")),
+                )
+                raise ValueError("agent_instance_authentication_mismatch")
+            return identity
 
     def _cycle_status(self, *, agent_instance: str, relation_id: str,
                       participant_user_id: str) -> Dict[str, Any]:

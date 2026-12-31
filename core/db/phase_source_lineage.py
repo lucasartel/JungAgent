@@ -11,8 +11,9 @@ counts only when a path from it actually reaches a verified root.
   with no way out to a verified root is not proven (fail closed).
 - A fragment is only as good as its real origin conversation, not its
   ``source_kind`` label; an insight only as good as the inputs it recorded.
-- A dream ancestor or a foreign scope marks the result ``private``: readers
-  treat such a phase exactly like an absent one.
+- A dream ancestor, a foreign scope or an undetermined scope (NULL instance or
+  Relation) marks the result ``private``: readers treat such a phase exactly
+  like an absent one.
 - Anything unknown, unreadable, unscoped or past a bound is not proven.
 """
 from __future__ import annotations
@@ -48,6 +49,7 @@ def _fragment_ids(raw: Any) -> set[int] | None:
 
 REASON_DREAM = "dream_ancestor"
 REASON_SCOPE = "out_of_scope"
+REASON_SCOPE_UNDETERMINED = "scope_undetermined"
 REASON_UNKNOWN = "unknown_origin"
 REASON_UNPROVEN = "unproven_origin"
 REASON_DEPTH = "depth_exceeded"
@@ -98,7 +100,7 @@ class _Trace:
 
     # -- bookkeeping -----------------------------------------------------
     def fail(self, reason: str) -> bool:
-        if reason in (REASON_DREAM, REASON_SCOPE):
+        if reason in (REASON_DREAM, REASON_SCOPE, REASON_SCOPE_UNDETERMINED):
             self.private = True
         if self.reason is None or reason == REASON_DREAM:
             self.reason = reason
@@ -112,11 +114,15 @@ class _Trace:
         return self._columns[table]
 
     def in_scope(self, row: Any, instance_col: str, relation_col: str) -> bool:
-        """Row-level scope: exact instance and Relation. NULL is no proof, a mismatch is foreign."""
+        """Row-level scope: exact instance and Relation.
+
+        A mismatch is foreign and a NULL is an undetermined owner: both are
+        private (the caller must answer as if the result did not exist).
+        """
         if not self.scoped:
             return True  # unscoped traces only look for dream ancestry
         if row[instance_col] is None or row[relation_col] is None:
-            return self.fail(REASON_UNPROVEN)
+            return self.fail(REASON_SCOPE_UNDETERMINED)
         if (str(row[instance_col]) != str(self.agent_instance)
                 or str(row[relation_col]) != str(self.relation_id)):
             return self.fail(REASON_SCOPE)
@@ -229,8 +235,7 @@ class _Trace:
             + " FROM rumination_insights WHERE id=?", (insight_id,)).fetchone()
         if row is None:
             return self.fail(REASON_UNKNOWN)
-        owned = self.in_scope(row, "agent_instance", "relation_id")
-        if not owned and self.private:
+        if not self.in_scope(row, "agent_instance", "relation_id"):
             return False
         # Completeness and privacy are separate questions: an old or incomplete
         # insight is never proven, but it is still walked so that a dream, foreign
@@ -255,8 +260,6 @@ class _Trace:
         if source is None:
             self.fail(REASON_UNPROVEN)
             complete = False
-        if not owned:
-            results.append(False)  # ownership unproven: walked only to find private ancestors
         if not complete:
             # Old insight or an input without a verifiable anchor: retained.
             results.append(self.fail(REASON_INSIGHT))

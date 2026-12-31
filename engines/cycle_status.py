@@ -38,6 +38,16 @@ _PHASE_STATUSES = frozenset({"success", "partial_success", "completed", "satisfi
 logger = logging.getLogger(__name__)
 
 
+# Served by idx_phase_results_owner_id: newest first, no temporary sort.
+OWNER_ROWS_SQL = (
+    "SELECT id, phase, status, source_refs, source_empty_reason, source_refs_complete, "
+    "source_privacy_uncertain "
+    "FROM consciousness_loop_phase_results WHERE agent_instance=? "
+    "AND source_owner_relation=? AND source_owner_participant=? "
+    "AND phase != 'dream' ORDER BY id DESC"
+)
+
+
 def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
                  participant_user_id: str) -> dict:
     """Read only proven, explicitly owned events; dreams are never listed."""
@@ -52,13 +62,7 @@ def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
         if not required.issubset(columns):
             return {"phases": phases}
         rows = db.conn.execute(
-            "SELECT id, phase, status, source_refs, source_empty_reason, source_refs_complete, "
-            "source_privacy_uncertain "
-            "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-            "AND source_owner_relation=? AND source_owner_participant=? "
-            "AND phase != 'dream' ORDER BY id DESC",
-            (agent_instance, relation_id, participant_user_id),
-        )
+            OWNER_ROWS_SQL, (agent_instance, relation_id, participant_user_id))
         visited = set()
         for row in rows:
             data = dict(row)
@@ -75,6 +79,8 @@ def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
             phases[phase] = _classify(db, data, refs, agent_instance=agent_instance,
                                       relation_id=relation_id,
                                       participant_user_id=participant_user_id)
+            if len(visited) == len(phases):
+                break  # every phase is decided: never walk the rest of the history
     return {"phases": phases}
 
 

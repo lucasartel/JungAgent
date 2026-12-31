@@ -141,8 +141,14 @@ fragmentos não rastreados), sem alterar nenhum prompt de julgamento.
 incompleto continua retido (`insight_sources_incomplete`), mas completude e
 opacidade são perguntas separadas: o rastreio percorre a tensão original e os
 ramos registrados mesmo de insight legado ou incompleto, de modo que um
-ancestral de sonho, de outra Relation ou de escopo incerto continua tornando a
-fase opaca (`not_run` / omitida), inclusive sob `failed` e `correction_withheld`.
+ancestral de sonho, de outra Relation ou de escopo indeterminado continua
+tornando a fase opaca (`not_run` / omitida), inclusive sob `failed` e
+`correction_withheld`. Escopo indeterminado significa `agent_instance` ou
+`relation_id` NULL em qualquer ancestral (fragmento, tensão, insight ou
+experiência): o resultado é privado (`scope_undetermined`). Um insight legado
+cujo próprio escopo é comprovadamente o do titular, sem ancestral de sonho nem de
+escopo NULL/alheio, e que só carece de `synthesis_refs_json`, segue visível como
+`withheld`.
 O expurgo (`erase_relation`) remove o texto do insight e mantém
 `synthesis_refs_json` como metadado de auditoria (somente ids e nomes de
 entradas; o sufixo `_refs_json` o classifica como campo preservado).
@@ -153,6 +159,17 @@ nem o orçamento de linhas visíveis (`MAX_SCAN_ROWS`) nem outro limite de
 exame. Itens, `truncated`, `retained_phases` e ciclos mais antigos são os mesmos
 com ou sem linhas ocultas; um resultado oculto mais recente ainda suprime o
 resultado antigo da mesma fase.
+
+Leitura limitada sob a guarda do banco. Um índice aditivo
+(`idx_phase_results_owner_id` sobre `agent_instance`, `source_owner_relation`,
+`source_owner_participant`, `id DESC`, criado com `IF NOT EXISTS` depois das
+colunas de dono) serve `cycle.status` e `cycle.retrieve` sem ordenação
+temporária (`EXPLAIN QUERY PLAN` sem `USE TEMP B-TREE`). `cycle.retrieve` lê
+em páginas pequenas por chave (`id < último`, `PAGE_ROWS`), segura a guarda do
+banco por uma página de cada vez e a solta entre páginas, guardando apenas uma
+chave `(cycle_id, fase)` por evento decidido; a admissão da credencial é
+conferida antes e depois da varredura, então nada é servido após uma revogação
+concorrente. `cycle.status` para ao decidir as quatro fases.
 
 Concorrência do mesmo consumidor (A2). Duas execuções simultâneas do mesmo
 consumidor (`meta` ou `will`) sobre a mesma experiência não podem mais deixar a
