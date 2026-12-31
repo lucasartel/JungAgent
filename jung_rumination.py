@@ -207,6 +207,13 @@ class RuminationEngine:
                             exc,
                         )
 
+        # Every input the synthesis read (A2 provenance); old insights stay NULL.
+        try:
+            cursor.execute("ALTER TABLE rumination_insights ADD COLUMN synthesis_refs_json TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                logger.warning("Could not add rumination_insights.synthesis_refs_json: %s", exc)
+
         # Índices para performance and ownership isolation.
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_fragments_user ON rumination_fragments(user_id, processed)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tensions_user_status ON rumination_tensions(user_id, status)")
@@ -1992,6 +1999,23 @@ class RuminationEngine:
                 ids |= parsed
         return [f"rumination_fragment#{value}" for value in sorted(ids)]
 
+    @staticmethod
+    def _synthesis_sources_record(tension: Dict, conversation_ids, living_questions_used: bool) -> str:
+        """Persist every input the synthesis read, or why the record is incomplete."""
+        from core.db.phase_source_lineage import parse_fragment_ids
+        from engines.insight_sources import build_record
+
+        fragment_ids: Optional[set] = set()
+        for field in ("pole_a_fragment_ids", "pole_b_fragment_ids"):
+            parsed = parse_fragment_ids(tension.get(field))
+            if parsed is None:
+                fragment_ids = None
+                break
+            fragment_ids |= parsed
+        return build_record(
+            tension_id=tension.get("id"), fragment_ids=fragment_ids,
+            conversation_ids=conversation_ids, living_questions_used=living_questions_used)
+
     def _synthesize_tension(self, tension: Dict, relation_id: Optional[str] = None) -> Optional[int]:
         """
         Gera símbolo/insight a partir de tensão madura.
@@ -2023,6 +2047,7 @@ class RuminationEngine:
                   *(f"conversation#{int(c['id'])}" for c in recent_convs
                     if str(dict(c).get('id') or '').isdigit())],
         )
+        used_conversation_ids = [dict(c).get('id') for c in recent_convs]
 
         # Calcular dias de maturação
         days = (datetime.now() - datetime.fromisoformat(tension['first_detected_at'])).days
@@ -2085,8 +2110,8 @@ class RuminationEngine:
                     user_id, agent_instance, relation_id, source_tension_id,
                     symbol_content, question_content, full_message,
                     depth_score, novelty_score, maturation_days,
-                    status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')
+                    synthesis_refs_json, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')
             """, (
                 user_id,
                 self._agent_instance(),
@@ -2097,7 +2122,9 @@ class RuminationEngine:
                 internal_thought,
                 result.get('depth_score', 0.5),
                 result.get('novelty_score', 0.8),
-                days
+                days,
+                self._synthesis_sources_record(
+                    tension, used_conversation_ids, bool(connected_info)),
             ))
 
             insight_id = cursor.lastrowid

@@ -2,7 +2,9 @@
 import pytest
 
 from consciousness_loop import ConsciousnessLoopManager
+from engines.insight_sources import build_record
 from engines.interiority_mcp_adapter import InteriorityMCPAdapter
+from tests import rumination_lineage_support as rl
 from tests.m2_transport_identity_support import _INSTANCE_A, _conversation, _issued, _register
 from tests.test_m3_mcp_adapter import _setup
 
@@ -63,7 +65,7 @@ def test_real_writer_owner_can_read_result_and_other_relation_cannot(tmp_path):
     # A source the owner cannot reach never authorizes the result.
     other_id = _save(manager, "identity", refs=[f"conversation#{bob_conversation}"], complete=1)
     assert _phase_items(adapter, claims, other_id) == []
-    assert _state(adapter, "identity") == {"state": "withheld", "reason_code": "anchor_unsupported"}
+    assert _state(adapter, "identity") == {"state": "not_run"}  # another Relation's source: absent
     assert _state(bob_adapter, "identity") == {"state": "not_run"}
 
 
@@ -99,39 +101,35 @@ def test_real_writer_newer_dream_run_never_leaves_old_result_current(tmp_path):
     assert _state(adapter, "identity") == {"state": "withheld", "reason_code": "anchor_unsupported"}
 
 
-def _rumination_tables(db, *, fragment_kind="conversation"):
-    cursor = db.conn.cursor()
-    cursor.execute("CREATE TABLE rumination_fragments (id INTEGER PRIMARY KEY, agent_instance TEXT, "
-                   "relation_id TEXT, source_kind TEXT)")
-    cursor.execute("CREATE TABLE rumination_tensions (id INTEGER PRIMARY KEY, "
-                   "pole_a_fragment_ids TEXT, pole_b_fragment_ids TEXT)")
-    cursor.execute("CREATE TABLE rumination_insights (id INTEGER PRIMARY KEY, agent_instance TEXT, "
-                   "relation_id TEXT, source_tension_id INTEGER)")
-
-
 def test_indirect_dream_lineage_is_gated_before_a_phase_is_disclosed(tmp_path):
     db, relation, _, _, _, adapter, claims = _setup(tmp_path)
-    _rumination_tables(db)
-    insert = "INSERT INTO rumination_fragments (id,agent_instance,relation_id,source_kind) VALUES (?,?,?,?)"
-    for fragment_id, kind in ((1, "conversation"), (2, "conversation"), (3, "dream")):
-        db.conn.execute(insert, (fragment_id, _INSTANCE_A, relation, kind))
-    db.conn.execute("INSERT INTO rumination_tensions VALUES (1,'[1]','[2]')")
-    db.conn.execute("INSERT INTO rumination_tensions VALUES (2,'[1]','[3]')")
-    db.conn.execute("INSERT INTO rumination_tensions VALUES (3,'[1]','not json')")
-    for insight_id, tension in ((1, 1), (2, 2), (3, 3), (4, 404), (5, None)):
-        db.conn.execute("INSERT INTO rumination_insights VALUES (?,?,?,?)",
-                        (insight_id, _INSTANCE_A, relation, tension))
+    rl.create_tables(db)
+    clean_a, clean_b = rl.fragment(db, relation), rl.fragment(db, relation)
+    dreamed = rl.fragment(db, relation, "dream")
+    good = rl.tension(db, relation, [clean_a, clean_b])
+    dream_tension = rl.tension(db, relation, [clean_a, dreamed])
+    broken = db.conn.execute(
+        "INSERT INTO rumination_tensions (agent_instance,relation_id,pole_a_fragment_ids,"
+        "pole_b_fragment_ids) VALUES (?,?,'[1]','not json')", (_INSTANCE_A, relation)).lastrowid
+    insights = {
+        "clean": rl.insight(db, relation, good), "dream": rl.insight(db, relation, dream_tension),
+        "broken": rl.insight(db, relation, broken, record=build_record(
+            tension_id=broken, fragment_ids=[1], conversation_ids=[], living_questions_used=False)),
+        "missing_tension": rl.insight(db, relation, 404, record=build_record(
+            tension_id=404, fragment_ids=[1], conversation_ids=[], living_questions_used=False)),
+        "no_tension": rl.insight(db, relation, None),
+    }
     manager = _manager(db)
-    dreamed = {"rumination_fragment#3", "rumination_insight#2"}
-    proven = {"rumination_fragment#1": True, "rumination_fragment#3": False,
-              "rumination_insight#1": True, "rumination_insight#2": False,
-              "rumination_insight#3": False, "rumination_insight#4": False,
-              "rumination_insight#5": False}
-    for ref, readable in proven.items():
+    dreamed_refs = {f"rumination_fragment#{dreamed}", f"rumination_insight#{insights['dream']}"}
+    cases = {f"rumination_fragment#{clean_a}": True, f"rumination_fragment#{dreamed}": False,
+             f"rumination_insight#{insights['clean']}": True}
+    cases.update({f"rumination_insight#{insights[name]}": False
+                  for name in ("dream", "broken", "missing_tension", "no_tension")})
+    for ref, readable in cases.items():
         phase_id = _save(manager, "identity", refs=[ref], complete=1)
         assert bool(_phase_items(adapter, claims, phase_id)) is readable, ref
         expected = ({"state": "available", "source_refs": [ref]} if readable
-                    else {"state": "not_run"} if ref in dreamed else {"state": "withheld"})
+                    else {"state": "not_run"} if ref in dreamed_refs else {"state": "withheld"})
         assert _state(adapter, "identity") == expected, ref
 
 

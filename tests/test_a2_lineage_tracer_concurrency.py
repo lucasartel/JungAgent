@@ -18,7 +18,8 @@ from tests.m2_transport_identity_support import (
 from tests.test_circadian_interiority_bridge import _experience
 from tests.test_cycle_status_real_writer import _manager, _save
 from tests.test_m3_mcp_adapter import _setup
-from tests.test_will_state_lineage import _TABLES, _fragment, _insight, _tension
+from tests import rumination_lineage_support as rl
+from tests.test_will_state_lineage import _fragment, _insight, _tension
 
 CORE_PHASES = ("identity", "rumination_intro", "rumination_extro", "will")
 
@@ -26,16 +27,15 @@ CORE_PHASES = ("identity", "rumination_intro", "rumination_extro", "will")
 @pytest.fixture
 def env(tmp_path):
     db, relation, conversation, _, circuit, adapter, claims = _setup(tmp_path)
-    for ddl in _TABLES:
-        db.conn.execute(ddl)
-    db.conn.execute("ALTER TABLE rumination_tensions ADD COLUMN connected_tension_ids TEXT")
-    db.conn.execute("ALTER TABLE rumination_insights ADD COLUMN connected_tension_ids TEXT")
+    rl.create_tables(db)
     return db, relation, conversation, circuit, adapter, claims
 
 
 def _trace(db, refs, relation=None, **kwargs):
-    scope = {"agent_instance": _INSTANCE_A, "relation_id": relation} if relation else {}
-    return trace_phase_sources(db, refs, **scope, **kwargs)
+    relation = relation or db.conn.execute(
+        "SELECT relation_id FROM agent_relations WHERE agent_instance=? "
+        "AND participant_user_id='alice'", (_INSTANCE_A,)).fetchone()[0]
+    return trace_phase_sources(db, refs, agent_instance=_INSTANCE_A, relation_id=relation, **kwargs)
 
 
 # ---------------------------------------------------------------- tracer ----
@@ -308,11 +308,11 @@ def test_dream_and_dream_derived_results_stay_fully_opaque(env):
     assert set(held) <= {"state", "reason_code"}
     assert adapter.call("cycle.retrieve")["cycles"][0]["phases"].get("will", {}).get("state") != "available"
     assert "dream" not in json.dumps(adapter.call("cycle.retrieve"))
-    # A privacy-uncertain event gives no reason at all.
+    # A privacy-uncertain event is indistinguishable from one that never ran.
     phase_id = _save(manager, "identity", refs=[f"conversation#{conversation}"], complete=1)
     db.conn.execute("UPDATE consciousness_loop_phase_results SET source_privacy_uncertain=1 WHERE id=?",
                     (phase_id,))
-    assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "withheld"}
+    assert adapter.call("cycle.status")["phases"]["identity"] == {"state": "not_run"}
 
 
 def test_the_same_21_tools_remain(env):

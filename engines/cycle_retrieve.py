@@ -21,6 +21,7 @@ from engines.transformation_outcome import (
 DEFAULT_CYCLES = 3
 MAX_CYCLES = 10
 MAX_SCAN_ROWS = 500
+MAX_EXAMINED_ROWS = 5000
 STATE_PHASES = ("identity", "will")
 ELABORATION_PHASES = ("rumination_intro", "rumination_extro")
 _REQUIRED = {"id", "cycle_id", "agent_instance", "phase", "status", "output_summary",
@@ -63,27 +64,9 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
             "PRAGMA table_info(consciousness_loop_phase_results)")}
         if not _REQUIRED.issubset(columns):
             return _empty("no_cycles")
-        rows = db.conn.execute(
-            "SELECT id, cycle_id, phase, status, output_summary, source_refs, "
-            "source_empty_reason, source_refs_complete, source_privacy_uncertain, created_at "
-            "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-            "AND source_owner_relation=? AND source_owner_participant=? "
-            "AND phase != 'dream' AND cycle_id IS NOT NULL"
-            # Historical world/work/hobby rows (A0) must not consume the scan budget.
-            f" AND phase IN ({','.join('?' for _ in PHASES)})"
-            + (" AND phase=?" if phase else "") + " ORDER BY id DESC LIMIT ?",
-            (agent_instance, relation_id, participant_user_id) + tuple(PHASES)
-            + ((phase,) if phase else ()) + (MAX_SCAN_ROWS,),
-        ).fetchall()
-        grouped: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            data = dict(row)
-            cycle = grouped.setdefault(str(data["cycle_id"]), {})
-            if data["phase"] in PHASES and data["phase"] not in cycle:
-                # The newest owned event of the phase inside the cycle decides.
-                cycle[data["phase"]] = _read_event(
-                    db, data, agent_instance=agent_instance,
-                    relation_id=relation_id, participant_user_id=participant_user_id)
+        grouped, truncated = _scan(
+            db, phase, agent_instance=agent_instance, relation_id=relation_id,
+            participant_user_id=participant_user_id)
     ordered = [(name, phases) for name, phases in grouped.items()
                if any(item["state"] != "not_run" for item in phases.values())]
     if cycle_id is not None:
@@ -93,7 +76,53 @@ def cycle_retrieve(db: Any, *, agent_instance: str, relation_id: str,
     cycles = [{"cycle_id": name, "phases": {key: value for key, value in phases.items()
                                             if value["state"] != "not_run"}}
               for name, phases in ordered]
-    return _assemble(cycles, truncated=len(rows) >= MAX_SCAN_ROWS)
+    return _assemble(cycles, truncated=truncated)
+
+
+def _scan(db: Any, phase: Optional[str], *, agent_instance: str, relation_id: str,
+          participant_user_id: str):
+    """Newest owned events first; hidden ones are invisible to everything but supersession.
+
+    The newest owned event of a phase inside a cycle decides, so an older result
+    never stands in for a newer hidden one. A hidden (``not_run``) event creates
+    no cycle, takes no place in the ordering, spends none of the scan budget and
+    feeds no ``retained_phases``: only a hard work cap bounds how far it is read.
+    """
+    cursor = db.conn.execute(
+        "SELECT id, cycle_id, phase, status, output_summary, source_refs, "
+        "source_empty_reason, source_refs_complete, source_privacy_uncertain, created_at "
+        "FROM consciousness_loop_phase_results WHERE agent_instance=? "
+        "AND source_owner_relation=? AND source_owner_participant=? "
+        "AND phase != 'dream' AND cycle_id IS NOT NULL"
+        # Historical world/work/hobby rows (A0) must not consume the scan budget.
+        f" AND phase IN ({','.join('?' for _ in PHASES)})"
+        + (" AND phase=?" if phase else "") + " ORDER BY id DESC",
+        (agent_instance, relation_id, participant_user_id) + tuple(PHASES)
+        + ((phase,) if phase else ()),
+    )
+    grouped: Dict[str, Dict[str, Any]] = {}
+    decided: Dict[tuple, bool] = {}
+    examined = counted = 0
+    for row in cursor:
+        examined += 1
+        if examined > MAX_EXAMINED_ROWS:
+            return grouped, True
+        data = dict(row)
+        key = (str(data["cycle_id"]), data["phase"])
+        if key in decided:
+            counted += 1 if decided[key] else 0
+        else:
+            event = _read_event(
+                db, data, agent_instance=agent_instance, relation_id=relation_id,
+                participant_user_id=participant_user_id)
+            decided[key] = event["state"] != "not_run"
+            if not decided[key]:
+                continue
+            grouped.setdefault(key[0], {})[key[1]] = event
+            counted += 1
+        if counted >= MAX_SCAN_ROWS:
+            return grouped, True
+    return grouped, False
 
 
 def _read_event(db: Any, data: dict, *, agent_instance: str, relation_id: str,

@@ -106,7 +106,8 @@ def finalize_phase_provenance(db: Any, result: Dict[str, Any], *, agent_instance
         return
     try:
         trace = trace_phase_sources(
-            db, refs, agent_instance=agent_instance, relation_id=str(relation))
+            db, refs, agent_instance=agent_instance, relation_id=str(relation),
+            participant_user_id=str(participant))
         if not trace.proven:
             _record(result, 0, "incomplete_provenance", [])
             return

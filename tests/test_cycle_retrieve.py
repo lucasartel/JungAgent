@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from tests import rumination_lineage_support as rl
 from tests.test_m3_mcp_adapter import _setup
 from tests.m2_transport_identity_support import _INSTANCE_A, _conversation, _issued, _register
 from engines.interiority_circuit import InteriorityCircuit
@@ -51,7 +52,7 @@ def test_isolation_between_relations_and_instances(tmp_path):
     # A0: historical rows of retired phases are ignored even when valid and owned.
     _event(db, "c1", "hobby", bob_rel, [f"conversation#{bob_conv}"], participant="bob")
     db.conn.commit()
-    expected = {"alice": ({"identity"}, "alice only"), "bob": ({"identity", "will"}, "bob only"),
+    expected = {"alice": ({"identity"}, "alice only"), "bob": ({"identity"}, "bob only"),
                 "carol": ({"identity"}, "carol only")}
     for name, client in (("alice", adapter), ("bob", bob), ("carol", carol)):
         result = client.call("cycle.retrieve")
@@ -59,8 +60,9 @@ def test_isolation_between_relations_and_instances(tmp_path):
         assert [cycle["cycle_id"] for cycle in result["cycles"]] == ["c1"]
         phases = result["cycles"][0]["phases"]
         assert (set(phases), phases["identity"]["summary"]) == expected[name]
-    # Bob's will ref belongs to Alice's conversation, so it is withheld, not shown.
-    assert bob.call("cycle.retrieve")["cycles"][0]["phases"]["will"] == {"state": "withheld", "reason_code": "anchor_unsupported"}
+    # Bob's will cites Alice's conversation: another Relation's material makes the
+    # phase indistinguishable from one that never ran (no state, no reason code).
+    assert "will" not in bob.call("cycle.retrieve")["cycles"][0]["phases"]
     with pytest.raises(ValueError):
         adapter.call("cycle.retrieve", {"relation_id": bob_rel})
     with pytest.raises(ValueError, match="agent_instance_authentication_mismatch"):
@@ -69,20 +71,14 @@ def test_isolation_between_relations_and_instances(tmp_path):
 
 
 def _rumination(db, relation):
-    cur = db.conn.cursor()
-    cur.execute("CREATE TABLE rumination_fragments (id INTEGER PRIMARY KEY, agent_instance TEXT, "
-                "relation_id TEXT, source_kind TEXT)")
-    cur.execute("CREATE TABLE rumination_tensions (id INTEGER PRIMARY KEY, "
-                "pole_a_fragment_ids TEXT, pole_b_fragment_ids TEXT)")
-    cur.execute("CREATE TABLE rumination_insights (id INTEGER PRIMARY KEY, agent_instance TEXT, "
-                "relation_id TEXT, source_tension_id INTEGER)")
-    for fid, kind in ((1, "conversation"), (2, "conversation"), (3, "dream")):
-        cur.execute("INSERT INTO rumination_fragments VALUES (?,?,?,?)",
-                    (fid, _INSTANCE_A, relation, kind))
-    cur.execute("INSERT INTO rumination_tensions VALUES (1,'[1]','[2]')")
-    cur.execute("INSERT INTO rumination_tensions VALUES (2,'[1]','[3]')")
-    cur.execute("INSERT INTO rumination_insights VALUES (1,?,?,1)", (_INSTANCE_A, relation))
-    cur.execute("INSERT INTO rumination_insights VALUES (2,?,?,2)", (_INSTANCE_A, relation))
+    """Fragments 1,2 reach real conversations, 3 is a dream; insights 1 (clean) and 2 (dream)."""
+    rl.create_tables(db)
+    clean_a, clean_b = rl.fragment(db, relation), rl.fragment(db, relation)
+    dreamed = rl.fragment(db, relation, "dream")
+    first = rl.tension(db, relation, [clean_a, clean_b])
+    second = rl.tension(db, relation, [clean_a, dreamed])
+    rl.insight(db, relation, first)
+    rl.insight(db, relation, second)
 
 
 def test_strict_mode_withholds_and_never_exposes_dream_or_partial_provenance(tmp_path):
@@ -114,7 +110,7 @@ def test_strict_mode_withholds_and_never_exposes_dream_or_partial_provenance(tmp
     assert phases["will"]["state"] == "available"
     assert cycles["c-partial"]["identity"] == {"state": "withheld", "reason_code": "incomplete_provenance"}    # source_refs_complete != 1
     assert cycles["c-corrected"]["identity"] == {"state": "withheld", "reason_code": "correction_withheld"}  # correction pending
-    assert cycles["c-private"]["identity"] == {"state": "withheld"}    # privacy uncertain
+    assert "c-private" not in cycles    # privacy uncertain: the cycle is as good as absent
     assert not {"world", "work", "hobby"} & set(phases)
     # Dreams and dream lineage are invisible: no phase entry, no metadata, no text.
     assert "rumination_intro" not in phases and "rumination_extro" not in phases

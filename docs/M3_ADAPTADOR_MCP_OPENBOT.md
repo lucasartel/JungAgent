@@ -104,17 +104,41 @@ recente em `transformation_chain.retained_phases` (`{fase: código}`):
 | `failed` | (nenhum) | a fase falhou; só o estado é revelado |
 
 **Trava de privacidade inviolável.** O motivo só é exposto quando a titularidade
-do evento já pertence, de forma comprovada, à Relation chamadora. Eventos de
-outra Relation, de titularidade incerta ou ausente, e qualquer sonho ou
-derivado de sonho continuam totalmente opacos: `not_run` sem metadado algum
-(ou `withheld` sem `reason_code` quando já era assim, por exemplo marcador de
-privacidade incerto e fontes que podem descender de sonho). O código nunca
-inclui fontes, texto ou identificadores. Leituras autorizadas não gravam; o
-motivo também fica na telemetria administrativa já existente
-(`raw_result.provenance` e `raw_result.rumination.insight_retention`, apenas
-códigos e contagens), sem novo canal, ferramenta MCP ou painel. Insights
-cristalizados e não entregues ficam internos: ou são rastreáveis até conversas
-ou registram o motivo da retenção (`unproven_origin`, `dream_ancestor`).
+do evento já pertence, de forma comprovada, à Relation chamadora. Antes de
+revelar qualquer estado ou `reason_code`, o leitor valida escopo, incerteza de
+privacidade e ausência de ancestral de sonho. Resultado de outra Relation, de
+titularidade incerta ou ausente, de sonho ou derivado de sonho, ou com marcador
+de privacidade incerto, é indistinguível de uma fase que nunca rodou, em todas
+as projeções e também quando a fase falhou (`failed`) ou foi corrigida
+(`correction_withheld`): em `cycle.status` vira `{"state": "not_run"}`; em
+`cycle.retrieve` é ignorado antes de ordenação, truncamento e
+`retained_phases` (não cria ciclo, não ocupa posição, não gasta orçamento de
+varredura), mas ainda substitui resultados anteriores da mesma fase para que um
+resultado antigo nunca ressuscite. O código nunca inclui fontes, texto ou
+identificadores. Leituras autorizadas não gravam; o motivo também fica na
+telemetria administrativa já existente (`raw_result.provenance` e
+`raw_result.rumination.insight_retention`, apenas códigos e contagens), sem novo
+canal, ferramenta MCP ou painel. Insights cristalizados e não entregues ficam
+internos: ou são rastreáveis até conversas ou registram o motivo da retenção
+(`unproven_origin`, `dream_ancestor`, `insight_sources_incomplete`).
+
+**Rastreio transitivo estrito.** `core/db/phase_source_lineage.py` valida
+instância, Relation, participante e validade em cada salto e ramo; nunca confia
+em prefixo ou `source_kind` sozinhos. Folhas `conversation#` e `mcp_host#` só
+valem se `verify_anchor_support(..., read_only=True)` as comprova na Relation da
+titular; fragmento `conversation` precisa citar uma conversa real da titular.
+Ciclos sem raiz (`A -> B -> A`) não provam nada (`rootless_cycle`): o nó na
+pilha ativa é distinguido do nó já provado, e só raiz real prova. Sob dúvida o
+rastreio falha fechado, e isso se reflete em `context.retrieve` e nas correções
+derivadas.
+
+**Fontes completas do insight.** Cada insight de ruminação grava, na coluna
+aditiva `rumination_insights.synthesis_sources_json` (com guarda de existência),
+todas as fontes usadas na síntese (fragmentos da tensão, conversas recentes) ou
+um marcador explícito de incompletude (por exemplo perguntas vivas ou
+fragmentos não rastreados), sem alterar nenhum prompt de julgamento.
+`WillEngine` e o rastreador conferem esse registro ao reler: insight antigo ou
+incompleto continua retido (`insight_sources_incomplete`).
 
 Concorrência do mesmo consumidor (A2). Duas execuções simultâneas do mesmo
 consumidor (`meta` ou `will`) sobre a mesma experiência não podem mais deixar a

@@ -139,7 +139,8 @@ def _read_row(db: Any, data: dict, *, agent_instance: str, relation_id: str,
         return withheld
     refs = _lineage_refs(summary)
     if refs is None or phase_sources_may_include_private_dream(
-            db, refs, agent_instance=agent_instance, relation_id=relation_id):
+            db, refs, agent_instance=agent_instance, relation_id=relation_id,
+            participant_user_id=participant_user_id):
         return withheld
     try:
         support = verify_anchor_support(

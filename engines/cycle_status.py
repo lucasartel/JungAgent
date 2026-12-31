@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 from core.db.cognitive_provenance import normalize_source_refs
-from core.db.phase_source_lineage import phase_sources_include_dream, phase_sources_may_include_private_dream
+from core.db.phase_source_lineage import trace_phase_sources
 from core.db.db_lock import db_lock
 from core.db.knowledge_question_anchors import verify_anchor_support
 
@@ -78,14 +78,28 @@ def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
     return {"phases": phases}
 
 
+_NOT_RUN = {"state": "not_run"}
+
+
 def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
               relation_id: str, participant_user_id: str) -> dict:
-    """Classify one owned event; any doubt is withheld, never a source leak."""
+    """Classify one owned event; any doubt is withheld, never a source leak.
+
+    Existence comes first. An event whose sources are dream-derived, foreign to
+    this Relation or of uncertain privacy answers exactly like an absent one
+    (``not_run``) in every projection, failure and correction included. Only an
+    event that survives that gate may expose a state or a reason code.
+    """
     failed = data["status"] == "failed"
-    # Dream existence is gated by M5. The newest event still supersedes older
-    # ones, so nothing stale is shown and nothing about it is disclosed.
-    if isinstance(refs, list) and phase_sources_include_dream(db, refs):
-        return {"state": "not_run"}
+    trace = None
+    if isinstance(refs, list) and refs:
+        trace = trace_phase_sources(
+            db, refs, agent_instance=agent_instance, relation_id=relation_id,
+            participant_user_id=participant_user_id)
+        if trace.private:
+            return dict(_NOT_RUN)
+    if data["source_privacy_uncertain"] not in (None, 0):
+        return dict(_NOT_RUN)
     if failed and data["status"] in _PHASE_STATUSES and data["source_empty_reason"] is None:
         # A failure discloses only its own status, never sources or reasons.
         return {"state": "failed"}
@@ -102,7 +116,7 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
         return _withheld()
     if blocked:
         return _withheld("correction_withheld")
-    if data["status"] not in _PHASE_STATUSES or data["source_privacy_uncertain"] not in (None, 0):
+    if data["status"] not in _PHASE_STATUSES:
         return _withheld()
     if refs is None:
         # Legacy rows: no recorded sources at all, so no proof either way.
@@ -125,10 +139,6 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
         return _withheld("incomplete_provenance")
     if not isinstance(refs, list) or set(normalize_source_refs(refs)) != set(refs):
         return _withheld("incomplete_provenance")
-    if phase_sources_may_include_private_dream(
-            db, refs, agent_instance=agent_instance, relation_id=relation_id):
-        # A possible dream ancestor is never explained, not even by a code.
-        return _withheld()
     try:
         support = verify_anchor_support(
             db, refs, agent_instance=agent_instance, relation_id=relation_id,
@@ -139,6 +149,9 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
         return _withheld()
     if not support.get("supported"):
         return _withheld("anchor_unsupported")
+    if trace is None or not trace.proven:
+        # Lineage not proven to a verified root: held back, never explained.
+        return _withheld()
     return {"state": "failed"} if failed else {"state": "available", "source_refs": refs}
 
 
