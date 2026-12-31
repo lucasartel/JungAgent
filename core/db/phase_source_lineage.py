@@ -160,7 +160,7 @@ class _Trace:
         if kind in _DIRECT_TYPES:
             return self.root(kind, number)
         if kind == "rumination_fragment":
-            return self.fragment(number)
+            return self.fragment(number, depth)
         if kind == "rumination_insight":
             return self.insight(number, depth)
         if kind == "experience":
@@ -202,7 +202,7 @@ class _Trace:
                 return self.fail(REASON_SCOPE)
         return True
 
-    def fragment(self, fragment_id: int) -> Optional[bool]:
+    def fragment(self, fragment_id: int, depth: int = 0) -> Optional[bool]:
         columns = self.columns("rumination_fragments")
         needed = {"agent_instance", "relation_id", "source_kind", "source_conversation_id"}
         if not needed <= columns:
@@ -230,12 +230,12 @@ class _Trace:
             if row["source_table"] != "interiority_experiences" or isinstance(exp_id, bool) \
                     or not str(exp_id or "").isdigit():
                 return self.fail(REASON_UNPROVEN)
-            return self.node(f"experience#{int(exp_id)}", 0)
+            return self.node(f"experience#{int(exp_id)}", depth + 1)
         origin = row["source_conversation_id"]
         if kind != "conversation" or isinstance(origin, bool) or not str(origin or "").isdigit():
             return self.fail(REASON_UNPROVEN)
         # Never the label alone: the real origin conversation must verify here.
-        return self.node(f"conversation#{int(origin)}", 0)
+        return self.node(f"conversation#{int(origin)}", depth + 1)
 
     def insight(self, insight_id: int, depth: int) -> Optional[bool]:
         columns = self.columns("rumination_insights")

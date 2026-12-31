@@ -700,10 +700,21 @@ class WillEngine:
         if "agent_instance" in table_columns(cursor, "rumination_insights"):
             query += " AND (agent_instance = ? OR agent_instance IS NULL)"
             params.append(agent_instance or getattr(self, "agent_instance", None))
+        # A2.5: insights derived from a retracted/corrected/erased MCP experience
+        # (any earlier cycle) are never read back into the Will prompt.
+        held_sql, held_params = self._rumination_retention("insights", agent_instance)
+        query += held_sql
+        params.extend(held_params)
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         cursor.execute(query, tuple(params))
         return [dict(row) for row in cursor.fetchall()]
+
+    def _rumination_retention(self, kind: str, agent_instance: Optional[str]):
+        from engines import rumination_experience_retention as retention
+
+        instance = resolve_instance(agent_instance or getattr(self, "agent_instance", None))
+        return retention.reader_exclusion(self.db, instance, kind)
 
     def _active_rumination_tensions(
         self,
@@ -733,6 +744,9 @@ class WillEngine:
                     params.append(
                         agent_instance or getattr(self, "agent_instance", None)
                     )
+            held_sql, held_params = self._rumination_retention("tensions", agent_instance)
+            query += held_sql
+            params.extend(held_params)
             query += " ORDER BY maturity_score DESC, intensity DESC, id DESC LIMIT ?"
             params.append(limit)
             cursor.execute(query, tuple(params))

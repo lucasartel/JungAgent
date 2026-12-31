@@ -65,7 +65,12 @@ def blocked_experience_ids(db: Any, agent_instance: str) -> Set[int]:
 
 
 def derived_ids(db: Any, agent_instance: str, *, blocked_only: bool) -> Dict[str, Set[int]]:
-    """Fragment, tension and insight ids derived from experiences."""
+    """Fragment, tension and insight ids derived from experiences.
+
+    Ancestry is transitive: a tension is derived when a pole fragment is, or
+    when a connected tension is; an insight when its source or connected
+    tensions are, or when its recorded inputs name a derived fragment.
+    """
     out: Dict[str, Set[int]] = {"fragments": set(), "tensions": set(), "insights": set()}
     conn = _conn(db)
     if not _has(conn, "rumination_fragments", "agent_instance", "source_kind", "source_id"):
@@ -82,20 +87,46 @@ def derived_ids(db: Any, agent_instance: str, *, blocked_only: bool) -> Dict[str
             conn, "rumination_tensions", "agent_instance", "pole_a_fragment_ids",
             "pole_b_fragment_ids"):
         return out
+    has_links = _has(conn, "rumination_tensions", "connected_tension_ids")
+    links = ", connected_tension_ids" if has_links else ""
+    unknown: Set[int] = set()
+    edges: Dict[int, Set[int]] = {}
     for row in conn.execute(
-            "SELECT id, pole_a_fragment_ids, pole_b_fragment_ids FROM rumination_tensions "
-            "WHERE agent_instance=?", (str(agent_instance),)):
+            f"SELECT id, pole_a_fragment_ids, pole_b_fragment_ids{links} "
+            "FROM rumination_tensions WHERE agent_instance=?", (str(agent_instance),)):
         parsed = [parse_fragment_ids(row[1]), parse_fragment_ids(row[2])]
         # An unreadable pole is unknown ancestry: withhold when it could matter.
         if any(p is None for p in parsed) or any(p & out["fragments"] for p in parsed):
             out["tensions"].add(int(row[0]))
+        if has_links and row[3]:
+            linked = parse_fragment_ids(row[3])
+            if linked is None:
+                unknown.add(int(row[0]))
+            else:
+                edges[int(row[0])] = linked
+    out["tensions"] |= unknown
+    changed = True
+    while changed:  # fixpoint over connected tensions
+        changed = False
+        for tension_id, linked in edges.items():
+            if tension_id not in out["tensions"] and linked & out["tensions"]:
+                out["tensions"].add(tension_id)
+                changed = True
     if out["tensions"] and _has(conn, "rumination_insights", "agent_instance",
                                 "source_tension_id", "connected_tension_ids"):
+        from core.db.phase_source_lineage import INSIGHT_SOURCES_COLUMN
+
+        sources = (f", {INSIGHT_SOURCES_COLUMN}"
+                   if _has(conn, "rumination_insights", INSIGHT_SOURCES_COLUMN) else "")
+        derived_fragment_refs = {f"rumination_fragment#{i}" for i in out["fragments"]}
         for row in conn.execute(
-                "SELECT id, source_tension_id, connected_tension_ids FROM rumination_insights "
-                "WHERE agent_instance=?", (str(agent_instance),)):
+                f"SELECT id, source_tension_id, connected_tension_ids{sources} "
+                "FROM rumination_insights WHERE agent_instance=?", (str(agent_instance),)):
             linked = parse_fragment_ids(row[2]) if row[2] else set()
-            if row[1] in out["tensions"] or (linked or set()) & out["tensions"]:
+            recorded = str(row[3]) if sources and row[3] else ""
+            if (row[1] in out["tensions"] or linked is None
+                    or (linked or set()) & out["tensions"]
+                    or any(ref in recorded for ref in derived_fragment_refs)):
                 out["insights"].add(int(row[0]))
     return out
 
@@ -108,9 +139,24 @@ def exclusion(ids: Set[int], column: str = "id") -> Tuple[str, List[Any]]:
     return f" AND {column} NOT IN ({','.join('?' for _ in ordered)})", ordered
 
 
-def withheld(db: Any, agent_instance: str, kind: str) -> Set[int]:
-    """Blocked-experience derivatives of ``kind`` (fragments|tensions|insights)."""
-    return derived_ids(db, agent_instance, blocked_only=True)[kind]
+SCOPE_BLOCKED = "blocked"  # extro, will, delivery: only blocked derivatives
+SCOPE_ALL = "all"          # intro, identity, Telegram: every experience derivative
+
+
+def withheld(db: Any, agent_instance: str, kind: str, scope: str = SCOPE_BLOCKED) -> Set[int]:
+    """Derivatives of ``kind`` (fragments|tensions|insights) kept out of a reader.
+
+    The one filter every reader uses (rumination phases, Will, identity bridge,
+    Telegram delivery), so a retraction, correction or erasure is honoured the
+    same way everywhere. ``scope`` picks blocked-only or all experience rows.
+    """
+    return derived_ids(db, agent_instance, blocked_only=scope != SCOPE_ALL)[kind]
+
+
+def reader_exclusion(db: Any, agent_instance: str, kind: str, *, column: str = "id",
+                     scope: str = SCOPE_BLOCKED) -> Tuple[str, List[Any]]:
+    """`` AND <column> NOT IN (...)`` for a reader of ``kind`` rows."""
+    return exclusion(withheld(db, agent_instance, kind, scope), column)
 
 
 def not_deliverable_insights(db: Any, agent_instance: str) -> Set[int]:

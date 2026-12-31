@@ -373,6 +373,9 @@ def test_rumination_novelty_validation_uses_expanded_max_tokens(monkeypatch):
         def cursor(self):
             return _FakeCursor()
 
+        def execute(self, *args, **kwargs):
+            return []  # retention schema/correction reads: nothing withheld
+
     class _FakeProvider:
         def get_response(self, prompt, temperature=0.3, max_tokens=300):
             seen.append((temperature, max_tokens))

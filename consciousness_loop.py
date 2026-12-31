@@ -1674,6 +1674,10 @@ class ConsciousnessLoopManager:
                 untracked_inputs.append(label)
                 if source_ref:
                     used_source_refs.append(source_ref)
+            elif phase_mode == "extro" and getattr(ruminator, "_last_ingest_reached_model", False):
+                # A2.5: in extro the model read this material even though no
+                # fragment was kept: it still counts as an untracked input.
+                untracked_inputs.append(label)
 
         cursor = self.db.conn.cursor()
         from core.db.relation_scope import legacy_quarantine_clause
@@ -2853,6 +2857,9 @@ class ConsciousnessLoopManager:
         ruminator = RuminationEngine(self.db, agent_instance=self.agent_instance)
         ruminator._phase_source_refs = []
         ruminator._phase_untracked = set()
+        # A2.5: experience derivatives are for the extro phase only; the intro
+        # phase never reads them (central retention filter, scope ``all``).
+        ruminator._retention_scope = "all" if phase_mode == "intro" else "blocked"
         insight_watermark = max_insight_id(self.db)
         before_stats = ruminator.get_stats(self.admin_user_id)
         bridge_metrics = {

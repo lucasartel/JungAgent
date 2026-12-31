@@ -187,6 +187,7 @@ def load_authorized_experiences(
              MAX_EXPERIENCES_PER_CONSUMER),
         ).fetchall()
     return [{"id": int(r["id"]), "ref": f"experience#{int(r['id'])}",
+             "relation_id": str(relation), "user_id": str(user_id),
              "content": str(r["content"] or "")[:MAX_CONTENT_CHARS]} for r in rows]
 
 
@@ -229,7 +230,9 @@ def _advance(db, *, agent_instance: str, consumer: str, experience_id: int,
                derived_ref=excluded.derived_ref,
                updated_at=excluded.updated_at""",
             (experience_id, agent_instance, consumer, to_state, cycle_id, derived_ref, _now()))
-    if to_state == STATE_LINKED:
+    if to_state == STATE_LINKED and consumer in CONSUMERS:
+        # Only Corte 0 consumers seal the legacy marker; an extra consumer
+        # (rumination_extro) never rewrites it.
         _seal_if_complete(db, agent_instance, experience_id)
     return True
 
@@ -241,7 +244,8 @@ def _seal_if_complete(db, agent_instance: str, experience_id: int) -> None:
             "SELECT consumer, state, derived_ref FROM interiority_assimilation_events "
             "WHERE experience_id=? AND agent_instance=?", (experience_id, agent_instance),
         ).fetchall()
-    linked = {r["consumer"]: r["derived_ref"] for r in rows if r["state"] == STATE_LINKED}
+    linked = {r["consumer"]: r["derived_ref"] for r in rows
+              if r["state"] == STATE_LINKED and r["consumer"] in CONSUMERS}
     if not all(consumer in linked for consumer in CONSUMERS):
         return
     now = _now()
@@ -268,6 +272,8 @@ class AssimilationTracker:
         # Experiences that reached the prompt but whose inclusion was refused
         # (a concurrent run of the same consumer moved them first).
         self._refused: List[int] = []
+        # Experiences revoked (erased/corrected/retracted) while the model worked.
+        self._revoked: List[int] = []
         # An experience another run of this consumer already advanced past
         # ``eligible`` is not ours to feed: dropping it keeps it out of the
         # prompt, so no artifact can carry it without a link.
@@ -297,6 +303,11 @@ class AssimilationTracker:
                     json.dumps(item["content"], ensure_ascii=False)[1:-1]
                 if item["ref"] not in text or fragment not in text:
                     continue
+                if not self._still_authorized(item):
+                    # Never re-create ledger state for a revoked source.
+                    if item["id"] not in self._revoked:
+                        self._revoked.append(item["id"])
+                    continue
                 if self._step(item["id"], STATE_INCLUDED):
                     if item["id"] not in self._included:
                         self._included.append(item["id"])
@@ -304,6 +315,34 @@ class AssimilationTracker:
                     self._refused.append(item["id"])
             return raw
         return _probe
+
+    def _still_authorized(self, item: Dict[str, Any]) -> bool:
+        """Re-read, fail-closed: still admitted, reviewed, in scope, not corrected."""
+        relation, user = item.get("relation_id"), item.get("user_id")
+        if not relation or not user:
+            return False
+        if item["id"] in _blocked_experience_ids(self.db, self.agent_instance, str(relation)):
+            return False
+        with db_lock(self.db):
+            row = self.db.conn.execute(
+                "SELECT 1 FROM interiority_experiences WHERE id=? AND agent_instance=? "
+                "AND origin_relation_id=? AND user_id=? AND lifecycle_state='admitted' "
+                "AND pending_review=0", (item["id"], self.agent_instance, str(relation),
+                                         str(user))).fetchone()
+        return row is not None
+
+    def revalidate(self) -> bool:
+        """True only if every experience that reached the model is still authorized.
+
+        Call it inside the transaction that would write derived rows: an
+        ``erase_relation`` or a correction that finished while the model worked
+        must stop the write, never be overwritten by it.
+        """
+        if self._revoked:
+            return False
+        by_id = {item["id"]: item for item in self.items}
+        return all(self._still_authorized(by_id[eid]) for eid in self._included
+                   if eid in by_id)
 
     @property
     def included(self) -> List[int]:

@@ -404,6 +404,9 @@ class RuminationEngine:
             Lista de IDs de fragmentos criados
         """
         user_id = conversation_data['user_id']
+        # A2.5 provenance: did this material reach a model prompt (even if it
+        # kept no fragment)? Read by the loop to declare untracked inputs.
+        self._last_ingest_reached_model = False
         # R1a-1: origem e taxonomia fechada, validada ANTES de qualquer
         # curto-circuito. O fallback para 'conversation' vale APENAS quando a
         # chave esta AUSENTE (dado conversacional sem origem declarada).
@@ -447,6 +450,7 @@ class RuminationEngine:
             from llm_providers import create_llm_provider
 
             claude = create_llm_provider("claude")
+            self._last_ingest_reached_model = True
             if assimilation is None:
                 response = _call_rumination_llm(claude, prompt, temperature=0.3, max_tokens=3000)
             else:
@@ -474,6 +478,12 @@ class RuminationEngine:
             write_scope = db_write(self.db) if assimilation is not None else nullcontext()
 
             with write_scope:
+                if assimilation is not None and not assimilation.revalidate():
+                    # The source was erased, corrected or retracted while the model
+                    # worked: nothing derived from it may be written back.
+                    logger.warning("   Fonte de experiencia revogada durante a ingestao; "
+                                   "nada gravado")
+                    return []
                 for frag in fragments[:MAX_FRAGMENTS_PER_CONVERSATION]:
                     # Verificar peso emocional mínimo
                     if frag.get('emotional_weight', 0) < MIN_EMOTIONAL_WEIGHT:
@@ -618,10 +628,10 @@ class RuminationEngine:
         cursor.execute(f"""
             SELECT id, fragment_type, content, source_quote, emotional_weight
             FROM rumination_fragments
-            WHERE user_id = ?{relation_clause} AND processed = 1
+            WHERE user_id = ?{relation_clause}{held_sql} AND processed = 1
             ORDER BY created_at DESC
             LIMIT 20
-        """, (user_id, *relation_params))
+        """, (user_id, *relation_params, *held_params))
 
         historical_fragments = [
             fragment for fragment in cursor.fetchall()
@@ -758,17 +768,18 @@ class RuminationEngine:
         resolved_relation, relation_clause, relation_params = self._relation_scope(
             "rumination_fragments", user_id, relation_id
         )
+        held_sql, held_params = self._withheld_exclusion("fragments")
         cursor.execute(
             f"""
             SELECT id, content, tension_level, source_metadata_json
             FROM rumination_fragments
-            WHERE user_id = ?{relation_clause}
+            WHERE user_id = ?{relation_clause}{held_sql}
               AND fragment_type = 'knowledge_tension'
               AND processed = 0
             ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,
-            (user_id, *relation_params, max(0, int(limit))),
+            (user_id, *relation_params, *held_params, max(0, int(limit))),
         )
         fragments = cursor.fetchall()
         promoted = 0
@@ -910,6 +921,7 @@ class RuminationEngine:
         resolved_relation, relation_clause, relation_params = self._relation_scope(
             "rumination_fragments", user_id, relation_id
         )
+        held_sql, held_params = self._withheld_exclusion("fragments")
         # Selecao sem janela de recencia e sem filtro do estado da deteccao:
         # o registro de questoes e uma dimensao propria
         # (``question_promotion_state``). Fragmentos sem classificacao
@@ -922,12 +934,12 @@ class RuminationEngine:
             SELECT id, user_id, agent_instance, relation_id, content,
                    source_kind, source_table, source_id, source_metadata_json
             FROM rumination_fragments
-            WHERE user_id = ?{relation_clause}
+            WHERE user_id = ?{relation_clause}{held_sql}
               AND fragment_type = 'knowledge_question'
               AND question_promotion_state IS NULL
             ORDER BY created_at DESC, id DESC
             """,
-            (user_id, *relation_params),
+            (user_id, *relation_params, *held_params),
         )
         rows = cursor.fetchall()
 
@@ -1071,15 +1083,17 @@ class RuminationEngine:
         )
 
         def pending_state() -> Tuple[int, int, int, int]:
+            held_sql, held_params = self._withheld_exclusion("fragments")
             cursor.execute(
                 f"""
                 SELECT fragment_type, content, COALESCE(detection_attempts, 0)
                 FROM rumination_fragments
-                WHERE user_id = ?{relation_clause}
+                WHERE user_id = ?{relation_clause}{held_sql}
                   AND processed = 0
                   AND COALESCE(detection_attempts, 0) < ?
                 """,
-                (user_id, *relation_params, MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION),
+                (user_id, *relation_params, *held_params,
+                 MAX_DETECTION_ATTEMPTS_WITHOUT_TENSION),
             )
             rows = cursor.fetchall()
             total_pending = len(rows)
@@ -1766,18 +1780,19 @@ class RuminationEngine:
             "rumination_tensions", tension["user_id"], relation_id
         )
         cursor = self.db.conn.cursor()
+        held_sql, held_params = self._withheld_exclusion("tensions")
         cursor.execute(
             f"""
             SELECT id, tension_type, pole_a_content, pole_b_content, tension_description,
                    intensity, maturity_score
             FROM rumination_tensions
-            WHERE user_id = ?{relation_clause}
+            WHERE user_id = ?{relation_clause}{held_sql}
               AND id != ?
               AND status IN ('open', 'maturing', 'ready_for_synthesis')
             ORDER BY first_detected_at DESC
             LIMIT 80
             """,
-            (tension["user_id"], *relation_params, tension["id"]),
+            (tension["user_id"], *relation_params, *held_params, tension["id"]),
         )
 
         scored = []
@@ -1859,13 +1874,14 @@ class RuminationEngine:
         _resolved_relation, relation_clause, relation_params = self._relation_scope(
             "rumination_fragments", tension["user_id"], relation_id
         )
+        held_sql, held_params = self._withheld_exclusion("fragments")
         cursor.execute(
             f"""
             SELECT id, fragment_type, content, context, source_quote
             FROM rumination_fragments
-            WHERE id IN ({id_placeholders}){relation_clause}
+            WHERE id IN ({id_placeholders}){relation_clause}{held_sql}
             """,
-            [*recent_ids, *relation_params],
+            [*recent_ids, *relation_params, *held_params],
         )
         rows = cursor.fetchall()
         anchor_terms = self._tension_anchor_terms(tension)
@@ -1931,12 +1947,13 @@ class RuminationEngine:
         self._prune_ready_queue(user_id, relation_id=relation_id)
 
         # Buscar tensões prontas para síntese
+        held_sql, held_params = self._withheld_exclusion("tensions")
         cursor.execute(f"""
             SELECT * FROM rumination_tensions
-            WHERE user_id = ?{relation_clause} AND status = 'ready_for_synthesis'
+            WHERE user_id = ?{relation_clause}{held_sql} AND status = 'ready_for_synthesis'
             ORDER BY maturity_score DESC, intensity DESC, evidence_count DESC, first_detected_at ASC
             LIMIT ?
-        """, (user_id, *relation_params, MAX_SYNTHESIS_PER_DIGEST))
+        """, (user_id, *relation_params, *held_params, MAX_SYNTHESIS_PER_DIGEST))
 
         ready_tensions = cursor.fetchall()
 
@@ -2021,14 +2038,25 @@ class RuminationEngine:
         if names is not None:
             names.update(untracked)
 
+    def _withheld_ids(self, kind: str, deliverable: bool = False) -> set:
+        """Experience-derived ids of ``kind`` this engine must not read (A2.5).
+
+        One central filter: ``blocked`` (retracted/corrected/erased sources) for
+        ``rumination_extro``; ``all`` experience derivatives for the intro phase
+        (``_retention_scope``) and for anything outward-facing (``deliverable``).
+        """
+        from engines import rumination_experience_retention as retention
+
+        scope = (retention.SCOPE_ALL
+                 if deliverable or getattr(self, "_retention_scope", None) == retention.SCOPE_ALL
+                 else retention.SCOPE_BLOCKED)
+        return retention.withheld(self.db, self._agent_instance(), kind, scope)
+
     def _withheld_exclusion(self, kind: str, deliverable: bool = False):
         """SQL fragment hiding experience-derived rows (A2.5 retention)."""
         from engines import rumination_experience_retention as retention
 
-        instance = self._agent_instance()
-        ids = (retention.not_deliverable_insights(self.db, instance) if deliverable
-               else retention.withheld(self.db, instance, kind))
-        return retention.exclusion(ids)
+        return retention.exclusion(self._withheld_ids(kind, deliverable))
 
     def _tension_fragment_refs(self, tension: Dict) -> List[str]:
         from core.db.phase_source_lineage import parse_fragment_ids
@@ -2071,6 +2099,11 @@ class RuminationEngine:
         """
         user_id = tension['user_id']
         relation_id = self._resolve_relation_id(user_id, relation_id or tension.get("relation_id"))
+
+        # A2.5: defense in depth for any caller: a withheld tension is never sent.
+        if tension.get("id") in self._withheld_ids("tensions"):
+            logger.info("   Tensao retida por retencao de experiencia; sem sintese")
+            return None
 
         # Buscar dados do usuário
         user = self.db.get_user(user_id)
@@ -2211,12 +2244,13 @@ class RuminationEngine:
         # Buscar insights dos últimos 14 dias
         two_weeks_ago = (datetime.now() - timedelta(days=14)).isoformat()
 
+        held_sql, held_params = self._withheld_exclusion("insights")
         cursor.execute(f"""
             SELECT full_message FROM rumination_insights
-            WHERE user_id = ?{relation_clause} AND crystallized_at > ?
+            WHERE user_id = ?{relation_clause}{held_sql} AND crystallized_at > ?
             ORDER BY crystallized_at DESC
             LIMIT 5
-        """, (user_id, *relation_params, two_weeks_ago))
+        """, (user_id, *relation_params, *held_params, two_weeks_ago))
 
         previous = cursor.fetchall()
 
