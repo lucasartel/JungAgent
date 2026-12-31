@@ -75,3 +75,24 @@ def parse_record(raw: Any) -> Optional[dict]:
                 or ref.partition("#")[0] not in ("conversation", "rumination_fragment")):
             return None
     return data
+
+
+def loose_refs(raw: Any) -> list[str]:
+    """Best-effort refs of a record that may be old or incomplete.
+
+    Completeness decides whether an insight is *proven*; it never decides what is
+    *private*. A reader walks these refs too, so that a dream, foreign or
+    uncertain ancestor is still found behind an incomplete record. Anything not
+    well formed is ignored here (the record is incomplete anyway).
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    refs = data.get("refs") if isinstance(data, dict) else None
+    if not isinstance(refs, list):
+        return []
+    return [ref for ref in refs[:MAX_REFS] if isinstance(ref, str) and SOURCE_REF_RE.fullmatch(ref)
+            and ref.partition("#")[0] in ("conversation", "rumination_fragment")]

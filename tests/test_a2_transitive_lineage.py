@@ -267,3 +267,112 @@ def test_hidden_rows_take_no_ordering_slot_budget_or_truncation(env, monkeypatch
     assert [cycle["cycle_id"] for cycle in result["cycles"]] == ["visible-old"]
     assert result["truncated"] is False
     assert result["transformation_chain"].get("retained_phases", {}) == {}
+
+
+# ------------------------- completeness is not opacity (round 3) ------------
+
+def _dream_insights(db, relation, foreign):
+    """Legacy and incomplete insights whose source tension holds a dream fragment."""
+    dreamed = rl.tension(db, relation, [rl.fragment(db, relation), rl.fragment(db, relation, "dream")])
+    ids = rl.tension_fragments(db, dreamed)
+    return {
+        "legacy": rl.insight(db, relation, dreamed, record=None),
+        "garbage": rl.insight(db, relation, dreamed, record="not json"),
+        "living_questions": rl.insight(db, relation, dreamed, living_questions=True),
+        "partial": rl.insight(db, relation, dreamed, record=build_record(
+            tension_id=dreamed, fragment_ids=ids[:1], conversation_ids=[], living_questions_used=False)),
+        "foreign_recorded": rl.insight(db, relation, dreamed, record=json.dumps({
+            "version": 1, "tension_id": dreamed, "complete": False, "untracked": ["x"],
+            "refs": [f"conversation#{foreign}"]})),
+    }
+
+
+def test_incomplete_or_legacy_insight_still_exposes_a_dream_ancestor(env):
+    db, relation, _, foreign, _ = env
+    for name, insight in _dream_insights(db, relation, foreign).items():
+        result = _trace(db, relation, [f"rumination_insight#{insight}"])
+        assert not result.proven and result.private and result.dream, name
+        assert result.reason == lineage.REASON_DREAM, name
+
+
+def test_incomplete_insight_behind_a_foreign_scope_is_private_not_merely_withheld(env):
+    db, relation, _, foreign, _ = env
+    legacy = rl.insight(db, relation, _clean_tension(db, relation), record=json.dumps({
+        "version": 1, "tension_id": 1, "complete": False, "untracked": ["x"],
+        "refs": [f"conversation#{foreign}"]}))
+    result = _trace(db, relation, [f"rumination_insight#{legacy}"])
+    assert not result.proven and result.private and result.reason == lineage.REASON_SCOPE
+    clean_legacy = rl.insight(db, relation, _clean_tension(db, relation), record=None)
+    result = _trace(db, relation, [f"rumination_insight#{clean_legacy}"])
+    assert not result.proven and not result.private and result.reason == lineage.REASON_INSIGHT
+
+
+@pytest.mark.parametrize("status, corrected", [("success", False), ("failed", False),
+                                               ("success", True), ("failed", True)])
+def test_dream_behind_incomplete_insight_is_absent_under_failure_and_correction(
+        env, status, corrected):
+    db, relation, _, foreign, adapter = env
+    insights = _dream_insights(db, relation, foreign)
+    events = {}
+    for number, (name, insight) in enumerate(insights.items()):
+        phase = ("identity", "rumination_intro", "rumination_extro", "will", "will")[number]
+        cycle = "c1" if number < 4 else "c2"
+        events[name] = _event(db, cycle, phase, relation, [f"rumination_insight#{insight}"],
+                              status=status)
+    db.conn.commit()
+    if corrected:
+        for event in events.values():
+            _correct(db, relation, "cycle_phase", event)
+    assert adapter.call("cycle.status")["phases"] == {
+        "identity": NOT_RUN, "rumination_intro": NOT_RUN, "rumination_extro": NOT_RUN, "will": NOT_RUN}
+    result = adapter.call("cycle.retrieve")
+    assert result["cycles"] == [] and result["truncated"] is False
+    assert result["transformation_chain"].get("retained_phases", {}) == {}
+
+
+# ----------------- hidden rows never spend the visible budget (round 3) ------
+
+def test_cycle_retrieve_is_identical_with_and_without_hidden_rows_past_the_real_ceiling(env):
+    db, relation, conversation, foreign, adapter = env
+    own, hidden = [f"conversation#{conversation}"], ["dream#1"]
+    rows = []
+
+    def add(cycle, phase, refs, status="success"):
+        rows.append((cycle, _INSTANCE_A, phase, status, f"summary {cycle} {phase}",
+                     json.dumps(refs), None, relation, "alice", 1))
+
+    for number in range(cycle_retrieve.MAX_SCAN_ROWS * 11):  # far past the real ceiling
+        add(f"hidden-old-{number}", "will", hidden, "failed" if number % 2 else "success")
+    visible_cycles = cycle_retrieve.MAX_SCAN_ROWS // 4 + 20
+    for number in range(visible_cycles):
+        for phase in ("identity", "rumination_intro", "rumination_extro", "will"):
+            add(f"v{number:03d}", phase, own)
+    for number in range(cycle_retrieve.MAX_SCAN_ROWS * 11):
+        add(f"hidden-new-{number}", "identity", [f"conversation#{foreign}"])
+    db.conn.executemany(
+        "INSERT INTO consciousness_loop_phase_results (cycle_id,agent_instance,phase,status,"
+        "output_summary,source_refs,source_empty_reason,source_owner_relation,"
+        "source_owner_participant,source_refs_complete) VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+    # A newer hidden result of one visible phase must still suppress its older result.
+    _event(db, "v100", "will", relation, hidden, status="failed")
+    db.conn.commit()
+    total_hidden = db.conn.execute(
+        "SELECT COUNT(*) FROM consciousness_loop_phase_results WHERE cycle_id LIKE 'hidden-%'"
+    ).fetchone()[0]
+    assert total_hidden > cycle_retrieve.MAX_SCAN_ROWS * 10
+
+    def snapshot():
+        return {limit: adapter.call("cycle.retrieve", {"limit": limit}) for limit in (1, 3, 10)} | {
+            "older": adapter.call("cycle.retrieve", {"cycle_id": "v050", "limit": 10})}
+
+    with_hidden = snapshot()
+    db.conn.execute("DELETE FROM consciousness_loop_phase_results WHERE cycle_id LIKE 'hidden-%'")
+    db.conn.commit()
+    without_hidden = snapshot()
+    assert with_hidden == without_hidden
+    assert with_hidden[10]["cycles"][0]["cycle_id"] == f"v{visible_cycles - 1:03d}"
+    # Past the real ceiling the answer is truncated, with or without hidden rows.
+    assert with_hidden[10]["truncated"] is True
+    suppressed = adapter.call("cycle.retrieve", {"cycle_id": "v100", "limit": 1})["cycles"][0]
+    assert suppressed["cycle_id"] == "v100" and "will" not in suppressed["phases"]
+    assert set(suppressed["phases"]) == {"identity", "rumination_intro", "rumination_extro"}

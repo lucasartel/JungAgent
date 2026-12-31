@@ -21,7 +21,6 @@ from engines.transformation_outcome import (
 DEFAULT_CYCLES = 3
 MAX_CYCLES = 10
 MAX_SCAN_ROWS = 500
-MAX_EXAMINED_ROWS = 5000
 STATE_PHASES = ("identity", "will")
 ELABORATION_PHASES = ("rumination_intro", "rumination_extro")
 _REQUIRED = {"id", "cycle_id", "agent_instance", "phase", "status", "output_summary",
@@ -86,7 +85,10 @@ def _scan(db: Any, phase: Optional[str], *, agent_instance: str, relation_id: st
     The newest owned event of a phase inside a cycle decides, so an older result
     never stands in for a newer hidden one. A hidden (``not_run``) event creates
     no cycle, takes no place in the ordering, spends none of the scan budget and
-    feeds no ``retained_phases``: only a hard work cap bounds how far it is read.
+    feeds no ``retained_phases``. Nothing hidden counts against any ceiling, so
+    the response (items, ``truncated``, ``retained_phases``, older cycles) is the
+    same with or without hidden rows; the scan is bounded by the visible budget
+    and, beyond it, by the caller's own rows only (the query is owner-scoped).
     """
     cursor = db.conn.execute(
         "SELECT id, cycle_id, phase, status, output_summary, source_refs, "
@@ -102,11 +104,8 @@ def _scan(db: Any, phase: Optional[str], *, agent_instance: str, relation_id: st
     )
     grouped: Dict[str, Dict[str, Any]] = {}
     decided: Dict[tuple, bool] = {}
-    examined = counted = 0
+    counted = 0
     for row in cursor:
-        examined += 1
-        if examined > MAX_EXAMINED_ROWS:
-            return grouped, True
         data = dict(row)
         key = (str(data["cycle_id"]), data["phase"])
         if key in decided:

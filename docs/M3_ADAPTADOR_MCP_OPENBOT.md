@@ -133,12 +133,26 @@ rastreio falha fechado, e isso se reflete em `context.retrieve` e nas correçõe
 derivadas.
 
 **Fontes completas do insight.** Cada insight de ruminação grava, na coluna
-aditiva `rumination_insights.synthesis_sources_json` (com guarda de existência),
+aditiva `rumination_insights.synthesis_refs_json` (com guarda de existência),
 todas as fontes usadas na síntese (fragmentos da tensão, conversas recentes) ou
 um marcador explícito de incompletude (por exemplo perguntas vivas ou
 fragmentos não rastreados), sem alterar nenhum prompt de julgamento.
 `WillEngine` e o rastreador conferem esse registro ao reler: insight antigo ou
-incompleto continua retido (`insight_sources_incomplete`).
+incompleto continua retido (`insight_sources_incomplete`), mas completude e
+opacidade são perguntas separadas: o rastreio percorre a tensão original e os
+ramos registrados mesmo de insight legado ou incompleto, de modo que um
+ancestral de sonho, de outra Relation ou de escopo incerto continua tornando a
+fase opaca (`not_run` / omitida), inclusive sob `failed` e `correction_withheld`.
+O expurgo (`erase_relation`) remove o texto do insight e mantém
+`synthesis_refs_json` como metadado de auditoria (somente ids e nomes de
+entradas; o sufixo `_refs_json` o classifica como campo preservado).
+
+Orçamento de varredura de `cycle.retrieve`. Linhas ocultas (privadas, incertas,
+de sonho, de outra Relation, falhas ou corrigidas) não consomem nenhum teto:
+nem o orçamento de linhas visíveis (`MAX_SCAN_ROWS`) nem outro limite de
+exame. Itens, `truncated`, `retained_phases` e ciclos mais antigos são os mesmos
+com ou sem linhas ocultas; um resultado oculto mais recente ainda suprime o
+resultado antigo da mesma fase.
 
 Concorrência do mesmo consumidor (A2). Duas execuções simultâneas do mesmo
 consumidor (`meta` ou `will`) sobre a mesma experiência não podem mais deixar a

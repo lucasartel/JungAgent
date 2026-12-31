@@ -23,7 +23,7 @@ import sqlite3
 from typing import Any, Iterable, Optional
 
 from core.db.cognitive_provenance import SOURCE_REF_RE
-from engines.insight_sources import COLUMN as INSIGHT_SOURCES_COLUMN, parse_record
+from engines.insight_sources import COLUMN as INSIGHT_SOURCES_COLUMN, loose_refs, parse_record
 
 logger = logging.getLogger(__name__)
 
@@ -229,23 +229,36 @@ class _Trace:
             + " FROM rumination_insights WHERE id=?", (insight_id,)).fetchone()
         if row is None:
             return self.fail(REASON_UNKNOWN)
-        if not self.in_scope(row, "agent_instance", "relation_id"):
+        owned = self.in_scope(row, "agent_instance", "relation_id")
+        if not owned and self.private:
             return False
-        if row["source_tension_id"] is None:
-            return self.fail(REASON_UNPROVEN)
-        record = parse_record(row[INSIGHT_SOURCES_COLUMN]) if INSIGHT_SOURCES_COLUMN in extra else None
-        if record is None or record["tension_id"] != row["source_tension_id"]:
-            # Old insight or an input without a verifiable anchor: retained.
-            return self.fail(REASON_INSIGHT)
-        tension_ids = [row["source_tension_id"]]
+        # Completeness and privacy are separate questions: an old or incomplete
+        # insight is never proven, but it is still walked so that a dream, foreign
+        # or uncertain ancestor behind it keeps it opaque (``private``).
+        raw = row[INSIGHT_SOURCES_COLUMN] if INSIGHT_SOURCES_COLUMN in extra else None
+        record = parse_record(raw)
+        source = row["source_tension_id"]
+        complete = record is not None and source is not None and record["tension_id"] == source
+        tension_ids = [] if source is None else [source]
         if "connected_tension_ids" in extra and row["connected_tension_ids"]:
             linked = _fragment_ids(row["connected_tension_ids"])
             if linked is None:
-                return self.fail(REASON_UNREADABLE)
-            tension_ids.extend(sorted(linked))
+                complete = False
+                self.fail(REASON_UNREADABLE)
+            else:
+                tension_ids.extend(sorted(linked))
         results = [self.tension(t, depth + 1) for t in tension_ids]
-        results.extend(self.node(ref, depth + 1) for ref in record["refs"])
-        if not self.recorded_covers_tension(row["source_tension_id"], set(record["refs"])):
+        recorded = record["refs"] if record is not None else loose_refs(raw)
+        results.extend(self.node(ref, depth + 1) for ref in recorded)
+        if complete and not self.recorded_covers_tension(source, set(record["refs"])):
+            complete = False
+        if source is None:
+            self.fail(REASON_UNPROVEN)
+            complete = False
+        if not owned:
+            results.append(False)  # ownership unproven: walked only to find private ancestors
+        if not complete:
+            # Old insight or an input without a verifiable anchor: retained.
             results.append(self.fail(REASON_INSIGHT))
         return self.combine(results)
 
