@@ -419,14 +419,15 @@ class InteriorityMCPAdapter:
                 if name in PAGED_READ_TOOLS:
                     # A history scan takes the database lock one short page at a
                     # time (never across the whole walk). Admission is checked
-                    # before it and again after it, in one guarded section:
-                    # a result is never served after a concurrent revocation.
+                    # before it and again by the tool itself in its final
+                    # guarded section (``confirm``), together with the proof
+                    # that every returned result is still current: nothing is
+                    # served after a concurrent revocation or correction.
                     identity = self._admit_read_only(args)
                     safe_args = {k: v for k, v in args.items()
                                  if k not in ("agent_instance", "participant_user_id", "relation_id")}
-                    result = self.tools[name](**identity.claims(), **safe_args)
-                    self._admit_read_only(args)
-                    return result
+                    return self.tools[name](**identity.claims(), **safe_args,
+                                            confirm=lambda: self._admit_read_only(args))
                 # Keep credential, consent, corrections and source checks in
                 # one guarded read to avoid serving after concurrent revocation.
                 with db_lock(self.db):
@@ -509,12 +510,13 @@ class InteriorityMCPAdapter:
 
     def _cycle_retrieve(self, *, agent_instance: str, relation_id: str,
                         participant_user_id: str, phase: Optional[str] = None,
-                        cycle_id: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+                        cycle_id: Optional[str] = None, limit: Optional[int] = None,
+                        confirm: Any = None) -> Dict[str, Any]:
         from engines.cycle_retrieve import cycle_retrieve
         return cycle_retrieve(self.db, agent_instance=agent_instance,
                               relation_id=relation_id,
                               participant_user_id=participant_user_id,
-                              phase=phase, cycle_id=cycle_id, limit=limit)
+                              phase=phase, cycle_id=cycle_id, limit=limit, confirm=confirm)
 
     def _will_state(self, *, agent_instance: str, relation_id: str,
                     participant_user_id: str, limit: Optional[int] = None) -> Dict[str, Any]:

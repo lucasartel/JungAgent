@@ -121,21 +121,23 @@ def _plan(db, sql, params):
     return " | ".join(str(row[3]) for row in db.conn.execute("EXPLAIN QUERY PLAN " + sql, params))
 
 
-def test_owner_reads_use_the_owner_index_without_a_temporary_sort(env):
+def test_owner_reads_use_the_owner_indexes_without_a_temporary_sort(env):
     db, relation, *_ = env
     names = {row[1] for row in db.conn.execute(
         "PRAGMA index_list(consciousness_loop_phase_results)")}
-    assert "idx_phase_results_owner_id" in names
+    assert {"idx_phase_results_owner_id", "idx_phase_results_owner_phase_id"} <= names
     owner = (_INSTANCE_A, relation, "alice")
     plans = {
-        "status": _plan(db, cycle_status.OWNER_ROWS_SQL, owner),
-        "retrieve": _plan(db, cycle_retrieve.page_query(None),
-                          owner + (10 ** 9,) + tuple(cycle_retrieve.PHASES) + (100,)),
-        "retrieve_phase": _plan(db, cycle_retrieve.page_query("will"),
-                                owner + (10 ** 9,) + tuple(cycle_retrieve.PHASES) + ("will", 100)),
+        "status": (_plan(db, cycle_status.PHASE_ROW_SQL, owner + ("will",)),
+                   "idx_phase_results_owner_phase_id"),
+        "retrieve": (_plan(db, cycle_retrieve.page_query(None), owner + (10 ** 9, 100)),
+                     "idx_phase_results_owner_id"),
+        "retrieve_phase": (_plan(db, cycle_retrieve.page_query("will"),
+                                 owner + ("will", 10 ** 9, 100)),
+                           "idx_phase_results_owner_phase_id"),
     }
-    for name, plan in plans.items():
-        assert "idx_phase_results_owner_id" in plan, (name, plan)
+    for name, (plan, index) in plans.items():
+        assert index in plan, (name, plan)
         assert "TEMP B-TREE" not in plan.upper(), (name, plan)
 
 

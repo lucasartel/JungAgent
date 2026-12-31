@@ -38,13 +38,14 @@ _PHASE_STATUSES = frozenset({"success", "partial_success", "completed", "satisfi
 logger = logging.getLogger(__name__)
 
 
-# Served by idx_phase_results_owner_id: newest first, no temporary sort.
-OWNER_ROWS_SQL = (
+# One indexed lookup per phase (idx_phase_results_owner_phase_id): the newest owned
+# event decides, whatever the size of the history or the phases that never ran.
+PHASE_ROW_SQL = (
     "SELECT id, phase, status, source_refs, source_empty_reason, source_refs_complete, "
     "source_privacy_uncertain "
     "FROM consciousness_loop_phase_results WHERE agent_instance=? "
-    "AND source_owner_relation=? AND source_owner_participant=? "
-    "AND phase != 'dream' ORDER BY id DESC"
+    "AND source_owner_relation=? AND source_owner_participant=? AND phase=? "
+    "ORDER BY id DESC LIMIT 1"
 )
 
 
@@ -61,17 +62,15 @@ def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
                     "source_refs_complete", "source_privacy_uncertain"}
         if not required.issubset(columns):
             return {"phases": phases}
-        rows = db.conn.execute(
-            OWNER_ROWS_SQL, (agent_instance, relation_id, participant_user_id))
-        visited = set()
-        for row in rows:
-            data = dict(row)
-            phase = data["phase"]
-            if phase not in phases or phase in visited:
+        for phase in _PHASES:
+            row = db.conn.execute(
+                PHASE_ROW_SQL,
+                (agent_instance, relation_id, participant_user_id, phase)).fetchone()
+            if row is None:
                 continue
             # The newest event owned by this Relation decides; an older one
             # must never stand in for it, whatever its state.
-            visited.add(phase)
+            data = dict(row)
             try:
                 refs = json.loads(data["source_refs"]) if data["source_refs"] is not None else None
             except (TypeError, ValueError):
@@ -79,8 +78,6 @@ def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
             phases[phase] = _classify(db, data, refs, agent_instance=agent_instance,
                                       relation_id=relation_id,
                                       participant_user_id=participant_user_id)
-            if len(visited) == len(phases):
-                break  # every phase is decided: never walk the rest of the history
     return {"phases": phases}
 
 

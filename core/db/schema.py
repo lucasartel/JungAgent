@@ -1040,6 +1040,11 @@ class SchemaDatabaseMixin:
             "consciousness_loop_phase_results"
             "(agent_instance, source_owner_relation, source_owner_participant, id DESC)"
         )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_phase_results_owner_phase_id ON "
+            "consciousness_loop_phase_results"
+            "(agent_instance, source_owner_relation, source_owner_participant, phase, id DESC)"
+        )
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS consciousness_loop_artifacts (

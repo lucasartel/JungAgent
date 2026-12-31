@@ -160,16 +160,26 @@ exame. Itens, `truncated`, `retained_phases` e ciclos mais antigos são os mesmo
 com ou sem linhas ocultas; um resultado oculto mais recente ainda suprime o
 resultado antigo da mesma fase.
 
-Leitura limitada sob a guarda do banco. Um índice aditivo
+Leitura limitada sob a guarda do banco. Dois índices aditivos
 (`idx_phase_results_owner_id` sobre `agent_instance`, `source_owner_relation`,
-`source_owner_participant`, `id DESC`, criado com `IF NOT EXISTS` depois das
-colunas de dono) serve `cycle.status` e `cycle.retrieve` sem ordenação
-temporária (`EXPLAIN QUERY PLAN` sem `USE TEMP B-TREE`). `cycle.retrieve` lê
-em páginas pequenas por chave (`id < último`, `PAGE_ROWS`), segura a guarda do
-banco por uma página de cada vez e a solta entre páginas, guardando apenas uma
-chave `(cycle_id, fase)` por evento decidido; a admissão da credencial é
-conferida antes e depois da varredura, então nada é servido após uma revogação
-concorrente. `cycle.status` para ao decidir as quatro fases.
+`source_owner_participant`, `id DESC`, e `idx_phase_results_owner_phase_id`, que
+inclui `phase` antes de `id DESC`; ambos com `IF NOT EXISTS`, depois das colunas
+de dono) servem as consultas sem ordenação temporária (`EXPLAIN QUERY PLAN` sem
+`USE TEMP B-TREE`). `cycle.status` faz exatamente um lookup indexado `LIMIT 1`
+por fase Core: o evento mais recente do titular decide, e o custo não depende do
+tamanho do histórico nem de fases que nunca rodaram. `cycle.retrieve` lê em
+páginas por chave (`id < último`, `PAGE_ROWS` = 100) direto do índice, com
+`phase=?` quando há filtro e sem nenhum outro filtro fora do índice (fases
+aposentadas e linhas sem ciclo são descartadas em Python dentro da página): cada
+aquisição da guarda examina no máximo uma página e a guarda é solta entre
+páginas. Mantém uma chave `(cycle_id, fase)` por evento decidido. Antes de
+responder, uma seção final sob a guarda confirma que a resposta continua atual:
+nenhuma linha do titular mais nova que a varredura e cada evento devolvido
+reclassificado com o mesmo resultado (correções pendentes ou retratadas
+incluídas); se algo mudou, a leitura recomeça (até 3 vezes, depois uma única
+seção consistente). A conferência de admissão da credencial (`confirm`) roda
+nessa mesma seção, então nada é entregue após revogação, correção ou novo
+resultado concorrente.
 
 Concorrência do mesmo consumidor (A2). Duas execuções simultâneas do mesmo
 consumidor (`meta` ou `will`) sobre a mesma experiência não podem mais deixar a
