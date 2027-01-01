@@ -163,11 +163,12 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
         f"SELECT * FROM {table} WHERE agent_instance=? AND origin_relation_id=? "
         f"AND origin_participant_user_id=? AND {where} ORDER BY {order} LIMIT ?",
         (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
-         MAX_SCAN_ROWS)).fetchall()
+         MAX_SCAN_ROWS + 1)).fetchall()
+    has_more = len(rows) > MAX_SCAN_ROWS
     items: List[Dict[str, Any]] = []
     retained = 0
     truncated = False
-    for row in rows:
+    for row in rows[:MAX_SCAN_ROWS]:
         verdict, refs = _verdict(db, section, row, scope)
         if verdict == "retained":
             retained += 1
@@ -176,6 +177,8 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
                 truncated = True
                 break
             items.append(_item(section, row, refs))
+    if has_more:
+        truncated = True
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "truncated": truncated}

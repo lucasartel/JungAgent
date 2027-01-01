@@ -302,15 +302,43 @@ _ERASE_FIELDS: Dict[str, list] = {
         "decision",
         "reason",
     ],
-    # I1: o texto que `identity.read` serve. Estas tabelas carregam a Relation
-    # em `origin_relation_id`; sem o mapa o expurgo as deixava intactas.
-    "agent_identity_core": ["content", "emerged_in_relation_to"],
-    "agent_possible_selves": ["description", "strategies"],
+    # I1: tabelas de identidade carimbadas por origin_relation_id. As colunas
+    # REAL NOT NULL com CHECK (0.0..1.0) — certainty, tension_level e vividness
+    # — nao aceitam '' nem NULL e ficam fora do mapa textual.
+    "agent_identity_core": [
+        "content",
+        "stability_score",
+        "supporting_conversation_ids",
+        "emerged_in_relation_to",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
+    ],
     "agent_identity_contradictions": [
         "pole_a",
         "pole_b",
+        "salience",
+        "self_confidence",
         "external_feedback",
         "integration_attempts",
+        "supporting_conversation_ids",
+        "fed_to_rumination",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
+    ],
+    "agent_possible_selves": [
+        "description",
+        "likelihood",
+        "discrepancy",
+        "motivational_impact",
+        "emotional_valence",
+        "conflicts_with",
+        "aligns_with",
+        "strategies",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
     ],
     "archetype_conflicts": [
         "archetype1",

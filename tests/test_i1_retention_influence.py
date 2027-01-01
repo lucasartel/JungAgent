@@ -204,8 +204,59 @@ def test_erase_relation_leaves_nothing_to_read_and_verifies_clean(world):
     _derived(world)
     world.chain("OWN")
     world.core("OWN_CORE")
+    world.contradiction("OWN_POLE_A", "OWN_POLE_B")
+    world.db.conn.execute(
+        "UPDATE agent_identity_core SET supporting_conversation_ids='[1]', "
+        "emerged_in_relation_to='alice_note', provenance_json='{\"src\":\"alice\"}' "
+        "WHERE origin_relation_id=?", (world.relation,))
+    world.db.conn.execute(
+        "UPDATE agent_identity_contradictions SET external_feedback='fb', "
+        "integration_attempts='try', supporting_conversation_ids='[1]', "
+        "fed_to_rumination=1, provenance_json='{\"src\":\"alice\"}' "
+        "WHERE origin_relation_id=?", (world.relation,))
+    world.db.conn.execute(
+        "UPDATE agent_possible_selves SET motivational_impact='approach', "
+        "emotional_valence='positive', conflicts_with='[1]', aligns_with='[2]', "
+        "strategies='[{\"s\":\"x\"}]', provenance_json='{\"src\":\"alice\"}' "
+        "WHERE origin_relation_id=?", (world.relation,))
+    world.db.conn.commit()
+    before = verify_relation_erase(world.db.conn, world.relation)
+    assert {"agent_identity_core", "agent_identity_contradictions",
+            "agent_possible_selves"} <= set(before)
     erase_relation(world.db.conn, world.relation)
     assert verify_relation_erase(world.db.conn, world.relation) == {}
+    # Verify persisted rows directly (not only through read guards).
+    for row in world.db.conn.execute(
+        "SELECT content, stability_score, supporting_conversation_ids, emerged_in_relation_to, "
+        "source_refs_json, provenance_json, origin_participant_user_id "
+        "FROM agent_identity_core WHERE origin_relation_id=?", (world.relation,)
+    ).fetchall():
+        assert row["content"] == "" and row["source_refs_json"] == "" and row["provenance_json"] == ""
+        assert row["stability_score"] is None and row["supporting_conversation_ids"] is None
+        assert row["emerged_in_relation_to"] is None and row["origin_participant_user_id"] is None
+    for row in world.db.conn.execute(
+        "SELECT pole_a, pole_b, salience, self_confidence, external_feedback, "
+        "integration_attempts, supporting_conversation_ids, fed_to_rumination, "
+        "source_refs_json, provenance_json, origin_participant_user_id "
+        "FROM agent_identity_contradictions WHERE origin_relation_id=?", (world.relation,)
+    ).fetchall():
+        assert row["pole_a"] == "" and row["pole_b"] == ""
+        assert row["source_refs_json"] == "" and row["provenance_json"] == ""
+        assert row["salience"] is None and row["self_confidence"] is None
+        assert row["external_feedback"] is None and row["integration_attempts"] is None
+        assert row["supporting_conversation_ids"] is None and row["fed_to_rumination"] is None
+        assert row["origin_participant_user_id"] is None
+    for row in world.db.conn.execute(
+        "SELECT description, likelihood, discrepancy, motivational_impact, emotional_valence, "
+        "conflicts_with, aligns_with, strategies, source_refs_json, provenance_json, "
+        "origin_participant_user_id FROM agent_possible_selves WHERE origin_relation_id=?",
+        (world.relation,),
+    ).fetchall():
+        assert row["description"] == "" and row["source_refs_json"] == "" and row["provenance_json"] == ""
+        assert row["likelihood"] is None and row["discrepancy"] is None
+        assert row["motivational_impact"] is None and row["emotional_valence"] is None
+        assert row["conflicts_with"] is None and row["aligns_with"] is None
+        assert row["strategies"] is None and row["origin_participant_user_id"] is None
     scope = {"agent_instance": _INSTANCE_A, "relation_id": world.relation,
              "participant_user_id": "alice"}
     assert "OWN_" not in blob(rumination_query(world.db, **scope))
@@ -220,10 +271,28 @@ def test_erase_relation_leaves_nothing_to_read_and_verifies_clean(world):
 def test_erasing_one_relation_does_not_touch_the_other(world):
     world.chain("ALICE")
     world.chain("CAROL", relation=world.rel_carol, conversation=world.conv_carol, user="carol")
+    world.core("ALICE_CORE")
+    world.core("CAROL_CORE", relation=world.rel_carol, user="carol",
+               refs=[f"conversation#{world.conv_carol}"])
+    world.possible_self("ALICE_SELF")
+    world.possible_self("CAROL_SELF", relation=world.rel_carol, user="carol",
+                        refs=[f"conversation#{world.conv_carol}"])
+    world.contradiction("ALICE_PA", "ALICE_PB")
+    world.contradiction("CAROL_PA", "CAROL_PB", relation=world.rel_carol, user="carol",
+                        refs=[f"conversation#{world.conv_carol}"])
     erase_relation(world.db.conn, world.relation)
     carol, claims = world.other_adapter("carol", world.rel_carol)
     out = carol.call("rumination.query", dict(claims))
     assert "CAROL_" in blob(out) and "ALICE" not in blob(out)
+    ident = carol.call("identity.read", dict(claims))
+    assert "CAROL_CORE" in blob(ident) and "CAROL_SELF" in blob(ident) and "CAROL_PA" in blob(ident)
+    assert "ALICE" not in blob(ident)
+    assert world.db.conn.execute(
+        "SELECT content FROM agent_identity_core WHERE origin_relation_id=?", (world.relation,)
+    ).fetchone()[0] == ""
+    assert world.db.conn.execute(
+        "SELECT content FROM agent_identity_core WHERE origin_relation_id=?", (world.rel_carol,)
+    ).fetchone()[0] == "CAROL_CORE"
 
 
 def test_malformed_ids_in_rows_fail_closed_per_record(world):
