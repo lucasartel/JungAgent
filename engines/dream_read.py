@@ -288,12 +288,18 @@ def verified_latest_pending_dream(
     relation_id: Optional[str],
     participant_user_id: Optional[str],
     require_switch: bool = True,
+    is_eligible: Optional[Callable[[], bool]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Newest pending dream insight owned by the caller with verified source lineage.
 
     Unlike ``get_latest_dream_insight``, this never reads global/aggregate/NULL
     dreams, never mutates rows to ``faded``, and enforces the exact ownership and
     source-lineage check of ``dream.query``.
+
+    Acquires ``db_lock`` per batch and releases it between batches so long scans
+    never block other operations across batches. When ``is_eligible`` is passed,
+    it is revalidated under the lock at the start of every batch alongside the
+    switch and erasure checks.
     """
     if not (agent_instance and relation_id and participant_user_id):
         return None
@@ -309,6 +315,8 @@ def verified_latest_pending_dream(
             if require_switch and not dream_reading_enabled(db, agent_instance):
                 return None
             if relation_erased(db, relation_id):
+                return None
+            if is_eligible is not None and not is_eligible():
                 return None
             if not _PENDING_COLUMNS <= _table_columns(db, "agent_dreams"):
                 return None

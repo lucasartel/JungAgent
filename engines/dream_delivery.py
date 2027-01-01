@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from core.db.db_lock import db_lock, db_write
+from core.db.db_lock import db_write
 from core.db.dream_gate import OWNERSHIP_CLASSES, relation_erased
 from core.db.relations import require_eligible_relation
 from engines.dream_read import verified_latest_pending_dream, verify_owned_pending_dream
@@ -38,16 +38,17 @@ def pending_dream(db: Any, *, instance: str, relation: str, participant: str,
     """The newest recent pending dream of THIS Relation that is verified, or ``None``.
 
     The returned mapping is the single source of the delivery: text, id, the
-    ``dream#id`` origin and the digest all come from it.
+    ``dream#id`` origin and the digest all come from it. ``db_lock`` is acquired
+    per batch inside ``verified_latest_pending_dream`` and released between
+    batches while eligibility, erasure and the switch are revalidated on every
+    batch.
     """
     if not (instance and relation and participant):
         return None
-    with db_lock(db):
-        if not eligible(db, relation):
-            return None
-        return verified_latest_pending_dream(
-            db, agent_instance=instance, relation_id=relation,
-            participant_user_id=str(participant), require_switch=require_switch)
+    return verified_latest_pending_dream(
+        db, agent_instance=instance, relation_id=relation,
+        participant_user_id=str(participant), require_switch=require_switch,
+        is_eligible=lambda: eligible(db, relation))
 
 
 def consume(db: Any, dream_id: Any, *, instance: str, relation: str,
