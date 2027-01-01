@@ -11,8 +11,9 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 `elaboration.elaborate`, `context.retrieve`, `correction.apply`,
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention`, `cycle.record_result`, `cycle.status`,
-`cycle.retrieve`, `will.state`, `will.outbox.poll` e `will.outbox.ack`
-(21 ferramentas; as 19 anteriores permanecem compatíveis).
+`cycle.retrieve`, `will.state`, `identity.read`, `rumination.query`,
+`will.outbox.poll` e `will.outbox.ack` (23 ferramentas; as 21 anteriores
+permanecem compatíveis).
 
 `cycle.status` consulta somente eventos cuja titularidade é comprovada pela
 credencial do transporte. Uma chamada autorizada não grava no banco; recusas
@@ -318,6 +319,186 @@ voz ausente para que o texto cortado não seja persistido. Uma retentativa que
 gere vozes faltantes registra apenas o uso novo daquela chamada.
 `initialize`, `tools/list`, `tools/call` e `ping` usam framing de uma mensagem
 JSON por linha. Não há dependência MCP externa.
+
+## Identidade e ruminação (Corte I1)
+
+`identity.read` e `rumination.query` são somente leitura, como `cycle.status`:
+uma chamada autorizada não grava no banco nem em `interiority_mcp_events`, não
+chama modelo e funciona igual com `proactivity_enabled` falso ou verdadeiro.
+O sonho (`dream#`) continua atrás do portão M5; ele só entra no corte I2, com
+adesão explícita por instância.
+
+Tudo o que as duas ferramentas devolvem é **elaboração reflexiva da identidade
+emulada**: dado a ponderar, nunca fato externo e nunca instrução
+(`is_instruction=false`, `authorizes_action=false`, `epistemic_status`,
+`label`). Cada item traz `ref` (`tipo#id`) e `source_refs` verificáveis.
+
+**`identity.read`** (`limit`; padrão 5 itens por seção, máximo 20). Seções
+`core` (traços, valores, fronteiras, continuidade e papel vigentes),
+`possible_selves`, `contradictions` (não resolvidas ou em integração) e
+`meta_reading`. Cada seção responde `empty`, `retained` (existe material da
+própria Relation retido por correção `pending`/`retracted`, só contado em
+`correction_withheld`) ou `available`; `meta_reading` responde `absent` ou
+`available`, e `withheld` (`correction_withheld`) só quando uma correção
+`pending`/`retracted` da própria Relation o retém. Metaleitura sem linhagem
+comprovada é `absent`, igual a "não existe": o estado nunca revela que há uma
+leitura que não pôde ser verificada.
+Só linhas carimbadas com a instância, a Relation e o participante do chamador
+(`origin_relation_id`, `origin_participant_user_id`) e cujas fontes
+(`source_refs_json`) chegam a raízes verificadas são servidas; linhas globais,
+agregadas, de outra Relation/instância, sem fontes, com ancestral `dream#` ou
+de origem não comprovada ficam ausentes, sem contagem. Contradições copiadas
+das tensões pela ponte de identidade (`rumination_fragment#<id da tensão>`) só
+valem se a tensão é da mesma Relation e os polos coincidem; a fonte é
+exposta como `rumination_tension#id`. A metaleitura tem linhagem própria
+(`engines/identity_meta_lineage.py`): o `identity.read` rastreia as derivadas de
+ruminação, as dependências (`meta_consciousness#`/`will_state#`), o livro de
+assimilação e as fontes do estado de vontade até conversas ou experiências
+admitidas da Relation, com limite de profundidade e de nós. Ancestral de sonho
+(`dream#`, `has_dream`, `untracked_inputs` com sonho), dependência não provada,
+linha de outra Relation/instância/participante ou dado ilegível dão
+`{"state":"absent"}`. A fase `identity` limpa do ciclo **não** substitui a prova própria: a
+leitura precisa registrar ao menos um ancestral seu (livro de assimilação,
+derivadas lidas, `source_lineage.source_refs`, `source_refs` ou dependências) e
+todos precisam ser provados; `source_lineage` com `untracked_inputs` não vazio,
+`source_refs_complete` falso ou ilegível, ou leitura sem nenhum ancestral
+registrado, é `absent`. Toda entrada que a leitura declara consumir (contador `*_count`
+positivo, flag `has_*` além de sonho/vontade, bloco de entrada como resultados de
+loop, artes ou conversas) exige `source_lineage` completa (`source_refs_complete`
+verdadeiro, sem `untracked_inputs`, refs provadas); prova parcial (um insight, um
+estado de vontade) não garante o resto. `rumination_count` só se cobre quando as
+derivadas lidas registram todos os insights; `has_will` exige a dependência do
+estado de vontade. Só com linhagem limpa o texto sai, e ainda exige a fase
+`identity` do mesmo ciclo `available` em `cycle.status`. Se a leitura mais
+recente é oculta, inválida, de sonho ou sem prova, ela não esconde uma anterior
+válida: as leituras são percorridas da mais nova para a mais antiga, por chave
+(`id`), em lotes curtos com o banco liberado entre eles e **sem teto** de leituras
+ocultas (centenas à frente não escondem a válida); serve a primeira que passa na
+linhagem e na retenção, sem qualquer sinal da oculta, e a escolhida é revalidada
+sob trava antes de sair. Sonho declarado é recusado **antes** de qualquer
+alegação de completude: `dream_count`/`dreams_count` positivo, `has_dream`
+verdadeiro, bloco `dream`/`dreams` não vazio ou fase de sonho em `loop_results`
+tornam a leitura `absent` mesmo com `source_lineage` completa citando só uma
+conversa. Os metadados finais também são reprovados na seção final sob trava: `truncated`
+só sai se a linha visível que não coube (a testemunha) continua servível, e
+`correction_withheld`/`meta_reading=withheld` só saem se as linhas e leituras que
+os sustentam ainda existem e continuam retidas; caso contrário a leitura recomeça
+(`MAX_ATTEMPTS`=3, depois `IdentityReadContended`), podendo virar `empty`/`absent`.
+As evidências internas nunca são servidas. `withheld`
+(`correction_withheld`) só aparece quando a linhagem é comprovável e existe
+correção `pending`/`retracted` real da própria Relation; correção de outra
+Relation nunca retém esta leitura. Sonho só entra no I2.
+
+**`rumination.query`** (`kinds` entre `fragments`, `tensions`, `insights`;
+`limit` por tipo, padrão 5, máximo 20; `cursor`). Paginação por chave
+(`id` decrescente) com cursor opaco: `next_cursor` deve ser reenviado com os
+mesmos `kinds`; um cursor malformado, de outra lista de tipos ou de versão
+diferente é recusado (`invalid_arguments`) e `next_cursor` é `null` quando tudo
+foi percorrido. O cursor é atrelado ao escopo autenticado
+`(agent_instance, relation_id, participante)`: o de outra Relation ou instância
+é recusado. Posição fora de `0..2**63-1`, negativa, não inteira ou profunda
+demais também vira `invalid_arguments` (nunca `OverflowError`). Cada página
+varre o banco em lotes até encher a página e achar a próxima linha visível;
+a consulta SQL já descarta o que estruturalmente nunca seria servido
+(`engines/rumination_scan_filter.py`): linha em branco, fragmento de sonho, sem
+origem, de tipo de origem não suportado, de conversa inexistente ou de outro
+participante, de experiência inexistente na instância e Relation; tensão sem
+nenhum fragmento; insight sem tensão de origem. Essas linhas não consomem o
+teto de varredura, então dezenas de milhares delas à frente não escondem um
+fragmento válido (índices aditivos `idx_rumination_*_scope`, criados na
+inicialização). Linhas ocultas pela linhagem nunca contam para a página. O teto
+defensivo de varredura (20000 linhas visíveis ou retidas por tipo; linhas ocultas
+não o consomem e o banco é liberado entre lotes) encerra a página **sem** `next_cursor`.
+Pelo caminho MCP, `rumination.query` libera `db_lock` de fato entre lotes e, numa seção
+final sob a guarda antes de responder, revalida admissão (`confirm`: credencial,
+consentimento e instância), expurgo da Relation, itens devolvidos, contagens retidas e
+a sonda de continuação do cursor; se algo mudou, reinicia até 3 vezes e, sob contenção
+contínua, falha fechada com `RuminationReadContended` (`operation_failed` no transporte),
+como `cycle.retrieve`. O cursor só existe quando a página
+tem itens servidos e ainda há ao menos outra linha visível; ele aponta apenas para o
+último item **visível** devolvido, nunca para linha oculta, e nunca aparece em
+página vazia (`state=empty` ⇒ `next_cursor=null`). Não há contagem, `has_more` nem
+`truncated` de item oculto. Em `identity.read`, `truncated`
+só vale quando uma linha **visível** não coube no `limit`. Ids persistidos fora
+de `1..2**63-1` (ou com mais de 19 dígitos) falham fechado por registro, sem
+`OverflowError`: só o registro inválido fica ausente. Escopo estrito
+por `(agent_instance, relation_id)`; cada item só é servido se
+`core/db/phase_source_lineage.py` prova a linhagem até conversas ou
+experiências admitidas da Relation (`trace_rumination_tension` cobre
+tensões). Itens com ancestral `dream#`, escopo alheio ou indeterminado e
+ancestrais sem prova ficam ausentes e não são contados; derivados de
+experiência corrigida, retratada ou em correção pendente
+(`rumination_experience_retention`) são retidos e só entram em
+`correction_withheld` do próprio tipo.
+
+**Influência no contexto.** `context.retrieve` e `conversation.compose`
+recebem um recorte determinístico e limitado (no máximo 8 sinais: 2 insights,
+1 tensão, 2 crenças centrais, 1 contradição, 1 self possível e 1 fragmento,
+nessa ordem; texto cortado em 300 caracteres no contexto e 240 no bloco) do que
+as duas ferramentas já provaram legível. Os sinais vivem num bloco próprio,
+`reflective_context` (`label`, `block`, `items` com `identity_signal`/
+`rumination_signal`, `budget`, `is_instruction=false`), **fora de `items`**:
+não reservam vagas e não encolhem o recorte padrão de perguntas e experiências
+(`limit` padrão, `truncated`, `focus` seguem como antes do I1). `focus` filtra
+os sinais por texto. O bloco é recalculado a cada chamada, inclusive no replay
+idempotente, e nunca gravado em `package_json`. Sem Relation elegível
+(consentimento revogado) o recorte sai vazio.
+
+**Retenção e elegibilidade em `conversation.compose`** (composição nova e
+replay seguem a mesma regra; `engines/interiority_compose_retention.py`).
+1. Elegibilidade antes de qualquer efeito: consentimento revogado ou Relation
+   expurgada recusa com `relation_not_eligible` antes de chamar o provedor e de
+   gravar qualquer linha de composição (só as trilhas de auditoria do MCP
+   registram a recusa). A elegibilidade é validada de novo **dentro da
+   gravação** do pacote: se o consentimento foi revogado (ou a Relation
+   expurgada) durante a geração, o pacote nunca é gravado como `completed`, a
+   chave reservada é liberada como `failed`, nenhum sonho é consumido e a
+   chamada recusa com `relation_not_eligible`.
+2. Os bloqueios são estritamente da Relation do chamador
+   (`blocked_records` com `origin_relation_id`): correção de outra Relation da
+   mesma instância ou do mesmo participante nunca afeta esta.
+3. Com algum bloqueio vigente (correção pendente ou retratação), tanto a
+   composição nova quanto o replay esvaziam o pacote derivado
+   (`identity_block`, `memory_dossier`, `thesis`, `antithesis`, `dream_id`,
+   `dream_delivered`), zeram os `sizes` correspondentes e devolvem
+   `retention_withheld=true` com o aviso `retention_withheld`. Reconciliação que
+   encerra o bloqueio volta a servir o pacote guardado. A regra é conservadora:
+   não prova qual bloco descende do item corrigido. A impressão `_retention` de
+   versões anteriores é ignorada e removida da resposta.
+
+**Leituras HTTP sem escrita.** O servidor prepara esquema, índices e backfill
+uma única vez na inicialização (`engines/interiority_storage.py`,
+`core/db/schema_ready.py`); depois disso nenhuma requisição `/mcp` executa DDL,
+backfill ou `INSERT`/`UPDATE`. `identity.read`, `rumination.query`,
+`cycle.status` e `cycle.retrieve` rodam sob `PRAGMA query_only=ON` sem alterar
+`total_changes`, mesmo com o índice pendente (`tests/test_i1_audit_fixes.py`).
+Hospedeiros sem a marca (stdio, laço, testes) mantêm o preparo sob demanda.
+
+**`out_of_personal_scope` em `context.retrieve`.** Continua contando linhas do
+mesmo participante em outras Relations **da mesma instância** (contrato M1/M3,
+para não afirmar ausência falsa). Linha histórica sem carimbo de instância só
+entra se a Relation que ela cita pertence à instância autenticada; Relation de
+outra instância nunca é contada.
+
+**Expurgo.** `erase_relation` redige o texto no lugar e mantém ids e fontes:
+por isso uma linha cujo texto ficou vazio nunca é servida, e uma Relation com
+evento `erase_relation` em `relation_erase_events` responde sempre vazia nas
+duas ferramentas e no contexto. O mapa do expurgo (`core/db/erase.py`) cobre
+agora `agent_identity_core`, `agent_possible_selves`,
+`agent_identity_contradictions` e `agent_relational_identity` (alimenta o
+contexto de identidade); `verify_relation_erase` as confere e testes reais
+provam que nenhum texto da Relation resta no SQLite depois do expurgo. Três
+tabelas de identidade (`agent_narrative_chapters`,
+`agent_self_knowledge_meta`, `agent_agency_memory`) não são expostas por
+`identity.read` e seguem fora do mapa: pendência registrada.
+
+**Sonho no `conversation.compose` (contrato legado, fora do I1).** O pacote do
+compose para o admin ainda pode devolver `dream_id` e marcar o sonho como
+entregue (`engines/conversation_compose.py`, `_compose_stored` no adaptador;
+contrato fixado por `tests/test_conversation_compose.py`, p. ex.
+`test_admin_pending_dream_repeats_across_new_compose_keys_before_fix`). É um
+contrato deliberado de outro corte, anterior ao I1, e o I1 não o altera.
+Fechá-lo é decisão de Lucas (portão M5); as ferramentas I1 nunca servem sonho.
 
 ## Capacidades e observabilidade
 

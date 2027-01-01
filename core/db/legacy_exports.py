@@ -172,6 +172,7 @@ def count_out_of_personal_scope(
     relation_id: Optional[str] = None,
     agent_instance: Optional[str] = None,
     relation_column: str = "relation_id",
+    legacy_relations_in_instance: bool = False,
 ) -> int:
     """Linhas do usuário carimbadas com Relation FORA da visibilidade pessoal.
 
@@ -184,6 +185,11 @@ def count_out_of_personal_scope(
     pessoa em outra instância nunca é contada aqui (isolamento entre
     instâncias com o mesmo participante, inclusive em agregados). Sem o
     parâmetro o comportamento anterior é preservado.
+
+    Com ``legacy_relations_in_instance`` (``context.retrieve``, I1) a linha
+    histórica sem carimbo de instância só é contada quando a Relation que ela
+    cita está cadastrada NA instância autenticada: a Relation de outra
+    instância nunca aparece no agregado, nem por linha legada.
     """
     cursor = conn.cursor()
     cursor.execute(f"PRAGMA table_info({table})")
@@ -199,8 +205,15 @@ def count_out_of_personal_scope(
     if instance and "agent_instance" in cols:
         # Linhas legadas sem carimbo de instancia continuam contadas (mesmo
         # padrão da quarentena legada): a honestidade do "não há" nunca piora.
-        conditions.append("(agent_instance = ? OR agent_instance IS NULL)")
-        params.append(instance)
+        if legacy_relations_in_instance:
+            conditions.append(
+                f"(agent_instance = ? OR (agent_instance IS NULL AND {relation_column} IN "
+                "(SELECT relation_id FROM agent_relations WHERE agent_instance = ?)))"
+            )
+            params.extend([instance, instance])
+        else:
+            conditions.append("(agent_instance = ? OR agent_instance IS NULL)")
+            params.append(instance)
     cursor.execute(f"SELECT COUNT(*) FROM {table} WHERE " + " AND ".join(conditions), params)
     row = cursor.fetchone()
     return int(row[0]) if row else 0

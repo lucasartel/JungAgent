@@ -276,8 +276,8 @@ def test_contract_and_inventory_are_compatible(tmp_path):
         "cycle.record_intention", "cycle.record_result", "cycle.status",
         "observability.query", "will.outbox.poll", "will.outbox.ack", "capabilities",
     }
-    assert set(adapter.tools) == previous | {"cycle.retrieve", "will.state"}
-    assert len(adapter.tools) == 21
+    assert set(adapter.tools) == previous | {"cycle.retrieve", "will.state", "identity.read", "rumination.query"}
+    assert len(adapter.tools) == 23
     caps = adapter.capabilities()
     assert caps["cycle_retrieve_read_only"] is True and caps["will_state_read_only"] is True
     assert caps["cycle_status_read_only"] is True
@@ -285,5 +285,6 @@ def test_contract_and_inventory_are_compatible(tmp_path):
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]) >= {"phase", "cycle_id", "limit", "relation_id"}
     assert "required" not in schema
-    assert {"cycle.retrieve", "will.state"} <= set(TOOL_DESCRIPTIONS)
+    assert {"cycle.retrieve", "will.state", "identity.read",
+            "rumination.query"} <= set(TOOL_DESCRIPTIONS)
     assert set(adapter.tools) <= set(TOOL_DESCRIPTIONS)

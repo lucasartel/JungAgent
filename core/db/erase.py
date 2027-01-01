@@ -49,6 +49,11 @@ _PRESERVED_FIELD = re.compile(
     r"|threshold|_until|_code$|_order$"
     r"|_quarantined$"  # R1a-4: flag operacional de quarentena, nao conteudo
     r"|^consent_|provenance_json$|_per_hour$"
+    # I1: identidade emulada — pesos numericos, enums fechados e listas de ids
+    # (nao ha texto livre nestas colunas; o texto esta mapeado em _ERASE_FIELDS).
+    r"|^(certainty|stability_score|vividness|likelihood|discrepancy|salience"
+    r"|self_confidence|fed_to_rumination|emotional_valence|motivational_impact"
+    r"|conflicts_with|aligns_with)$"
 )
 
 
@@ -296,6 +301,55 @@ _ERASE_FIELDS: Dict[str, list] = {
         "content",
         "decision",
         "reason",
+    ],
+    # I1: tabelas de identidade carimbadas por origin_relation_id. As colunas
+    # REAL NOT NULL com CHECK (0.0..1.0) — certainty, tension_level e vividness
+    # — nao aceitam '' nem NULL e ficam fora do mapa textual.
+    "agent_identity_core": [
+        "content",
+        "stability_score",
+        "supporting_conversation_ids",
+        "emerged_in_relation_to",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
+    ],
+    "agent_identity_contradictions": [
+        "pole_a",
+        "pole_b",
+        "salience",
+        "self_confidence",
+        "external_feedback",
+        "integration_attempts",
+        "supporting_conversation_ids",
+        "fed_to_rumination",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
+    ],
+    # agent_relational_identity alimenta a composicao legada (identity_block);
+    # salience (REAL NOT NULL CHECK) e relation_type ficam preservados.
+    "agent_relational_identity": [
+        "target",
+        "identity_content",
+        "discrepancy",
+        "supporting_conversation_ids",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
+    ],
+    "agent_possible_selves": [
+        "description",
+        "likelihood",
+        "discrepancy",
+        "motivational_impact",
+        "emotional_valence",
+        "conflicts_with",
+        "aligns_with",
+        "strategies",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
     ],
     "archetype_conflicts": [
         "archetype1",

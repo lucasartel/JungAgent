@@ -63,6 +63,8 @@ def _fragment_ids(raw: Any) -> set[int] | None:
     for value in values:
         if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdigit():
             return None
+        if len(str(value)) > 19 or not 1 <= int(value) <= 2 ** 63 - 1:
+            return None  # outside SQLite's int64: unreadable, never an OverflowError
         ids.add(int(value))
     return ids
 
@@ -78,6 +80,8 @@ REASON_UNREADABLE = "lineage_unreadable"
 REASON_INSIGHT = "insight_sources_incomplete"
 REASON_ROOTLESS = "rootless_cycle"
 REASON_CORRECTED = "anchor_unsupported"
+_MAX_RECORD_ID = 2 ** 63 - 1
+_MAX_ID_DIGITS = len(str(_MAX_RECORD_ID))
 MAX_TRACE_DEPTH = 8
 MAX_TRACE_NODES = 500
 
@@ -174,9 +178,11 @@ class _Trace:
         if kind == "dream":
             self.dream = True
             return self.fail(REASON_DREAM)
-        if not raw_id.isdigit():
+        if not (raw_id.isascii() and raw_id.isdigit() and len(raw_id) <= _MAX_ID_DIGITS):
             return self.fail(REASON_INVALID)
         number = int(raw_id)
+        if not 1 <= number <= _MAX_RECORD_ID:  # sqlite3 raises OverflowError beyond int64
+            return self.fail(REASON_INVALID)
         if kind in _DIRECT_TYPES:
             return self.root(kind, number)
         if kind == "rumination_fragment":
@@ -443,8 +449,38 @@ def trace_phase_sources(
         if not proven:
             reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
         return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private)
-    except (sqlite3.Error, TypeError, ValueError) as exc:
+    except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         logger.warning("phase source lineage unverifiable: %s", exc)
+        return TraceResult(False, False, REASON_UNREADABLE)
+
+
+def trace_rumination_tension(
+    db: Any,
+    tension_id: Any,
+    *,
+    agent_instance: str,
+    relation_id: str,
+    participant_user_id: str,
+) -> TraceResult:
+    """Same verdict as :func:`trace_phase_sources`, for one tension row.
+
+    Tensions have no public ``type#id`` ref in the canonical grammar, so readers
+    that serve tensions (``rumination.query``) trace them through this handle.
+    """
+    if (isinstance(tension_id, bool) or not isinstance(tension_id, int)
+            or not 1 <= tension_id <= _MAX_RECORD_ID):
+        return TraceResult(False, False, REASON_INVALID)
+    try:
+        trace = _Trace(db, agent_instance, relation_id, participant_user_id,
+                       MAX_TRACE_DEPTH, MAX_TRACE_NODES)
+        verdict = trace.tension(tension_id, 0)
+        proven = trace.scoped and verdict is True
+        reason = None
+        if not proven:
+            reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
+        return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private)
+    except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
+        logger.warning("tension lineage unverifiable: %s", exc)
         return TraceResult(False, False, REASON_UNREADABLE)
 
 
