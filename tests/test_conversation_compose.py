@@ -239,6 +239,22 @@ def _switch_dream_reading(db, on, instance="jung_openbot"):
     db.conn.commit()
 
 
+def _real_dream(db, relation, *, refs="own", user=None, **kwargs):
+    """A pending dream written by the real producer ``save_dream`` (admin Relation)."""
+    from instance_config import ADMIN_USER_ID
+    from tests.m2_transport_identity_support import _conversation
+
+    user = str(user or ADMIN_USER_ID)
+    if refs == "own":
+        refs = [f"conversation#{_conversation(db, relation, instance='jung_openbot', user=user)}"]
+    dream_id = db.save_dream(user, "synthetic dream", "synthetic", relation_id=relation,
+                             agent_instance="jung_openbot", source_refs=refs, **kwargs)
+    db.conn.execute("UPDATE agent_dreams SET extracted_insight='pending synthetic insight' "
+                    "WHERE id=?", (dream_id,))
+    db.conn.commit()
+    return dream_id
+
+
 def _legacy_dream_world(tmp_path):
     from core.engine import JungianEngine
     from instance_config import ADMIN_USER_ID
@@ -249,15 +265,7 @@ def _legacy_dream_world(tmp_path):
     issued = _issued(db, ADMIN_USER_ID, relation, instance="jung_openbot")
     circuit = InteriorityCircuit(db, _generator, agent_instance="jung_openbot")
     adapter = InteriorityMCPAdapter(db, circuit, issued["secret"])
-    dream_id = db.conn.execute(
-        """INSERT INTO agent_dreams
-           (user_id, agent_instance, ownership_class, origin_class,
-            origin_relation_id, source_refs_json, provenance_json,
-            dream_content, symbolic_theme, extracted_insight, status)
-           VALUES (?, ?, 'relation_owned', 'synthetic', ?, '[]', '{}',
-                   'synthetic dream', 'synthetic', 'pending synthetic insight', 'pending')""",
-        (str(ADMIN_USER_ID), "jung_openbot", relation)).lastrowid
-    db.conn.commit()
+    dream_id = _real_dream(db, relation)
     engine = JungianEngine.__new__(JungianEngine)
     engine.db = db
     engine._get_admin_user_id = lambda: ADMIN_USER_ID
@@ -307,17 +315,7 @@ def test_admin_pending_dream_repeats_across_new_compose_keys_before_fix(tmp_path
     issued = _issued(db, ADMIN_USER_ID, relation, instance="jung_openbot")
     circuit = InteriorityCircuit(db, _generator, agent_instance="jung_openbot")
     adapter = InteriorityMCPAdapter(db, circuit, issued["secret"])
-    cursor = db.conn.execute(
-        """INSERT INTO agent_dreams
-           (user_id, agent_instance, ownership_class, origin_class,
-            origin_relation_id, source_refs_json, provenance_json,
-            dream_content, symbolic_theme, extracted_insight, status)
-           VALUES (?, ?, 'relation_owned', 'synthetic', ?, '[]', '{}',
-                   'synthetic dream', 'synthetic', 'pending synthetic insight', 'pending')""",
-        (str(ADMIN_USER_ID), "jung_openbot", relation),
-    )
-    dream_id = cursor.lastrowid
-    db.conn.commit()
+    dream_id = _real_dream(db, relation)
     engine = JungianEngine.__new__(JungianEngine)
     engine.db = db
     engine._get_admin_user_id = lambda: ADMIN_USER_ID
@@ -410,3 +408,72 @@ def test_llm_provider_errors_do_not_log_prompt_or_exception_text(caplog):
             engine._call_conversation_llm("prompt-private-example")
     assert "sensitive-conversation-content" not in caplog.text
     assert "prompt-private-example" not in caplog.text
+
+
+def _status(db, dream_id):
+    return db.conn.execute("SELECT status FROM agent_dreams WHERE id=?",
+                           (dream_id,)).fetchone()["status"]
+
+
+def test_legacy_dream_text_and_id_come_from_one_verified_source(tmp_path):
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    _switch_dream_reading(db, True)
+    out = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "one-1"})
+    assert out["dream_id"] == dream_id and out["dream_delivered"] is True
+    assert f"dream#{dream_id}" in out["identity_block"]
+    assert "pending synthetic insight" in out["identity_block"]
+    assert _status(db, dream_id) == "delivered"
+
+
+@pytest.mark.parametrize("shape", ["no_participant", "no_sources", "bad_sources",
+                                   "aggregate_origin", "other_relation", "erased_text"])
+def test_legacy_dream_without_proof_is_neither_shown_nor_consumed(tmp_path, shape):
+    """The switch is on, but an unproven dream (global/aggregate/no roots) is not delivered."""
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    _switch_dream_reading(db, True)
+    sql = {
+        "no_participant": "UPDATE agent_dreams SET origin_participant_user_id=NULL WHERE id=?",
+        "no_sources": "UPDATE agent_dreams SET source_refs_json='[]' WHERE id=?",
+        "bad_sources": "UPDATE agent_dreams SET source_refs_json='[\"conversation#99999\"]' "
+                       "WHERE id=?",
+        "aggregate_origin": "UPDATE agent_dreams SET origin_class='authorized_aggregate', "
+                            "origin_relation_id=NULL WHERE id=?",
+        "other_relation": "UPDATE agent_dreams SET origin_relation_id='other-relation' "
+                          "WHERE id=?",
+        "erased_text": "UPDATE agent_dreams SET dream_content='' WHERE id=?",
+    }[shape]
+    db.conn.execute(sql, (dream_id,))
+    db.conn.commit()
+    out = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "np-1"})
+    assert out["dream_id"] is None and out["dream_delivered"] is False
+    assert "pending synthetic insight" not in json.dumps(out, ensure_ascii=False)
+    assert _status(db, dream_id) == "pending"
+
+
+def test_switch_turned_off_before_consumption_keeps_the_dream_pending(tmp_path):
+    """``mark_dream_delivered`` runs under the guard that re-checks the switch."""
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    _switch_dream_reading(db, True)
+    engine = adapter.conversation_engine
+    original = engine._generate_antithesis
+
+    def turn_off(*args, **kwargs):
+        _switch_dream_reading(db, False)  # between composition and consumption
+        return original(*args, **kwargs)
+
+    engine._generate_antithesis = turn_off
+    out = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "race-1"})
+    assert out["dream_delivered"] is False
+    assert _status(db, dream_id) == "pending"
+
+
+def test_replay_of_a_package_whose_dream_is_no_longer_provable_is_withheld(tmp_path):
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    _switch_dream_reading(db, True)
+    first = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "rp-1"})
+    assert first["dream_id"] == dream_id
+    db.conn.execute("UPDATE agent_dreams SET source_refs_json='[]' WHERE id=?", (dream_id,))
+    db.conn.commit()
+    replay = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "rp-1"})
+    assert replay["dream_id"] is None and replay["dream_delivered"] is False
+    assert replay["identity_block"] == "" and "dream_not_verifiable" in replay["warnings"]

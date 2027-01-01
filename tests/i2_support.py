@@ -48,3 +48,21 @@ class I2World(I1World):
 
     def dream_query(self, args=None, adapter=None, claims=None):
         return self.read("dream.query", args, adapter=adapter, claims=claims)
+
+    def real_dream(self, text, *, refs="own", user="alice", relation=None,
+                   instance=_INSTANCE_A, origin_class=None, with_relation=True):
+        """A dream written by the real producer ``save_dream`` (no hand-made INSERT)."""
+        relation = relation or self.relation
+        if refs == "own":
+            refs = [f"conversation#{self.conversation}"]
+        kwargs = {"agent_instance": instance, "source_refs": refs,
+                  "relation_id": relation if with_relation else None}
+        if origin_class:
+            kwargs["origin_class"] = origin_class
+        number = self.db.save_dream(
+            user, f"{text}_CONTENT", f"{text}_THEME", "funcao", "atitude", "humor", **kwargs)
+        if number is not None:
+            self.db.conn.execute("UPDATE agent_dreams SET extracted_insight=? WHERE id=?",
+                                 (f"{text}_INSIGHT", number))
+            self.db.conn.commit()
+        return number

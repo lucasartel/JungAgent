@@ -492,13 +492,9 @@ tabelas de identidade (`agent_narrative_chapters`,
 `agent_self_knowledge_meta`, `agent_agency_memory`) não são expostas por
 `identity.read` e seguem fora do mapa: pendência registrada.
 
-**Sonho no `conversation.compose` (contrato legado, fora do I1).** O pacote do
-compose para o admin ainda pode devolver `dream_id` e marcar o sonho como
-entregue (`engines/conversation_compose.py`, `_compose_stored` no adaptador;
-contrato fixado por `tests/test_conversation_compose.py`, p. ex.
-`test_admin_pending_dream_repeats_across_new_compose_keys_before_fix`). É um
-contrato deliberado de outro corte, anterior ao I1, e o I1 não o altera.
-Fechá-lo é decisão de Lucas (portão M5); as ferramentas I1 nunca servem sonho.
+**Sonho no `conversation.compose`.** Com a chave `dream_reading_enabled` em `0` (padrão), o
+I1 vale sem exceção: nenhum sonho é servido, entregue ou consumido. A entrega legada
+(`dream_id`/`dream_delivered`) passou a ser regida pelo corte I2, descrito abaixo.
 
 ## Sonhos (Corte I2)
 
@@ -537,12 +533,44 @@ legado ou de Relation apagada (`erase_relation`) nunca aparece.
 com rótulo `symbolic_dream`/`contains_dream_lineage=true` em `rumination.query`,
 `identity.read`, `cycle.status`, `cycle.retrieve` e `will.state`. A fase
 `dream` continua fora das quatro fases do ciclo. `context.retrieve` e
-`conversation.compose` acrescentam até 2 sonhos verificados ao bloco
-`reflective_context` (`budget.max_dream_signals`), sempre fora de `items`: a
-janela padrão de 5 questões não encolhe. A entrega legada `dream_id` do
-administrador em `conversation.compose` só ocorre com a chave ligada, inclusive
-o consumo pós-gravação e o replay: desligar a chave retém o replay de um
-pacote que carregava sonho (`warnings` com `dream_reading_disabled`).
+`conversation.compose` acrescentam sonhos verificados e fases derivadas de sonho
+(até 2 de cada) só ao bloco `reflective_context` (`items` do bloco), sempre
+rotulados e nunca em `items` da janela principal: a janela padrão de 5 questões
+não encolhe. `budget.max_dream_signals` só aparece em `reflective_context.budget`
+com a chave ligada. Todo sinal com linhagem de sonho (também os de identidade e de
+ruminação) preserva `epistemic_status=symbolic_dream` e `contains_dream_lineage=true`.
+
+**Contrato real de `save_dream`.** O produtor grava `ownership_class=instance_global`
+junto com `origin_class=relation_private`, `origin_relation_id`,
+`origin_participant_user_id` e `source_refs_json`. `dream.query`, o rastreador de
+linhagem e a entrega legada aceitam `ownership_class` em `{instance_global,
+relation_private}` **desde que** `origin_class=relation_private` e os demais carimbos
+(instância, Relation, participante, raízes verificadas) coincidam. Continuam
+bloqueados: escopo nulo ou legado (`legacy_unscoped`), origem agregada/global,
+`instance_global` sem `origin_class=relation_private` e sonho de outra Relation.
+`tests/test_i2_real_circuit.py` grava com `save_dream` (sem INSERT manual).
+
+**Entrega legada `dream_id` (administrador).** Texto e ID vêm de **uma única**
+fonte validada (`engines/dream_delivery.py`): instância, Relation, participante,
+raízes verificadas, origem `relation_private` e âncora `dream#id`; o ID só é
+devolvido se o `identity_block` realmente contém a âncora `dream#id`. O consumo
+(`mark_dream_delivered`) ocorre sob a mesma trava (`db_lock`) que revalida chave,
+elegibilidade, expurgo e prova. Sonho sem participante de origem, sem raízes
+verificadas ou de origem agregada/global não é mostrado nem consumido. No replay,
+chave desligada (`dream_reading_disabled`) ou sonho que deixou de ser comprovável
+(`dream_not_verifiable`) retêm os blocos derivados do pacote gravado.
+
+**Paginação de `dream.query`.** `next_cursor` só existe se houver outro item
+**visível** depois do `limit` (linha retida por correção/retratação não gera cursor);
+o filtro inicial inclui o ID máximo `2**63-1`.
+
+**Chave por HTTP.** `POST /admin/instances/{id}/dream-reading` exige `master`, registra
+uma linha de auditoria (`dream_reading_enabled`, instância, `admin_id` e papel) e
+responde 303. O admin não tem token CSRF nem verificação de `Origin`: a proteção
+contra POST entre sites é o cookie de sessão `SameSite=Lax` (o navegador não o envia
+em POST de outro site, que chega como 401). `tests/test_i2_admin_route.py` cobre o
+HTTP real (401 sem sessão, 403 não-master, 303 + coluna + auditoria, 400 inválido) e
+fixa o atributo `samesite="lax"` do cookie.
 
 Limitações: leituras de metaconsciência que declaram sonho seguem retidas; sonho
 sem fontes verificáveis não é servido.

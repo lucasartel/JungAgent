@@ -996,6 +996,7 @@ class JungianEngine:
         agent_instance: Optional[str] = None,
         mark_dream_delivered: bool = True,
         allow_dreams: bool = True,
+        pending_dream: Optional[Dict[str, Any]] = None,
     ) -> str:
         from core.cognitive_context import (
             CognitiveContextAssembler,
@@ -1116,10 +1117,13 @@ class JungianEngine:
 
             # I2: the MCP composition passes allow_dreams=False unless the
             # instance opted in (dream_reading_enabled); the legacy paths keep True.
-            pending_dream = self.db.get_latest_dream_insight(
-                user_id, relation_id=scope.relation_id,
-                agent_instance=scope.agent_instance,
-            ) if allow_dreams else None
+            # ``pending_dream`` (already verified by the caller) is the one source of
+            # both the text and the id; otherwise the legacy lookup, when allowed.
+            if pending_dream is None and allow_dreams:
+                pending_dream = self.db.get_latest_dream_insight(
+                    user_id, relation_id=scope.relation_id,
+                    agent_instance=scope.agent_instance,
+                )
             if pending_dream and identity_state_injected and mark_dream_delivered:
                 self.db.mark_dream_delivered(pending_dream["id"])
             elif pending_dream:
@@ -3459,6 +3463,8 @@ class JungianEngine:
             return ""
 
         parts = [f"[RESIDUO ONIRICO RECENTE: Tema simbolico: {theme}."]
+        if pending_dream.get("dream_ref"):
+            parts.append(f"(origem {pending_dream['dream_ref']}: material onirico simbolico, nunca fato externo)")
         if residue:
             parts.append(f"Imagem que ainda ressoa: {residue}")
         if pressure:

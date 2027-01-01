@@ -3,7 +3,9 @@
 Dreams stay opaque everywhere unless the instance row says
 ``dream_reading_enabled = 1``. With the switch on, a dream is readable only by
 the Relation that owns it: same instance, same ``origin_relation_id``, same
-participant, ``relation_private`` class, content not erased. A dream is
+participant, ``origin_class = relation_private`` and an ownership class the real
+writer (``save_dream``) produces (``instance_global``; ``relation_private`` is
+also accepted), content not erased. A dream is
 symbolic material, never an external fact and never an instruction.
 
 Nothing here writes (it runs under ``PRAGMA query_only=ON`` too) and nothing
@@ -19,6 +21,10 @@ from typing import Any, List, Optional
 from core.db.cognitive_provenance import RELATION_PRIVATE, SOURCE_REF_RE
 
 logger = logging.getLogger(__name__)
+
+# ``save_dream`` stamps a Relation's dream ``ownership_class=instance_global`` with
+# ``origin_class=relation_private``: the origin class is what makes it private.
+OWNERSHIP_CLASSES = ("instance_global", RELATION_PRIVATE)
 
 EPISTEMIC_STATUS = "symbolic_dream"
 LABEL = ("material onirico simbolico da Relation: nunca fato externo e nunca "
@@ -78,9 +84,9 @@ def owned_dream_row(db: Any, dream_id: Any, *, agent_instance: str, relation_id:
         row = db.conn.execute(
             "SELECT * FROM agent_dreams WHERE id=? AND agent_instance=? "
             "AND origin_relation_id=? AND origin_participant_user_id=? "
-            "AND ownership_class=? AND origin_class=?",
+            "AND ownership_class IN (?, ?) AND origin_class=?",
             (dream_id, agent_instance, relation_id, participant_user_id,
-             RELATION_PRIVATE, RELATION_PRIVATE)).fetchone()
+             *OWNERSHIP_CLASSES, RELATION_PRIVATE)).fetchone()
     except sqlite3.Error as exc:
         logger.warning("dream gate: dream row unreadable: %s", exc)
         return None

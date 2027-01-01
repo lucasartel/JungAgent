@@ -25,11 +25,13 @@ from typing import Any, Dict, List
 from core.db.derived_corrections import blocked_records
 from core.db.dream_gate import dream_reading_enabled
 from core.db.relations import require_eligible_relation
+from engines.dream_delivery import still_valid
 
 LEGACY_KEY = "_retention"  # older stored packages carried a fingerprint; never served
 DERIVED_BLOCKS = ("identity_block", "memory_dossier", "thesis")
 WARNING = "retention_withheld"
 DREAM_OFF_WARNING = "dream_reading_disabled"
+DREAM_UNPROVEN_WARNING = "dream_not_verifiable"
 
 
 def require_serveable(db: Any, relation: str) -> None:
@@ -52,16 +54,24 @@ def relation_holds(db: Any, *, instance: str, relation: str) -> List[str]:
 
 
 def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
-                    relation: str) -> Dict[str, Any]:
+                    relation: str, participant: str = "") -> Dict[str, Any]:
     """Return the package to serve now; raises when the Relation is not eligible."""
     require_serveable(db, relation)
     package = {k: v for k, v in package.items() if k != LEGACY_KEY}
     holds = bool(relation_holds(db, instance=instance, relation=relation))
     # I2: a package that carried a dream (legacy admin delivery) is not replayed
     # once the instance switched dream reading off: its blocks are withheld.
-    dream_off = bool(package.get("dream_id") is not None or package.get("dream_delivered")) \
-        and not dream_reading_enabled(db, instance)
-    if not holds and not dream_off:
+    # The dream it carried must also still be provable (scope, sources, corrections,
+    # erasure), not only the switch: a replay never re-serves what cannot be proven now.
+    carried = package.get("dream_id")
+    dream_off = False
+    dream_unproven = False
+    if carried is not None or package.get("dream_delivered"):
+        dream_off = not dream_reading_enabled(db, instance)
+        dream_unproven = (not dream_off) and not still_valid(
+            db, carried, instance=instance, relation=relation, participant=str(participant),
+            require_pending=False)
+    if not holds and not dream_off and not dream_unproven:
         return package
     served = dict(package)
     for name in DERIVED_BLOCKS:
@@ -75,4 +85,6 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
     served["retention_withheld"] = True
     if dream_off:
         served["warnings"] = served["warnings"] + [DREAM_OFF_WARNING]
+    if dream_unproven:
+        served["warnings"] = served["warnings"] + [DREAM_UNPROVEN_WARNING]
     return served

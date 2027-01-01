@@ -20,7 +20,6 @@ from core.db.interiority_store import (
     MAX_IDEMPOTENCY_KEY_CHARS,
     MAX_SOURCE_REFS,
 )
-from core.db.dream_gate import dream_reading_enabled
 from core.db.schema_ready import storage_prepared
 from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
@@ -32,6 +31,7 @@ from engines.will_state_read import DEFAULT_CYCLES as WILL_STATE_DEFAULT
 from engines.will_state_read import MAX_CYCLES as WILL_STATE_MAX
 from engines.identity_read import DEFAULT_LIMIT as IDENTITY_DEFAULT
 from engines.identity_read import MAX_LIMIT as IDENTITY_MAX
+from engines.dream_delivery import deliver
 from engines.dream_read import DEFAULT_LIMIT as DREAM_DEFAULT
 from engines.dream_read import MAX_LIMIT as DREAM_MAX
 from engines.rumination_read import DEFAULT_LIMIT as RUMINATION_DEFAULT
@@ -772,7 +772,8 @@ class InteriorityMCPAdapter:
             relation_id=relation_id)
         with db_lock(self.db):
             package = apply_retention(self.db, package, instance=agent_instance,
-                                      relation=relation_id)
+                                      relation=relation_id,
+                                      participant=participant_user_id)
             reflective = reflective_context(
                 self.db, instance=agent_instance, relation=relation_id,
                 participant=participant_user_id)
@@ -928,9 +929,11 @@ class InteriorityMCPAdapter:
             is_admin = str(participant_user_id) == str(ADMIN_USER_ID)
         except Exception:
             is_admin = False
-        if (is_admin and dream_id is not None
-                and dream_reading_enabled(self.db, agent_instance)):
-            delivered = self.db.mark_dream_delivered(int(dream_id))
+        # ``deliver`` re-proves switch, scope, sources, corrections and erasure under
+        # the same guard that consumes the dream.
+        if is_admin and dream_id is not None:
+            delivered = deliver(self.db, dream_id, instance=agent_instance,
+                                relation=relation_id, participant=str(participant_user_id))
             if delivered:
                 package["dream_delivered"] = True
                 updated_json = json.dumps(package, sort_keys=True, ensure_ascii=False)

@@ -180,8 +180,8 @@ async def update_agent_instance_dream_reading(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     logger.info(
-        "agent_instances: dream_reading_enabled=%s instance=%s by=%s",
-        int(turned_on), instance_id, admin.get("username") or admin.get("role"))
+        "agent_instances: dream_reading_enabled=%s instance=%s by=%s role=%s",
+        int(turned_on), instance_id, admin.get("admin_id") or "unknown", admin.get("role"))
     return RedirectResponse(
         "/admin/instances?message=Dream%20reading%20setting%20updated",
         status_code=303,

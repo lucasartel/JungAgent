@@ -45,8 +45,9 @@ CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
 MAX_REFS = 20
 _SELECT = ("SELECT * FROM agent_dreams WHERE agent_instance=? AND origin_relation_id=? "
-           "AND origin_participant_user_id=? AND ownership_class='relation_private' "
-           "AND origin_class='relation_private' AND id < ? ORDER BY id DESC LIMIT ?")
+           "AND origin_participant_user_id=? AND ownership_class IN "
+           "('instance_global','relation_private') AND origin_class='relation_private' "
+           "AND id <= ? ORDER BY id DESC LIMIT ?")
 
 
 class DreamReadContended(RuntimeError):
@@ -141,6 +142,11 @@ def _classify(db: Any, row: Any, scope: Dict[str, str]) -> tuple:
     return ("serve", refs) if verdict.proven and verdict.dream_lineage else ("hide", [])
 
 
+def classify_dream(db: Any, row: Any, scope: Dict[str, str]) -> tuple:
+    """``(serve | retained | hide, refs)`` of one dream row for the caller (lock held)."""
+    return _classify(db, row, _scope_args(scope))
+
+
 def _scope_args(scope: Dict[str, str]) -> Dict[str, str]:
     return {"agent_instance": scope["agent_instance"], "relation_id": scope["relation_id"],
             "participant_user_id": scope["participant_user_id"]}
@@ -158,7 +164,7 @@ def _page(db: Any, scope: Dict[str, str], size: int,
     retained_ids: List[int] = []
     probe_id: Optional[int] = None
     resume: Optional[int] = None
-    last = MAX_ROW_ID if position is None else position
+    bound = MAX_ROW_ID if position is None else position - 1  # inclusive: 2**63-1 is served
     scanned = 0
     done = False
     while not done:
@@ -168,14 +174,17 @@ def _page(db: Any, scope: Dict[str, str], size: int,
                 return None
             rows = db.conn.execute(
                 _SELECT, (scope["agent_instance"], scope["relation_id"],
-                          scope["participant_user_id"], last, BATCH_ROWS)).fetchall()
+                          scope["participant_user_id"], bound, BATCH_ROWS)).fetchall()
             for row in rows:
                 last = int(row["id"])
+                bound = last - 1
                 scanned += 1
                 verdict, refs = _classify(db, row, _scope_args(scope))
                 if verdict == "hide":
                     continue
                 if len(items) >= size:
+                    if verdict == "retained":
+                        continue  # a held dream is not a "next page": keep looking
                     probe_id = last
                     resume = int(items[-1]["id"])
                     done = True
@@ -217,7 +226,7 @@ def _is_current(db: Any, page: Dict[str, Any], scope: Dict[str, str]) -> bool:
             return False
     if page["probe_id"] is not None:
         row = fetch(page["probe_id"])
-        if row is None or _classify(db, row, args)[0] == "hide":
+        if row is None or _classify(db, row, args)[0] != "serve":
             return False
     return True
 
