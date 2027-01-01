@@ -190,9 +190,10 @@ def test_cursor_cannot_widen_the_scope(world):
     world.fragment("CAROLS", relation=world.rel_carol, conversation=world.conv_carol, user="carol")
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
     carol, claims = world.other_adapter("carol", world.rel_carol)
-    page = carol.call("rumination.query", {**claims, "kinds": ["fragments"], "limit": 5,
-                                           "cursor": out["next_cursor"]})
-    assert "A0" not in blob(page) and "A1" not in blob(page)
+    # A cursor issued to another Relation is refused outright, never honoured.
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        carol.call("rumination.query", {**claims, "kinds": ["fragments"], "limit": 5,
+                                        "cursor": out["next_cursor"]})
 
 
 # -- identity.read --------------------------------------------------------------------
@@ -281,13 +282,13 @@ def test_identity_read_limit_and_validation(world):
         world.read("identity.read", {"kinds": ["core"]})
 
 
-def test_meta_reading_is_withheld_unless_its_lineage_is_proven(world):
+def test_meta_reading_is_opaque_unless_its_lineage_is_proven(world):
     world.db.conn.execute(
         "INSERT INTO agent_meta_consciousness (user_id, agent_instance, relation_id, cycle_id) "
         "VALUES ('alice',?,?,'cycle-x')", (_INSTANCE_A, world.relation))
     world.db.conn.commit()
     meta = _no_writes(world, "identity.read")["meta_reading"]
-    assert meta == {"state": "withheld", "reason_code": "unverifiable_lineage"}
+    assert meta == {"state": "absent"}  # no "withheld": existence is not an oracle
 
 
 def test_identity_and_rumination_do_not_depend_on_proactivity(world, monkeypatch):

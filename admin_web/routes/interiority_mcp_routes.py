@@ -15,8 +15,14 @@ MAX_MCP_REQUEST_BYTES = 1024 * 1024
 
 
 def init_interiority_mcp_routes(db):
+    """Bind the database and prepare its schema/indexes once, at startup.
+
+    Requests never run DDL or backfills: reads stay free of writes.
+    """
     global _db
+    from engines.interiority_storage import prepare_interiority_storage
     _db = db
+    prepare_interiority_storage(db)
 
 
 def _authenticate(request: Request):

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import sqlite3
@@ -34,7 +35,11 @@ KINDS = ("fragments", "tensions", "insights")
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
 BATCH_ROWS = 50
-MAX_SCAN_ROWS = 100
+# Defensive ceiling of rows looked at per kind in one call. Hidden rows (dream
+# ancestry, unproven lineage) never count against the caller's page: the scan
+# goes on until the page is full and the next visible row is known.
+MAX_SCAN_ROWS = 5000
+MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER: larger values would raise OverflowError
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
 EPISTEMIC_STATUS = "reflective_elaboration"
@@ -53,7 +58,14 @@ _REQUIRED = {
 }
 
 
-def validate_arguments(kinds: Any, limit: Any, cursor: Any) -> Tuple[Tuple[str, ...], int, Dict[str, int]]:
+def scope_tag(agent_instance: str, relation_id: str, participant_user_id: str) -> str:
+    """Short digest binding a cursor to the authenticated scope that issued it."""
+    material = "\0".join((str(agent_instance), str(relation_id), str(participant_user_id)))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def validate_arguments(kinds: Any, limit: Any, cursor: Any,
+                       tag: str) -> Tuple[Tuple[str, ...], int, Dict[str, int]]:
     """Return ``(kinds, limit, positions)`` or refuse before any read."""
     if kinds is None:
         chosen: Tuple[str, ...] = KINDS
@@ -69,10 +81,10 @@ def validate_arguments(kinds: Any, limit: Any, cursor: Any) -> Tuple[Tuple[str, 
         raise ValueError("invalid_arguments")
     else:
         size = limit
-    return chosen, size, _decode_cursor(cursor, chosen)
+    return chosen, size, _decode_cursor(cursor, chosen, tag)
 
 
-def _decode_cursor(cursor: Any, kinds: Tuple[str, ...]) -> Dict[str, int]:
+def _decode_cursor(cursor: Any, kinds: Tuple[str, ...], tag: str) -> Dict[str, int]:
     """Positions per kind: a row id to continue below, ``0`` when exhausted."""
     if cursor is None:
         return {}
@@ -81,22 +93,24 @@ def _decode_cursor(cursor: Any, kinds: Tuple[str, ...]) -> Dict[str, int]:
     try:
         raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
         data = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError):
+    except (binascii.Error, UnicodeDecodeError, ValueError, RecursionError):
         raise ValueError("invalid_arguments") from None
     positions = data.get("p") if isinstance(data, dict) else None
     if (not isinstance(data, dict) or data.get("v") != CURSOR_VERSION
+            or data.get("s") != tag  # issued for another instance/Relation/participant
             or not isinstance(positions, dict) or set(positions) != set(kinds)):
         raise ValueError("invalid_arguments")
     out: Dict[str, int] = {}
     for kind, value in positions.items():
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 0 <= value <= MAX_ROW_ID):
             raise ValueError("invalid_arguments")
         out[kind] = value
     return out
 
 
-def _encode_cursor(positions: Dict[str, int]) -> str:
-    payload = json.dumps({"v": CURSOR_VERSION, "p": positions}, sort_keys=True,
+def _encode_cursor(positions: Dict[str, int], tag: str) -> str:
+    payload = json.dumps({"v": CURSOR_VERSION, "s": tag, "p": positions}, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
@@ -230,46 +244,61 @@ def _columns(conn: sqlite3.Connection, table: str) -> set:
 
 def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Optional[int],
           held: set) -> Dict[str, Any]:
+    """One page of visible rows; hidden rows never fill, shorten or mark a page.
+
+    The scan runs in bounded batches until the page holds ``size`` rows and the
+    next visible row (served or retained) has been found, so the cursor only
+    exists when something visible is really left. Rows hidden by lineage (dream
+    ancestry, unproven or foreign scope) are skipped without a trace.
+    """
     conn = db.conn
-    columns = _columns(conn, _TABLE[kind])
-    if not _REQUIRED[kind] <= columns:
-        return {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
-    if position == 0:
-        return {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
+    empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
+    if not _REQUIRED[kind] <= _columns(conn, _TABLE[kind]) or position == 0:
+        return empty
     items: List[Dict[str, Any]] = []
     retained = scanned = 0
     last = position
-    exhausted = stopped = False
-    while not exhausted and not stopped:
+    resume = 0  # 0 = nothing visible left
+    done = False
+    while not done:
         rows = conn.execute(
             f"SELECT * FROM {_TABLE[kind]} WHERE agent_instance=? AND relation_id=? "
             f"AND id < ? ORDER BY id DESC LIMIT ?",
             (scope["agent_instance"], scope["relation_id"],
-             last if last is not None else 2 ** 62, BATCH_ROWS),
+             last if last is not None else MAX_ROW_ID, BATCH_ROWS),
         ).fetchall()
         for row in rows:
             scanned += 1
             last = int(row["id"])
             verdict = _classify(db, kind, row, held, scope)
+            if verdict == "hide":
+                continue
+            if len(items) >= size:
+                resume = int(items[-1]["id"])  # a visible row remains after this page
+                done = True
+                break
             if verdict == "serve":
                 items.append(_item(kind, row))
-            elif verdict == "retained":
+            else:
                 retained += 1
-            if len(items) >= size or scanned >= MAX_SCAN_ROWS:
-                stopped = True
-                break
-        else:
-            exhausted = len(rows) < BATCH_ROWS
+        if done:
+            break
+        if len(rows) < BATCH_ROWS:
+            break  # exhausted
+        if scanned >= MAX_SCAN_ROWS:
+            resume = last  # defensive ceiling: everything up to here was looked at
+            break
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
-            "_position": 0 if exhausted else last}
+            "_position": resume}
 
 
 def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
                      participant_user_id: str, kinds: Optional[List[str]] = None,
                      limit: Optional[int] = None, cursor: Optional[str] = None,
                      ) -> Dict[str, Any]:
-    chosen, size, positions = validate_arguments(kinds, limit, cursor)
+    tag = scope_tag(agent_instance, relation_id, participant_user_id)
+    chosen, size, positions = validate_arguments(kinds, limit, cursor, tag)
     scope = {"agent_instance": agent_instance, "relation_id": relation_id,
              "participant_user_id": participant_user_id}
     result: Dict[str, Any] = {}
@@ -290,5 +319,5 @@ def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
         "read_only": True, "authorizes_action": False, "is_instruction": False,
         "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
         "limit_per_kind": size, "kinds": result,
-        "next_cursor": _encode_cursor(next_positions) if more else None,
+        "next_cursor": _encode_cursor(next_positions, tag) if more else None,
     }

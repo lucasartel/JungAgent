@@ -182,7 +182,11 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
 
 
 def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
-    """Latest meta reading: text only when its lineage is proven end to end."""
+    """Latest meta reading: text only when its lineage is proven end to end.
+
+    Anything unproven is ``absent``; only an own-Relation correction hold is
+    reported (``withheld``/``correction_withheld``), like every other section.
+    """
     from engines.cycle_status import PHASE_ROW_SQL, classify_phase_event
     from engines.interiority_derived_guard import DERIVED_META, withheld_derived_ids
 
@@ -202,7 +206,10 @@ def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
     if number in withheld_derived_ids(db, agent_instance=scope["agent_instance"],
                                       kind=DERIVED_META):
         return {"state": "withheld", "reason_code": "correction_withheld"}
-    unverifiable = {"state": "withheld", "reason_code": "unverifiable_lineage"}
+    # Opaque on purpose: a reading whose lineage cannot be proven for this
+    # caller (private phase, other Relation, missing ledger) is simply absent,
+    # never "withheld", so its existence is not an oracle.
+    unverifiable = {"state": "absent"}
     if not row["cycle_id"]:
         return unverifiable
     phase = _identity_phase(db, scope, str(row["cycle_id"]), PHASE_ROW_SQL)

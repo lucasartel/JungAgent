@@ -20,6 +20,7 @@ from core.db.interiority_store import (
     MAX_IDEMPOTENCY_KEY_CHARS,
     MAX_SOURCE_REFS,
 )
+from core.db.schema_ready import storage_prepared
 from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
 from engines.adapters.openbot_will_adapter import MAX_POLL_LIMIT, MIN_POLL_LIMIT
@@ -57,6 +58,8 @@ def _is_read_only(name: Any) -> bool:
 
 def ensure_mcp_schema(db: Any) -> None:
     """Create adapter-owned tables on a compatible SQLite manager."""
+    if storage_prepared(db):
+        return
     with db_lock(db), db.conn:
         conn = db.conn
         conn.execute("""CREATE TABLE IF NOT EXISTS interiority_mcp_cycles (
@@ -726,13 +729,18 @@ class InteriorityMCPAdapter:
         The stored package is the one produced at first call; the verified
         identity/rumination signals are recomputed on every call (first and
         replay), so a later correction, retraction or erasure applies at once.
+        Retention is re-checked over the whole stored package on every call
+        (``engines/interiority_compose_retention.py``).
         """
         package = self._compose_stored(
             user_input=user_input, idempotency_key=idempotency_key, chat_history=chat_history,
             agent_instance=agent_instance, participant_user_id=participant_user_id,
             relation_id=relation_id)
+        from engines.interiority_compose_retention import apply_retention
         from engines.interiority_influence import reflective_context
         with db_lock(self.db):
+            package = apply_retention(self.db, package, instance=agent_instance,
+                                      relation=relation_id)
             reflective = reflective_context(
                 self.db, instance=agent_instance, relation=relation_id,
                 participant=participant_user_id)
@@ -795,6 +803,10 @@ class InteriorityMCPAdapter:
                         "VALUES (?,?,?,?,?,'pending',?,?)", (*scope, request_hash, now, now),
                     )
 
+        from engines.interiority_compose_retention import FINGERPRINT_KEY, hold_fingerprint
+        with db_lock(self.db):
+            holds_at_start = hold_fingerprint(
+                self.db, instance=agent_instance, relation=relation_id)
         import threading
         result = {}
 
@@ -839,6 +851,7 @@ class InteriorityMCPAdapter:
             raise ValueError("conversation_compose_failed") from error
         package = result["package"]
         package["idempotency_key"] = key
+        package[FINGERPRINT_KEY] = holds_at_start  # internal; stripped before serving
         try:
             package_json = json.dumps(package, sort_keys=True, ensure_ascii=False)
         except Exception as exc:

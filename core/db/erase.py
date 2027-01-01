@@ -49,6 +49,11 @@ _PRESERVED_FIELD = re.compile(
     r"|threshold|_until|_code$|_order$"
     r"|_quarantined$"  # R1a-4: flag operacional de quarentena, nao conteudo
     r"|^consent_|provenance_json$|_per_hour$"
+    # I1: identidade emulada — pesos numericos, enums fechados e listas de ids
+    # (nao ha texto livre nestas colunas; o texto esta mapeado em _ERASE_FIELDS).
+    r"|^(certainty|stability_score|vividness|likelihood|discrepancy|salience"
+    r"|self_confidence|fed_to_rumination|emotional_valence|motivational_impact"
+    r"|conflicts_with|aligns_with)$"
 )
 
 
@@ -296,6 +301,16 @@ _ERASE_FIELDS: Dict[str, list] = {
         "content",
         "decision",
         "reason",
+    ],
+    # I1: o texto que `identity.read` serve. Estas tabelas carregam a Relation
+    # em `origin_relation_id`; sem o mapa o expurgo as deixava intactas.
+    "agent_identity_core": ["content", "emerged_in_relation_to"],
+    "agent_possible_selves": ["description", "strategies"],
+    "agent_identity_contradictions": [
+        "pole_a",
+        "pole_b",
+        "external_feedback",
+        "integration_attempts",
     ],
     "archetype_conflicts": [
         "archetype1",

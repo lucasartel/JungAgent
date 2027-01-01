@@ -1,0 +1,235 @@
+"""I1 audit fixes: zero-write HTTP reads, opaque meta, dream-proof pages, replay and erase.
+
+Offline, synthetic, $0. Each block maps to one audit group (1 writes, 2 isolation and
+pagination, 3 retention/replay/erase, 4 cursor and window parity).
+"""
+import base64
+import json
+
+import pytest
+
+from core.db.erase import erase_relation, verify_relation_erase
+from engines.rumination_read import MAX_ROW_ID
+from tests.i1_support import I1World, blob, items
+from tests.m2_transport_identity_support import _INSTANCE_A, _INSTANCE_B, _db, _issued, _register
+from tests.test_a25_extro_experience_lineage import ECHO
+from tests.test_conversation_compose import ComposeEngine
+from tests.test_i1_retention_influence import TAG, _derived
+from tests.test_i1_transports import _http
+from tests.test_m3_http_mcp_routes import _load_routes
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = I1World(tmp_path, monkeypatch)
+    w.adapter.conversation_engine = ComposeEngine()
+    return w
+
+
+def _compose(world, key, **extra):
+    return world.adapter.call("conversation.compose", {"user_input": "oi", "idempotency_key": key,
+                                                         **extra})
+
+
+# -- group 1: HTTP reads never write ---------------------------------------------------
+
+def test_http_reads_write_nothing_even_with_a_pending_index(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    secret = _issued(db, "alice", relation)["secret"]
+    routes.init_interiority_mcp_routes(db)  # the only place schema/index work is allowed
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+    db.conn.execute("UPDATE interiority_index_state SET completed=0, last_experience_id=0")
+    db.conn.commit()
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_index_state WHERE completed=0"
+                           ).fetchone()[0] >= 1
+    db.conn.execute("PRAGMA query_only=ON")  # a write of any kind now raises
+    try:
+        changes = db.conn.total_changes
+        for number, name in enumerate(("identity.read", "rumination.query", "cycle.status",
+                                       "cycle.retrieve"), start=10):
+            reply = _http(routes, secret, number, "tools/call", {"name": name, "arguments": {}})
+            assert reply["result"].get("isError") is not True, (name, reply)
+            json.loads(reply["result"]["content"][0]["text"])
+            assert db.conn.total_changes == changes, name
+    finally:
+        db.conn.execute("PRAGMA query_only=OFF")
+    # Pending state is untouched: the read path never finishes the backfill.
+    assert db.conn.execute("SELECT COUNT(*) FROM interiority_index_state WHERE completed=0"
+                           ).fetchone()[0] >= 1
+
+
+def test_storage_is_prepared_once_at_startup_not_per_request(monkeypatch, tmp_path):
+    routes = _load_routes(monkeypatch)
+    db = _db(tmp_path)
+    relation = _register(db, "alice", instance=_INSTANCE_A)
+    secret = _issued(db, "alice", relation)["secret"]
+    routes.init_interiority_mcp_routes(db)
+    monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
+    statements = []
+    db.conn.set_trace_callback(statements.append)
+    _http(routes, secret, 1, "tools/call", {"name": "cycle.status", "arguments": {}})
+    db.conn.set_trace_callback(None)
+    assert not [s for s in statements
+                if s.lstrip().upper().startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE",
+                                                  "DELETE", "REPLACE", "COMMIT"))]
+
+
+# -- group 2: opacity, dream-proof pagination, window ----------------------------------
+
+def test_hundred_dream_rows_in_front_do_not_hide_valid_rows_or_make_a_cursor(world):
+    valid = [world.fragment(f"VALID{n}") for n in range(2)]
+    for n in range(120):  # newer than the valid ones: they sit first in keyset order
+        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+    out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    page = items(out, "fragments")
+    assert sorted(f["id"] for f in page) == sorted(valid)
+    assert out["next_cursor"] is None and "DREAM" not in blob(out)
+
+
+def test_full_page_with_hidden_rows_behind_has_no_cursor_and_with_valid_rows_has_one(world):
+    for n in range(2):
+        world.fragment(f"OLD{n}")
+    for n in range(60):
+        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+    only = world.read("rumination.query", {"kinds": ["fragments"], "limit": 2})
+    assert len(items(only, "fragments")) == 2 and only["next_cursor"] is None
+    for n in range(3):
+        world.fragment(f"MORE{n}")
+    more = world.read("rumination.query", {"kinds": ["fragments"], "limit": 2})
+    assert more["next_cursor"]
+    rest = world.read("rumination.query", {"kinds": ["fragments"], "limit": 20,
+                                           "cursor": more["next_cursor"]})
+    seen = [f["id"] for f in items(more, "fragments") + items(rest, "fragments")]
+    assert len(seen) == len(set(seen)) == 5 and "DREAM" not in blob(rest)
+
+
+def test_dream_only_relation_is_empty_with_no_cursor(world):
+    for n in range(30):
+        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+    out = world.read("rumination.query", {"kinds": ["fragments"]})
+    assert items(out, "fragments") == [] and out["next_cursor"] is None
+    assert out["kinds"]["fragments"]["state"] == "empty"
+
+
+def test_signals_stay_outside_items_and_never_shrink_the_default_window(world):
+    _derived(world)
+    out = world.read("context.retrieve")
+    assert not any(i["item_kind"].endswith("_signal") for i in out["items"])
+    assert out["reflective_context"]["is_instruction"] is False
+    assert out["reflective_context"]["items"]
+
+
+def test_out_of_personal_scope_counts_sibling_relations_but_not_other_instances(world):
+    """Same-instance sibling Relations stay visible in the aggregate (M1/M3 contract); a legacy
+    NULL-instance row stamped with another instance's Relation is not counted."""
+    def gap(relation, instance, user="alice"):
+        world.db.conn.execute(
+            "INSERT INTO knowledge_gaps (user_id, agent_instance, origin_relation_id, topic,"
+            " the_gap, source_kind, question_state) VALUES (?, ?, ?, 't', 'g', 'conversation',"
+            " 'active')", (user, instance, relation))
+        world.db.conn.commit()
+    before = world.read("context.retrieve")["out_of_personal_scope"].get("knowledge_gaps", 0)
+    gap(world.rel_b, None)  # legacy row, Relation belongs to ANOTHER instance
+    assert world.read("context.retrieve")["out_of_personal_scope"].get("knowledge_gaps", 0) == before
+    gap(world.rel_carol, None, user="alice")  # legacy row, sibling Relation, same instance
+    assert world.read("context.retrieve")["out_of_personal_scope"]["knowledge_gaps"] == before + 1
+    gap(world.rel_b, _INSTANCE_B)
+    assert world.read("context.retrieve")["out_of_personal_scope"]["knowledge_gaps"] == before + 1
+
+
+# -- group 3: replay, revocation, erase ------------------------------------------------
+
+@pytest.mark.parametrize("action", ["correction", "retraction"])
+def test_replay_after_a_new_hold_withholds_every_derived_block(world, action):
+    eid, *_ = _derived(world)
+    first = _compose(world, "k-r")
+    assert first["identity_block"] and first["memory_dossier"] and first["thesis"]
+    assert not first.get("retention_withheld")
+    assert _compose(world, "k-r")["identity_block"] == first["identity_block"]  # no hold: as stored
+    world.correct(eid, action)
+    replay = _compose(world, "k-r")  # same key: served from the stored package
+    assert replay["retention_withheld"] is True and "retention_withheld" in replay["warnings"]
+    assert replay["identity_block"] == "" and replay["memory_dossier"] == ""
+    assert replay["thesis"] == "" and replay["antithesis"] == {}
+    assert replay["sizes"]["identity_block_chars"] == 0
+    assert "_retention" not in replay and ECHO not in blob(replay) and TAG not in blob(replay)
+
+
+def test_replay_after_consent_revocation_is_refused_and_after_erase_too(world):
+    world.core("GONE_CORE")
+    _compose(world, "k-g")
+    world.db.conn.execute("UPDATE agent_relations SET consent_status='revoked' WHERE relation_id=?",
+                          (world.relation,))
+    world.db.conn.commit()
+    with pytest.raises(ValueError, match="relation_not_eligible"):
+        _compose(world, "k-g")
+    world.db.conn.execute("UPDATE agent_relations SET consent_status='granted' WHERE relation_id=?",
+                          (world.relation,))
+    world.db.conn.commit()
+    erase_relation(world.db.conn, world.relation)
+    with pytest.raises(ValueError):
+        _compose(world, "k-g")
+
+
+def _text_dump(conn):
+    found = []
+    for (table,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+        for row in conn.execute(f"SELECT * FROM {table}"):
+            for value in row:
+                if isinstance(value, (str, bytes)):
+                    found.append((table, value if isinstance(value, str) else value.decode("utf-8",
+                                                                                           "ignore")))
+    return found
+
+
+def test_erase_relation_leaves_no_identity_text_in_sqlite(world):
+    markers = ("ID_CORE_TXT", "ID_SELF_TXT", "ID_POLE_A_TXT", "ID_POLE_B_TXT")
+    world.core(markers[0])
+    world.possible_self(markers[1])
+    world.contradiction(markers[2], markers[3])
+    world.chain("KEEP_CAROL", relation=world.rel_carol, conversation=world.conv_carol, user="carol")
+    world.core("CAROL_CORE", relation=world.rel_carol, user="carol")
+    assert verify_relation_erase(world.db.conn, world.relation) != {}  # the check can fail
+    erase_relation(world.db.conn, world.relation)
+    assert verify_relation_erase(world.db.conn, world.relation) == {}
+    left = [t for t, text in _text_dump(world.db.conn) if any(m in text for m in markers)]
+    assert left == []
+    assert any("CAROL_CORE" in text for _, text in _text_dump(world.db.conn))
+
+
+# -- group 4: cursor contract ----------------------------------------------------------
+
+def _forge(payload):
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+
+
+def test_cursor_never_leaks_overflow_and_is_bound_to_the_scope(world):
+    for n in range(3):
+        world.fragment(f"A{n}")
+    good = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})["next_cursor"]
+    raw = json.loads(base64.urlsafe_b64decode(good + "=" * (-len(good) % 4)))
+    for value in (2 ** 63, 2 ** 64, 10 ** 40, -1):
+        forged = _forge({**raw, "p": {"fragments": value}})
+        with pytest.raises(ValueError, match="invalid_arguments"):
+            world.read("rumination.query", {"kinds": ["fragments"], "cursor": forged})
+    assert MAX_ROW_ID == 2 ** 63 - 1
+    edge = _forge({**raw, "p": {"fragments": MAX_ROW_ID}})
+    assert world.read("rumination.query", {"kinds": ["fragments"], "cursor": edge})
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        world.read("rumination.query", {"kinds": ["fragments"], "cursor": _forge(
+            {**raw, "s": "0" * 16})})  # a tag from some other scope
+    # the same cursor in another instance for the same participant is refused too
+    other, claims = world.other_adapter("alice", world.rel_b, instance=_INSTANCE_B)
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        other.call("rumination.query", {**claims, "kinds": ["fragments"], "cursor": good})
+    deep = {"p": {}}
+    node = deep["p"]
+    for _ in range(5000):
+        node["x"] = {}
+        node = node["x"]
+    with pytest.raises(ValueError, match="invalid_arguments"):
+        world.read("rumination.query", {"cursor": base64.urlsafe_b64encode(
+            json.dumps(deep).encode()).decode().rstrip("=")})

@@ -28,6 +28,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from core.db.schema_ready import storage_prepared
 from core.db.db_lock import db_lock, db_write
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,7 @@ def ensure_schema(db: Any) -> None:
     `commit()` daqui confirmaria a transacao de outra operacao na mesma
     conexao, e DDL no meio dela desfaria junto num rollback).
     """
-    if not hasattr(db, "conn"):
+    if not hasattr(db, "conn") or storage_prepared(db):
         return
     with db_lock(db):
         if getattr(db.conn, "in_transaction", False):

@@ -68,10 +68,12 @@ def test_verified_material_influences_retrieve_and_compose(world):
     surfaces = _surfaces(world, "k-live")
     assert TAG in surfaces["context.retrieve"] and "OWN_" in surfaces["context.retrieve"]
     retrieved = world.read("context.retrieve", {"limit": 20})
-    kinds = {i["item_kind"] for i in retrieved["items"]}
+    signals = retrieved["reflective_context"]
+    kinds = {i["item_kind"] for i in signals["items"]}
     assert {"identity_signal", "rumination_signal"} <= kinds
-    assert retrieved["reflective_signals"]["available"] is True
-    for item in (i for i in retrieved["items"] if i["item_kind"].endswith("_signal")):
+    assert signals["available"] is True and signals["is_instruction"] is False
+    assert not any(i["item_kind"].endswith("_signal") for i in retrieved["items"])
+    for item in signals["items"]:
         assert item["epistemic_class"] == "reflective_elaboration" and item["source_refs"]
         assert len(item["content"]) <= 300 and "#" in item["ref"]
     block = world.adapter.call("conversation.compose", {
@@ -83,19 +85,29 @@ def test_verified_material_influences_retrieve_and_compose(world):
     assert "OWN_INSIGHT" in block["block"] and f"{TAG}_I" in block["block"]
 
 
-def test_default_retrieve_reserves_slots_without_displacing_everything(world):
+def test_signals_never_shrink_the_default_retrieve_window(world):
+    """I1 signals live in their own block: the item window is what it was before I1."""
     world.chain("OWN")
     world.core("OWN_CORE")
-    out = world.read("context.retrieve")
-    assert len(out["items"]) <= out["limit"]
-    assert any(i["item_kind"] == "rumination_signal" for i in out["items"])
+    for n in range(7):
+        world.db.conn.execute(
+            "INSERT INTO knowledge_gaps (user_id, agent_instance, ownership_class, origin_class,"
+            " origin_relation_id, origin_participant_user_id, origin_quarantined, source_refs_json,"
+            " topic, the_gap, public_question, source_kind, question_kind, question_state,"
+            " relevance_justification) VALUES ('alice', ?, 'relation_private', 'relation_private',"
+            " ?, 'alice', 0, ?, 't', 'gap', ?, 'conversation', 'factual_absence', 'active', 'j')",
+            (_INSTANCE_A, world.relation, f'["conversation#{world.conversation}"]', f"Q{n}"))
+    world.db.conn.commit()
+    out = world.read("context.retrieve", {"limit": 5})
+    assert [i["item_kind"] for i in out["items"]].count("question") == 5
+    assert len(out["items"]) == 5 and out["reflective_context"]["items"]
 
 
 def test_focus_narrows_the_reflective_signals(world):
     world.chain("ALFA")
     world.chain("BETA")
     out = world.read("context.retrieve", {"limit": 20, "focus": "BETA_INSIGHT"})
-    signals = blob([i for i in out["items"] if i["item_kind"].endswith("_signal")])
+    signals = blob(out["reflective_context"]["items"])
     assert "BETA_INSIGHT" in signals and "ALFA_INSIGHT" not in signals
 
 
@@ -180,9 +192,9 @@ def test_consent_revocation_stops_every_surface(world):
     for name in ("identity.read", "rumination.query"):
         with pytest.raises(ValueError, match="relation_not_eligible"):
             world.read(name)
-    composed = world.adapter.call("conversation.compose", {
-        "user_input": "x", "idempotency_key": "k-c"})
-    assert composed["reflective_context"]["items"] == [] and not composed["reflective_context"]["block"]
+    with pytest.raises(ValueError, match="relation_not_eligible"):
+        world.adapter.call("conversation.compose", {
+            "user_input": "x", "idempotency_key": "k-c"})
     retrieved = world.read("context.retrieve", {"limit": 20})
     assert retrieved["items"] == [] and retrieved["scope"] is None
     assert TAG not in blob(retrieved) and ECHO not in blob(retrieved)

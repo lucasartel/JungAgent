@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.db.cognitive_provenance import normalize_source_refs
 from core.db.phase_source_lineage import phase_sources_may_include_private_dream
+from core.db.schema_ready import storage_prepared
 from core.db.db_lock import db_lock
 
 logger = logging.getLogger(__name__)
@@ -149,7 +150,7 @@ def ensure_schema(db: Any) -> None:
     a propria transacao o cria) e DDL no meio dela desfaria junto num
     rollback.
     """
-    if not hasattr(db, "conn"):
+    if not hasattr(db, "conn") or storage_prepared(db):
         return
     with db_lock(db):
         if getattr(db.conn, "in_transaction", False):

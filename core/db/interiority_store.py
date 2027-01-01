@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from core.db.cognitive_provenance import json_payload, normalize_source_refs
+from core.db.schema_ready import storage_prepared
 from core.db.db_lock import db_lock, db_write
 from core.db.interiority_anchor_eval import sync_stale_anchor_refs
 from core.db.interiority_focus_index import (
@@ -388,7 +389,7 @@ def ensure_schema(db: Any) -> None:
     schema de quem transaciona ja existe (ou a propria transacao o cria) e
     DDL no meio dela desfaria junto num rollback.
     """
-    if not hasattr(db, "conn"):
+    if not hasattr(db, "conn") or storage_prepared(db):
         return
     from core.db.derived_corrections import ensure_schema as ensure_correction_schema
 
