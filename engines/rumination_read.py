@@ -35,14 +35,22 @@ KINDS = ("fragments", "tensions", "insights")
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
 BATCH_ROWS = 50
-# Time budget of rows looked at per kind in one call. Hidden rows (dream
-# ancestry, unproven lineage) never count against the caller's page: the scan
-# goes on until the page is full and the next visible row is known. Reaching the
-# budget ends the page WITHOUT a cursor: hidden material never yields a signal.
+# Time budget of candidate rows looked at per kind in one call. Rows that can
+# never be served (dream fragments, blank shells, conversation fragments without
+# a verified own-scope conversation) are filtered out in SQL before consuming
+# the budget or producing a cursor. If MAX_SCAN_ROWS candidate rows are examined
+# without finishing, a blind continuation cursor is emitted ONLY when another
+# candidate row actually exists below ``last`` so older visible content remains
+# reachable while keeping processing bounded per call.
 MAX_SCAN_ROWS = 20000
-# Rows that can never be served are skipped by the query itself (no trace, no
-# budget): dream fragments are private by construction.
-_SQL_HIDDEN = {"fragments": " AND COALESCE(source_kind, '') != 'dream'"}
+_SQL_HIDDEN = {
+    "fragments": " AND COALESCE(source_kind, '') != 'dream' AND TRIM(COALESCE(content, '')) != ''",
+    "tensions": (" AND (TRIM(COALESCE(pole_a_content, '')) != ''"
+                 " OR TRIM(COALESCE(pole_b_content, '')) != '')"),
+    "insights": (" AND (TRIM(COALESCE(full_message, '')) != ''"
+                 " OR TRIM(COALESCE(symbol_content, '')) != ''"
+                 " OR TRIM(COALESCE(question_content, '')) != '')"),
+}
 MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER: larger values would raise OverflowError
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
@@ -246,38 +254,69 @@ def _columns(conn: sqlite3.Connection, table: str) -> set:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _sql_filter(conn: sqlite3.Connection, kind: str, scope: Dict[str, str],
+                table_cols: set) -> Tuple[str, Tuple[Any, ...]]:
+    """SQL prefilter for rows that can never be served (no trace, no budget)."""
+    clause = _SQL_HIDDEN.get(kind, "")
+    params: Tuple[Any, ...] = ()
+    if kind == "fragments":
+        exp_clause = "source_kind = 'experience'"
+        if {"source_table", "source_id"} <= table_cols:
+            exp_clause = (
+                "(source_kind = 'experience' AND source_table = 'interiority_experiences'"
+                " AND source_id IS NOT NULL)"
+            )
+        conv_cols = _columns(conn, "conversations")
+        if {"id", "agent_instance", "relation_id", "user_id"} <= conv_cols:
+            clause += (
+                f" AND ({exp_clause} OR (source_kind = 'conversation' AND EXISTS ("
+                "SELECT 1 FROM conversations c "
+                "WHERE c.id = rumination_fragments.source_conversation_id "
+                "AND c.agent_instance = ? AND c.relation_id = ? "
+                "AND (c.user_id IS NULL OR c.user_id = ?))))"
+            )
+            params = (scope["agent_instance"], scope["relation_id"],
+                      scope["participant_user_id"])
+    return clause, params
+
+
 def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Optional[int],
           held: set) -> Dict[str, Any]:
     """One page of visible rows; hidden rows never fill, shorten or mark a page.
 
     The scan runs in bounded batches until the page holds ``size`` rows and the
     next visible row (served or retained) has been found, so the cursor only
-    exists when something visible is really left. Rows hidden by lineage (dream
-    ancestry, unproven or foreign scope) are skipped without a trace. If
-    ``MAX_SCAN_ROWS`` is reached before another visible row is confirmed, the
-    scan stops without emitting a cursor so hidden rows never leak through
-    pagination (content past ``MAX_SCAN_ROWS`` consecutive hidden rows is not
-    reached in that call).
+    exists when something visible is really left. Obviously unservable rows
+    (dream fragments, blank shells, conversation fragments without an own-scope
+    conversation) are excluded in SQL before consuming ``MAX_SCAN_ROWS`` or
+    influencing the cursor. If ``MAX_SCAN_ROWS`` candidate rows are still
+    consumed without finishing, the scan stops and returns a continuation cursor
+    only when another candidate row exists below ``last``, keeping per-call work
+    bounded while older visible content remains reachable across calls.
     """
     conn = db.conn
     empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
-    if not _REQUIRED[kind] <= _columns(conn, _TABLE[kind]) or position == 0:
+    table_cols = _columns(conn, _TABLE[kind])
+    if not _REQUIRED[kind] <= table_cols or position == 0:
         return empty
+    extra_sql, extra_params = _sql_filter(conn, kind, scope, table_cols)
+    where_sql = (
+        f"agent_instance=? AND relation_id=? AND id < ?{extra_sql}"
+    )
     items: List[Dict[str, Any]] = []
     retained = scanned = 0
     last = position
-    resume = 0  # 0 = nothing visible left
+    resume = 0  # 0 = nothing left
     done = False
     while not done:
         remaining = MAX_SCAN_ROWS - scanned
         if remaining <= 0:
-            break  # defensive ceiling: stop without revealing hidden rows via cursor
+            break
         batch_limit = min(BATCH_ROWS, remaining)
         rows = conn.execute(
-            f"SELECT * FROM {_TABLE[kind]} WHERE agent_instance=? AND relation_id=? "
-            f"AND id < ?{_SQL_HIDDEN.get(kind, '')} ORDER BY id DESC LIMIT ?",
+            f"SELECT * FROM {_TABLE[kind]} WHERE {where_sql} ORDER BY id DESC LIMIT ?",
             (scope["agent_instance"], scope["relation_id"],
-             last if last is not None else MAX_ROW_ID, batch_limit),
+             last if last is not None else MAX_ROW_ID, *extra_params, batch_limit),
         ).fetchall()
         for row in rows:
             scanned += 1
@@ -295,8 +334,20 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
                 retained += 1
         if done:
             break
-        if len(rows) < batch_limit or scanned >= MAX_SCAN_ROWS:
-            break  # exhausted, or ceiling reached without confirming another visible row
+        if len(rows) < batch_limit:
+            break  # exhausted
+        if scanned >= MAX_SCAN_ROWS:
+            has_more = conn.execute(
+                f"SELECT 1 FROM {_TABLE[kind]} WHERE {where_sql} LIMIT 1",
+                (scope["agent_instance"], scope["relation_id"], last, *extra_params),
+            ).fetchone() is not None
+            if has_more:
+                # Resume strictly below the last scanned candidate so older
+                # visible rows past MAX_SCAN_ROWS remain reachable without
+                # re-scanning the same hidden block (everything between
+                # items[-1] and ``last`` was already classified as hidden).
+                resume = last
+            break
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "_position": resume}

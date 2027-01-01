@@ -48,11 +48,16 @@ def _meta(world, summary=None, *, cycle="cyc-1", phase=True, relation=None, user
     return number
 
 
-def _will(world, lineage, *, relation=None):
+def _will(world, lineage, *, relation=None, user="alice", scope_kind="relation",
+          has_dream=0, use_default_relation=True):
+    rel_value = world.relation if (relation is None and use_default_relation) else relation
+    summary = {"source_lineage": lineage}
+    if has_dream is not None:
+        summary["has_dream"] = has_dream
     return world.db.conn.execute(
         "INSERT INTO agent_will_states (user_id, cycle_id, phase, source_summary_json,"
-        " agent_instance, relation_id) VALUES ('alice', 'cyc-1', 'will', ?, ?, ?)",
-        (json.dumps({"source_lineage": lineage}), _INSTANCE_A, relation or world.relation)).lastrowid
+        " agent_instance, relation_id, scope_kind) VALUES (?, 'cyc-1', 'will', ?, ?, ?, ?)",
+        (user, json.dumps(summary), _INSTANCE_A, rel_value, scope_kind)).lastrowid
 
 
 AUDIT_ONLY = ("interiority_mcp_events", "transport_access_events")  # the call's own audit trail
@@ -79,6 +84,54 @@ def test_meta_with_clean_own_lineage_is_served(world):
     _meta(world, {"rumination_derivative_refs": [f"rumination_insight#{insight}"]})
     meta = _meta_state(world)
     assert meta["state"] == "available" and meta["item"]["dominant_form"] == "META_FORM"
+
+
+@pytest.mark.parametrize("summary", [
+    None, "", "   ", {}, {"conversation_count": 1}, {"has_will": 1},
+    {"rumination_derivative_refs": []},
+    {"derived_dependency_refs": []},
+    {"source_refs": []},
+])
+def test_meta_without_own_provenance_is_absent_even_with_available_phase(world, summary):
+    _derived(world)  # ensures assimilation table exists
+    _meta(world, summary)
+    assert _meta_state(world) == ABSENT
+
+
+def test_meta_with_has_will_missing_will_dependency_is_absent(world):
+    _, _, _, insight = _derived(world)
+    _meta(world, {"rumination_derivative_refs": [f"rumination_insight#{insight}"],
+                  "has_will": 1})
+    assert _meta_state(world) == ABSENT
+
+
+def test_meta_with_missing_assimilation_ledger_is_absent(world):
+    _, _, _, insight = _derived(world)
+    _meta(world, {"rumination_derivative_refs": [f"rumination_insight#{insight}"]})
+    assert _meta_state(world)["state"] == "available"
+    world.db.conn.execute("DROP TABLE interiority_assimilation_events")
+    world.db.conn.commit()
+    assert _meta_state(world) == ABSENT
+
+
+def test_meta_with_clean_ledger_link_is_served_and_incomplete_link_is_absent(world):
+    eid, _, _, _ = _derived(world)
+    meta_id = _meta(world, {"conversation_count": 1})
+    world.db.conn.execute(
+        "INSERT INTO interiority_assimilation_events "
+        "(experience_id, agent_instance, consumer, state, derived_ref, updated_at) "
+        "VALUES (?, ?, 'meta_consciousness', 'linked', ?, '2026-12-31T00:00:00Z')",
+        (eid, _INSTANCE_A, f"meta_consciousness#{meta_id}"))
+    world.db.conn.commit()
+    assert _meta_state(world)["state"] == "available"
+    bad_id = _meta(world, {"conversation_count": 1}, cycle="cyc-2")
+    world.db.conn.execute(
+        "INSERT INTO interiority_assimilation_events "
+        "(experience_id, agent_instance, consumer, state, derived_ref, updated_at) "
+        "VALUES (999999, ?, 'meta_consciousness', 'linked', ?, '2026-12-31T00:00:00Z')",
+        (_INSTANCE_A, f"meta_consciousness#{bad_id}"))
+    world.db.conn.commit()
+    assert _meta_state(world) == ABSENT
 
 
 def _dream_summaries(world):
@@ -113,18 +166,41 @@ def test_unproven_dependency_is_absent_never_a_fake_correction(world, summary):
     assert _meta_state(world) == ABSENT  # never "withheld": no correction exists
 
 
-def test_dependency_on_a_will_state_is_served_only_when_its_lineage_is_clean(world):
-    clean = _will(world, {"source_refs": [f"conversation#{world.conversation}"],
-                          "untracked_inputs": ["meta_consciousness"]})
+def _complete_will_lineage(world):
+    return {"version": 1, "source_refs_complete": 1,
+            "source_refs": [f"conversation#{world.conversation}"],
+            "untracked_inputs": []}
+
+
+def test_dependency_on_a_will_state_is_served_only_when_its_lineage_and_scope_are_complete(world):
+    from engines.circadian_interiority_bridge import ensure_schema
+
+    ensure_schema(world.db)
+    clean = _will(world, _complete_will_lineage(world))
     _meta(world, {"derived_dependency_refs": [f"will_state#{clean}"]})
     assert _meta_state(world)["state"] == "available"
-    other = _will(world, {"source_refs": [f"conversation#{world.conv_carol}"]},
-                  relation=world.rel_carol)  # a state of another Relation is not ours
-    _meta(world, {"derived_dependency_refs": [f"will_state#{other}"]}, cycle="cyc-2")
-    assert _meta_state(world) == ABSENT
-    bare = _will(world, {})  # no recorded sources: nothing proves it
-    _meta(world, {"derived_dependency_refs": [f"will_state#{bare}"]}, cycle="cyc-3")
-    assert _meta_state(world) == ABSENT
+
+    bad_cases = [
+        _will(world, {**_complete_will_lineage(world),
+                      "untracked_inputs": ["meta_consciousness"]}),
+        _will(world, {**_complete_will_lineage(world), "source_refs_complete": 0}),
+        _will(world, {**_complete_will_lineage(world), "version": 2}),
+        _will(world, {**_complete_will_lineage(world), "source_refs": []}),
+        _will(world, _complete_will_lineage(world), has_dream=None),
+        _will(world, _complete_will_lineage(world), has_dream=1),
+        _will(world, _complete_will_lineage(world), has_dream=False),
+        _will(world, {"source_refs": [f"conversation#{world.conv_carol}"]},
+              relation=world.rel_carol),  # another Relation
+        _will(world, _complete_will_lineage(world),
+              relation=None, use_default_relation=False),  # NULL relation_id
+        _will(world, _complete_will_lineage(world), user="carol"),  # other participant
+        _will(world, _complete_will_lineage(world), scope_kind="global"),  # global scope
+        _will(world, {}),  # no recorded sources
+    ]
+    for idx, will_id in enumerate(bad_cases, start=2):
+        _meta(world, {"derived_dependency_refs": [f"will_state#{will_id}"]},
+              cycle=f"cyc-{idx}")
+        assert _meta_state(world) == ABSENT, f"case {idx} (will_state#{will_id}) leaked"
 
 
 @pytest.mark.parametrize("action", ["correction", "retraction"])
