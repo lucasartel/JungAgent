@@ -9,6 +9,7 @@ import json
 import pytest
 
 from core.db.erase import erase_relation, verify_relation_erase
+from engines import rumination_read
 from engines.rumination_read import MAX_ROW_ID
 from tests.i1_support import I1World, blob, items
 from tests.m2_transport_identity_support import _INSTANCE_A, _INSTANCE_B, _db, _issued, _register
@@ -111,6 +112,113 @@ def test_dream_only_relation_is_empty_with_no_cursor(world):
     out = world.read("rumination.query", {"kinds": ["fragments"]})
     assert items(out, "fragments") == [] and out["next_cursor"] is None
     assert out["kinds"]["fragments"]["state"] == "empty"
+
+
+def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypatch):
+    alone = blob(world.read("rumination.query", {"kinds": ["fragments"]}))
+    for n in range(12):
+        if n % 2 == 0:
+            world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+        else:
+            world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+    calls = 0
+    real_classify = rumination_read._classify
+
+    def counting_classify(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_classify(*args, **kwargs)
+
+    monkeypatch.setattr(rumination_read, "_classify", counting_classify)
+    # Test both MAX_SCAN_ROWS < BATCH_ROWS (reproduces the reported case) and multi-batch.
+    for batch_rows, cap in ((50, 5), (4, 8)):
+        monkeypatch.setattr(rumination_read, "BATCH_ROWS", batch_rows)
+        monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", cap)
+        calls = 0
+        out = world.read("rumination.query", {"kinds": ["fragments"]})
+        assert blob(out) == alone
+        assert out["next_cursor"] is None
+        assert out["kinds"]["fragments"] == {
+            "state": "empty", "items": [], "correction_withheld": 0}
+        assert calls == cap
+
+
+def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
+    for n in range(10):
+        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+    visible = [world.fragment(f"VISIBLE{n}") for n in range(2)]
+    calls = 0
+    real_classify = rumination_read._classify
+
+    def counting_classify(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_classify(*args, **kwargs)
+
+    monkeypatch.setattr(rumination_read, "_classify", counting_classify)
+    monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 6)
+    for limit in (2, 5):  # both full page and partial page stop without leaking hidden rows
+        calls = 0
+        out = world.read("rumination.query", {"kinds": ["fragments"], "limit": limit})
+        assert [f["id"] for f in items(out, "fragments")] == sorted(visible, reverse=True)
+        assert out["next_cursor"] is None
+        assert calls == 6
+
+
+def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
+    older = world.fragment("OLDER_VISIBLE")
+    for n in range(5):
+        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+    calls = 0
+    real_classify = rumination_read._classify
+
+    def counting_classify(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_classify(*args, **kwargs)
+
+    monkeypatch.setattr(rumination_read, "_classify", counting_classify)
+    monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
+
+    # At limit (5 hidden + 1 visible = 6): visible row is reached within budget, no cursor.
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 6)
+    at_limit = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert [f["id"] for f in items(at_limit, "fragments")] == [older]
+    assert at_limit["next_cursor"] is None
+    assert calls == 6
+
+    # Past limit (5 hidden >= cap 5): scan stops at cap without leaking a cursor.
+    calls = 0
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
+    past_limit = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert items(past_limit, "fragments") == []
+    assert past_limit["kinds"]["fragments"]["state"] == "empty"
+    assert past_limit["next_cursor"] is None
+    assert calls == 5
+
+    # Full page (limit=1) with visible content after hidden rows past the limit stops cleanly.
+    newer = world.fragment("NEWER_VISIBLE")
+    calls = 0
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
+    paged = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
+    assert [f["id"] for f in items(paged, "fragments")] == [newer]
+    assert paged["next_cursor"] is None
+    assert calls == 5
+
+    # Same layout with cap big enough to see the next visible row (1 + 5 + 1 = 7) paginates.
+    calls = 0
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 7)
+    first = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
+    assert [f["id"] for f in items(first, "fragments")] == [newer]
+    assert first["next_cursor"] is not None
+    assert calls == 7
+    calls = 0
+    second = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1,
+                                              "cursor": first["next_cursor"]})
+    assert [f["id"] for f in items(second, "fragments")] == [older]
+    assert second["next_cursor"] is None
+    assert calls == 6
 
 
 def test_signals_stay_outside_items_and_never_shrink_the_default_window(world):
