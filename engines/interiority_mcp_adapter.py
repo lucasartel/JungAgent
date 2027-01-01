@@ -31,7 +31,8 @@ from engines.will_state_read import DEFAULT_CYCLES as WILL_STATE_DEFAULT
 from engines.will_state_read import MAX_CYCLES as WILL_STATE_MAX
 from engines.identity_read import DEFAULT_LIMIT as IDENTITY_DEFAULT
 from engines.identity_read import MAX_LIMIT as IDENTITY_MAX
-from engines.dream_delivery import deliver
+from core.db.dream_gate import dream_reading_enabled
+from engines.dream_delivery import consume as consume_dream
 from engines.dream_read import DEFAULT_LIMIT as DREAM_DEFAULT
 from engines.dream_read import MAX_LIMIT as DREAM_MAX
 from engines.rumination_read import DEFAULT_LIMIT as RUMINATION_DEFAULT
@@ -818,7 +819,12 @@ class InteriorityMCPAdapter:
                     if prior["request_hash"] != request_hash:
                         raise ValueError("idempotency_key_conflict")
                     if prior["status"] == "completed" and prior["package_json"]:
-                        return json.loads(prior["package_json"])
+                        from engines.interiority_compose_retention import apply_retention
+                        return apply_retention(
+                            self.db, json.loads(prior["package_json"]),
+                            instance=agent_instance, relation=relation_id,
+                            participant=participant_user_id,
+                        )
                     if prior["status"] == "pending":
                         raise ValueError("conversation_compose_in_progress")
                     if prior["status"] == "failed":
@@ -880,8 +886,14 @@ class InteriorityMCPAdapter:
             raise ValueError("conversation_compose_failed") from error
         package = result["package"]
         package["idempotency_key"] = key
+        from engines.interiority_compose_retention import (
+            DREAM_DIGEST_KEY, DREAM_OFF_WARNING, DREAM_WITHHELD_WARNING,
+            redact_dream_package, require_serveable,
+        )
+        from engines.dream_read import verify_owned_pending_dream
+        dream_digest = package.pop(DREAM_DIGEST_KEY, None)
         try:
-            package_json = json.dumps(package, sort_keys=True, ensure_ascii=False)
+            json.dumps(package, sort_keys=True, ensure_ascii=False)
         except Exception as exc:
             logger.warning(
                 "conversation.compose failed stage=serialize error_type=%s key_prefix=%s",
@@ -895,12 +907,17 @@ class InteriorityMCPAdapter:
                     (datetime.now(timezone.utc).isoformat(), *scope, request_hash),
                 )
             raise ValueError("conversation_compose_failed") from exc
-        # Consent can be revoked, or the Relation erased, WHILE the provider
-        # generates: eligibility is validated again inside the write itself, so a
-        # package composed for a Relation that is no longer eligible is never
-        # stored as ``completed`` (the reserved key is released as ``failed``).
-        from engines.interiority_compose_retention import require_serveable
+        # Consent, erasure, key state, dream switch, dream existence/content and
+        # dream delivery are all validated and committed inside ONE protected
+        # write transaction so no concurrent change can slip between checks and
+        # consumption.
+        try:
+            from instance_config import ADMIN_USER_ID
+            is_admin = str(participant_user_id) == str(ADMIN_USER_ID)
+        except Exception:
+            is_admin = False
         refused = False
+        key_changed = False
         with db_write(self.db):
             try:
                 require_serveable(self.db, relation_id)
@@ -913,37 +930,69 @@ class InteriorityMCPAdapter:
                     (datetime.now(timezone.utc).isoformat(), *scope, request_hash),
                 )
             else:
-                self.db.conn.execute(
-                    "UPDATE interiority_mcp_compositions SET status='completed',package_json=?,updated_at=? "
+                current = self.db.conn.execute(
+                    "SELECT request_hash,status FROM interiority_mcp_compositions "
                     "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
-                    "AND idempotency_key=? AND request_hash=? AND status='pending'",
-                    (package_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
-                )
+                    "AND idempotency_key=?", scope,
+                ).fetchone()
+                if current is None or current["request_hash"] != request_hash \
+                        or current["status"] != "pending":
+                    key_changed = True
+                else:
+                    dream_id = package.get("dream_id")
+                    stored_package = package
+                    if dream_id is not None:
+                        dreams_on = dream_reading_enabled(self.db, agent_instance)
+                        verified = (
+                            verify_owned_pending_dream(
+                                self.db, int(dream_id),
+                                agent_instance=agent_instance,
+                                relation_id=relation_id,
+                                participant_user_id=participant_user_id,
+                                expected_digest=dream_digest,
+                                allow_delivered=False,
+                                require_switch=True,
+                                require_recent=True,
+                            ) if (is_admin and dreams_on) else None
+                        )
+                        if verified is not None:
+                            consumed = consume_dream(
+                                self.db, dream_id, instance=agent_instance,
+                                relation=relation_id,
+                                participant=str(participant_user_id))
+                            if consumed:
+                                package["dream_delivered"] = True
+                                stored_package = {
+                                    **package,
+                                    DREAM_DIGEST_KEY: verified["_dream_digest"],
+                                }
+                            else:
+                                package = redact_dream_package(
+                                    package, reason=DREAM_WITHHELD_WARNING)
+                                stored_package = package
+                        else:
+                            reason = (DREAM_OFF_WARNING if not dreams_on
+                                      else DREAM_WITHHELD_WARNING)
+                            package = redact_dream_package(package, reason=reason)
+                            stored_package = package
+                    package_json = json.dumps(
+                        stored_package, sort_keys=True, ensure_ascii=False)
+                    updated = self.db.conn.execute(
+                        "UPDATE interiority_mcp_compositions "
+                        "SET status='completed',package_json=?,updated_at=? "
+                        "WHERE agent_instance=? AND relation_id=? "
+                        "AND participant_user_id=? AND idempotency_key=? "
+                        "AND request_hash=? AND status='pending'",
+                        (package_json, datetime.now(timezone.utc).isoformat(),
+                         *scope, request_hash),
+                    )
+                    if updated.rowcount != 1:
+                        # Roll back any dream delivery update in this transaction.
+                        raise ValueError("conversation_compose_key_changed")
         if refused:
             raise ValueError("relation_not_eligible")
-        # A pending dream is consumed only after this idempotent composition
-        # has become durable. Replays return above and cannot mark it twice.
-        dream_id = package.get("dream_id")
-        try:
-            from instance_config import ADMIN_USER_ID
-            is_admin = str(participant_user_id) == str(ADMIN_USER_ID)
-        except Exception:
-            is_admin = False
-        # ``deliver`` re-proves switch, scope, sources, corrections and erasure under
-        # the same guard that consumes the dream.
-        if is_admin and dream_id is not None:
-            delivered = deliver(self.db, dream_id, instance=agent_instance,
-                                relation=relation_id, participant=str(participant_user_id))
-            if delivered:
-                package["dream_delivered"] = True
-                updated_json = json.dumps(package, sort_keys=True, ensure_ascii=False)
-                with db_write(self.db):
-                    self.db.conn.execute(
-                        "UPDATE interiority_mcp_compositions SET package_json=?,updated_at=? "
-                        "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
-                        "AND idempotency_key=? AND request_hash=? AND status='completed'",
-                        (updated_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
-                    )
+        if key_changed:
+            raise ValueError("conversation_compose_key_changed")
         return package
 
     def _current_identity_reflection(self, *, agent_instance, participant_user_id,

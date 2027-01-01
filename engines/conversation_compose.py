@@ -74,7 +74,7 @@ def compose(
     timings["antithesis_ms"] = int((time.monotonic() - step) * 1000)
 
     # I2: the legacy admin dream delivery is part of the opt-in. One validated
-    # source (same proof as ``dream.query``) feeds the identity text AND the id;
+    # snapshot (same proof as ``dream.query``) feeds the identity text AND the id;
     # with the switch off, or nothing provable, no dream is looked up or shown.
     dream = None
     if str(participant) == str(engine._get_admin_user_id()):
@@ -83,7 +83,8 @@ def compose(
     identity = _at_stage("identity", lambda: engine._build_agent_identity_text(
         participant, user_input, development_policy={"state": {}, "prompt_block": ""},
         relation_id=relation, agent_instance=instance,
-        mark_dream_delivered=False, allow_dreams=False, pending_dream=dream,
+        mark_dream_delivered=False, allow_dreams=dream is not None,
+        **(dict(pending_dream_override=dream) if dream is not None else {}),
     ))
     # The id is delivered only when the validated dream really reached the text.
     if dream is not None and dream["dream_ref"] not in identity:
@@ -97,7 +98,7 @@ def compose(
         "antithesis_chars": sizes,
         "chat_history_chars": len(history),
     }
-    return {
+    package = {
         "contract_version": "1.0",
         "identity_block": identity,
         "chat_history_text": history,
@@ -111,3 +112,6 @@ def compose(
         "dream_delivered": False,
         "dream_id": int(dream["id"]) if dream else None,
     }
+    if dream and dream.get("_dream_digest"):
+        package["_dream_digest"] = dream["_dream_digest"]
+    return package

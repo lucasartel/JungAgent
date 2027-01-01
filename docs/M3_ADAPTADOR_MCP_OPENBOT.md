@@ -552,17 +552,24 @@ bloqueados: escopo nulo ou legado (`legacy_unscoped`), origem agregada/global,
 
 **Entrega legada `dream_id` (administrador).** Texto e ID vêm de **uma única**
 fonte validada (`engines/dream_delivery.py`): instância, Relation, participante,
-raízes verificadas, origem `relation_private` e âncora `dream#id`; o ID só é
-devolvido se o `identity_block` realmente contém a âncora `dream#id`. O consumo
-(`mark_dream_delivered`) ocorre sob a mesma trava (`db_lock`) que revalida chave,
-elegibilidade, expurgo e prova. Sonho sem participante de origem, sem raízes
+raízes verificadas, origem `relation_private` e âncora `dream#id`, com um resumo
+(digest) do conteúdo que liga o sonho escolhido ao consumido e ao reproduzido; o ID
+só é devolvido se o `identity_block` realmente contém a âncora `dream#id`. A inclusão
+no texto de `_build_agent_identity_text` é adiada até o fim da montagem e só ocorre se
+a revalidação (elegibilidade, propriedade, linhagem, recência e digest) ainda vale. O
+consumo ocorre na **mesma transação** que grava o pacote `completed`
+(`interiority_mcp_adapter`), sob `db_write`, que revalida chave, elegibilidade,
+expurgo, prova e digest, e só marca um sonho ainda `pending`. Sonho sem participante de origem, sem raízes
 verificadas ou de origem agregada/global não é mostrado nem consumido. No replay,
 chave desligada (`dream_reading_disabled`) ou sonho que deixou de ser comprovável
-(`dream_not_verifiable`) retêm os blocos derivados do pacote gravado.
+(`dream_withheld`) retêm os blocos derivados do pacote gravado.
 
 **Paginação de `dream.query`.** `next_cursor` só existe se houver outro item
-**visível** depois do `limit` (linha retida por correção/retratação não gera cursor);
-o filtro inicial inclui o ID máximo `2**63-1`.
+**servível** depois da página (linha retida por correção/retratação ou oculta nunca
+gera cursor sozinha); o filtro inicial inclui o ID máximo `2**63-1`. Cada página lista
+no máximo `MAX_RETAINED_IDS` (100) retidos próprios da Relation, mantendo limitada a
+revalidação final sob trava: se houver mais, o cursor só aparece quando um sonho
+servível existir adiante e a próxima página continua a contagem dali.
 
 **Chave por HTTP.** `POST /admin/instances/{id}/dream-reading` exige `master`, registra
 uma linha de auditoria (`dream_reading_enabled`, instância, `admin_id` e papel) e

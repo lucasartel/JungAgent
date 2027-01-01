@@ -996,7 +996,7 @@ class JungianEngine:
         agent_instance: Optional[str] = None,
         mark_dream_delivered: bool = True,
         allow_dreams: bool = True,
-        pending_dream: Optional[Dict[str, Any]] = None,
+        pending_dream_override: Optional[Dict[str, Any]] = None,
     ) -> str:
         from core.cognitive_context import (
             CognitiveContextAssembler,
@@ -1006,6 +1006,9 @@ class JungianEngine:
 
         is_admin = str(user_id) == self._get_admin_user_id()
         identity_state_injected = False
+        pending_dream = None
+        pending_dream_item = None
+        pending_dream_require_switch = False
         if development_policy is None:
             development_policy = self._get_development_policy(user_id, user_input)
         scope = CognitiveContextScope.resolve(
@@ -1115,28 +1118,41 @@ class JungianEngine:
             except Exception as exc:
                 logger.warning("[WORLD] Falha ao obter contexto mundial: %s", exc)
 
-            # I2: the MCP composition passes allow_dreams=False unless the
-            # instance opted in (dream_reading_enabled); the legacy paths keep True.
-            # ``pending_dream`` (already verified by the caller) is the one source of
-            # both the text and the id; otherwise the legacy lookup, when allowed.
-            if pending_dream is None and allow_dreams:
-                pending_dream = self.db.get_latest_dream_insight(
-                    user_id, relation_id=scope.relation_id,
+            # I2: enforce the same Relation ownership and verified source-lineage
+            # gate as dream.query (never global/aggregate/NULL/unproven/corrected).
+            # conversation.compose passes pending_dream_override so identity_block
+            # and dream_id share the exact same verified snapshot.
+            pending_dream = None
+            pending_dream_item = None
+            pending_dream_require_switch = pending_dream_override is not None
+            if allow_dreams and scope.relation_id:
+                if pending_dream_override is not None:
+                    pending_dream = pending_dream_override
+                elif self._relation_eligible_for_dream(scope.relation_id):
+                    from engines.dream_read import verified_latest_pending_dream
+                    pending_dream = verified_latest_pending_dream(
+                        self.db,
+                        agent_instance=scope.agent_instance,
+                        relation_id=scope.relation_id,
+                        participant_user_id=str(user_id),
+                        require_switch=False,
+                    )
+            if pending_dream and not (identity_state_injected and mark_dream_delivered):
+                candidate = CognitiveContextContribution(
+                    domain="dreams",
+                    content=self._build_dream_instruction(pending_dream) or "",
                     agent_instance=scope.agent_instance,
-                )
-            if pending_dream and identity_state_injected and mark_dream_delivered:
-                self.db.mark_dream_delivered(pending_dream["id"])
-            elif pending_dream:
-                if add(
-                    "dreams",
-                    self._build_dream_instruction(pending_dream),
                     origin_class=pending_dream.get("origin_class") or scoped_origin,
                     origin_relation_id=pending_dream.get("origin_relation_id"),
                     source_refs=tuple(pending_dream.get("source_refs") or ()),
                     provenance=pending_dream.get("provenance") or {},
-                ):
-                    if mark_dream_delivered:
-                        self.db.mark_dream_delivered(pending_dream["id"])
+                )
+                # Probe admissibility without adding yet so a failed revalidation
+                # or delivery update can never leave dream text in the prompt.
+                if CognitiveContextAssembler(scope).add(candidate):
+                    pending_dream_item = candidate
+                else:
+                    assembler.add(candidate)
 
         add(
             "autobiography_and_meta",
@@ -1155,6 +1171,34 @@ class JungianEngine:
             "relational_state",
             self._relational_conversation_guidance(user_id, relational_cadence_decision),
         )
+
+        # Defer dream revalidation and delivery until all other prompt builders
+        # complete so concurrent purge, edit, correction, erase or revocation
+        # during composition prevents both delivery and inclusion in the prompt.
+        if pending_dream and identity_state_injected and mark_dream_delivered:
+            self._mark_verified_dream_delivered(
+                pending_dream,
+                scope,
+                str(user_id),
+                require_switch=pending_dream_require_switch,
+            )
+        elif pending_dream_item is not None and pending_dream is not None:
+            if mark_dream_delivered:
+                can_include = self._mark_verified_dream_delivered(
+                    pending_dream,
+                    scope,
+                    str(user_id),
+                    require_switch=pending_dream_require_switch,
+                )
+            else:
+                can_include = self._verify_dream_still_eligible(
+                    pending_dream,
+                    scope,
+                    str(user_id),
+                    require_switch=pending_dream_require_switch,
+                )
+            if can_include:
+                assembler.add(pending_dream_item)
 
         self._last_context_assembly_audit = assembler.audit()
         if self._last_context_assembly_audit["rejected"]:
@@ -3449,6 +3493,67 @@ class JungianEngine:
                 break
 
         return truncated.rstrip(" ,;:-") + "..."
+
+    def _relation_eligible_for_dream(self, relation_id: str) -> bool:
+        from core.db.relations import require_eligible_relation
+        try:
+            require_eligible_relation(self.db, relation_id)
+        except ValueError:
+            return False
+        return True
+
+    def _verify_dream_still_eligible(
+        self,
+        pending_dream: Dict[str, Any],
+        scope: Any,
+        participant_user_id: str,
+        *,
+        require_switch: bool = False,
+    ) -> bool:
+        """Revalidate eligibility, ownership, lineage and digest without writing."""
+        dream_id = pending_dream.get("id")
+        if dream_id is None or not getattr(scope, "relation_id", None):
+            return False
+        if getattr(self.db, "conn", None) is None:
+            return False
+        from core.db.db_lock import db_lock
+        from engines.dream_read import verify_owned_pending_dream
+        with db_lock(self.db):
+            if not self._relation_eligible_for_dream(scope.relation_id):
+                return False
+            verified = verify_owned_pending_dream(
+                self.db,
+                dream_id,
+                agent_instance=scope.agent_instance,
+                relation_id=scope.relation_id,
+                participant_user_id=participant_user_id,
+                expected_digest=pending_dream.get("_dream_digest"),
+                allow_delivered=False,
+                require_switch=require_switch,
+                require_recent=True,
+            )
+            return verified is not None
+
+    def _mark_verified_dream_delivered(
+        self,
+        pending_dream: Dict[str, Any],
+        scope: Any,
+        participant_user_id: str,
+        *,
+        require_switch: bool = False,
+    ) -> bool:
+        """Mark a pending dream delivered only if it is still eligible, owned and verified."""
+        dream_id = pending_dream.get("id")
+        if dream_id is None or not getattr(scope, "relation_id", None):
+            return False
+        conn = getattr(self.db, "conn", None)
+        if conn is None:
+            return False
+        from engines.dream_delivery import deliver
+        return deliver(
+            self.db, pending_dream, instance=scope.agent_instance,
+            relation=scope.relation_id, participant=participant_user_id,
+            require_switch=require_switch)
 
     def _build_dream_instruction(self, pending_dream: Dict) -> str:
         """Converte um sonho recente em residuo simbolico curto para modular a resposta."""

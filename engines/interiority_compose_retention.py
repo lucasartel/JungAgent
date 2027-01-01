@@ -20,18 +20,19 @@ conservative inside the Relation. Nothing here writes or calls a model.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from core.db.derived_corrections import blocked_records
 from core.db.dream_gate import dream_reading_enabled
 from core.db.relations import require_eligible_relation
-from engines.dream_delivery import still_valid
+from engines.dream_read import verify_owned_pending_dream
 
 LEGACY_KEY = "_retention"  # older stored packages carried a fingerprint; never served
+DREAM_DIGEST_KEY = "_dream_digest"  # internal fingerprint for dream replay validation
 DERIVED_BLOCKS = ("identity_block", "memory_dossier", "thesis")
 WARNING = "retention_withheld"
 DREAM_OFF_WARNING = "dream_reading_disabled"
-DREAM_UNPROVEN_WARNING = "dream_not_verifiable"
+DREAM_WITHHELD_WARNING = "dream_withheld"
 
 
 def require_serveable(db: Any, relation: str) -> None:
@@ -53,27 +54,9 @@ def relation_holds(db: Any, *, instance: str, relation: str) -> List[str]:
     return sorted(f"{kind}#{number}:{state}" for (kind, number), state in holds.items())
 
 
-def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
-                    relation: str, participant: str = "") -> Dict[str, Any]:
-    """Return the package to serve now; raises when the Relation is not eligible."""
-    require_serveable(db, relation)
-    package = {k: v for k, v in package.items() if k != LEGACY_KEY}
-    holds = bool(relation_holds(db, instance=instance, relation=relation))
-    # I2: a package that carried a dream (legacy admin delivery) is not replayed
-    # once the instance switched dream reading off: its blocks are withheld.
-    # The dream it carried must also still be provable (scope, sources, corrections,
-    # erasure), not only the switch: a replay never re-serves what cannot be proven now.
-    carried = package.get("dream_id")
-    dream_off = False
-    dream_unproven = False
-    if carried is not None or package.get("dream_delivered"):
-        dream_off = not dream_reading_enabled(db, instance)
-        dream_unproven = (not dream_off) and not still_valid(
-            db, carried, instance=instance, relation=relation, participant=str(participant),
-            require_pending=False)
-    if not holds and not dream_off and not dream_unproven:
-        return package
-    served = dict(package)
+def redact_dream_package(package: Dict[str, Any], *, reason: str) -> Dict[str, Any]:
+    """Strip derived blocks and dream metadata without mutating the input dict."""
+    served = {k: v for k, v in package.items() if k not in (LEGACY_KEY, DREAM_DIGEST_KEY)}
     for name in DERIVED_BLOCKS:
         served[name] = ""
     served["antithesis"] = {}
@@ -81,10 +64,47 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
     served["dream_delivered"] = False
     served["sizes"] = {**(package.get("sizes") or {}), "identity_block_chars": 0,
                        "memory_dossier_chars": 0, "thesis_chars": 0, "antithesis_chars": 0}
-    served["warnings"] = list(package.get("warnings") or []) + [WARNING]
+    warnings = list(package.get("warnings") or [])
+    for marker in (WARNING, reason):
+        if marker and marker not in warnings:
+            warnings.append(marker)
+    served["warnings"] = warnings
     served["retention_withheld"] = True
-    if dream_off:
-        served["warnings"] = served["warnings"] + [DREAM_OFF_WARNING]
-    if dream_unproven:
-        served["warnings"] = served["warnings"] + [DREAM_UNPROVEN_WARNING]
     return served
+
+
+def _resolve_participant(db: Any, relation: str, participant: Optional[str]) -> Optional[str]:
+    if participant:
+        return str(participant)
+    getter = getattr(db, "get_agent_relation", None)
+    if callable(getter):
+        row = getter(relation)
+        if isinstance(row, dict) and row.get("participant_user_id"):
+            return str(row["participant_user_id"])
+    return None
+
+
+def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
+                    relation: str, participant: Optional[str] = None) -> Dict[str, Any]:
+    """Return the package to serve now; raises when the Relation is not eligible."""
+    require_serveable(db, relation)
+    expected_digest = package.get(DREAM_DIGEST_KEY)
+    package = {k: v for k, v in package.items() if k not in (LEGACY_KEY, DREAM_DIGEST_KEY)}
+    holds = bool(relation_holds(db, instance=instance, relation=relation))
+    # I2: a package that carried a dream (legacy admin delivery) is not replayed
+    # once the instance switched dream reading off or once the dream was purged,
+    # changed or lost its verified lineage.
+    has_dream = bool(package.get("dream_id") is not None or package.get("dream_delivered"))
+    dream_off = has_dream and not dream_reading_enabled(db, instance)
+    dream_invalid = False
+    if has_dream and not dream_off and package.get("dream_id") is not None:
+        owner = _resolve_participant(db, relation, participant)
+        dream_invalid = verify_owned_pending_dream(
+            db, package["dream_id"], agent_instance=instance, relation_id=relation,
+            participant_user_id=owner, expected_digest=expected_digest,
+            allow_delivered=True, require_switch=True, require_recent=False,
+        ) is None
+    if not holds and not dream_off and not dream_invalid:
+        return package
+    reason = DREAM_OFF_WARNING if dream_off else (DREAM_WITHHELD_WARNING if dream_invalid else "")
+    return redact_dream_package(package, reason=reason)
