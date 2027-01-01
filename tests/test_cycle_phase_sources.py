@@ -171,3 +171,109 @@ def test_private_rows_do_not_push_authorized_results_out_of_the_window(tmp_path)
                                  participant="alice", focus="", limit=1)
     assert [item["item_id"] for item in result["items"]] == [alice_phase]
     assert result["status"]["source_unavailable"] == 0
+
+
+def test_dreams_on_caps_common_items_and_scan_work_with_few_dream_phases(tmp_path, monkeypatch):
+    import engines.cycle_phase_context as cpc
+
+    db = _db(tmp_path)
+    instance = "cycle_cap"
+    rel = _register(db, "alice", instance=instance)
+    conv = _conversation(db, user="alice", relation=rel, instance=instance)
+    db.conn.execute(
+        "INSERT OR IGNORE INTO agent_instances (instance_id, display_name, status, "
+        "created_at, updated_at) VALUES (?, ?, 'active', datetime('now'), datetime('now'))",
+        (instance, instance),
+    )
+    db.conn.execute(
+        "UPDATE agent_instances SET dream_reading_enabled=1 WHERE instance_id=?",
+        (instance,),
+    )
+    dream_id = db.conn.execute(
+        "INSERT INTO agent_dreams (user_id, agent_instance, ownership_class, origin_class, "
+        "origin_relation_id, origin_participant_user_id, source_refs_json, provenance_json, "
+        "dream_content, symbolic_theme, extracted_insight, status) "
+        "VALUES ('alice', ?, 'instance_global', 'relation_private', ?, 'alice', ?, '{}', "
+        "'sonho', 'tema', 'insight', 'pending')",
+        (instance, rel, json.dumps([f"conversation#{conv}"])),
+    ).lastrowid
+    # Insert one dream-derived phase (fewer than MAX_DREAM_PHASES = 2) and more
+    # common valid phases than MAX_SCAN_ROWS to prove both list and scan caps.
+    dream_phase = _phase(db, instance, "identity", [f"dream#{dream_id}"], rel, "alice")
+    total_common = cpc.MAX_SCAN_ROWS + 40
+    db.conn.executemany(
+        "INSERT INTO consciousness_loop_phase_results "
+        "(agent_instance,phase,status,output_summary,source_refs,source_refs_complete,"
+        "source_owner_relation,source_owner_participant) VALUES (?,?,?,?,?,1,?,?)",
+        [
+            (instance, "world", "success", "synthetic phase result",
+             json.dumps([f"conversation#{conv}"]), rel, "alice")
+            for _ in range(total_common)
+        ],
+    )
+    db.conn.commit()
+
+    calls = 0
+    real_trace = cpc.trace_phase_sources
+
+    def spy_trace(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_trace(*args, **kwargs)
+
+    monkeypatch.setattr(cpc, "trace_phase_sources", spy_trace)
+    result = phase_context_items(db, instance=instance, relation=rel,
+                                 participant="alice", focus="", limit=3)
+    assert len(result["items"]) == 3
+    assert result["dream_items"] == []
+    assert calls == cpc.MAX_SCAN_ROWS
+
+    # Adding a recent dream-derived phase (still fewer than MAX_DREAM_PHASES)
+    # surfaces it in dream_items without growing `items` past `limit`.
+    recent_dream_phase = _phase(db, instance, "identity", [f"dream#{dream_id}"], rel, "alice")
+    db.conn.commit()
+    calls = 0
+    result_with_one = phase_context_items(db, instance=instance, relation=rel,
+                                          participant="alice", focus="", limit=3)
+    assert len(result_with_one["items"]) == 3
+    assert [i["item_id"] for i in result_with_one["dream_items"]] == [recent_dream_phase]
+    assert result_with_one["dream_items"][0]["contains_dream_lineage"] is True
+    assert result_with_one["dream_items"][0]["epistemic_status"] == "symbolic_dream"
+    assert calls == cpc.MAX_SCAN_ROWS
+
+    # A second dream-derived phase lets the scan stop early as soon as both
+    # `limit` common items and `MAX_DREAM_PHASES` dream items are filled.
+    second_dream_phase = _phase(db, instance, "identity", [f"dream#{dream_id}"], rel, "alice")
+    db.conn.executemany(
+        "INSERT INTO consciousness_loop_phase_results "
+        "(agent_instance,phase,status,output_summary,source_refs,source_refs_complete,"
+        "source_owner_relation,source_owner_participant) VALUES (?,?,?,?,?,1,?,?)",
+        [
+            (instance, "world", "success", "synthetic phase result",
+             json.dumps([f"conversation#{conv}"]), rel, "alice")
+            for _ in range(3)
+        ],
+    )
+    db.conn.commit()
+    calls = 0
+    result_with_two = phase_context_items(db, instance=instance, relation=rel,
+                                          participant="alice", focus="", limit=3)
+    assert len(result_with_two["items"]) == 3
+    assert [i["item_id"] for i in result_with_two["dream_items"]] == [
+        second_dream_phase, recent_dream_phase
+    ]
+    assert calls == 5
+    assert dream_phase not in [i["item_id"] for i in result_with_two["dream_items"]]
+
+    # With the switch off, the scan still stops immediately at `limit`.
+    db.conn.execute(
+        "UPDATE agent_instances SET dream_reading_enabled=0 WHERE instance_id=?",
+        (instance,),
+    )
+    db.conn.commit()
+    calls = 0
+    off = phase_context_items(db, instance=instance, relation=rel,
+                              participant="alice", focus="", limit=3)
+    assert len(off["items"]) == 3
+    assert off["dream_items"] == []
+    assert calls == 3

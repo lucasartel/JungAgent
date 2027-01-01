@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 # I2: phase results built on a verified dream of the Relation never take a slot of
 # the shared main window (`items`); they travel in their own, small, labelled list.
 MAX_DREAM_PHASES = 2
+# Bound SQL and lineage-trace work when scanning past `limit` for dream phases
+# (same ceiling as ``engines/cycle_retrieve.py``).
+MAX_SCAN_ROWS = 500
 
 
 def phase_context_items(db: Any, *, instance: str, relation: str,
@@ -35,13 +38,17 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             "AND source_owner_relation=? AND source_owner_participant=? "
             "AND source_refs_complete=1 "
             "AND (source_privacy_uncertain IS NULL OR source_privacy_uncertain=0) "
-            "AND phase != 'dream' ORDER BY id DESC",
-            (instance, relation, participant),
+            "AND phase != 'dream' ORDER BY id DESC LIMIT ?",
+            (instance, relation, participant, MAX_SCAN_ROWS),
         )
     except sqlite3.OperationalError as exc:
         logger.warning("cycle phase context unavailable: %s", exc)
-        return {"items": items, "status": stats}
+        return {"items": items, "dream_items": dream_items, "status": stats}
+    scanned = 0
     for row in rows:
+        if scanned >= MAX_SCAN_ROWS:
+            break
+        scanned += 1
         data = dict(row)
         try:
             refs = json.loads(data.get("source_refs") or "null")
@@ -55,6 +62,10 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             db, refs, agent_instance=instance, relation_id=relation,
             participant_user_id=participant)
         if not trace.proven:
+            continue
+        if trace.dream_lineage and len(dream_items) >= MAX_DREAM_PHASES:
+            continue
+        if not trace.dream_lineage and len(items) >= limit:
             continue
         if set(normalize_source_refs(refs)) != set(refs):
             continue
@@ -84,7 +95,7 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
         if trace.dream_lineage:
             if len(dream_items) < MAX_DREAM_PHASES:
                 dream_items.append(entry)
-        else:
+        elif len(items) < limit:
             items.append(entry)
         if len(items) >= limit and (not dreams_on or len(dream_items) >= MAX_DREAM_PHASES):
             break
