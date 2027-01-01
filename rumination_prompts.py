@@ -7,12 +7,14 @@ Centralizados para facil ajuste
 # FASE 1: EXTRACAO DE FRAGMENTOS
 # ============================================================
 
-EXTRACTION_PROMPT = """Analise a mensagem do usuario e extraia FRAGMENTOS SIGNIFICATIVOS com carga psiquica.
+EXTRACTION_PROMPT = """Analise o MATERIAL abaixo e extraia FRAGMENTOS SIGNIFICATIVOS com carga psiquica.
+
+{source_frame}
 
 NAO extraia fatos triviais (nome, profissao, local, etc).
 Extraia conteudos com PROFUNDIDADE PSICOLOGICA.
 
-MENSAGEM DO USUARIO:
+MATERIAL:
 "{user_input}"
 
 CONTEXTO DA CONVERSA:
@@ -48,7 +50,9 @@ TIPOS DE FRAGMENTO A BUSCAR:
 
 IMPORTANTE:
 - So extraia se houver CARGA EMOCIONAL ou PSIQUICA real
-- Cada fragmento deve ter citacao exata do usuario como evidencia
+- Cada fragmento deve ter citacao exata do material como evidencia
+- Respeite a ORIGEM: sonho, inferencia ou suposicao nunca viram fato sobre a pessoa
+- Duvida, ressalva ou discordancia viram "duvida" ou "contradicao"; nao as suavize
 - Emotional weight: 0.0 (trivial) a 1.0 (muito carregado)
 
 Responda APENAS em JSON valido (sem markdown):
@@ -57,7 +61,7 @@ Responda APENAS em JSON valido (sem markdown):
         {{
             "type": "valor|desejo|medo|comportamento|contradicao|emocao|crenca|duvida",
             "content": "descricao concisa do fragmento (max 100 caracteres)",
-            "quote": "trecho EXATO do usuario que evidencia",
+            "quote": "trecho EXATO do material que evidencia",
             "emotional_weight": 0.0-1.0,
             "context": "contexto relevante da conversa (opcional)"
         }}
@@ -81,6 +85,12 @@ FRAGMENTOS RECENTES (ultimas conversas):
 
 FRAGMENTOS HISTORICOS RELEVANTES:
 {historical_fragments}
+
+COMO LER A LINHA "Origem" DE CADA FRAGMENTO:
+- fala da pessoa ou relato: sustenta apenas o que foi dito
+- sonho: residuo simbolico; nunca prova nada sobre a pessoa
+- inferencia do agente: hipotese; repeti-la nao e confirmacao independente
+- leitura externa: ideia do material, nao crenca da pessoa
 
 TIPOS DE TENSAO A BUSCAR:
 
@@ -117,6 +127,9 @@ REGRAS PARA DETECCAO:
 + Tensao precisa ter POLOS OPOSTOS claros
 + Intensidade alta = contradicao clara e forte
 + Cite os IDs dos fragmentos que embasam cada polo
++ Descreva os polos com as palavras dos proprios fragmentos
++ Polo apoiado so em sonho ou inferencia e hipotese ("talvez...", "o sonho sugere..."), nunca afirmacao sobre a pessoa
++ Quando um fragmento objeta ou desmente uma leitura anterior, mantenha as duas vozes; nao concilie
 
 - Nao crie tensoes artificiais
 - Nao interprete alem do que esta nos fragmentos
@@ -168,6 +181,9 @@ MATURIDADE: {maturity}/1.0
 
 {connected_info}
 
+=== BASE EPISTEMICA ===
+{epistemic_basis}
+
 === CONVERSAS RECENTES (contexto) ===
 {recent_conversations}
 
@@ -185,6 +201,8 @@ O PENSAMENTO DEVE:
 5. Conectar fragmentos especificos que {user_name} disse
 6. Terminar com uma DUVIDA ou QUESTIONAMENTO interno seu
 7. Tom: reflexao genuina, nao analise clinica
+8. Separar o que {user_name} disse do que voce supoe (hipotese dita como "talvez", "suspeito")
+9. Manter audiveis objecoes e contra-evidencias; admitir incerteza, regressao ou questao ainda aberta
 
 O PENSAMENTO NAO DEVE:
 - Ser dirigido ao usuario ("voce...", "como voce...")
@@ -192,6 +210,8 @@ O PENSAMENTO NAO DEVE:
 - Resolver ou concluir a tensao
 - Ser generico ou aplicavel a qualquer pessoa
 - Soar como terapeuta analisando paciente
+- Afirmar sonho, imagem ou inferencia sua como fato sobre {user_name}
+- Fabricar consenso, reconciliacao ou encerramento
 
 FORMATO DO PENSAMENTO:
 - Primeira pessoa: "Penso em...", "Noto que...", "Me intriga..."
@@ -219,7 +239,7 @@ Retorne APENAS JSON valido (sem markdown):
 {{
     "internal_thought": "o pensamento interno completo (4-5 frases max)",
     "core_image": "a imagem ou metafora central em 1 frase curta",
-    "internal_question": "a duvida ou questionamento interno",
+    "internal_question": "a duvida que permanece aberta",
     "depth_score": 0.0-1.0
 }}
 
@@ -245,6 +265,7 @@ CRITERIOS DE NOVIDADE:
 - Usa metafora ou simbolo nao utilizado antes
 - Conecta elementos que nao foram conectados antes
 - Mesmo tema mas angulo completamente diferente
+- Traz objecao, contra-evidencia ou duvida que reabre um insight anterior (discordar nao e repetir)
 
 - REPETITIVO se:
 - Metafora muito similar a anterior

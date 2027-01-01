@@ -223,11 +223,11 @@ class TestLoopMaterialProvenance:
         # Semente: um sonho para o modo "intro" ter material.
         db.conn.execute(
             """
-            INSERT INTO agent_dreams (id, user_id, dream_content, symbolic_theme,
-                                      extracted_insight)
-            VALUES (1, ?, 'conteudo do sonho', 'tema', 'insight de sonho para ruminar')
+            INSERT INTO agent_dreams (id, user_id, agent_instance, dream_content,
+                                      symbolic_theme, extracted_insight)
+            VALUES (1, ?, ?, 'conteudo do sonho', 'tema', 'insight de sonho para ruminar')
             """,
-            (manager.admin_user_id,),
+            (manager.admin_user_id, manager.agent_instance),
         )
         db.conn.commit()
 
@@ -235,8 +235,12 @@ class TestLoopMaterialProvenance:
 
         assert captured, "o loop deveria ter tentado ingerir material"
         for payload in captured:
-            assert payload["source_kind"] == "loop_material"
             assert payload["source_kind"] != "conversation"
+        # A3: o residuo de sonho carrega a origem "dream" e o sonho real.
+        dream, *others = captured
+        assert (dream["source_kind"], dream["source_table"], dream["source_id"]) == (
+            "dream", "agent_dreams", 1)
+        assert all(payload["source_kind"] == "loop_material" for payload in others)
 
     def test_loop_material_kind_is_in_taxonomy(self):
         assert is_content_source_kind("loop_material") is True

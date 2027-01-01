@@ -1646,7 +1646,8 @@ class ConsciousnessLoopManager:
         untracked_inputs: List[str] = []
 
         def _ingest_material(summary: str, tension: float, affective: float, depth: float,
-                             source_ref: Optional[str] = None, label: str = "loop_material"):
+                             source_ref: Optional[str] = None, label: str = "loop_material",
+                             dream_id: Optional[int] = None):
             nonlocal synthetic_id
             synthetic_id -= 1
             if not summary.strip():
@@ -1662,6 +1663,13 @@ class ConsciousnessLoopManager:
                     # interlocutor (F-5). Origem nao e propriedade: isto nao o
                     # torna global — a via de material autorizado e outro corte.
                     "source_kind": "loop_material",
+                    # A3: residuo de sonho e origem "dream" com o sonho real
+                    # como fonte, nunca fala nem fato sobre o interlocutor.
+                    **({} if dream_id is None else {
+                        "source_kind": "dream",
+                        "source_table": "agent_dreams",
+                        "source_id": dream_id,
+                    }),
                     "tension_level": tension,
                     "affective_charge": affective,
                     "existential_depth": depth,
@@ -1713,6 +1721,7 @@ class ConsciousnessLoopManager:
                     0.91,
                     source_ref=f"dream#{dream_row['id']}",
                     label="dream_material",
+                    dream_id=int(dream_row["id"]),
                 )
 
             try:

@@ -165,6 +165,49 @@ def merge_gap_refs(stored: Any, incoming: Iterable[str]) -> Tuple[List[str], boo
     return merged, has_new
 
 
+_CLOSED_GAP_STATUSES = frozenset({"resolved", "rejected"})
+_CLOSED_QUESTION_STATES = frozenset({"answered", "abandoned", "blocked", "reformulated"})
+EVIDENCE_AFTER_CLOSURE = "evidence_after_closure"
+
+
+def _trace_evidence_after_closure(cursor: Any, gap_id: int, incoming_refs: List[str]) -> None:
+    """A3: nova ancora sobre lacuna encerrada fica registrada no historico.
+
+    Nao muda ``status`` nem estado conceitual (R1a-4: recorrencia nunca
+    reabre sozinha) e nao reescreve revisoes anteriores: a reabertura segue
+    explicita e motivada (``transition_question_state``). So ancoras, nunca
+    texto; a linha some com a Relation como as demais revisoes.
+    """
+    if not {row[1] for row in cursor.execute("PRAGMA table_info(knowledge_gap_revisions)")}:
+        return
+    gap = cursor.execute("SELECT * FROM knowledge_gaps WHERE id = ?", (gap_id,)).fetchone()
+    if gap is None:
+        return
+    columns = set(gap.keys())
+
+    def value(name: str) -> Any:
+        return gap[name] if name in columns else None
+
+    status, state = value("status"), value("question_state")
+    if status not in _CLOSED_GAP_STATUSES and state not in _CLOSED_QUESTION_STATES:
+        return
+    cursor.execute(
+        """
+        INSERT INTO knowledge_gap_revisions
+            (gap_id, agent_instance, origin_relation_id, question_version,
+             question_state, change_kind, reason, snapshot_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            gap_id, value("agent_instance"), value("origin_relation_id"),
+            value("question_version"), state, EVIDENCE_AFTER_CLOSURE,
+            "nova ancora depois do encerramento",
+            json.dumps({"status": status, "incoming_refs": list(incoming_refs or [])},
+                       ensure_ascii=False),
+        ),
+    )
+
+
 def observe_gap_occurrence(
     conn: Any,
     *,
@@ -185,7 +228,8 @@ def observe_gap_occurrence(
     - ``open`` / ``investigating`` / ``resolved`` / ``rejected``: a linha e
       reutilizada. Status nao muda, ``the_gap`` nao e reescrito,
       ``importance_score`` nao e tocado.
-    - recorrencia real (ancora nova) -> contador +1 e ancora anexada;
+    - recorrencia real (ancora nova) -> contador +1 e ancora anexada; se a
+      lacuna estava encerrada, o historico ganha ``evidence_after_closure``;
     - retry do mesmo evento -> sem efeito no contador.
 
     Duas protecoes transversais:
@@ -243,6 +287,7 @@ def observe_gap_occurrence(
             ),
         )
         if cursor.rowcount == 1:
+            _trace_evidence_after_closure(cursor, gap_id, incoming_refs)
             return gap_id, "recurrence"
         # CAS perdida: outra conexao atualizou antes da gente. Releer.
     logger.warning(
