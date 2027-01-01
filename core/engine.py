@@ -1079,10 +1079,18 @@ class JungianEngine:
 
         if is_admin and self.identity_context_builder:
             try:
+                # I2: when dreams are not allowed, or a verified dream arrives as
+                # ``pending_dream_override``, the builder must not add its own
+                # dream residue: dream_delivery is the single verified origin.
+                builder_kwargs = (
+                    {"allow_dreams": False}
+                    if (not allow_dreams or pending_dream_override is not None) else {}
+                )
                 identity_ctx = self.identity_context_builder.build_context_summary_for_llm_v2(
                     user_id=user_id,
                     style="concise",
                     current_user_message=user_input,
+                    **builder_kwargs,
                 )
                 if identity_ctx and len(identity_ctx) > 100:
                     identity_state_injected = add("identity_core", identity_ctx)

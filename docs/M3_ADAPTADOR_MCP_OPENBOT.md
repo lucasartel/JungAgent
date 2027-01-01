@@ -547,12 +547,20 @@ fragmento, tensão, insight ou vontade) sai como `symbolic_dream`, com
 `contains_dream_lineage=true` e os `dream#id` verificados em `source_refs`; sem
 como provar o `dream#id`, fica ausente. A fase
 `dream` continua fora das quatro fases do ciclo. `context.retrieve` e
-`conversation.compose` acrescentam sonhos verificados e fases derivadas de sonho
-(até 2 de cada) só ao bloco `reflective_context` (`items` do bloco), sempre
-rotulados e nunca em `items` da janela principal: a janela padrão de 5 questões
-não encolhe. `budget.max_dream_signals` só aparece em `reflective_context.budget`
-com a chave ligada. Todo sinal com linhagem de sonho (também os de identidade e de
-ruminação) preserva `epistemic_status=symbolic_dream` e `contains_dream_lineage=true`.
+`conversation.compose` acrescentam até 2 sonhos verificados ao bloco
+`reflective_context` (sempre rotulados e nunca em `items` da janela principal: a
+janela padrão de 5 questões não encolhe). As **fases derivadas de sonho** (até 2)
+aparecem apenas no `reflective_context` de `context.retrieve`; o
+`reflective_context` de `conversation.compose` traz sinais de identidade e
+ruminação e os sonhos verificados, não fases. `budget.max_dream_signals` só
+aparece em `reflective_context.budget` com a chave ligada. Todo sinal com linhagem
+de sonho preserva `epistemic_status=symbolic_dream` e
+`contains_dream_lineage=true`. Tensões e insights de `rumination.query` não
+prometem um `dream#id` direto em cada registro: levam as referências
+intermediárias registradas (fragmento, tensão etc.), e a linhagem onírica é
+validada transitivamente até as raízes verificadas
+(`core/db/phase_source_lineage.py`). O `dream#id` explícito em `source_refs` é
+garantido em `dream.query` e na metaconsciência de `identity.read` acima.
 
 **Contrato real de `save_dream`.** O produtor grava `ownership_class=instance_global`
 junto com `origin_class=relation_private`, `origin_relation_id`,
@@ -581,6 +589,21 @@ pacote gravado e **permanece até a última validação sob trava** (`apply_rete
 o remove no retorno entregue ao cliente): um sonho editado entre a primeira e a última
 checagem do replay, e um pacote histórico com `dream_id` sem digest válido, falham
 fechados (`dream_withheld`, sem texto antigo).
+
+**Montador de identidade real.** `AgentIdentityContextBuilder` tinha um caminho
+próprio de sonho (o "Dream Residue", a evidência `dream#` da autociência
+arquitetural e a identidade temporal), fora de `engines/dream_delivery.py`. No
+`conversation.compose`, `core/engine.py` passa `allow_dreams=False` ao montador
+quando a entrega não é permitida **ou** quando um sonho verificado chega como
+`pending_dream_override`: a única origem de sonho no `identity_block` é a entrega
+validada (`dream_id` + digest + `dream#id`). O pacote novo grava uma prova interna
+(`_dream_guard`, removida antes de sair ao cliente). Um pacote gravado por uma
+versão anterior, sem essa prova, só é reproduzido com o `identity_block` se a chave
+está ligada e o participante não tem nenhum sonho; caso contrário o texto é retido
+(`dream_withheld`, demais blocos preservados). O caminho nativo legado
+(`core/engine.py` fora do MCP) mantém o comportamento anterior.
+Cobertura com o montador real (sem fixture que o substitua) e `save_dream`:
+`tests/test_i2_real_identity_builder.py`.
 
 **Paginação de `dream.query`.** `next_cursor` só existe se houver outro item
 **legível** depois da página e sempre aponta a posição do último item visível já

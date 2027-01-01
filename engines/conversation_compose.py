@@ -111,6 +111,9 @@ def compose(
         "sizes": sizes,
         "dream_delivered": False,
         "dream_id": int(dream["id"]) if dream else None,
+        # Internal proof, stripped before the client sees the package: the
+        # identity builder ran with the dream guard (see retention module).
+        "_dream_guard": 1,
     }
     if dream and dream.get("_dream_digest"):
         package["_dream_digest"] = dream["_dream_digest"]

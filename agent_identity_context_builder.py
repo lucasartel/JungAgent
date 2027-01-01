@@ -131,6 +131,7 @@ class AgentIdentityContextBuilder:
     def build_architectural_self_awareness_context(
         self,
         user_id: Optional[str] = None,
+        allow_dreams: bool = True,
     ) -> Dict[str, Any]:
         """
         Build the stable architectural self-awareness stance.
@@ -221,7 +222,7 @@ class AgentIdentityContextBuilder:
                         summary=summary,
                     )
 
-            if user_id and self._identity_table_exists(cursor, "agent_dreams"):
+            if allow_dreams and user_id and self._identity_table_exists(cursor, "agent_dreams"):
                 dream_scope, dream_params = self._dream_visibility_scope(cursor, user_id)
                 cursor.execute(
                     f"""
@@ -2064,7 +2065,11 @@ class AgentIdentityContextBuilder:
         style: str = "concise",
         current_user_message: Optional[str] = None,
         include_unscoped_operational_context: bool = True,
+        allow_dreams: bool = True,
     ) -> Dict:
+        """``allow_dreams=False`` keeps every dream-derived signal out of the state
+        (residue, temporal identity, architectural evidence): the I2 host path
+        delivers a dream only through ``engines/dream_delivery.py``."""
         context = self.build_identity_context(
             user_id=user_id,
             include_nuclear=True,
@@ -2089,7 +2094,7 @@ class AgentIdentityContextBuilder:
 
         cursor = self.db.conn.cursor()
         agency_events = self._get_recent_agency_events(cursor, 3, context.get("relation_id"))
-        dream_signal = self._get_latest_dream_residue(cursor, user_id)
+        dream_signal = self._get_latest_dream_residue(cursor, user_id) if allow_dreams else None
         will_signal = self._get_latest_will_signal(cursor, user_id)
         meta_consciousness = self._get_latest_meta_consciousness(cursor, user_id)
         world_knowledge_signal = self._get_latest_world_knowledge_signal()
@@ -2111,6 +2116,7 @@ class AgentIdentityContextBuilder:
         )
         architectural_self_awareness = self.build_architectural_self_awareness_context(
             user_id=user_id,
+            **({} if allow_dreams else {"allow_dreams": False}),
         )
 
         self_kernel = self._pick_top_beliefs(
@@ -2407,12 +2413,14 @@ class AgentIdentityContextBuilder:
         style: str = "concise",
         current_user_message: Optional[str] = None,
         include_unscoped_operational_context: bool = False,
+        allow_dreams: bool = True,
     ) -> str:
         current_state = self.build_current_mind_state(
             user_id=user_id,
             style=style,
             current_user_message=current_user_message,
             include_unscoped_operational_context=include_unscoped_operational_context,
+            **({} if allow_dreams else {"allow_dreams": False}),
         )
 
         if "error" in current_state:

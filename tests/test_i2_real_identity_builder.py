@@ -1,0 +1,160 @@
+"""Review I2 (final): the REAL identity builder opens no parallel dream path.
+
+Offline, synthetic, $0. Unlike the compose fixtures that replace the builder, these
+tests run ``AgentIdentityContextBuilder`` itself over dreams written by the real
+producer ``save_dream``. In ``conversation.compose`` the only dream text that may
+reach ``identity_block`` is the one delivered by ``engines/dream_delivery.py``
+(``dream_id`` + fingerprint + ``dream#id``); the builder's own "Dream Residue"
+(and the dream evidence of its architectural block) must never appear, on a new
+composition or on a replay, with the switch off, on, edited or switched off.
+"""
+import json
+
+from tests.test_conversation_compose import (
+    _legacy_dream_world, _status, _switch_dream_reading)
+
+_SECRET = "pending synthetic insight"
+_RESIDUE_MARKERS = ("Dream Residue", "residuo onirico")
+_REAL_BLOCK = "SEU ESTADO MENTAL E IDENTIDADE ATUAL"  # proof the real builder ran
+
+
+def _builder(db):
+    """The real builder. Only readers of tables that are not part of the test schema
+    and have nothing to do with dreams are emptied; every dream path stays real."""
+    from agent_identity_context_builder import AgentIdentityContextBuilder
+
+    builder = AgentIdentityContextBuilder(db, agent_instance="jung_openbot")
+    builder.build_identity_context = lambda user_id=None, **_: {
+        "agent_instance": "jung_openbot", "for_user": user_id, "relation_id": None,
+        "nuclear_beliefs": [], "active_contradictions": [], "possible_selves": [],
+        "relational_identity": [], "knowledge_gaps": [], "meta_knowledge": []}
+    builder._get_recent_agency_events = lambda *a, **k: []
+    builder._get_latest_will_signal = lambda *a, **k: None
+    builder._get_latest_meta_consciousness = lambda *a, **k: None
+    builder._get_latest_world_knowledge_signal = lambda *a, **k: None
+    return builder
+
+
+def _real_world(tmp_path, *, with_dream=True):
+    db, adapter, dream_id = _legacy_dream_world(tmp_path, with_dream=with_dream)
+    adapter.conversation_engine.identity_context_builder = _builder(db)
+    return db, adapter, dream_id
+
+
+def _compose(adapter, key):
+    return adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": key})
+
+
+def _no_residue(text):
+    return not any(marker in text for marker in _RESIDUE_MARKERS)
+
+
+def _edit(db, dream_id, insight="EDITED_REAL_BUILDER_TEXT"):
+    db.conn.execute("UPDATE agent_dreams SET extracted_insight=? WHERE id=?", (insight, dream_id))
+    db.conn.commit()
+
+
+def test_the_real_builder_does_leak_a_residue_by_default_so_the_guard_is_what_closes_it(tmp_path):
+    db, _, dream_id = _real_world(tmp_path)
+    from instance_config import ADMIN_USER_ID
+
+    builder = _builder(db)
+    legacy = builder.build_context_summary_for_llm_v2(user_id=str(ADMIN_USER_ID))
+    assert _SECRET in legacy and not _no_residue(legacy)  # legacy native path: unchanged
+    guarded = builder.build_context_summary_for_llm_v2(
+        user_id=str(ADMIN_USER_ID), allow_dreams=False)
+    assert _SECRET not in guarded and _no_residue(guarded) and f"dream#{dream_id}" not in guarded
+    state = builder.build_current_mind_state(user_id=str(ADMIN_USER_ID), allow_dreams=False)
+    assert state["dream_residue"] is None
+    assert _SECRET not in json.dumps(state, ensure_ascii=False, default=str)
+
+
+def test_switch_off_new_composition_and_replay_carry_no_residue_even_after_an_edit(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    first = _compose(adapter, "rb-off")
+    assert first["dream_id"] is None and _REAL_BLOCK in first["identity_block"]
+    assert _SECRET not in json.dumps(first, ensure_ascii=False) and _no_residue(first["identity_block"])
+    _edit(db, dream_id)
+    replay = _compose(adapter, "rb-off")
+    assert replay == first
+    blob = json.dumps({k: v for k, v in replay.items() if k != "reflective_context"},
+                      ensure_ascii=False)
+    assert "EDITED_REAL_BUILDER_TEXT" not in blob and _SECRET not in blob
+    assert "_dream_guard" not in replay and _status(db, dream_id) == "pending"
+
+
+def test_switch_on_has_one_verified_origin_and_an_edit_withholds_the_replay(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    _switch_dream_reading(db, True)
+    first = _compose(adapter, "rb-on")
+    assert first["dream_id"] == dream_id and first["dream_delivered"] is True
+    assert _REAL_BLOCK in first["identity_block"]
+    assert _SECRET in first["identity_block"] and f"dream#{dream_id}" in first["identity_block"]
+    assert _no_residue(first["identity_block"])  # not a second, unvalidated copy
+    assert first["identity_block"].count(_SECRET) == 1
+    assert "_dream_guard" not in first and "_dream_digest" not in first
+    assert _compose(adapter, "rb-on") == first
+    _edit(db, dream_id)
+    replay = _compose(adapter, "rb-on")
+    blob = json.dumps({k: v for k, v in replay.items() if k != "reflective_context"},
+                      ensure_ascii=False)
+    assert replay["dream_id"] is None and replay["identity_block"] == ""
+    assert "dream_withheld" in replay["warnings"]
+    assert _SECRET not in blob and "EDITED_REAL_BUILDER_TEXT" not in blob
+
+
+def test_switching_off_after_a_delivery_withholds_the_replay_with_the_real_builder(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    _switch_dream_reading(db, True)
+    assert _compose(adapter, "rb-sw")["dream_id"] == dream_id
+    _switch_dream_reading(db, False)
+    replay = _compose(adapter, "rb-sw")
+    assert replay["identity_block"] == "" and "dream_reading_disabled" in replay["warnings"]
+    assert _SECRET not in json.dumps(replay, ensure_ascii=False)
+
+
+def test_switch_on_without_a_provable_dream_adds_no_residue(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    db.conn.execute("UPDATE agent_dreams SET source_refs_json='[]' WHERE id=?", (dream_id,))
+    db.conn.commit()
+    _switch_dream_reading(db, True)
+    out = _compose(adapter, "rb-unproven")
+    assert out["dream_id"] is None and _REAL_BLOCK in out["identity_block"]
+    assert _SECRET not in out["identity_block"]
+    assert _no_residue(out["identity_block"])
+
+
+def _store_legacy_package(db, adapter, key, *, residue):
+    """Rewrite a stored package as an older build would have: no guard proof."""
+    _compose(adapter, key)
+    package = json.loads(db.conn.execute(
+        "SELECT package_json FROM interiority_mcp_compositions").fetchone()[0])
+    package.pop("_dream_guard", None)
+    package["identity_block"] = "identity " + ("context " * 20) + (residue or "")
+    db.conn.execute("UPDATE interiority_mcp_compositions SET package_json=?",
+                    (json.dumps(package, sort_keys=True),))
+    db.conn.commit()
+
+
+def test_legacy_package_without_guard_proof_is_withheld_when_a_dream_could_be_in_it(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    old = "### Dream Residue OLD_UNPROVEN_RESIDUE"
+    for on in (False, True):
+        _switch_dream_reading(db, on)
+        db.conn.execute("DELETE FROM interiority_mcp_compositions")
+        db.conn.commit()
+        _store_legacy_package(db, adapter, f"rb-legacy-{on}", residue=old)
+        replay = _compose(adapter, f"rb-legacy-{on}")
+        assert replay["identity_block"] == "" and "dream_withheld" in replay["warnings"]
+        assert replay["sizes"]["identity_block_chars"] == 0
+        assert "OLD_UNPROVEN_RESIDUE" not in json.dumps(replay, ensure_ascii=False)
+        assert replay["thesis"] == "thesis"  # only the unproven text is withheld
+
+
+def test_legacy_package_is_served_when_the_switch_is_on_and_the_participant_has_no_dream(tmp_path):
+    db, adapter, _ = _real_world(tmp_path, with_dream=False)
+    _switch_dream_reading(db, True)
+    _store_legacy_package(db, adapter, "rb-legacy-clean", residue="")
+    replay = _compose(adapter, "rb-legacy-clean")
+    assert replay["identity_block"].startswith("identity context")
+    assert "dream_withheld" not in replay["warnings"]
