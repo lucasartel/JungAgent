@@ -24,6 +24,9 @@ from contextlib import nullcontext
 
 from core.db.db_lock import db_write
 from engines.interiority_assimilation import AssimilationLinkError
+from engines import rumination_epistemics as epistemics
+from engines import rumination_novelty_inputs as novelty_inputs
+from engines import rumination_tension_consolidation as consolidation
 from rumination_config import *
 from rumination_prompts import *
 from engines.text_quality import has_overlaid_words
@@ -279,6 +282,9 @@ class RuminationEngine:
             cursor.execute(
                 "ALTER TABLE rumination_tensions ADD COLUMN experience_input_fragment_ids TEXT")
 
+        # A3 (additive): reopening and objections of a matured tension.
+        consolidation.ensure_columns(cursor)
+
         self.db.conn.commit()
         logger.info("✅ Tabelas de ruminação criadas/verificadas")
 
@@ -445,6 +451,7 @@ class RuminationEngine:
 
         # Montar prompt de extração
         prompt = EXTRACTION_PROMPT.format(
+            source_frame=epistemics.source_frame(source_kind),
             user_input=user_input,
             tension_level=round(max(tension, activation_score) * 10, 1),
             affective_charge=self._format_affective_charge(conversation_data.get('affective_charge', 0)),
@@ -728,6 +735,9 @@ class RuminationEngine:
                           recent_fragments, experience_inputs):
         """Persist detected tensions and detection attempts; returns (ids, outcome).
 
+        A3: a detection that repeats a tension of this scope is consolidated
+        into it (or adds nothing); ids name the rows created or matured.
+
         A2.5: ``experience_inputs`` (every experience fragment the call received)
         is recorded in the tension's ancestry even when the model cited only
         ordinary fragment ids, so a retraction or erasure always reaches it.
@@ -742,12 +752,25 @@ class RuminationEngine:
 
         has_inputs = INPUT_FRAGMENTS_COLUMN in {
             row[1] for row in self.db.conn.execute("PRAGMA table_info(rumination_tensions)")}
+        batch_ids = [f[0] for f in recent_fragments]
         tension_ids = []
         saved_tensions = []
 
         for tens in tensions:
             # Verificar intensidade mínima
             if tens.get('intensity', 0) < MIN_INTENSITY_FOR_TENSION:
+                continue
+
+            candidate = consolidation.Candidate(
+                tens['type'], tens['pole_a']['content'], tens['pole_b']['content'],
+                tens['pole_a']['fragment_ids'], tens['pole_b']['fragment_ids'],
+                tens['intensity'], list(experience_inputs or ()))
+            decision = consolidation.plan(self, user_id, relation_id, candidate, batch_ids)
+            saved_tensions.append(tens)
+            if decision.action == "merge":
+                consolidation.merge(cursor, decision, candidate)
+                tension_ids.append(decision.target_id)
+            if decision.action != "insert":
                 continue
 
             columns = ("user_id, agent_instance, relation_id, tension_type, "
@@ -775,10 +798,11 @@ class RuminationEngine:
                 f"INSERT INTO rumination_tensions ({columns}) "
                 f"VALUES ({', '.join('?' for _ in values)})", values)
 
-            tension_ids.append(cursor.lastrowid)
-            saved_tensions.append(tens)
+            created_id = cursor.lastrowid
+            consolidation.link(cursor, created_id, decision)
+            tension_ids.append(created_id)
 
-        if not tension_ids:
+        if not saved_tensions:
             self._register_detection_attempts(cursor, [f[0] for f in recent_fragments])
             return [], "no_valid_tensions"
 
@@ -792,7 +816,7 @@ class RuminationEngine:
 
         if leftover_fragment_ids:
             self._register_detection_attempts(cursor, leftover_fragment_ids)
-        return tension_ids, "ok"
+        return list(dict.fromkeys(tension_ids)), "ok"
 
     def promote_pending_knowledge_tensions(
         self,
@@ -835,21 +859,15 @@ class RuminationEngine:
             if not pole_a or not pole_b:
                 continue
 
-            cursor.execute(
-                """
-                SELECT id
-                FROM rumination_tensions
-                WHERE user_id = ?
-                  AND COALESCE(relation_id, '') = COALESCE(?, '')
-                  AND tension_type = 'epistemic_reading'
-                  AND pole_a_content = ?
-                  AND pole_b_content = ?
-                LIMIT 1
-                """,
-                (user_id, resolved_relation, pole_a, pole_b),
-            )
-            existing = cursor.fetchone()
-            if not existing:
+            fragment_id = int(fragment[0])
+            candidate = consolidation.Candidate(
+                "epistemic_reading", pole_a, pole_b, [fragment_id], [fragment_id],
+                max(0.55, float(fragment[2] or 0.0)))
+            decision = consolidation.plan(
+                self, user_id, relation_id, candidate, [fragment_id])
+            if decision.action == "merge":
+                consolidation.merge(cursor, decision, candidate)
+            elif decision.action == "insert":
                 metadata = {}
                 try:
                     metadata = json.loads(fragment[3] or "{}")
@@ -884,6 +902,7 @@ class RuminationEngine:
                         now,
                     ),
                 )
+                consolidation.link(cursor, cursor.lastrowid, decision)
                 promoted += 1
 
             self._register_detection_attempts(
@@ -1417,9 +1436,12 @@ class RuminationEngine:
             return "(nenhum)"
 
         lines = []
+        # A3: o modelo precisa saber de onde vem cada fragmento.
+        origins = epistemics.origin_labels(self.db, [frag[0] for frag in fragments])
         for frag in fragments:
             frag_id, frag_type, content, quote, weight = frag[:5]
             lines.append(f"[ID {frag_id}] {frag_type.upper()}: {content}")
+            lines.append(f"  Origem: {origins.get(frag_id, 'nao verificada')}")
             lines.append(f"  Evidência: \"{quote}\"")
             lines.append(f"  Peso emocional: {weight:.2f}")
             lines.append("")
@@ -2210,6 +2232,7 @@ class RuminationEngine:
             intensity=tension['intensity'],
             maturity=tension['maturity_score'],
             connected_info=connected_info,
+            epistemic_basis=epistemics.synthesis_basis(self.db, tension),
             recent_conversations=recent_text
         )
 
@@ -2306,28 +2329,16 @@ class RuminationEngine:
             True se é novel, False se é repetitivo
         """
         relation_id = self._resolve_relation_id(user_id, relation_id)
-        _resolved_relation, relation_clause, relation_params = self._relation_scope(
-            "rumination_insights", user_id, relation_id
-        )
-        cursor = self.db.conn.cursor()
 
-        # Buscar insights dos últimos 14 dias
-        two_weeks_ago = (datetime.now() - timedelta(days=14)).isoformat()
-
-        held_sql, held_params = self._withheld_exclusion("insights")
-        cursor.execute(f"""
-            SELECT full_message FROM rumination_insights
-            WHERE user_id = ?{relation_clause}{held_sql} AND crystallized_at > ?
-            ORDER BY crystallized_at DESC
-            LIMIT 5
-        """, (user_id, *relation_params, *held_params, two_weeks_ago))
-
-        previous = cursor.fetchall()
+        # A3: so insights deste escopo com linhagem verificada, registrados
+        # como fonte da fase antes de chegarem ao modelo.
+        previous, refs, untracked = novelty_inputs.previous_insights(self, user_id, relation_id)
 
         if not previous:
             return True  # Primeiro insight é sempre novel
 
-        previous_text = "\n\n".join([f"- {p[0]}" for p in previous])
+        self._note_phase_sources(refs=refs, untracked=untracked)
+        previous_text = "\n\n".join([f"- {message}" for message in previous])
 
         # Prompt de validação
         prompt = NOVELTY_VALIDATION_PROMPT.format(

@@ -362,17 +362,7 @@ def test_dream_engine_uses_expanded_max_tokens_and_safe_fallback_kwargs(monkeypa
 def test_rumination_novelty_validation_uses_expanded_max_tokens(monkeypatch):
     seen = []
 
-    class _FakeCursor:
-        def execute(self, *args, **kwargs):
-            return self
-
-        def fetchall(self):
-            return [("Insight anterior sobre limites.",)]
-
     class _FakeConn:
-        def cursor(self):
-            return _FakeCursor()
-
         def execute(self, *args, **kwargs):
             return []  # retention schema/correction reads: nothing withheld
 
@@ -382,6 +372,11 @@ def test_rumination_novelty_validation_uses_expanded_max_tokens(monkeypatch):
             return '{"novelty_score": 0.9}'
 
     monkeypatch.setattr(llm_providers, "create_llm_provider", lambda *_a, **_kw: _FakeProvider())
+    # A selecao dos insights comparados (A3) e coberta em tests/test_a3_*.
+    monkeypatch.setattr(
+        "engines.rumination_novelty_inputs.previous_insights",
+        lambda *a, **kw: (["Insight anterior sobre limites."], [], set()),
+    )
     engine = object.__new__(RuminationEngine)
     engine.db = types.SimpleNamespace(conn=_FakeConn())
     engine._parse_json_response = lambda raw: {"novelty_score": 0.9}
