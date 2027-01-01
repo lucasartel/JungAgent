@@ -395,8 +395,8 @@ nenhum fragmento; insight sem tensão de origem. Essas linhas não consomem o
 teto de varredura, então dezenas de milhares delas à frente não escondem um
 fragmento válido (índices aditivos `idx_rumination_*_scope`, criados na
 inicialização). Linhas ocultas pela linhagem nunca contam para a página. O teto
-defensivo de varredura (20000 linhas candidatas por tipo, já sem as descartadas
-em SQL) encerra a página **sem** `next_cursor`. O cursor só existe quando a página
+defensivo de varredura (20000 linhas visíveis ou retidas por tipo; linhas ocultas
+não o consomem e o banco é liberado entre lotes) encerra a página **sem** `next_cursor`. O cursor só existe quando a página
 tem itens servidos e ainda há ao menos outra linha visível; ele aponta apenas para o
 último item **visível** devolvido, nunca para linha oculta, e nunca aparece em
 página vazia (`state=empty` ⇒ `next_cursor=null`). Não há contagem, `has_more` nem
