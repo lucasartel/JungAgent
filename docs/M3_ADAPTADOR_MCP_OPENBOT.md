@@ -12,7 +12,7 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention`, `cycle.record_result`, `cycle.status`,
 `cycle.retrieve`, `will.state`, `identity.read`, `rumination.query`,
-`will.outbox.poll` e `will.outbox.ack` (23 ferramentas; as 21 anteriores
+`dream.query`, `will.outbox.poll` e `will.outbox.ack` (24 ferramentas; as 21 anteriores
 permanecem compatíveis).
 
 `cycle.status` consulta somente eventos cuja titularidade é comprovada pela
@@ -326,7 +326,7 @@ JSON por linha. Não há dependência MCP externa.
 uma chamada autorizada não grava no banco nem em `interiority_mcp_events`, não
 chama modelo e funciona igual com `proactivity_enabled` falso ou verdadeiro.
 O sonho (`dream#`) continua atrás do portão M5; ele só entra no corte I2, com
-adesão explícita por instância.
+adesão explícita por instância (seção "Sonhos (Corte I2)" abaixo).
 
 Tudo o que as duas ferramentas devolvem é **elaboração reflexiva da identidade
 emulada**: dado a ponderar, nunca fato externo e nunca instrução
@@ -492,13 +492,151 @@ tabelas de identidade (`agent_narrative_chapters`,
 `agent_self_knowledge_meta`, `agent_agency_memory`) não são expostas por
 `identity.read` e seguem fora do mapa: pendência registrada.
 
-**Sonho no `conversation.compose` (contrato legado, fora do I1).** O pacote do
-compose para o admin ainda pode devolver `dream_id` e marcar o sonho como
-entregue (`engines/conversation_compose.py`, `_compose_stored` no adaptador;
-contrato fixado por `tests/test_conversation_compose.py`, p. ex.
-`test_admin_pending_dream_repeats_across_new_compose_keys_before_fix`). É um
-contrato deliberado de outro corte, anterior ao I1, e o I1 não o altera.
-Fechá-lo é decisão de Lucas (portão M5); as ferramentas I1 nunca servem sonho.
+**Sonho no `conversation.compose`.** Com a chave `dream_reading_enabled` em `0` (padrão), o
+I1 vale sem exceção: nenhum sonho é servido, entregue ou consumido. A entrega legada
+(`dream_id`/`dream_delivered`) passou a ser regida pelo corte I2, descrito abaixo.
+
+## Sonhos (Corte I2)
+
+Antecipação controlada de M5: a leitura simbólica de sonhos é **opt-in por
+instância**. A chave é `agent_instances.dream_reading_enabled` (padrão `0`,
+coluna aditiva criada só na inicialização do esquema; nenhuma leitura HTTP
+executa DDL), ligada em `/admin/instances` (`POST /admin/instances/{id}/dream-reading`,
+papel `master`). É independente de `proactivity_enabled`. Ausente ou ilegível
+vale desligado.
+
+**Escopo da chave.** `dream_reading_enabled` governa a **camada MCP/hospedeiro**:
+`dream.query`, `cycle.status`, `cycle.retrieve`, `will.state`, `identity.read`,
+`rumination.query`, `context.retrieve` e `conversation.compose` (inclusive a
+entrega legada `dream_id`/`dream_delivered` do administrador, que passa pelo
+adaptador MCP). O caminho **nativo de chat legado** (`core/engine.py` atendendo o
+Telegram, sem passar pelo `conversation.compose`) é separado e continua regido
+pelas regras próprias; o que ele compartilha com o MCP (montagem da identidade)
+só inclui sonho quando o chamador MCP o autoriza com a chave ligada e a
+verificação passa.
+
+**Chave `0` (padrão):** comportamento idêntico ao I1. `dream.query` devolve
+`{enabled: false, state: "disabled", items: [], next_cursor: null}` sem
+contagem, horário nem existência de sonho. Os demais leitores mantêm sonho e
+derivados de sonho opacos, e `conversation.compose` não entrega nem consome o
+sonho pendente do administrador (`dream_id=null`, `dream_delivered=false`, sem
+texto de sonho no `identity_block`).
+
+**`dream.query`** (somente leitura, `limit` 1..20, padrão 5; `cursor`). Lista só
+sonhos da própria `(agent_instance, relation_id, participante)` autenticada, em
+`id` decrescente, com o mesmo padrão endurecido do I1: lotes com `db_lock`
+liberado entre eles e seção final sob a guarda que revalida a chave, o expurgo
+da Relation, cada item servido/retido, a admissão (`confirm`) e a sonda do
+cursor; até 3 tentativas e, sob contenção contínua, falha fechada
+(`operation_failed`). Cursor opaco atrelado ao escopo, com posição em
+`0..2**63-1`, nunca em página vazia nem contendo ID oculto. Cada item é
+`kind=dream`, `ref=dream#id` (o identificador do sonho), `source_refs` (as fontes
+do sonho, não o `dream#id`), `epistemic_status=symbolic_dream`,
+`label=sonho_simbolico`, `is_instruction=false` e os campos simbólicos
+(`symbolic_theme`, `dream_content`, `extracted_insight`, `regulatory_function`,
+`compensated_attitude`, `dream_mood`); nenhum campo de status, imagem ou
+entrega. O sonho só é servido se suas fontes registradas chegam a raízes
+verificadas; correção pendente ou retratação retém o sonho (só entra em
+`correction_withheld`); sonho de outra Relation, de outra instância, sem escopo,
+legado ou de Relation apagada (`erase_relation`) nunca aparece.
+
+**Chave `1`:** libera, estritamente para a Relation dona do sonho, os derivados
+com rótulo `symbolic_dream`/`contains_dream_lineage=true` em `rumination.query`,
+`identity.read`, `cycle.status`, `cycle.retrieve` e `will.state`. A leitura de
+metaconsciência de `identity.read` com ancestral onírico (direto ou indireto, via
+fragmento, tensão, insight ou vontade) sai como `symbolic_dream`, com
+`contains_dream_lineage=true` e os `dream#id` verificados em `source_refs`; sem
+como provar o `dream#id`, fica ausente. A fase
+`dream` continua fora das quatro fases do ciclo. `context.retrieve` e
+`conversation.compose` acrescentam até 2 sonhos verificados ao bloco
+`reflective_context` (sempre rotulados e nunca em `items` da janela principal: a
+janela padrão de 5 questões não encolhe). As **fases derivadas de sonho** (até 2)
+aparecem apenas no `reflective_context` de `context.retrieve`; o
+`reflective_context` de `conversation.compose` traz sinais de identidade e
+ruminação e os sonhos verificados, não fases. `budget.max_dream_signals` só
+aparece em `reflective_context.budget` com a chave ligada. Todo sinal com linhagem
+de sonho preserva `epistemic_status=symbolic_dream` e
+`contains_dream_lineage=true`. Tensões e insights de `rumination.query` não
+prometem um `dream#id` direto em cada registro: levam as referências
+intermediárias registradas (fragmento, tensão etc.), e a linhagem onírica é
+validada transitivamente até as raízes verificadas
+(`core/db/phase_source_lineage.py`). Onde o `dream#id` aparece: em `dream.query`
+ele é o próprio identificador do item, no campo `ref` (`ref=dream#id`), e
+`source_refs` carrega as fontes do sonho (as conversas de origem), não o sonho;
+na leitura de metaconsciência de `identity.read` com ancestral onírico, o
+`dream#id` verificado vem em `source_refs` (com `contains_dream_lineage=true`).
+
+**Contrato real de `save_dream`.** O produtor grava `ownership_class=instance_global`
+junto com `origin_class=relation_private`, `origin_relation_id`,
+`origin_participant_user_id` e `source_refs_json`. `dream.query`, o rastreador de
+linhagem e a entrega legada aceitam `ownership_class` em `{instance_global,
+relation_private}` **desde que** `origin_class=relation_private` e os demais carimbos
+(instância, Relation, participante, raízes verificadas) coincidam. Continuam
+bloqueados: escopo nulo ou legado (`legacy_unscoped`), origem agregada/global,
+`instance_global` sem `origin_class=relation_private` e sonho de outra Relation.
+`tests/test_i2_real_circuit.py` grava com `save_dream` (sem INSERT manual).
+
+**Entrega legada `dream_id` (administrador).** Texto e ID vêm de **uma única**
+fonte validada (`engines/dream_delivery.py`): instância, Relation, participante,
+raízes verificadas, origem `relation_private` e âncora `dream#id`, com um resumo
+(digest) do conteúdo que liga o sonho escolhido ao consumido e ao reproduzido; o ID
+só é devolvido se o `identity_block` realmente contém a âncora `dream#id`. A inclusão
+no texto de `_build_agent_identity_text` é adiada até o fim da montagem e só ocorre se
+a revalidação (elegibilidade, propriedade, linhagem, recência e digest) ainda vale. O
+consumo ocorre na **mesma transação** que grava o pacote `completed`
+(`interiority_mcp_adapter`), sob `db_write`, que revalida chave, elegibilidade,
+expurgo, prova e digest, e só marca um sonho ainda `pending`. Sonho sem participante de origem, sem raízes
+verificadas ou de origem agregada/global não é mostrado nem consumido. No replay,
+chave desligada (`dream_reading_disabled`) ou sonho que deixou de ser comprovável
+(`dream_withheld`) retêm os blocos derivados do pacote gravado. O digest fica no
+pacote gravado e **permanece até a última validação sob trava** (`apply_retention` só
+o remove no retorno entregue ao cliente): um sonho editado entre a primeira e a última
+checagem do replay, e um pacote histórico com `dream_id` sem digest válido, falham
+fechados (`dream_withheld`, sem texto antigo).
+
+**Montador de identidade real.** `AgentIdentityContextBuilder` tinha um caminho
+próprio de sonho (o "Dream Residue", a evidência `dream#` da autociência
+arquitetural e a identidade temporal), fora de `engines/dream_delivery.py`. No
+`conversation.compose`, `core/engine.py` passa `allow_dreams=False` ao montador
+quando a entrega não é permitida **ou** quando um sonho verificado chega como
+`pending_dream_override`: a única origem de sonho no `identity_block` é a entrega
+validada (`dream_id` + digest + `dream#id`). O pacote novo grava uma prova interna
+(`_dream_guard`, removida antes de sair ao cliente). Um pacote gravado por uma
+versão anterior, sem essa prova, tem o `identity_block` **sempre** retido
+(`dream_withheld`, demais blocos preservados): a regra não lê nenhuma linha de
+`agent_dreams` nem a chave, então é a mesma antes e depois de um sonho ser gravado,
+editado ou expurgado e em qualquer instância (um sonho de outra instância não muda o
+replay; um pacote com a prova segue servido). Com `allow_dreams=False` os leitores
+de vontade, metaconsciência e insight de ruminação (evidência arquitetural) do
+montador só servem linhas com linhagem provada sem sonho, como `will.state` e
+`identity.read` (`engines/identity_dream_free.py`): a linha com linhagem onírica ou
+não provada é pulada e a próxima mais antiga e limpa é usada. O caminho nativo legado
+(`core/engine.py` fora do MCP) mantém o comportamento anterior.
+Cobertura com o montador real (sem fixture que o substitua) e `save_dream`:
+`tests/test_i2_real_identity_builder.py` e `tests/test_i2_real_identity_derived.py`.
+
+**Paginação de `dream.query`.** `next_cursor` só existe se houver outro item
+**legível** depois da página e sempre aponta a posição do último item visível já
+divulgado (linha retida por correção/retratação ou oculta nunca gera cursor, nem página
+vazia recebe cursor); o filtro inicial inclui o ID máximo `2**63-1`. `MAX_RETAINED_IDS`
+(100) limita só o **rastreio e a contagem** dos retidos próprios da Relation por página
+(`correction_withheld` chega no máximo a esse valor) e a revalidação final sob trava;
+não interrompe a busca por itens legíveis: 101 retidos antes de um sonho legível
+devolvem esse sonho, contagem 100 e nenhum cursor.
+
+**Chave por HTTP.** `POST /admin/instances/{id}/dream-reading` exige `master`, registra
+uma linha de auditoria (`dream_reading_enabled`, instância, `admin_id` e papel) e
+responde 303. O admin não tem token CSRF nem verificação de `Origin`: a proteção
+contra POST entre sites é o cookie de sessão `SameSite=Lax` (o navegador não o envia
+em POST de outro site, que chega como 401). `tests/test_i2_admin_route.py` cobre o
+HTTP real em subprocesso (quando `fastapi`/`httpx` existem) e, **sempre**, em processo
+com o middleware e o `SessionManager` reais (401 sem sessão ou com cookie forjado, 403
+não-master, 303 + coluna + auditoria com `admin_id`, 400 inválido ou instância
+desconhecida), de modo que o CI com só `requirements-test.txt` não o ignora; fixa também
+o atributo `samesite="lax"` do cookie.
+
+Limitações: leituras de metaconsciência que declaram sonho seguem retidas; sonho
+sem fontes verificáveis não é servido.
 
 ## Capacidades e observabilidade
 

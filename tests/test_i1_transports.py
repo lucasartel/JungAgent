@@ -25,7 +25,7 @@ def test_http_lists_and_serves_both_tools_inside_the_credential_scope(monkeypatc
     monkeypatch.setenv("JUNGAGENT_VOICE_GENERATOR", "tests.test_m3_mcp_adapter:_generator")
 
     names = {t["name"] for t in _http(routes, alice, 1, "tools/list")["result"]["tools"]}
-    assert {"identity.read", "rumination.query"} <= names and len(names) == 23
+    assert {"identity.read", "rumination.query"} <= names and len(names) == 24
     counts = table_counts(db)
     for name in ("identity.read", "rumination.query"):
         reply = _http(routes, alice, 2, "tools/call", {"name": name, "arguments": {}})

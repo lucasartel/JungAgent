@@ -1034,13 +1034,24 @@ class WillEngine:
         )
         # Only conversations and rumination carry verifiable lineage; every
         # other consumed input is declared untracked (never inferred later).
+        # I2: with the instance opt-in, the dream that fed this state is recorded
+        # as ``dream#id`` so readers can prove it is the Relation's own; otherwise
+        # it stays an untracked input exactly as before. No prompt or payload change.
+        from core.db.dream_gate import dream_reading_enabled
+
+        dream_lineage_ref = (
+            f"dream#{dream['id']}"
+            if dream and str(dream.get("id") or "").isdigit() and scoped_relation_id
+            and dream_reading_enabled(self.db, str(scoped_instance or self.agent_instance))
+            else None)
         source_lineage = build_source_lineage(
             self.db,
-            conversation_refs=list(self._last_conversation_source_refs),
+            conversation_refs=list(self._last_conversation_source_refs)
+            + ([dream_lineage_ref] if dream_lineage_ref else []),
             rumination=rumination,
             active_tensions=active_tensions,
             untracked={
-                "dream": bool(dream),
+                "dream": bool(dream) and dream_lineage_ref is None,
                 "meta_consciousness": bool(meta),
                 "world": bool(world),
                 "pressure_state": bool(pressure_state),

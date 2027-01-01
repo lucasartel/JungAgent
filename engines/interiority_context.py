@@ -31,6 +31,7 @@ from typing import Any, Dict, List
 
 from core.db.db_lock import db_lock
 from core.db.derived_corrections import blocked_records
+from core.db.dream_gate import LABEL as DREAM_LABEL
 from engines.rumination_experience_retention import safe_record_id
 from core.db.interiority_anchor_eval import (
     has_direct_polarity_conflict as _has_direct_polarity_conflict,
@@ -433,6 +434,10 @@ def _read_scope_context(
     # Calculado sobre o total buscado (antes do recorte): qualquer item alem
     # de `max_items` — mesmo vindo de uma unica categoria — declara o corte.
     truncated = len(items) > max_items
+    # I2: phases built on a verified dream never compete with questions for the
+    # shared window: they ride in the reflective block, labelled symbolic_dream.
+    dream_phases = [{**entry, "epistemic_class": "symbolic_dream", "label": DREAM_LABEL}
+                    for entry in phase_context.get("dream_items", [])]
     out_of_scope = {
         table: count_out_of_personal_scope(
             db.conn,
@@ -462,7 +467,7 @@ def _read_scope_context(
         "correction_withheld": withheld,
         "cycle_phase_status": phase_context["status"],
         "reflective_context": {
-            **influence["status"], "items": influence["items"],
+            **influence["status"], "items": influence["items"] + dream_phases,
             "is_instruction": False,
             "note": "sinais reflexivos fora de `items`: nao consomem o limite do recorte",
         },

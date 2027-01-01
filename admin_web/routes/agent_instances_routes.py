@@ -162,3 +162,27 @@ async def update_agent_instance_consciousness_loop(
         "/admin/instances?message=Circadian%20loop%20setting%20updated",
         status_code=303,
     )
+
+
+@router.post("/{instance_id}/dream-reading")
+async def update_agent_instance_dream_reading(
+    instance_id: str,
+    enabled: str = Form("false"),
+    admin: Dict = Depends(require_master),
+):
+    """Per-instance opt-in (default OFF) for the symbolic reading of dreams (I2)."""
+    normalized = str(enabled).strip().lower()
+    if normalized not in {"true", "false", "1", "0", "on", "off"}:
+        raise HTTPException(400, "agent_instance_dream_reading_invalid")
+    turned_on = normalized in {"true", "1", "on"}
+    try:
+        _database().update_agent_instance_dream_reading(instance_id, turned_on)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    logger.info(
+        "agent_instances: dream_reading_enabled=%s instance=%s by=%s role=%s",
+        int(turned_on), instance_id, admin.get("admin_id") or "unknown", admin.get("role"))
+    return RedirectResponse(
+        "/admin/instances?message=Dream%20reading%20setting%20updated",
+        status_code=303,
+    )

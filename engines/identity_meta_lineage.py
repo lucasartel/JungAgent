@@ -50,7 +50,9 @@ _DREAM = re.compile(r"dream#\d")
 _Scope = Dict[str, str]
 
 
-def _judge(result: TraceResult) -> str:
+def _judge(result: TraceResult, sink: Optional[Set[int]] = None) -> str:
+    if sink is not None and result.proven:
+        sink.update(result.dream_ids)  # verified dreams behind this ancestor (I2)
     if result.private or (result.dream and not result.proven):
         return UNPROVEN
     if result.proven:
@@ -150,14 +152,16 @@ def _lineage_covers_all(lineage: Any, recorded: Any) -> bool:
             and not lineage.get("untracked_inputs"))
 
 
-def _traced(db: Any, refs: List[Any], scope: _Scope) -> str:
+def _traced(db: Any, refs: List[Any], scope: _Scope,
+            sink: Optional[Set[int]] = None) -> str:
     """Verdict of ``type#id`` refs, each traced on its own for the Relation."""
     if not refs:
         return UNPROVEN
-    return _combine([_judge(trace_phase_sources(db, [ref], **scope)) for ref in refs])
+    return _combine([_judge(trace_phase_sources(db, [ref], **scope), sink) for ref in refs])
 
 
-def _read_derivatives(db: Any, summary: Dict[str, Any], scope: _Scope) -> Tuple[str, bool]:
+def _read_derivatives(db: Any, summary: Dict[str, Any], scope: _Scope,
+                      sink: Optional[Set[int]] = None) -> Tuple[str, bool]:
     """``(verdict, has_evidence)`` for rumination insights/tensions recorded as read."""
     if SUMMARY_REFS_KEY not in summary:
         return CLEAN, False
@@ -171,15 +175,16 @@ def _read_derivatives(db: Any, summary: Dict[str, Any], scope: _Scope) -> Tuple[
             return UNPROVEN, False
         kind, number = part
         if kind == "rumination_tension":
-            verdicts.append(_judge(trace_rumination_tension(db, number, **scope)))
+            verdicts.append(_judge(trace_rumination_tension(db, number, **scope), sink))
         else:
-            verdicts.append(_judge(trace_phase_sources(db, [f"{kind}#{number}"], **scope)))
+            verdicts.append(_judge(
+                trace_phase_sources(db, [f"{kind}#{number}"], **scope), sink))
     verdict = _combine(verdicts)
     return verdict, verdict != UNPROVEN
 
 
 def _ledger_links(db: Any, instance: str, kind: str, number: int,
-                  scope: _Scope) -> Tuple[str, bool]:
+                  scope: _Scope, sink: Optional[Set[int]] = None) -> Tuple[str, bool]:
     """``(verdict, has_evidence)`` for experiences linked in the assimilation ledger."""
     try:
         found = db.conn.execute(
@@ -201,7 +206,8 @@ def _ledger_links(db: Any, instance: str, kind: str, number: int,
         experience = safe_record_id(row[0])
         if experience is None:
             return UNPROVEN, False
-        verdicts.append(_judge(trace_phase_sources(db, [f"experience#{experience}"], **scope)))
+        verdicts.append(_judge(
+            trace_phase_sources(db, [f"experience#{experience}"], **scope), sink))
     verdict = _combine(verdicts)
     return verdict, verdict != UNPROVEN
 
@@ -249,7 +255,7 @@ def _will_proven_refs(summary: Dict[str, Any]) -> Optional[List[str]]:
 
 
 def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, int]],
-          budget: List[int]) -> str:
+          budget: List[int], sink: Optional[Set[int]] = None) -> str:
     key = (kind, number)
     budget[0] += 1
     if key in stack or len(stack) >= MAX_DEPTH or budget[0] > MAX_NODES:
@@ -261,8 +267,8 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
     if _dream_in(summary, raw):
         return UNPROVEN
     ledger_verdict, ledger_evidence = _ledger_links(
-        db, scope["agent_instance"], kind, number, scope)
-    deriv_verdict, deriv_evidence = _read_derivatives(db, summary, scope)
+        db, scope["agent_instance"], kind, number, scope, sink)
+    deriv_verdict, deriv_evidence = _read_derivatives(db, summary, scope, sink)
     verdicts = [ledger_verdict, deriv_verdict]
     has_evidence = ledger_evidence or deriv_evidence
     lineage = summary.get("source_lineage")
@@ -287,13 +293,13 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
         # provenance: a partial proof (one insight, a will state) is not enough.
         return UNPROVEN
     if isinstance(recorded, list) and recorded:
-        verdicts.append(_traced(db, recorded, scope))
+        verdicts.append(_traced(db, recorded, scope, sink))
         has_evidence = True
     if "source_refs" in summary:
         refs = summary["source_refs"]
         if not isinstance(refs, list) or not refs:
             return UNPROVEN
-        verdicts.append(_traced(db, refs, scope))
+        verdicts.append(_traced(db, refs, scope, sink))
         has_evidence = True
     has_will_dep = False
     if DEPENDENCY_KEY in summary:
@@ -308,7 +314,7 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
                     return UNPROVEN
                 if part[0] == DERIVED_WILL:
                     has_will_dep = True
-                verdicts.append(_node(db, part[0], part[1], scope, stack, budget))
+                verdicts.append(_node(db, part[0], part[1], scope, stack, budget, sink))
         finally:
             stack.discard(key)
         has_evidence = True
@@ -321,10 +327,23 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
     return _combine(verdicts)
 
 
-def meta_lineage(db: Any, scope: _Scope, number: int) -> str:
-    """Verdict on the meta reading's own ancestry for ``scope`` (never raises)."""
+def meta_lineage_detail(db: Any, scope: _Scope, number: int) -> Tuple[str, List[int]]:
+    """``(verdict, verified dream ids)`` of the meta reading's own ancestry.
+
+    The dream ids (I2, instance switch on) are the dreams of THIS Relation that
+    the reading's ancestors (fragments, tensions, insights, will states, read
+    derivatives) were proven through, directly or indirectly. They are only
+    meaningful for a ``CLEAN`` verdict and are empty for anything else.
+    """
+    found: Set[int] = set()
     try:
-        return _node(db, DERIVED_META, number, scope, set(), [0])
+        verdict = _node(db, DERIVED_META, number, scope, set(), [0], found)
     except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         logger.warning("meta lineage unverifiable: %s", exc)
-        return UNPROVEN
+        return UNPROVEN, []
+    return verdict, (sorted(found) if verdict == CLEAN else [])
+
+
+def meta_lineage(db: Any, scope: _Scope, number: int) -> str:
+    """Verdict on the meta reading's own ancestry for ``scope`` (never raises)."""
+    return meta_lineage_detail(db, scope, number)[0]

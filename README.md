@@ -38,7 +38,7 @@ Capabilities are treated as available only when supported by code and evidence i
 
 - **Implemented in this repository:**
   - Multi-instance registry (`agent_instances` with `host_kind` values `native`, `openbot`, `claude_code`, `codex`, `mcp_client`, `other`) and orthogonal Relation-level consent/scoping with per-Relation Bearer transport credentials.
-  - Authenticated MCP middleware server (`POST /mcp` JSON-RPC 2.0, MCP protocol `2024-11-05`, contract version `0.1`, plus a local `stdio` host) exposing 23 explicit tools including `identity.read`, `rumination.query`, `will.outbox.poll` and `will.outbox.ack` (`engines/interiority_mcp_adapter.py`, `engines/interiority_mcp_server.py`, `admin_web/routes/interiority_mcp_routes.py`).
+  - Authenticated MCP middleware server (`POST /mcp` JSON-RPC 2.0, MCP protocol `2024-11-05`, contract version `0.1`, plus a local `stdio` host) exposing 24 explicit tools including `identity.read`, `rumination.query`, `dream.query`, `will.outbox.poll` and `will.outbox.ack` (`engines/interiority_mcp_adapter.py`, `engines/interiority_mcp_server.py`, `admin_web/routes/interiority_mcp_routes.py`).
   - Daily cycle (`consciousness_loop.py`) with configurable pulses (up to 8 per phase), retry/cooldown policies, per-instance opt-in (`consciousness_loop_enabled`), and durable scheduler leases (`engines/instance_consciousness_scheduler.py`).
   - Computational subsystems for rumination, dream generation, identity tracking, world context, and will dynamics with an instance-scoped delivery outbox.
   - FastAPI admin dashboard (including `/admin/instances`, `/admin/relations`, `/admin/instance/setup`, identity, rumination, dreams, world consciousness, will, and visual map).
@@ -154,7 +154,7 @@ Host harnesses connect to Inwart through JSON-RPC 2.0 over HTTP (`POST /mcp`, ma
 
 - **Protocol:** MCP `2024-11-05`, Inwart contract version `0.1`
 - **Authentication:** `Authorization: Bearer <token>` bound to an active Relation (issued in `/admin/relations`). Optional `agent_instance`, `participant_user_id`, and `relation_id` arguments may be omitted; if sent, they must match the credential (except `conversation.compose`, which rejects caller-supplied identity fields).
-- **Exposed tools (23):**
+- **Exposed tools (24):**
 
 | Area | Tools |
 |---|---|
@@ -164,10 +164,10 @@ Host harnesses connect to Inwart through JSON-RPC 2.0 over HTTP (`POST /mcp`, ma
 | Questions & elaboration | `question.propose`, `question.query`, `question.revise`, `elaboration.elaborate` |
 | Corrections & export | `correction.apply`, `correction.reconcile`, `export.export` |
 | Cycles, will & observability | `cycle.record_intention`, `cycle.record_result`, `observability.query`, `cycle.status`, `cycle.retrieve`, `will.state` (the last three read-only) |
-| Identity & rumination (read-only) | `identity.read`, `rumination.query` |
+| Identity, rumination & dreams (read-only) | `identity.read`, `rumination.query`, `dream.query` |
 | Will outbox | `will.outbox.poll`, `will.outbox.ack` |
 
-Over HTTP, the read-only tools never write: schema, indexes and backfills are prepared once at startup. `identity.read` and `rumination.query` never serve dream material (dreams enter at I2), `context.retrieve` carries identity/rumination signals in a separate `reflective_context` block (they never shrink the question window), and `conversation.compose` checks eligibility before any effect and applies Relation-scoped correction holds on new compositions and replays. Details in `docs/M3_ADAPTADOR_MCP_OPENBOT.md`.
+Over HTTP, the read-only tools never write: schema, indexes and backfills are prepared once at startup. dream material is opt-in per instance (`dream_reading_enabled`, default off, set in `/admin/instances`): with the switch off no tool serves dreams or dream-derived material and `conversation.compose` neither delivers nor consumes the pending dream; with it on, `dream.query` and the derivative readers serve only the authenticated Relation's own dreams, always labelled `symbolic_dream` with `dream#id` provenance; the legacy admin `dream_id` delivery takes text and id from one verified source and consumes the dream under the same lock. The switch endpoint requires the `master` role; the admin relies on the `SameSite=Lax` session cookie (no separate CSRF token). `context.retrieve` carries identity/rumination signals in a separate `reflective_context` block (they never shrink the question window; dream-derived phases stay in that block too), and `conversation.compose` checks eligibility before any effect and applies Relation-scoped correction holds on new compositions and replays. Details in `docs/M3_ADAPTADOR_MCP_OPENBOT.md`.
 
 Guides in this repository (currently in Portuguese):
 - [`docs/INTEGRACAO_PRIMEIRA_CONEXAO.md`](docs/INTEGRACAO_PRIMEIRA_CONEXAO.md) — minimal first-connection flow (`capabilities` -> `provenance.register_host_anchor` -> `experience.intake` -> `context.retrieve`), synthetic examples, schemas, and limits.

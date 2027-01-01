@@ -22,7 +22,7 @@ from core.db.db_lock import db_lock
 from core.db.phase_source_lineage import (
     REASON_CORRECTED, trace_phase_sources, trace_rumination_tension,
 )
-from engines.identity_meta_lineage import CLEAN, HELD, meta_lineage
+from engines.identity_meta_lineage import CLEAN, HELD, meta_lineage_detail
 from engines.rumination_experience_retention import safe_record_id
 from engines.rumination_read import (
     EPISTEMIC_STATUS, MAX_ROW_ID, clip, field, is_blank, relation_erased, rounded)
@@ -93,30 +93,37 @@ def _bridge_tension(db: Any, row: Any, ref: str, scope: Scope) -> Optional[int]:
     return number
 
 
-def _verdict(db: Any, section: str, row: Any, scope: Scope) -> Tuple[str, List[str]]:
-    """``(serve|retained|hide, refs shown)`` for one own-scope identity row."""
+def _verdict(db: Any, section: str, row: Any,
+             scope: Scope) -> Tuple[str, List[str], bool]:
+    """``(serve|retained|hide, refs shown, dream_lineage)`` for one own-scope row.
+
+    ``dream_lineage`` (I2, instance switch on) says a verified dream of this
+    Relation is among the row's sources: symbolic material, flagged when served.
+    """
     refs = _stored_refs(row)
     if refs is None or is_blank(row, _TEXT[section]):
-        return "hide", []
+        return "hide", [], False
     shown: List[str] = []
     results = []
     for ref in refs:
         if section == "contradictions" and ref.startswith("rumination_fragment#"):
             tension = _bridge_tension(db, row, ref, scope)
             if tension is None:
-                return "hide", []
+                return "hide", [], False
             shown.append(f"rumination_tension#{tension}")
             results.append(trace_rumination_tension(db, tension, **scope))
         else:
             shown.append(ref)
             results.append(trace_phase_sources(db, [ref], **scope))
     if any(item.private for item in results):
-        return "hide", []
+        return "hide", [], False
     if section == "core" and _contradicted(db, row, refs):
-        return "hide", []
+        return "hide", [], False
     if any(item.reason == REASON_CORRECTED for item in results):
-        return "retained", []
-    return ("serve", shown) if all(item.proven for item in results) else ("hide", [])
+        return "retained", [], False
+    if all(item.proven for item in results):
+        return "serve", shown, any(item.dream_lineage for item in results)
+    return "hide", [], False
 
 
 def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
@@ -138,11 +145,15 @@ def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
     return False
 
 
-def _item(section: str, row: Any, refs: List[str]) -> Dict[str, Any]:
+def _item(section: str, row: Any, refs: List[str],
+          dream_lineage: bool = False) -> Dict[str, Any]:
     prefix = _SECTIONS[section][3]
     number = int(row["id"])
     base = {"id": number, "ref": f"{prefix}#{number}", "source_refs": refs,
             "epistemic_status": EPISTEMIC_STATUS, "label": "leitura_reflexiva"}
+    if dream_lineage:
+        base.update(contains_dream_lineage=True, epistemic_status="symbolic_dream",
+                    label="leitura_reflexiva_com_material_onirico")
     if section == "core":
         base.update(attribute_type=clip(row["attribute_type"], 40), content=clip(row["content"]),
                     certainty=rounded(row["certainty"]),
@@ -188,7 +199,7 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
             break
         for row in batch:
             scanned += 1
-            verdict, refs = _verdict(db, section, row, scope)
+            verdict, refs, lineage = _verdict(db, section, row, scope)
             if verdict == "retained":
                 retained += 1
                 retained_ids.append(int(row["id"]))
@@ -197,7 +208,7 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
                     truncated = True
                     witness = int(row["id"])
                     break
-                items.append(_item(section, row, refs))
+                items.append(_item(section, row, refs, lineage))
     state = "available" if items else ("retained" if retained else "empty")
     # ``_witness`` / ``_retained`` are the evidence behind ``truncated`` and
     # ``correction_withheld``; the final guarded section re-proves them and
@@ -264,7 +275,7 @@ def _meta_candidate(db: Any, scope: Scope, row: Any):
     # The reading's OWN ancestry comes first: a dream or an unproven dependency
     # makes it absent whatever its cycle phase says, and "held" is only ever
     # said for a real pending/retracted correction of this Relation.
-    lineage = meta_lineage(db, scope, number)
+    lineage, dream_ids = meta_lineage_detail(db, scope, number)
     if lineage != CLEAN:
         return HELD if lineage == HELD else None
     if not row["cycle_id"]:
@@ -280,13 +291,23 @@ def _meta_candidate(db: Any, scope: Scope, row: Any):
     if verdict.get("state") != "available":
         return None
     status = field(row, "status")
+    phase_refs = list(verdict["source_refs"])
+    if verdict.get("contains_dream_lineage"):
+        # The phase itself stands on a verified dream: its ids count as well.
+        dream_ids = sorted({*dream_ids, *trace_phase_sources(
+            db, phase_refs, **scope).dream_ids})
+        if not dream_ids:
+            return None  # a dream lineage whose ``dream#id`` cannot be shown is held back
+    refs = phase_refs + [f"dream#{n}" for n in dream_ids if f"dream#{n}" not in phase_refs]
+    symbolic = ({"contains_dream_lineage": True, "epistemic_status": "symbolic_dream",
+                 "label": "leitura_reflexiva_com_material_onirico"} if dream_ids else {})
     return {"state": "available", "item": {
-        "id": number, "ref": f"meta#{number}", "source_refs": list(verdict["source_refs"]),
+        "id": number, "ref": f"meta#{number}", "source_refs": refs,
         "epistemic_status": "heuristic_contingency" if status == "fallback" else EPISTEMIC_STATUS,
         "label": "leitura_reflexiva", "created_at": field(row, "created_at"),
         "dominant_form": clip(row["dominant_form"]), "emergent_shift": clip(row["emergent_shift"]),
         "dominant_gravity": clip(row["dominant_gravity"]), "blind_spot": clip(row["blind_spot"]),
-        "integration_note": clip(row["integration_note"])}}
+        "integration_note": clip(row["integration_note"]), **symbolic}}
 
 
 def _identity_phase(db: Any, scope: Scope, cycle_id: str, row_sql: str):
@@ -354,8 +375,8 @@ def _current(db: Any, scope: Scope, result: Dict[str, Any], erased: bool,
                  scope["participant_user_id"])).fetchone()
             if row is None:
                 return False
-            verdict, refs = _verdict(db, name, row, scope)
-            if verdict != "serve" or _item(name, row, refs) != item:
+            verdict, refs, lineage = _verdict(db, name, row, scope)
+            if verdict != "serve" or _item(name, row, refs, lineage) != item:
                 return False
         if not _metadata_holds(db, name, table, result[name], scope):
             return False

@@ -324,6 +324,15 @@
     "migration_bucket": "agent_instances_routes"
   },
   {
+    "module": "admin_web/routes/agent_instances_routes.py",
+    "method": "POST",
+    "path": "/{instance_id}/dream-reading",
+    "full_path": "/admin/instances/{instance_id}/dream-reading",
+    "endpoint": "update_agent_instance_dream_reading",
+    "line": 168,
+    "migration_bucket": "agent_instances_routes"
+  },
+  {
     "module": "admin_web/routes/art_routes.py",
     "method": "GET",
     "path": "/state",

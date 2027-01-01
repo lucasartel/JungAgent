@@ -71,6 +71,7 @@ def test_status_states_privacy_and_read_only(tmp_path):
         "cycle.record_intention", "cycle.record_result", "cycle.status",
         "cycle.retrieve", "will.state", "identity.read", "rumination.query",
         "observability.query", "will.outbox.poll", "will.outbox.ack", "capabilities",
+        "dream.query",
     }
     with pytest.raises(ValueError):
         adapter.call("cycle.status", {"relation_id": bob})

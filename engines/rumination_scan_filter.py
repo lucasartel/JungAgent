@@ -6,7 +6,8 @@ push a valid row out of reach, so the query itself drops the rows whose origin
 is structurally impossible for the authenticated Relation:
 
 * the row is blank (an erased shell, or nothing to say);
-* a fragment is a dream, has an unsupported origin kind, points at no origin, at
+* a fragment is a dream (unless the I2 switch is on and it stands on a dream of
+  this Relation), has an unsupported origin kind, points at no origin, at
   a conversation that does not exist or belongs to another participant, or at an
   experience that does not exist in this instance and Relation;
 * a tension stands on no fragment at all;
@@ -40,7 +41,7 @@ def _blank(columns: Set[str], kind: str) -> str:
 
 
 def _fragment_origin(conn: sqlite3.Connection, columns: Set[str],
-                     scope: Dict[str, str]) -> Tuple[str, List[Any]]:
+                     scope: Dict[str, str], dreams: bool = False) -> Tuple[str, List[Any]]:
     """Origin must exist for this caller: a conversation of the participant, or an experience."""
     branches: List[str] = []
     params: List[Any] = []
@@ -82,22 +83,37 @@ def _fragment_origin(conn: sqlite3.Connection, columns: Set[str],
             "(source_kind = 'experience' AND source_table = 'interiority_experiences' "
             f"AND source_id IS NOT NULL AND ({' OR '.join(exp_checks)}))")
         params.extend(exp_params)
+    dream_cols = _columns(conn, "agent_dreams") if dreams else set()
+    if dreams and {"source_table", "source_id"} <= columns \
+            and {"id", "agent_instance", "origin_relation_id"} <= dream_cols:
+        # I2 (switch on): a dream residue stands only on a dream of this Relation.
+        branches.append(
+            "(source_kind = 'dream' AND source_table = 'agent_dreams' "
+            "AND source_id IS NOT NULL AND EXISTS (SELECT 1 FROM agent_dreams d "
+            "WHERE d.id = CAST(rumination_fragments.source_id AS INTEGER) "
+            "AND d.agent_instance = ? AND d.origin_relation_id = ?))")
+        params.extend([scope["agent_instance"], scope["relation_id"]])
     if not branches:
         return " AND 0", []  # no way to prove any origin: nothing can be served
     return " AND (" + " OR ".join(branches) + ")", params
 
 
-def structural_clause(conn: sqlite3.Connection, kind: str,
-                      scope: Dict[str, str]) -> Tuple[str, List[Any]]:
-    """``(sql, params)`` to append to the page query (starts with `` AND``)."""
+def structural_clause(conn: sqlite3.Connection, kind: str, scope: Dict[str, str],
+                      dreams: bool = False) -> Tuple[str, List[Any]]:
+    """``(sql, params)`` to append to the page query (starts with `` AND``).
+
+    ``dreams`` is the per-instance I2 switch: off (default) drops every dream
+    fragment exactly as before; on keeps only those of a dream of this Relation.
+    """
     table = {"fragments": "rumination_fragments", "tensions": "rumination_tensions",
              "insights": "rumination_insights"}[kind]
     columns = _columns(conn, table)
     sql = _blank(columns, kind)
     params: List[Any] = []
     if kind == "fragments":
-        sql += " AND COALESCE(source_kind, '') != 'dream'"
-        origin_sql, origin_params = _fragment_origin(conn, columns, scope)
+        if not dreams:
+            sql += " AND COALESCE(source_kind, '') != 'dream'"
+        origin_sql, origin_params = _fragment_origin(conn, columns, scope, dreams)
         return sql + origin_sql, origin_params
     if kind == "tensions":
         from core.db.phase_source_lineage import INPUT_FRAGMENTS_COLUMN

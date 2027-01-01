@@ -100,6 +100,11 @@ class AgentInstancesDatabaseMixin:
                     "ALTER TABLE agent_instances ADD COLUMN consciousness_loop_enabled "
                     "INTEGER NOT NULL DEFAULT 0"
                 )
+            if "dream_reading_enabled" not in columns:
+                cursor.execute(
+                    "ALTER TABLE agent_instances ADD COLUMN dream_reading_enabled "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
             had_telegram_col = "telegram_phase_notifications_enabled" in columns
             if not had_telegram_col:
                 cursor.execute(
@@ -150,8 +155,8 @@ class AgentInstancesDatabaseMixin:
                     (instance_id, display_name, org_id, host_kind, description,
                      status, is_default, metadata_json, created_at, updated_at,
                      proactivity_enabled, consciousness_loop_enabled,
-                     telegram_phase_notifications_enabled)
-                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0, 0, 0)""",
+                     telegram_phase_notifications_enabled, dream_reading_enabled)
+                    VALUES (?, ?, NULL, 'native', NULL, 'active', 1, '{}', ?, ?, 0, 0, 0, 0)""",
                 (instance_id, name, now, now),
             )
             cursor.execute(
@@ -201,8 +206,8 @@ class AgentInstancesDatabaseMixin:
                     (instance_id, display_name, org_id, host_kind, description,
                      status, is_default, metadata_json, created_at, updated_at,
                      proactivity_enabled, consciousness_loop_enabled,
-                     telegram_phase_notifications_enabled)
-                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0, 0, 0)""",
+                     telegram_phase_notifications_enabled, dream_reading_enabled)
+                    VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, 0, 0, 0, 0)""",
                 (instance_id, display_name, org_id, host_kind, description,
                  metadata_json, now, now),
             )
@@ -243,7 +248,8 @@ class AgentInstancesDatabaseMixin:
                 "SELECT i.instance_id, i.display_name, i.org_id, i.host_kind, "
                 "i.status, i.is_default, i.proactivity_enabled, "
                 "i.consciousness_loop_enabled, "
-                "i.telegram_phase_notifications_enabled, i.created_at, i.updated_at, "
+                "i.telegram_phase_notifications_enabled, i.dream_reading_enabled, "
+                "i.created_at, i.updated_at, "
                 f"{relation_count} AS relation_count, "
                 f"{credential_count} AS active_transport_credentials "
                 "FROM agent_instances i"
@@ -301,6 +307,23 @@ class AgentInstancesDatabaseMixin:
         with db_lock(self), self.conn:
             cursor = self.conn.execute(
                 "UPDATE agent_instances SET consciousness_loop_enabled=?, updated_at=? WHERE instance_id=?",
+                (int(enabled), _now(), instance_id),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("agent_instance_not_found")
+            row = self.conn.execute(
+                "SELECT * FROM agent_instances WHERE instance_id=?", (instance_id,)
+            ).fetchone()
+            return dict(row)
+
+    def update_agent_instance_dream_reading(self, instance_id: str, enabled: bool) -> Dict[str, Any]:
+        """Persist the per-instance opt-in for symbolic dream reading (default off)."""
+        instance_id = _instance_id(instance_id)
+        if not isinstance(enabled, bool):
+            raise ValueError("agent_instance_dream_reading_invalid")
+        with db_lock(self), self.conn:
+            cursor = self.conn.execute(
+                "UPDATE agent_instances SET dream_reading_enabled=?, updated_at=? WHERE instance_id=?",
                 (int(enabled), _now(), instance_id),
             )
             if cursor.rowcount == 0:
