@@ -253,8 +253,11 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
     The scan runs in bounded batches until the page holds ``size`` rows and the
     next visible row (served or retained) has been found, so the cursor only
     exists when something visible is really left. Rows hidden by lineage (dream
-    ancestry, unproven or foreign scope) never produce a cursor, even when the
-    scan budget runs out on them.
+    ancestry, unproven or foreign scope) are skipped without a trace. If
+    ``MAX_SCAN_ROWS`` is reached before another visible row is confirmed, the
+    scan stops without emitting a cursor so hidden rows never leak through
+    pagination (content past ``MAX_SCAN_ROWS`` consecutive hidden rows is not
+    reached in that call).
     """
     conn = db.conn
     empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
@@ -266,11 +269,15 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
     resume = 0  # 0 = nothing visible left
     done = False
     while not done:
+        remaining = MAX_SCAN_ROWS - scanned
+        if remaining <= 0:
+            break  # defensive ceiling: stop without revealing hidden rows via cursor
+        batch_limit = min(BATCH_ROWS, remaining)
         rows = conn.execute(
             f"SELECT * FROM {_TABLE[kind]} WHERE agent_instance=? AND relation_id=? "
             f"AND id < ?{_SQL_HIDDEN.get(kind, '')} ORDER BY id DESC LIMIT ?",
             (scope["agent_instance"], scope["relation_id"],
-             last if last is not None else MAX_ROW_ID, BATCH_ROWS),
+             last if last is not None else MAX_ROW_ID, batch_limit),
         ).fetchall()
         for row in rows:
             scanned += 1
@@ -288,10 +295,8 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
                 retained += 1
         if done:
             break
-        if len(rows) < BATCH_ROWS:
-            break  # exhausted
-        if scanned >= MAX_SCAN_ROWS:
-            break  # budget spent on rows that may all be hidden: no cursor, no signal
+        if len(rows) < batch_limit or scanned >= MAX_SCAN_ROWS:
+            break  # exhausted, or ceiling reached without confirming another visible row
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "_position": resume}
