@@ -391,6 +391,8 @@ Os objetivos dos Cortes D e E orientam o aceite de M4/M5:
 - **B3 — Desativacao de mem0 e Qdrant** apos backup do volume SQLite no Railway (registro acima).
 - **B4 — `shadow.query`, Diario Nivel 3, sonho opt-in (M5), `axis.state` e arbitragem ativa de proatividade.**
 - **B5 — Work preservado e pausado.**
+- **B6 — Fuso horario por instancia no ciclo circadiano:** coluna aditiva `timezone` (IANA, padrao `America/Sao_Paulo`) em `agent_instances`, configuravel na criacao e na edicao da instancia, com calculo das cinco fases Core e do `cycle_id` respeitando o fuso horario proprio de cada instancia, alem de reflexo consistente nos paineis e leituras.
+- **B7 — Dashboards operacionais (home da plataforma e home da instancia):** (a) dashboard geral na primeira pagina da plataforma, mostrando a saude global e o funcionamento das instancias ativas; (b) primeira pagina de cada instancia, unificando a saude do ciclo circadiano (cinco fases, atrasos e falhas) e a saude das vontades (pressoes, transbordos recentes, fila `will_outbox` e estado de proatividade), respeitando o isolamento entre `master` e `org_admin`.
 
 Esta decisao nao autoriza deploy, merge sem aprovacao, nem efeitos externos.
 
@@ -1570,6 +1572,7 @@ Em 19/08/2026 foi auditado o caminho completo `scores -> pressao -> pulso -> aca
 | Cortes A-C concluidos e salvaguardas cientificas 2018-2026 | 14/12/2026 | Registra o fechamento dos Cortes A-C pelas PRs #147-#149 e #152 e incorpora salvaguardas cientificas na Secao 5.1 e na Secao 11 |
 | Incorporacao da Carta de Responsabilidades Humanistas | 30/12/2026 | Adiciona a Secao 2.3 com o principio fundador e a sintese dos compromissos, e publica a Carta em portugues e ingles em `docs/`, no README e no site publico; nao altera roadmap, gates nem estado verificado |
 | Corte A0: ciclo Core em 5 fases e mapa em tres trilhas | 30/12/2026 | Retira `world`, `work` e `hobby` do ciclo circadiano sem apagar modulos, tabelas, rotas ou dados (Work pausado; World e Art/Hobby reservados como expressoes do Will), retira a frente do Codex CLI em favor de OpenBot, Muse e Dot e registra na Secao 5.1 o mapa Lado A (A0-A5), Produto (P1-P2) e Lado B (B1-B5); nao altera gates nem aceites |
+| Registro de B6 e B7 no Lado B | 01/01/2027 | Adiciona ao Lado B da Secao 5.1 o fuso horario por instancia no ciclo circadiano (B6) e os dashboards operacionais da plataforma e da instancia (B7); apenas registro de roadmap, sem autorizar implementacao, merge ou deploy |
 
 ---
 
