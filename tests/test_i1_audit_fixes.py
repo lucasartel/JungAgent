@@ -233,3 +233,17 @@ def test_cursor_never_leaks_overflow_and_is_bound_to_the_scope(world):
     with pytest.raises(ValueError, match="invalid_arguments"):
         world.read("rumination.query", {"cursor": base64.urlsafe_b64encode(
             json.dumps(deep).encode()).decode().rstrip("=")})
+
+
+def test_non_ascii_or_oversized_scope_tags_are_invalid_arguments_over_tools_call(world):
+    for n in range(3):
+        world.fragment(f"N{n}")
+    good = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})["next_cursor"]
+    raw = json.loads(base64.urlsafe_b64decode(good + "=" * (-len(good) % 4)))
+    for tag in ("é" * 16, "café", raw["s"][:-1] + "🚀", "x" * 5000):
+        reply = world.adapter.handle({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "rumination.query", "arguments": {
+                **world.claims, "kinds": ["fragments"], "cursor": _forge({**raw, "s": tag})}}})
+        assert reply["result"]["isError"] is True
+        assert reply["result"]["error"]["code"] == "invalid_arguments"
