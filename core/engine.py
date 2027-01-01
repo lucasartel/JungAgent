@@ -996,6 +996,7 @@ class JungianEngine:
         agent_instance: Optional[str] = None,
         mark_dream_delivered: bool = True,
         allow_dreams: bool = True,
+        pending_dream_override: Optional[Dict[str, Any]] = None,
     ) -> str:
         from core.cognitive_context import (
             CognitiveContextAssembler,
@@ -1114,14 +1115,27 @@ class JungianEngine:
             except Exception as exc:
                 logger.warning("[WORLD] Falha ao obter contexto mundial: %s", exc)
 
-            # I2: the MCP composition passes allow_dreams=False unless the
-            # instance opted in (dream_reading_enabled); the legacy paths keep True.
-            pending_dream = self.db.get_latest_dream_insight(
-                user_id, relation_id=scope.relation_id,
-                agent_instance=scope.agent_instance,
-            ) if allow_dreams else None
+            # I2: enforce the same Relation ownership and verified source-lineage
+            # gate as dream.query (never global/aggregate/NULL/unproven/corrected).
+            # conversation.compose passes pending_dream_override so identity_block
+            # and dream_id share the exact same verified snapshot.
+            pending_dream = None
+            if allow_dreams and scope.relation_id:
+                if pending_dream_override is not None:
+                    pending_dream = pending_dream_override
+                else:
+                    from engines.dream_read import verified_latest_pending_dream
+                    pending_dream = verified_latest_pending_dream(
+                        self.db,
+                        agent_instance=scope.agent_instance,
+                        relation_id=scope.relation_id,
+                        participant_user_id=str(user_id),
+                        require_switch=False,
+                    )
             if pending_dream and identity_state_injected and mark_dream_delivered:
-                self.db.mark_dream_delivered(pending_dream["id"])
+                self._mark_verified_dream_delivered(
+                    pending_dream, scope, str(user_id),
+                )
             elif pending_dream:
                 if add(
                     "dreams",
@@ -1132,7 +1146,9 @@ class JungianEngine:
                     provenance=pending_dream.get("provenance") or {},
                 ):
                     if mark_dream_delivered:
-                        self.db.mark_dream_delivered(pending_dream["id"])
+                        self._mark_verified_dream_delivered(
+                            pending_dream, scope, str(user_id),
+                        )
 
         add(
             "autobiography_and_meta",
@@ -3445,6 +3461,45 @@ class JungianEngine:
                 break
 
         return truncated.rstrip(" ,;:-") + "..."
+
+    def _mark_verified_dream_delivered(
+        self,
+        pending_dream: Dict[str, Any],
+        scope: Any,
+        participant_user_id: str,
+    ) -> bool:
+        """Mark a pending dream delivered only if it is still owned and verified."""
+        dream_id = pending_dream.get("id")
+        if dream_id is None or not getattr(scope, "relation_id", None):
+            return False
+        conn = getattr(self.db, "conn", None)
+        if conn is None:
+            return False
+        from core.db.db_lock import db_write
+        from engines.dream_read import verify_owned_pending_dream
+        with db_write(self.db):
+            verified = verify_owned_pending_dream(
+                self.db,
+                dream_id,
+                agent_instance=scope.agent_instance,
+                relation_id=scope.relation_id,
+                participant_user_id=participant_user_id,
+                expected_digest=pending_dream.get("_dream_digest"),
+                allow_delivered=False,
+                require_switch=False,
+                require_recent=True,
+            )
+            if verified is None:
+                return False
+            cur = conn.execute(
+                "UPDATE agent_dreams SET status='delivered', delivered_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND agent_instance=? AND origin_relation_id=? "
+                "AND origin_participant_user_id=? AND ownership_class='relation_private' "
+                "AND origin_class='relation_private' AND COALESCE(status, 'pending')='pending'",
+                (int(dream_id), scope.agent_instance, scope.relation_id,
+                 participant_user_id),
+            )
+            return cur.rowcount == 1
 
     def _build_dream_instruction(self, pending_dream: Dict) -> str:
         """Converte um sonho recente em residuo simbolico curto para modular a resposta."""

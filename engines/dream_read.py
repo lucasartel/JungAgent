@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
@@ -40,13 +41,33 @@ DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
 BATCH_ROWS = 50
 MAX_SCAN_ROWS = 20000
+MAX_RETAINED_IDS = 100  # caps per-page retained rows and final-lock revalidation
 MAX_ATTEMPTS = 3
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
 MAX_REFS = 20
+_OWNER_COLUMNS = frozenset({
+    "id", "agent_instance", "ownership_class", "origin_class", "origin_relation_id",
+    "origin_participant_user_id", "source_refs_json", "dream_content"})
+_PENDING_COLUMNS = _OWNER_COLUMNS | frozenset({
+    "extracted_insight", "symbolic_theme", "status", "created_at", "provenance_json"})
 _SELECT = ("SELECT * FROM agent_dreams WHERE agent_instance=? AND origin_relation_id=? "
            "AND origin_participant_user_id=? AND ownership_class='relation_private' "
-           "AND origin_class='relation_private' AND id < ? ORDER BY id DESC LIMIT ?")
+           "AND origin_class='relation_private' "
+           "AND TRIM(COALESCE(dream_content, '')) != '' "
+           "AND TRIM(COALESCE(source_refs_json, '')) NOT IN ('', '[]') "
+           "AND id < ? ORDER BY id DESC LIMIT ?")
+_PENDING_SELECT = (
+    "SELECT * FROM agent_dreams WHERE agent_instance=? AND origin_relation_id=? "
+    "AND origin_participant_user_id=? AND ownership_class='relation_private' "
+    "AND origin_class='relation_private' AND COALESCE(status, 'pending')='pending' "
+    "AND extracted_insight IS NOT NULL AND TRIM(extracted_insight) != '' "
+    "AND TRIM(COALESCE(dream_content, '')) != '' "
+    "AND TRIM(COALESCE(source_refs_json, '')) NOT IN ('', '[]') "
+    "AND created_at >= datetime('now', '-24 hours') "
+    "AND (created_at < ? OR (created_at = ? AND id < ?)) "
+    "ORDER BY created_at DESC, id DESC LIMIT ?"
+)
 
 
 class DreamReadContended(RuntimeError):
@@ -146,46 +167,208 @@ def _scope_args(scope: Dict[str, str]) -> Dict[str, str]:
             "participant_user_id": scope["participant_user_id"]}
 
 
+def dream_digest(row: Any, refs: List[str]) -> str:
+    """Stable digest of the dream fields that can reach a composed prompt."""
+    payload = {
+        "id": int(row["id"]),
+        "dream_content": str(row["dream_content"] or ""),
+        "extracted_insight": str(row["extracted_insight"] or "")
+        if "extracted_insight" in row.keys() else "",
+        "symbolic_theme": str(row["symbolic_theme"] or "")
+        if "symbolic_theme" in row.keys() else "",
+        "source_refs": list(refs),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _table_columns(db: Any, table: str) -> set:
+    return {row[1] for row in db.conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _dream_payload(row: Any, refs: List[str]) -> Dict[str, Any]:
+    raw_prov = row["provenance_json"] if "provenance_json" in row.keys() else "{}"
+    try:
+        provenance = json.loads(raw_prov or "{}")
+    except (TypeError, ValueError):
+        provenance = {}
+    if not isinstance(provenance, dict):
+        provenance = {}
+    return {
+        "id": int(row["id"]),
+        "dream_content": row["dream_content"],
+        "extracted_insight": row["extracted_insight"],
+        "symbolic_theme": row["symbolic_theme"],
+        "ownership_class": row["ownership_class"],
+        "origin_class": row["origin_class"],
+        "origin_relation_id": row["origin_relation_id"],
+        "source_refs": list(refs),
+        "provenance": provenance,
+        "_dream_digest": dream_digest(row, refs),
+    }
+
+
+def verify_owned_pending_dream(
+    db: Any,
+    dream_id: Any,
+    *,
+    agent_instance: Optional[str],
+    relation_id: Optional[str],
+    participant_user_id: Optional[str],
+    expected_digest: Optional[str] = None,
+    allow_delivered: bool = False,
+    require_switch: bool = True,
+    require_recent: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Verify one dream under the same ownership and lineage gate as ``dream.query``.
+
+    Used both when selecting a pending dream for composition/identity and when
+    revalidating it atomically before delivery or replay. Read-only.
+    """
+    if not (agent_instance and relation_id and participant_user_id):
+        return None
+    if require_switch and not dream_reading_enabled(db, agent_instance):
+        return None
+    if relation_erased(db, relation_id):
+        return None
+    number = safe_record_id(dream_id)
+    if number is None:
+        return None
+    conn = getattr(db, "conn", None)
+    if conn is None or not _PENDING_COLUMNS <= _table_columns(db, "agent_dreams"):
+        return None
+    recent_sql = " AND created_at >= datetime('now', '-24 hours')" if require_recent else ""
+    row = conn.execute(
+        "SELECT * FROM agent_dreams WHERE id=? AND agent_instance=? "
+        "AND origin_relation_id=? AND origin_participant_user_id=? "
+        "AND ownership_class='relation_private' AND origin_class='relation_private'"
+        f"{recent_sql}",
+        (number, agent_instance, relation_id, participant_user_id),
+    ).fetchone()
+    if row is None:
+        return None
+    allowed = ("pending", "delivered") if allow_delivered else ("pending",)
+    if (row["status"] or "pending") not in allowed:
+        return None
+    if not str(row["dream_content"] or "").strip():
+        return None
+    if not str(row["extracted_insight"] or "").strip():
+        return None
+    refs = dream_source_refs(row)
+    if refs is None:
+        return None
+    scope = {"agent_instance": agent_instance, "relation_id": relation_id,
+             "participant_user_id": participant_user_id}
+    if require_switch:
+        verdict, verified_refs = _classify(db, row, scope)
+        if verdict != "serve":
+            return None
+        refs = verified_refs
+    else:
+        trace: TraceResult = trace_phase_sources(db, refs, **scope)
+        if trace.private or trace.reason == REASON_CORRECTED or not trace.proven:
+            return None
+    if expected_digest is not None and dream_digest(row, refs) != expected_digest:
+        return None
+    return _dream_payload(row, refs)
+
+
+def verified_latest_pending_dream(
+    db: Any,
+    *,
+    agent_instance: Optional[str],
+    relation_id: Optional[str],
+    participant_user_id: Optional[str],
+    require_switch: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Newest pending dream insight owned by the caller with verified source lineage.
+
+    Unlike ``get_latest_dream_insight``, this never reads global/aggregate/NULL
+    dreams, never mutates rows to ``faded``, and enforces the exact ownership and
+    source-lineage check of ``dream.query``.
+    """
+    if not (agent_instance and relation_id and participant_user_id):
+        return None
+    conn = getattr(db, "conn", None)
+    if conn is None:
+        return None
+    last_created = "9999-12-31 23:59:59"
+    last_id = MAX_ROW_ID
+    while True:
+        with db_lock(db):
+            if require_switch and not dream_reading_enabled(db, agent_instance):
+                return None
+            if relation_erased(db, relation_id):
+                return None
+            if not _PENDING_COLUMNS <= _table_columns(db, "agent_dreams"):
+                return None
+            rows = conn.execute(
+                _PENDING_SELECT,
+                (agent_instance, relation_id, participant_user_id,
+                 last_created, last_created, last_id, BATCH_ROWS),
+            ).fetchall()
+            for row in rows:
+                last_created = str(row["created_at"] or "")
+                last_id = int(row["id"])
+                verified = verify_owned_pending_dream(
+                    db, last_id, agent_instance=agent_instance,
+                    relation_id=relation_id, participant_user_id=participant_user_id,
+                    allow_delivered=False, require_switch=require_switch,
+                    require_recent=True,
+                )
+                if verified is not None:
+                    return verified
+        if len(rows) < BATCH_ROWS:
+            return None
+
+
 def _page(db: Any, scope: Dict[str, str], size: int,
           position: Optional[int]) -> Optional[Dict[str, Any]]:
     """One page of visible dreams, or ``None`` when the switch/Relation closed mid-scan.
 
-    Hidden dreams never fill, shorten or mark a page and never yield a cursor; the
-    cursor holds the id of the last served dream only when another visible dream
-    was really confirmed past the page.
+    Hidden dreams never fill, shorten or mark a page, never consume any budget
+    and never yield a cursor, so older visible dreams behind arbitrarily many
+    hidden rows stay reachable. Each locked batch reads at most ``BATCH_ROWS``
+    rows, and each page collects at most ``size`` served dreams and at most
+    ``MAX_RETAINED_IDS`` own-Relation correction-withheld ids, keeping final
+    locked revalidation strictly bounded while allowing callers to page through
+    arbitrarily many retained rows.
     """
     items: List[Dict[str, Any]] = []
     retained_ids: List[int] = []
     probe_id: Optional[int] = None
     resume: Optional[int] = None
     last = MAX_ROW_ID if position is None else position
-    scanned = 0
     done = False
+    initialized = False
     while not done:
         with db_lock(db):
             if not dream_reading_enabled(db, scope["agent_instance"]) \
                     or relation_erased(db, scope["relation_id"]):
                 return None
+            if not initialized:
+                if not _OWNER_COLUMNS <= _table_columns(db, "agent_dreams"):
+                    break
+                initialized = True
             rows = db.conn.execute(
                 _SELECT, (scope["agent_instance"], scope["relation_id"],
                           scope["participant_user_id"], last, BATCH_ROWS)).fetchall()
             for row in rows:
                 last = int(row["id"])
-                scanned += 1
                 verdict, refs = _classify(db, row, _scope_args(scope))
                 if verdict == "hide":
                     continue
-                if len(items) >= size:
+                if len(items) >= size or len(retained_ids) >= MAX_RETAINED_IDS:
                     probe_id = last
-                    resume = int(items[-1]["id"])
+                    anchors = ([int(items[-1]["id"])] if items else []) + (
+                        [retained_ids[-1]] if retained_ids else [])
+                    resume = min(anchors)
                     done = True
                     break
                 if verdict == "serve":
                     items.append(_item(row, refs))
                 else:
                     retained_ids.append(last)
-            if scanned >= MAX_SCAN_ROWS:
-                done = True  # ceiling: end the page WITHOUT a cursor (hidden rows leak nothing)
         if done or len(rows) < BATCH_ROWS:
             break
     state = "available" if items else ("retained" if retained_ids else "empty")

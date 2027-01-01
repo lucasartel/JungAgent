@@ -170,3 +170,142 @@ def test_consent_revocation_and_erase_relation_end_the_reading(world):
     assert row is not None and "APAGAR" not in json.dumps(dict(row))
     with pytest.raises(ValueError):           # the Relation is no longer eligible
         world.dream_query()
+
+
+def test_old_visible_dream_is_reachable_past_bounded_retained_pages(world, monkeypatch):
+    """I2 item 3: retained rows are bounded per page and never block older dreams."""
+    from engines import dream_read
+
+    monkeypatch.setattr(dream_read, "MAX_RETAINED_IDS", 5)
+    old_dream = world.dream("ANTIGO")
+    eid = world.admit()
+    for n in range(12):
+        world.dream(f"RET{n}", refs=[f"experience#{eid}"])
+    world.correct(eid, "retraction")
+    world.enable()
+
+    checked_under_lock = []
+    real_is_current = dream_read._is_current
+
+    def spy_is_current(db, page, scope):
+        total = len(page["items"]) + len(page["retained_ids"]) + (
+            1 if page["probe_id"] is not None else 0)
+        checked_under_lock.append(total)
+        return real_is_current(db, page, scope)
+
+    monkeypatch.setattr(dream_read, "_is_current", spy_is_current)
+
+    cursor = None
+    seen_ids = []
+    withheld_total = 0
+    pages = 0
+    while True:
+        args = {"limit": 2, **({"cursor": cursor} if cursor else {})}
+        out = _read(world, args)
+        pages += 1
+        assert pages <= 5
+        assert out["correction_withheld"] <= 5
+        withheld_total += out["correction_withheld"]
+        seen_ids.extend(item["id"] for item in out["items"])
+        cursor = out["next_cursor"]
+        if cursor is None:
+            break
+    assert seen_ids == [old_dream]
+    assert withheld_total == 12
+    assert all(count <= 2 + 5 + 1 for count in checked_under_lock)
+
+
+def test_retained_cap_with_only_hidden_rows_below_emits_no_cursor(world, monkeypatch):
+    """I2 item 3: hidden rows below a full retained page never leak via cursor."""
+    from engines import dream_read
+
+    monkeypatch.setattr(dream_read, "MAX_RETAINED_IDS", 5)
+    for n in range(5):
+        world.dream(f"HID{n}", refs=["conversation#99999"])
+    eid = world.admit()
+    for n in range(5):
+        world.dream(f"RET{n}", refs=[f"experience#{eid}"])
+    world.correct(eid, "retraction")
+    world.enable()
+
+    out = _read(world, {"limit": 2})
+    assert out["state"] == "retained"
+    assert out["correction_withheld"] == 5
+    assert out["next_cursor"] is None
+
+
+def test_old_visible_dream_is_reachable_past_20k_hidden_rows(world):
+    """I2 item 3: >20k hidden dreams never make an older visible dream unreachable."""
+    old_dream = world.dream("ANTIGO_20K")
+    world.db.conn.executemany(
+        "INSERT INTO agent_dreams (user_id,agent_instance,ownership_class,origin_class,"
+        "origin_relation_id,origin_participant_user_id,source_refs_json,provenance_json,"
+        "dream_content,symbolic_theme,extracted_insight,status) "
+        "VALUES ('alice',?,'relation_private','relation_private',?,'alice',"
+        "'[\"conversation#99999\"]','{}','H','H','H','pending')",
+        [(_INSTANCE_A, world.relation)] * 20050,
+    )
+    world.db.conn.commit()
+    world.enable()
+
+    out = _read(world, {"limit": 5})
+    assert out["state"] == "available"
+    assert [i["id"] for i in out["items"]] == [old_dream]
+    assert out["next_cursor"] is None
+
+
+def test_concurrent_purge_or_erase_mid_scan_restarts_or_fails_closed(world, monkeypatch):
+    """I2 item 3: deleting a retained/probe dream or erasing mid-scan never serves stale data."""
+    from engines import dream_read
+    from core.db.erase import erase_relation
+
+    world.dream("OLD")
+    eid = world.admit()
+    retained = world.dream("RET", refs=[f"experience#{eid}"])
+    world.correct(eid, "retraction")
+    world.enable()
+
+    real_page = dream_read._page
+    calls = {"n": 0}
+
+    def purge_retained(*args, **kwargs):
+        result = real_page(*args, **kwargs)
+        calls["n"] += 1
+        world.db.conn.execute("DELETE FROM agent_dreams WHERE id=?", (retained,))
+        world.db.conn.commit()
+        return result
+
+    monkeypatch.setattr(dream_read, "_page", purge_retained)
+    out = world.dream_query({"limit": 5})
+    assert calls["n"] >= 2
+    assert out["correction_withheld"] == 0 and [i["symbolic_theme"] for i in out["items"]] == ["OLD_THEME"]
+
+    # Repeated contention fails closed with DreamReadContended.
+    def always_contend(*args, **kwargs):
+        result = real_page(*args, **kwargs)
+        if result is not None and result["items"]:
+            world.db.conn.execute(
+                "UPDATE agent_dreams SET symbolic_theme=? WHERE id=?",
+                (f"T_{time.monotonic_ns()}", result["items"][0]["id"]))
+            world.db.conn.commit()
+        return result
+
+    import time
+    monkeypatch.setattr(dream_read, "_page", always_contend)
+    with pytest.raises(dream_read.DreamReadContended):
+        world.dream_query({"limit": 5})
+
+    # Concurrent erase_relation fails closed: adapter's confirm() refuses the
+    # revoked credential, and direct dream_query() returns an empty response.
+    def erase_mid_scan(*args, **kwargs):
+        result = real_page(*args, **kwargs)
+        erase_relation(world.db.conn, world.relation)
+        return result
+
+    monkeypatch.setattr(dream_read, "_page", erase_mid_scan)
+    with pytest.raises(ValueError, match="transport_identity_unproven"):
+        world.dream_query({"limit": 5})
+    erased = dream_read.dream_query(
+        world.db, agent_instance=_INSTANCE_A, relation_id=world.relation,
+        participant_user_id="alice", limit=5)
+    assert erased["state"] == "empty" and erased["items"] == [] and erased["next_cursor"] is None
