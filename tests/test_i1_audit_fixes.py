@@ -117,10 +117,7 @@ def test_dream_only_relation_is_empty_with_no_cursor(world):
 def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypatch):
     alone = blob(world.read("rumination.query", {"kinds": ["fragments"]}))
     for n in range(12):
-        if n % 2 == 0:
-            world.fragment(f"DREAM{n}", kind="dream", conversation=0)
-        else:
-            world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     calls = 0
     real_classify = rumination_read._classify
 
@@ -145,7 +142,7 @@ def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypa
 
 def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
     for n in range(10):
-        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     visible = [world.fragment(f"VISIBLE{n}") for n in range(2)]
     calls = 0
     real_classify = rumination_read._classify
@@ -169,7 +166,7 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
 def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
     older = world.fragment("OLDER_VISIBLE")
     for n in range(5):
-        world.fragment(f"DREAM{n}", kind="dream", conversation=0)
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     calls = 0
     real_classify = rumination_read._classify
 
