@@ -505,6 +505,16 @@ executa DDL), ligada em `/admin/instances` (`POST /admin/instances/{id}/dream-re
 papel `master`). É independente de `proactivity_enabled`. Ausente ou ilegível
 vale desligado.
 
+**Escopo da chave.** `dream_reading_enabled` governa a **camada MCP/hospedeiro**:
+`dream.query`, `cycle.status`, `cycle.retrieve`, `will.state`, `identity.read`,
+`rumination.query`, `context.retrieve` e `conversation.compose` (inclusive a
+entrega legada `dream_id`/`dream_delivered` do administrador, que passa pelo
+adaptador MCP). O caminho **nativo de chat legado** (`core/engine.py` atendendo o
+Telegram, sem passar pelo `conversation.compose`) é separado e continua regido
+pelas regras próprias; o que ele compartilha com o MCP (montagem da identidade)
+só inclui sonho quando o chamador MCP o autoriza com a chave ligada e a
+verificação passa.
+
 **Chave `0` (padrão):** comportamento idêntico ao I1. `dream.query` devolve
 `{enabled: false, state: "disabled", items: [], next_cursor: null}` sem
 contagem, horário nem existência de sonho. Os demais leitores mantêm sonho e
@@ -531,7 +541,11 @@ legado ou de Relation apagada (`erase_relation`) nunca aparece.
 
 **Chave `1`:** libera, estritamente para a Relation dona do sonho, os derivados
 com rótulo `symbolic_dream`/`contains_dream_lineage=true` em `rumination.query`,
-`identity.read`, `cycle.status`, `cycle.retrieve` e `will.state`. A fase
+`identity.read`, `cycle.status`, `cycle.retrieve` e `will.state`. A leitura de
+metaconsciência de `identity.read` com ancestral onírico (direto ou indireto, via
+fragmento, tensão, insight ou vontade) sai como `symbolic_dream`, com
+`contains_dream_lineage=true` e os `dream#id` verificados em `source_refs`; sem
+como provar o `dream#id`, fica ausente. A fase
 `dream` continua fora das quatro fases do ciclo. `context.retrieve` e
 `conversation.compose` acrescentam sonhos verificados e fases derivadas de sonho
 (até 2 de cada) só ao bloco `reflective_context` (`items` do bloco), sempre
@@ -562,22 +576,31 @@ consumo ocorre na **mesma transação** que grava o pacote `completed`
 expurgo, prova e digest, e só marca um sonho ainda `pending`. Sonho sem participante de origem, sem raízes
 verificadas ou de origem agregada/global não é mostrado nem consumido. No replay,
 chave desligada (`dream_reading_disabled`) ou sonho que deixou de ser comprovável
-(`dream_withheld`) retêm os blocos derivados do pacote gravado.
+(`dream_withheld`) retêm os blocos derivados do pacote gravado. O digest fica no
+pacote gravado e **permanece até a última validação sob trava** (`apply_retention` só
+o remove no retorno entregue ao cliente): um sonho editado entre a primeira e a última
+checagem do replay, e um pacote histórico com `dream_id` sem digest válido, falham
+fechados (`dream_withheld`, sem texto antigo).
 
 **Paginação de `dream.query`.** `next_cursor` só existe se houver outro item
-**servível** depois da página (linha retida por correção/retratação ou oculta nunca
-gera cursor sozinha); o filtro inicial inclui o ID máximo `2**63-1`. Cada página lista
-no máximo `MAX_RETAINED_IDS` (100) retidos próprios da Relation, mantendo limitada a
-revalidação final sob trava: se houver mais, o cursor só aparece quando um sonho
-servível existir adiante e a próxima página continua a contagem dali.
+**legível** depois da página e sempre aponta a posição do último item visível já
+divulgado (linha retida por correção/retratação ou oculta nunca gera cursor, nem página
+vazia recebe cursor); o filtro inicial inclui o ID máximo `2**63-1`. `MAX_RETAINED_IDS`
+(100) limita só o **rastreio e a contagem** dos retidos próprios da Relation por página
+(`correction_withheld` chega no máximo a esse valor) e a revalidação final sob trava;
+não interrompe a busca por itens legíveis: 101 retidos antes de um sonho legível
+devolvem esse sonho, contagem 100 e nenhum cursor.
 
 **Chave por HTTP.** `POST /admin/instances/{id}/dream-reading` exige `master`, registra
 uma linha de auditoria (`dream_reading_enabled`, instância, `admin_id` e papel) e
 responde 303. O admin não tem token CSRF nem verificação de `Origin`: a proteção
 contra POST entre sites é o cookie de sessão `SameSite=Lax` (o navegador não o envia
 em POST de outro site, que chega como 401). `tests/test_i2_admin_route.py` cobre o
-HTTP real (401 sem sessão, 403 não-master, 303 + coluna + auditoria, 400 inválido) e
-fixa o atributo `samesite="lax"` do cookie.
+HTTP real em subprocesso (quando `fastapi`/`httpx` existem) e, **sempre**, em processo
+com o middleware e o `SessionManager` reais (401 sem sessão ou com cookie forjado, 403
+não-master, 303 + coluna + auditoria com `admin_id`, 400 inválido ou instância
+desconhecida), de modo que o CI com só `requirements-test.txt` não o ignora; fixa também
+o atributo `samesite="lax"` do cookie.
 
 Limitações: leituras de metaconsciência que declaram sonho seguem retidas; sonho
 sem fontes verificáveis não é servido.

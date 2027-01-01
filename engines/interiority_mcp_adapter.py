@@ -823,7 +823,7 @@ class InteriorityMCPAdapter:
                         return apply_retention(
                             self.db, json.loads(prior["package_json"]),
                             instance=agent_instance, relation=relation_id,
-                            participant=participant_user_id,
+                            participant=participant_user_id, keep_digest=True,
                         )
                     if prior["status"] == "pending":
                         raise ValueError("conversation_compose_in_progress")
@@ -966,6 +966,9 @@ class InteriorityMCPAdapter:
                                     **package,
                                     DREAM_DIGEST_KEY: verified["_dream_digest"],
                                 }
+                                # Internal hand-off to ``_compose``: the last gate
+                                # re-validates the fingerprint and strips it.
+                                package = stored_package
                             else:
                                 package = redact_dream_package(
                                     package, reason=DREAM_WITHHELD_WARNING)

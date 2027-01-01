@@ -93,16 +93,20 @@ MAX_TRACE_NODES = 500
 class TraceResult:
     """Verdict of a transitive trace. ``private`` means: act as if it were absent."""
 
-    __slots__ = ("proven", "dream", "private", "reason", "dream_lineage")
+    __slots__ = ("proven", "dream", "private", "reason", "dream_lineage", "dream_ids")
 
     def __init__(self, proven: bool, dream: bool = False, reason: str | None = None,
-                 private: bool = False, dream_lineage: bool = False):
+                 private: bool = False, dream_lineage: bool = False,
+                 dream_ids: Iterable[int] = ()):
         self.proven = proven
         self.dream = dream
         self.private = bool(private or dream)
         self.reason = reason
         # I2: a verified dream of the caller's own Relation is in the lineage.
         self.dream_lineage = bool(dream_lineage and proven)
+        # Ids of the verified dreams of the caller's Relation behind the lineage
+        # (only meaningful, and only filled, when the whole lineage is proven).
+        self.dream_ids = tuple(sorted(set(dream_ids))) if self.dream_lineage else ()
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid
         return (f"TraceResult(proven={self.proven}, dream={self.dream}, "
@@ -125,6 +129,7 @@ class _Trace:
         self.expanded = 0
         self.dream = False
         self.dream_lineage = False
+        self.dream_ids: set[int] = set()
         self.private = False
         self.reason: str | None = None
         # Fail closed: the switch is read from the instance row, never trusted from a caller.
@@ -257,6 +262,7 @@ class _Trace:
         result = self.combine([self.node(ref, depth + 1) for ref in refs])
         if result is True:
             self.dream_lineage = True
+            self.dream_ids.add(number)
         return result
 
     def fragment(self, fragment_id: int, depth: int = 0) -> Optional[bool]:
@@ -488,7 +494,7 @@ def trace_phase_sources(
         if not proven:
             reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
         return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private,
-                           trace.dream_lineage)
+                           trace.dream_lineage, trace.dream_ids)
     except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         logger.warning("phase source lineage unverifiable: %s", exc)
         return TraceResult(False, False, REASON_UNREADABLE)
@@ -519,7 +525,7 @@ def trace_rumination_tension(
         if not proven:
             reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
         return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private,
-                           trace.dream_lineage)
+                           trace.dream_lineage, trace.dream_ids)
     except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         logger.warning("tension lineage unverifiable: %s", exc)
         return TraceResult(False, False, REASON_UNREADABLE)

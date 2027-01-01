@@ -6,6 +6,10 @@ replaces ``fastapi`` with a stub in this process. Skips when FastAPI, httpx or
 python-multipart are not installed (CI installs them from requirements.txt;
 set ``INWART_WEB_DEPS`` to a directory that has them to run it elsewhere).
 
+A second test drives the same route in-process (real ``get_current_admin`` /
+``require_master`` / ``SessionManager``, a small FastAPI stand-in) so the CI, which
+installs only ``requirements-test.txt``, never skips the route coverage.
+
 What it proves: no session -> 401, non-master -> 403, master -> 303 + the column
 changes + one audit line (value, instance, actor id); invalid value -> 400;
 unknown instance -> 400; nothing changes on refusals.
@@ -16,7 +20,11 @@ makes browsers withhold the cookie on cross-site POSTs, so such a request arrive
 without a session and gets the 401 asserted here. The test pins that cookie
 attribute so the protection cannot be dropped silently.
 """
+import asyncio
+import importlib
+import importlib.util
 import json
+import logging
 import os
 import re
 import subprocess
@@ -24,6 +32,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from tests.test_agent_instances import _db, _install_route_test_stubs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -146,3 +156,83 @@ def test_session_cookie_keeps_samesite_lax_the_only_cross_site_guard():
     cookie = re.search(r'set_cookie\((.*?)path=', source, re.S).group(1)
     assert 'key="session_id"' in cookie
     assert 'samesite="lax"' in cookie and "httponly=True" in cookie
+
+
+def _in_process_world(tmp_path, monkeypatch):
+    """Real middleware + real SessionManager + the real route function, stubbed FastAPI."""
+    _install_route_test_stubs(monkeypatch)
+    name = "admin_web.auth.middleware"
+    spec = importlib.util.spec_from_file_location(name, ROOT / "admin_web" / "auth" / "middleware.py")
+    middleware = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, middleware)
+    monkeypatch.setattr(importlib.import_module("admin_web.auth"), "middleware", middleware,
+                        raising=False)
+    spec.loader.exec_module(middleware)
+    from admin_web.auth.session_manager import SessionManager
+
+    route_spec = importlib.util.spec_from_file_location(
+        "agent_instances_routes_dream_test", ROOT / "admin_web" / "routes" / "agent_instances_routes.py")
+    routes = importlib.util.module_from_spec(route_spec)
+    route_spec.loader.exec_module(routes)
+
+    db = _db(tmp_path)
+    db.conn.executescript(
+        "CREATE TABLE IF NOT EXISTS admin_users (admin_id TEXT PRIMARY KEY, email TEXT, "
+        "password_hash TEXT, full_name TEXT, role TEXT, org_id TEXT, is_active BOOLEAN DEFAULT 1);"
+        "CREATE TABLE IF NOT EXISTS admin_sessions (session_id TEXT PRIMARY KEY, admin_id TEXT, "
+        "ip_address TEXT, user_agent TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+        "expires_at TIMESTAMP NOT NULL, is_active BOOLEAN DEFAULT 1);"
+        "INSERT INTO admin_users VALUES ('adm-master','m@example.test','x','M','master',NULL,1);"
+        "INSERT INTO admin_users VALUES ('adm-org','o@example.test','x','O','org_admin',NULL,1);")
+    db.conn.commit()
+    db.register_agent_instance(instance_id="dream_http", display_name="Dream http")
+    db.register_agent_instance(instance_id="dream_other", display_name="Other")
+    manager = SessionManager(db)
+    monkeypatch.setattr(middleware, "session_manager", manager)
+    routes.init_agent_instances_routes(db)
+    sessions = {"master": manager.create("adm-master", "127.0.0.1", "t", 1),
+                "org": manager.create("adm-org", "127.0.0.1", "t", 1)}
+    return db, middleware, routes, sessions
+
+
+def _dispatch(middleware, routes, cookie, instance, enabled):
+    """What the framework does for this route: cookie -> session -> role -> handler."""
+    request = type("R", (), {"cookies": {"session_id": cookie} if cookie else {},
+                             "state": type("S", (), {})()})()
+    admin = asyncio.run(middleware.get_current_admin(request))   # 401
+    admin = middleware.require_master(admin)                       # 403
+    return asyncio.run(routes.update_agent_instance_dream_reading(
+        instance_id=instance, enabled=enabled, admin=admin))
+
+
+def test_dream_reading_route_in_process_runs_in_ci_without_the_web_dependencies(
+        tmp_path, monkeypatch, caplog):
+    db, middleware, routes, sessions = _in_process_world(tmp_path, monkeypatch)
+    http_error = sys.modules["fastapi"].HTTPException
+
+    def state():
+        return (db.get_agent_instance("dream_http")["dream_reading_enabled"],
+                db.get_agent_instance("dream_other")["dream_reading_enabled"])
+
+    assert state() == (0, 0)
+    assert routes.update_agent_instance_dream_reading.__defaults__[-1] is middleware.require_master
+    for cookie, code in ((None, 401), ("not-a-session", 401), (sessions["org"], 403)):
+        with pytest.raises(http_error) as refused:
+            _dispatch(middleware, routes, cookie, "dream_http", "true")
+        assert refused.value.status_code == code and state() == (0, 0)
+
+    with caplog.at_level(logging.INFO, logger=routes.logger.name):
+        on = _dispatch(middleware, routes, sessions["master"], "dream_http", "true")
+        assert on.status_code == 303 and on.url.startswith("/admin/instances?message=")
+        assert state() == (1, 0)                       # only that instance changed
+        off = _dispatch(middleware, routes, sessions["master"], "dream_http", "off")
+        assert off.status_code == 303 and state() == (0, 0)
+        for bad_instance, bad_value in (("dream_http", "maybe"), ("no_such_instance", "true")):
+            with pytest.raises(http_error) as bad:
+                _dispatch(middleware, routes, sessions["master"], bad_instance, bad_value)
+            assert bad.value.status_code == 400 and state() == (0, 0)
+    audit = [r.getMessage() for r in caplog.records if "dream_reading_enabled" in r.getMessage()]
+    assert audit == [
+        "agent_instances: dream_reading_enabled=1 instance=dream_http by=adm-master role=master",
+        "agent_instances: dream_reading_enabled=0 instance=dream_http by=adm-master role=master",
+    ]                                                   # refusals leave no audit line

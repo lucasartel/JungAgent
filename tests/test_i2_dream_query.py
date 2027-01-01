@@ -195,24 +195,53 @@ def test_old_visible_dream_is_reachable_past_bounded_retained_pages(world, monke
 
     monkeypatch.setattr(dream_read, "_is_current", spy_is_current)
 
-    cursor = None
-    seen_ids = []
-    withheld_total = 0
-    pages = 0
-    while True:
-        args = {"limit": 2, **({"cursor": cursor} if cursor else {})}
-        out = _read(world, args)
-        pages += 1
-        assert pages <= 5
-        assert out["correction_withheld"] <= 5
-        withheld_total += out["correction_withheld"]
-        seen_ids.extend(item["id"] for item in out["items"])
-        cursor = out["next_cursor"]
-        if cursor is None:
-            break
-    assert seen_ids == [old_dream]
-    assert withheld_total == 12
+    # The cap bounds what is tracked and re-proven, never the search: the older
+    # readable dream is reached in the same page, with no cursor on an empty or
+    # retained-only position.
+    out = _read(world, {"limit": 2})
+    assert [item["id"] for item in out["items"]] == [old_dream]
+    assert out["correction_withheld"] == 5  # tracked up to MAX_RETAINED_IDS (12 exist)
+    assert out["next_cursor"] is None
     assert all(count <= 2 + 5 + 1 for count in checked_under_lock)
+
+
+def test_101_retained_dreams_before_one_readable_dream_yield_it_without_a_cursor(world):
+    """Review I2 (final): the retained cap never ends the hunt for a readable dream."""
+    from engines import dream_read
+
+    assert dream_read.MAX_RETAINED_IDS == 100
+    readable = world.dream("LEGIVEL")
+    eid = world.admit()
+    retained = [world.dream(f"RET{n}", refs=[f"experience#{eid}"]) for n in range(101)]
+    world.correct(eid, "retraction")
+    world.enable()
+
+    out = _read(world, {"limit": 5})
+    assert [item["id"] for item in out["items"]] == [readable]
+    assert out["correction_withheld"] == 100
+    assert out["next_cursor"] is None
+    assert not any(f"dream#{n}" in json.dumps(out) for n in retained)
+
+
+def test_retained_only_page_never_carries_a_cursor_and_a_cursor_sits_on_a_visible_item(world):
+    """Review I2 (final): cursor only from the last disclosed visible dream, with another one behind."""
+    first = world.dream("V1")
+    eid = world.admit()
+    retained = [world.dream(f"RET{n}", refs=[f"experience#{eid}"]) for n in range(101)]
+    second = world.dream("V2")
+    world.correct(eid, "retraction")
+    world.enable()
+
+    page = _read(world, {"limit": 1})
+    assert [item["id"] for item in page["items"]] == [second]
+    assert page["next_cursor"] is not None
+    nxt = _read(world, {"limit": 1, "cursor": page["next_cursor"]})
+    assert [item["id"] for item in nxt["items"]] == [first]
+    assert nxt["next_cursor"] is None
+    raw = page["next_cursor"]
+    position = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))["p"]
+    decoded = position
+    assert decoded == second and decoded not in retained
 
 
 def test_retained_cap_with_only_hidden_rows_below_emits_no_cursor(world, monkeypatch):

@@ -371,17 +371,17 @@ def _page(db: Any, scope: Dict[str, str], size: int,
                 verdict, refs = _classify(db, row, _scope_args(scope))
                 if verdict == "hide":
                     continue
-                full = len(items) >= size or len(retained_ids) >= MAX_RETAINED_IDS
                 if verdict == "retained":
-                    if not full:
+                    # The cap bounds only what is tracked and re-proven at the end;
+                    # it never stops the search for readable dreams below.
+                    if len(retained_ids) < MAX_RETAINED_IDS:
                         retained_ids.append(last)
                     continue  # a held dream is never a "next page" by itself
-                if full:
-                    # Only a served dream proves there is more to read: it is the probe.
+                if len(items) >= size:
+                    # Only a readable dream proves there is more to read: it is the
+                    # probe, and the cursor sits on the last dream already disclosed.
                     probe_id = last
-                    anchors = ([int(items[-1]["id"])] if items else []) + (
-                        [retained_ids[-1]] if retained_ids else [])
-                    resume = min(anchors)
+                    resume = int(items[-1]["id"])
                     done = True
                     break
                 items.append(_item(row, refs))

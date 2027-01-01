@@ -85,11 +85,20 @@ def _resolve_participant(db: Any, relation: str, participant: Optional[str]) -> 
 
 
 def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
-                    relation: str, participant: Optional[str] = None) -> Dict[str, Any]:
-    """Return the package to serve now; raises when the Relation is not eligible."""
+                    relation: str, participant: Optional[str] = None,
+                    keep_digest: bool = False) -> Dict[str, Any]:
+    """Return the package to serve now; raises when the Relation is not eligible.
+
+    ``keep_digest`` keeps the internal dream fingerprint on a package that is
+    still going to be validated again (intermediate steps); the final call
+    before the client sees the package leaves it False, which strips the field.
+    A package that names a ``dream_id`` without a fingerprint matching the
+    current dream text is never served with the dream (fail closed).
+    """
     require_serveable(db, relation)
     expected_digest = package.get(DREAM_DIGEST_KEY)
-    package = {k: v for k, v in package.items() if k not in (LEGACY_KEY, DREAM_DIGEST_KEY)}
+    drop = (LEGACY_KEY,) if keep_digest else (LEGACY_KEY, DREAM_DIGEST_KEY)
+    package = {k: v for k, v in package.items() if k not in drop}
     holds = bool(relation_holds(db, instance=instance, relation=relation))
     # I2: a package that carried a dream (legacy admin delivery) is not replayed
     # once the instance switched dream reading off or once the dream was purged,
@@ -98,12 +107,16 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
     dream_off = has_dream and not dream_reading_enabled(db, instance)
     dream_invalid = False
     if has_dream and not dream_off and package.get("dream_id") is not None:
+        if not isinstance(expected_digest, str) or not expected_digest:
+            expected_digest = None
+            dream_invalid = True  # historical or tampered package: no fingerprint
         owner = _resolve_participant(db, relation, participant)
-        dream_invalid = verify_owned_pending_dream(
-            db, package["dream_id"], agent_instance=instance, relation_id=relation,
-            participant_user_id=owner, expected_digest=expected_digest,
-            allow_delivered=True, require_switch=True, require_recent=False,
-        ) is None
+        if not dream_invalid:
+            dream_invalid = verify_owned_pending_dream(
+                db, package["dream_id"], agent_instance=instance, relation_id=relation,
+                participant_user_id=owner, expected_digest=expected_digest,
+                allow_delivered=True, require_switch=True, require_recent=False,
+            ) is None
     if not holds and not dream_off and not dream_invalid:
         return package
     reason = DREAM_OFF_WARNING if dream_off else (DREAM_WITHHELD_WARNING if dream_invalid else "")

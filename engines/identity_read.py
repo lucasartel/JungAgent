@@ -22,7 +22,7 @@ from core.db.db_lock import db_lock
 from core.db.phase_source_lineage import (
     REASON_CORRECTED, trace_phase_sources, trace_rumination_tension,
 )
-from engines.identity_meta_lineage import CLEAN, HELD, meta_lineage
+from engines.identity_meta_lineage import CLEAN, HELD, meta_lineage_detail
 from engines.rumination_experience_retention import safe_record_id
 from engines.rumination_read import (
     EPISTEMIC_STATUS, MAX_ROW_ID, clip, field, is_blank, relation_erased, rounded)
@@ -275,7 +275,7 @@ def _meta_candidate(db: Any, scope: Scope, row: Any):
     # The reading's OWN ancestry comes first: a dream or an unproven dependency
     # makes it absent whatever its cycle phase says, and "held" is only ever
     # said for a real pending/retracted correction of this Relation.
-    lineage = meta_lineage(db, scope, number)
+    lineage, dream_ids = meta_lineage_detail(db, scope, number)
     if lineage != CLEAN:
         return HELD if lineage == HELD else None
     if not row["cycle_id"]:
@@ -291,13 +291,23 @@ def _meta_candidate(db: Any, scope: Scope, row: Any):
     if verdict.get("state") != "available":
         return None
     status = field(row, "status")
+    phase_refs = list(verdict["source_refs"])
+    if verdict.get("contains_dream_lineage"):
+        # The phase itself stands on a verified dream: its ids count as well.
+        dream_ids = sorted({*dream_ids, *trace_phase_sources(
+            db, phase_refs, **scope).dream_ids})
+        if not dream_ids:
+            return None  # a dream lineage whose ``dream#id`` cannot be shown is held back
+    refs = phase_refs + [f"dream#{n}" for n in dream_ids if f"dream#{n}" not in phase_refs]
+    symbolic = ({"contains_dream_lineage": True, "epistemic_status": "symbolic_dream",
+                 "label": "leitura_reflexiva_com_material_onirico"} if dream_ids else {})
     return {"state": "available", "item": {
-        "id": number, "ref": f"meta#{number}", "source_refs": list(verdict["source_refs"]),
+        "id": number, "ref": f"meta#{number}", "source_refs": refs,
         "epistemic_status": "heuristic_contingency" if status == "fallback" else EPISTEMIC_STATUS,
         "label": "leitura_reflexiva", "created_at": field(row, "created_at"),
         "dominant_form": clip(row["dominant_form"]), "emergent_shift": clip(row["emergent_shift"]),
         "dominant_gravity": clip(row["dominant_gravity"]), "blind_spot": clip(row["blind_spot"]),
-        "integration_note": clip(row["integration_note"])}}
+        "integration_note": clip(row["integration_note"]), **symbolic}}
 
 
 def _identity_phase(db: Any, scope: Scope, cycle_id: str, row_sql: str):
