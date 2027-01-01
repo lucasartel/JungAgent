@@ -225,14 +225,10 @@ def test_cursor_never_leaks_overflow_and_is_bound_to_the_scope(world):
     other, claims = world.other_adapter("alice", world.rel_b, instance=_INSTANCE_B)
     with pytest.raises(ValueError, match="invalid_arguments"):
         other.call("rumination.query", {**claims, "kinds": ["fragments"], "cursor": good})
-    deep = {"p": {}}
-    node = deep["p"]
-    for _ in range(5000):
-        node["x"] = {}
-        node = node["x"]
+    deep_json = '{"p":' + '{"x":' * 5000 + '{}' + '}' * 5000 + '}'
     with pytest.raises(ValueError, match="invalid_arguments"):
         world.read("rumination.query", {"cursor": base64.urlsafe_b64encode(
-            json.dumps(deep).encode()).decode().rstrip("=")})
+            deep_json.encode()).decode().rstrip("=")})
 
 
 def test_non_ascii_or_oversized_scope_tags_are_invalid_arguments_over_tools_call(world):
