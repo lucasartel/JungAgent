@@ -571,3 +571,201 @@ def test_llm_provider_errors_do_not_log_prompt_or_exception_text(caplog):
             engine._call_conversation_llm("prompt-private-example")
     assert "sensitive-conversation-content" not in caplog.text
     assert "prompt-private-example" not in caplog.text
+
+
+def test_direct_identity_happy_path_includes_and_delivers_dream(tmp_path):
+    """I2 item 2: direct identity path delivers and includes a valid pending dream once."""
+    from instance_config import ADMIN_USER_ID
+
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    relation = db.resolve_relation_id(
+        agent_instance="jung_openbot", participant_user_id=str(ADMIN_USER_ID))
+    engine = adapter.conversation_engine
+    engine.identity_context_builder = None
+    first = engine._build_agent_identity_text(
+        ADMIN_USER_ID, "turn one",
+        development_policy={"state": {}, "prompt_block": ""},
+        relation_id=relation, agent_instance="jung_openbot",
+        mark_dream_delivered=True, allow_dreams=True,
+    )
+    assert "pending synthetic insight" in first
+    assert "dreams" in engine._last_context_assembly_audit["accepted_domains"]
+    assert db.conn.execute(
+        "SELECT status FROM agent_dreams WHERE id=?", (dream_id,)
+    ).fetchone()["status"] == "delivered"
+    second = engine._build_agent_identity_text(
+        ADMIN_USER_ID, "turn two",
+        development_policy={"state": {}, "prompt_block": ""},
+        relation_id=relation, agent_instance="jung_openbot",
+        mark_dream_delivered=True, allow_dreams=True,
+    )
+    assert "pending synthetic insight" not in second
+    assert "dreams" not in engine._last_context_assembly_audit["accepted_domains"]
+
+
+def test_direct_identity_omits_dream_when_mark_delivery_fails(tmp_path, monkeypatch):
+    """I2 item 2: if _mark_verified_dream_delivered fails, dream text must not leak."""
+    from instance_config import ADMIN_USER_ID
+
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    relation = db.resolve_relation_id(
+        agent_instance="jung_openbot", participant_user_id=str(ADMIN_USER_ID))
+    engine = adapter.conversation_engine
+    engine.identity_context_builder = None
+    monkeypatch.setattr(engine, "_mark_verified_dream_delivered", lambda *_, **__: False)
+    rendered = engine._build_agent_identity_text(
+        ADMIN_USER_ID, "turn",
+        development_policy={"state": {}, "prompt_block": ""},
+        relation_id=relation, agent_instance="jung_openbot",
+        mark_dream_delivered=True, allow_dreams=True,
+    )
+    assert "pending synthetic insight" not in rendered
+    assert "dreams" not in engine._last_context_assembly_audit["accepted_domains"]
+    assert db.conn.execute(
+        "SELECT status FROM agent_dreams WHERE id=?", (dream_id,)
+    ).fetchone()["status"] == "pending"
+
+
+@pytest.mark.parametrize("mark_delivered", [True, False])
+@pytest.mark.parametrize(
+    "mutation",
+    ["purge", "change", "already_delivered", "erase", "revoke_consent", "pause_relation", "retract"],
+)
+def test_direct_identity_withholds_dream_on_mutation_during_composition(
+    tmp_path, monkeypatch, mutation, mark_delivered,
+):
+    """I2 item 2: mid-composition mutations prevent both delivery and prompt leakage."""
+    from instance_config import ADMIN_USER_ID
+    from core.db.erase import erase_relation
+    from core.db.derived_correction_records import create_correction
+
+    db, adapter, _ = _legacy_dream_world(tmp_path, with_dream=False)
+    relation = db.resolve_relation_id(
+        agent_instance="jung_openbot", participant_user_id=str(ADMIN_USER_ID))
+    own_conv = db.conn.execute(
+        "SELECT id FROM conversations WHERE agent_instance='jung_openbot' AND relation_id=? "
+        "ORDER BY id DESC LIMIT 1", (relation,)).fetchone()[0]
+    if mutation == "retract":
+        intake = adapter.call("experience.intake", {
+            "content": "exp text direct",
+            "source_refs": [f"conversation#{own_conv}"],
+            "idempotency_key": f"exp-direct-{mark_delivered}",
+        })
+        assert intake["lifecycle_state"] == "admitted"
+        exp_id = intake["experience_id"]
+        dream_id = _insert_dream(
+            db, user=ADMIN_USER_ID, instance="jung_openbot", relation=relation,
+            participant=str(ADMIN_USER_ID), refs=[f"experience#{exp_id}"])
+    else:
+        exp_id = None
+        dream_id = _insert_dream(
+            db, user=ADMIN_USER_ID, instance="jung_openbot", relation=relation,
+            participant=str(ADMIN_USER_ID), refs=[f"conversation#{own_conv}"])
+    db.conn.commit()
+
+    engine = adapter.conversation_engine
+    engine.identity_context_builder = None
+
+    def mutate_mid_composition(_user_id):
+        if mutation == "purge":
+            db.conn.execute("DELETE FROM agent_dreams WHERE id=?", (dream_id,))
+            db.conn.commit()
+        elif mutation == "change":
+            db.conn.execute(
+                "UPDATE agent_dreams SET extracted_insight='MUTATED_DIRECT' WHERE id=?",
+                (dream_id,))
+            db.conn.commit()
+        elif mutation == "already_delivered":
+            db.conn.execute(
+                "UPDATE agent_dreams SET status='delivered' WHERE id=?", (dream_id,))
+            db.conn.commit()
+        elif mutation == "erase":
+            erase_relation(db.conn, relation)
+        elif mutation == "revoke_consent":
+            db.conn.execute(
+                "UPDATE agent_relations SET consent_status='revoked' WHERE relation_id=?",
+                (relation,))
+            db.conn.commit()
+        elif mutation == "pause_relation":
+            db.conn.execute(
+                "UPDATE agent_relations SET status='paused' WHERE relation_id=?",
+                (relation,))
+            db.conn.commit()
+        elif mutation == "retract":
+            create_correction(
+                db, agent_instance="jung_openbot", origin_relation_id=relation,
+                user_id=str(ADMIN_USER_ID),
+                idempotency_key=f"corr-direct-{mark_delivered}",
+                action="retraction", target_kind="experience", target_id=exp_id,
+                reason="test_retraction", source_refs=[f"conversation#{own_conv}"],
+            )
+        return ""
+
+    monkeypatch.setattr(engine, "_build_ism_prompt_context", mutate_mid_composition)
+    rendered = engine._build_agent_identity_text(
+        ADMIN_USER_ID, "turn",
+        development_policy={"state": {}, "prompt_block": ""},
+        relation_id=relation, agent_instance="jung_openbot",
+        mark_dream_delivered=mark_delivered, allow_dreams=True,
+    )
+    assert "pending synthetic insight" not in rendered
+    assert "MUTATED_DIRECT" not in rendered
+    assert "dreams" not in engine._last_context_assembly_audit["accepted_domains"]
+    row = db.conn.execute("SELECT status FROM agent_dreams WHERE id=?", (dream_id,)).fetchone()
+    if mutation == "purge":
+        assert row is None
+    elif mutation == "already_delivered":
+        assert row["status"] == "delivered"
+    elif mutation == "erase":
+        assert row is not None and row["status"] == "pending"
+    else:
+        assert row["status"] == "pending"
+
+
+def test_direct_identity_revalidates_against_concurrent_thread_mutation(tmp_path, monkeypatch):
+    """I2 item 2: a concurrent writer mutating the dream mid-build blocks delivery and inclusion."""
+    import threading
+    from instance_config import ADMIN_USER_ID
+    from core.db.db_lock import db_write
+
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    relation = db.resolve_relation_id(
+        agent_instance="jung_openbot", participant_user_id=str(ADMIN_USER_ID))
+    engine = adapter.conversation_engine
+    engine.identity_context_builder = None
+
+    entered = threading.Event()
+    resume = threading.Event()
+    result = {}
+
+    def pause_mid_build(_user_id):
+        entered.set()
+        assert resume.wait(timeout=5)
+        return ""
+
+    monkeypatch.setattr(engine, "_build_ism_prompt_context", pause_mid_build)
+
+    def run_build():
+        result["text"] = engine._build_agent_identity_text(
+            ADMIN_USER_ID, "turn",
+            development_policy={"state": {}, "prompt_block": ""},
+            relation_id=relation, agent_instance="jung_openbot",
+            mark_dream_delivered=True, allow_dreams=True,
+        )
+
+    worker = threading.Thread(target=run_build)
+    worker.start()
+    assert entered.wait(timeout=5)
+    with db_write(db):
+        db.conn.execute(
+            "UPDATE agent_dreams SET extracted_insight='THREAD_MUTATED' WHERE id=?",
+            (dream_id,))
+    resume.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert "pending synthetic insight" not in result["text"]
+    assert "THREAD_MUTATED" not in result["text"]
+    assert "dreams" not in engine._last_context_assembly_audit["accepted_domains"]
+    assert db.conn.execute(
+        "SELECT status FROM agent_dreams WHERE id=?", (dream_id,)
+    ).fetchone()["status"] == "pending"

@@ -294,7 +294,9 @@ def verified_latest_pending_dream(
         return None
     last_created = "9999-12-31 23:59:59"
     last_id = MAX_ROW_ID
-    while True:
+    scanned = 0
+    while scanned < MAX_SCAN_ROWS:
+        batch_limit = min(BATCH_ROWS, MAX_SCAN_ROWS - scanned)
         with db_lock(db):
             if require_switch and not dream_reading_enabled(db, agent_instance):
                 return None
@@ -305,9 +307,10 @@ def verified_latest_pending_dream(
             rows = conn.execute(
                 _PENDING_SELECT,
                 (agent_instance, relation_id, participant_user_id,
-                 last_created, last_created, last_id, BATCH_ROWS),
+                 last_created, last_created, last_id, batch_limit),
             ).fetchall()
             for row in rows:
+                scanned += 1
                 last_created = str(row["created_at"] or "")
                 last_id = int(row["id"])
                 verified = verify_owned_pending_dream(
@@ -318,8 +321,9 @@ def verified_latest_pending_dream(
                 )
                 if verified is not None:
                     return verified
-        if len(rows) < BATCH_ROWS:
+        if len(rows) < batch_limit:
             return None
+    return None
 
 
 def _page(db: Any, scope: Dict[str, str], size: int,

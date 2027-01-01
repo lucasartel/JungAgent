@@ -309,3 +309,37 @@ def test_concurrent_purge_or_erase_mid_scan_restarts_or_fails_closed(world, monk
         world.db, agent_instance=_INSTANCE_A, relation_id=world.relation,
         participant_user_id="alice", limit=5)
     assert erased["state"] == "empty" and erased["items"] == [] and erased["next_cursor"] is None
+
+
+def test_verified_latest_pending_dream_caps_total_scanned_rows(world, monkeypatch):
+    """I2 item 1: verified_latest_pending_dream stops at MAX_SCAN_ROWS over hidden rows."""
+    from engines import dream_read
+
+    monkeypatch.setattr(dream_read, "MAX_SCAN_ROWS", 10)
+    monkeypatch.setattr(dream_read, "BATCH_ROWS", 4)
+    old_dream = world.dream("VALIDO_ANTIGO")
+    for n in range(15):
+        world.dream(f"OCULTO_{n}", refs=["conversation#99999"])
+    world.db.conn.execute(
+        "UPDATE agent_dreams SET created_at=datetime('now', '-10 minutes') WHERE id=?",
+        (old_dream,))
+    world.db.conn.commit()
+    world.enable()
+
+    checked = []
+    real_verify = dream_read.verify_owned_pending_dream
+
+    def spy_verify(*args, **kwargs):
+        checked.append(args[1])
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(dream_read, "verify_owned_pending_dream", spy_verify)
+    out = dream_read.verified_latest_pending_dream(
+        world.db,
+        agent_instance=_INSTANCE_A,
+        relation_id=world.relation,
+        participant_user_id="alice",
+        require_switch=True,
+    )
+    assert out is None
+    assert len(checked) == 10
