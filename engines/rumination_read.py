@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.db.cognitive_provenance import SOURCE_REF_RE
 from core.db.db_lock import db_lock
+from core.db.dream_gate import EPISTEMIC_STATUS as DREAM_EPISTEMIC_STATUS, dream_reading_enabled
 from core.db.interiority_store import MAX_CONTEXT_CONTENT_CHARS
 from core.db.phase_source_lineage import (
     REASON_CORRECTED, TraceResult, parse_fragment_ids, trace_phase_sources,
@@ -147,6 +148,9 @@ def _fragment_refs(row: Any) -> List[str]:
     if row["source_kind"] == "experience":
         number = safe_record_id(field(row, "source_id"))
         return [] if number is None else [f"experience#{number}"]
+    if row["source_kind"] == "dream":  # served only with the I2 switch on (the trace decides)
+        number = safe_record_id(field(row, "source_id"))
+        return [] if number is None else [f"dream#{number}"]
     number = safe_record_id(row["source_conversation_id"])
     return [] if number is None else [f"conversation#{number}"]
 
@@ -179,7 +183,17 @@ def _created(kind: str, row: Any) -> Optional[str]:
     return None if value is None else str(value)
 
 
-def _item(kind: str, row: Any) -> Dict[str, Any]:
+def _item(kind: str, row: Any, dream_lineage: bool = False) -> Dict[str, Any]:
+    item = _item_body(kind, row)
+    if dream_lineage:
+        # I2: symbolic dream material is in this row's verified lineage (switch on).
+        item["contains_dream_lineage"] = True
+        item["epistemic_status"] = DREAM_EPISTEMIC_STATUS
+        item["label"] = "elaboracao_reflexiva_com_material_onirico"
+    return item
+
+
+def _item_body(kind: str, row: Any) -> Dict[str, Any]:
     if kind == "fragments":
         item = _base(kind, row, _fragment_refs(row))
         item.update(fragment_type=clip(row["fragment_type"], 40), content=clip(row["content"]),
@@ -236,17 +250,20 @@ def _trace(db: Any, kind: str, number: int, scope: Dict[str, str]) -> TraceResul
     return trace_phase_sources(db, [f"{_REF_PREFIX[kind]}#{number}"], **scope)
 
 
-def _classify(db: Any, kind: str, row: Any, held: set, scope: Dict[str, str]) -> str:
-    """``serve``, ``retained`` (own Relation, held by retention) or ``hide``."""
+def _classify(db: Any, kind: str, row: Any, held: set,
+              scope: Dict[str, str]) -> Tuple[str, bool]:
+    """``(serve | retained | hide, dream_lineage)``; ``retained`` = own Relation, held."""
     number = safe_record_id(row["id"])
     if number is None or is_blank(row, _TEXT_COLUMNS[kind]):
-        return "hide"
+        return "hide", False
     verdict = _trace(db, kind, number, scope)
     if verdict.private:
-        return "hide"  # dream ancestor, foreign or undetermined scope: absent
+        return "hide", False  # dream ancestor, foreign or undetermined scope: absent
     if number in held or verdict.reason == REASON_CORRECTED:
-        return "retained"
-    return "serve" if verdict.proven else "hide"
+        return "retained", False
+    if verdict.proven:
+        return "serve", verdict.dream_lineage
+    return "hide", False
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set:
@@ -291,7 +308,9 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
                 table_cols = _columns(conn, _TABLE[kind])
                 if not _REQUIRED[kind] <= table_cols:
                     return empty
-                structural, structural_params = structural_clause(conn, kind, scope)
+                structural, structural_params = structural_clause(
+                    conn, kind, scope,
+                    dreams=dream_reading_enabled(db, scope["agent_instance"]))
                 where_sql = f"agent_instance=? AND relation_id=? AND id < ?{structural}"
                 if held is None:
                     active_held = withheld(db, scope["agent_instance"], kind)
@@ -303,7 +322,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
             ).fetchall()
             for row in rows:
                 last = int(row["id"])
-                verdict = _classify(db, kind, row, active_held, scope)
+                verdict, lineage = _classify(db, kind, row, active_held, scope)
                 if verdict == "hide":
                     continue
                 if len(items) >= size:
@@ -312,7 +331,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
                     done = True
                     break
                 if verdict == "serve":
-                    items.append(_item(kind, row))
+                    items.append(_item(kind, row, lineage))
                 else:
                     retained += 1
                     retained_ids.append(int(row["id"]))
@@ -363,16 +382,17 @@ def _is_current(db: Any, scans: Dict[str, Dict[str, Any]],
                 f"SELECT * FROM {table} WHERE id=? AND agent_instance=? AND relation_id=?",
                 (served["id"], *owner),
             ).fetchone()
-            if (row is None
-                    or _classify(db, kind, row, held, scope) != "serve"
-                    or _item(kind, row) != served):
+            if row is None:
+                return False
+            verdict, lineage = _classify(db, kind, row, held, scope)
+            if verdict != "serve" or _item(kind, row, lineage) != served:
                 return False
         for rid in scan["retained_ids"]:
             row = conn.execute(
                 f"SELECT * FROM {table} WHERE id=? AND agent_instance=? AND relation_id=?",
                 (rid, *owner),
             ).fetchone()
-            if row is None or _classify(db, kind, row, held, scope) != "retained":
+            if row is None or _classify(db, kind, row, held, scope)[0] != "retained":
                 return False
         probe_id = scan["probe_id"]
         if probe_id is not None:
@@ -380,7 +400,7 @@ def _is_current(db: Any, scans: Dict[str, Dict[str, Any]],
                 f"SELECT * FROM {table} WHERE id=? AND agent_instance=? AND relation_id=?",
                 (probe_id, *owner),
             ).fetchone()
-            if row is None or _classify(db, kind, row, held, scope) == "hide":
+            if row is None or _classify(db, kind, row, held, scope)[0] == "hide":
                 return False
     return True
 

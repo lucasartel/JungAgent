@@ -1,6 +1,9 @@
 """Prove that phase sources reach a verified root and carry no private lineage.
 
-Dream existence and content are gated by M5. The only valid roots are
+Dream existence and content are gated by M5: opaque by default. I2 opens them
+only for an instance with ``dream_reading_enabled = 1`` and only for a dream
+that strictly belongs to the caller's Relation (``core/db/dream_gate.py``);
+such a lineage is proven but flagged ``dream_lineage``. The only valid roots are
 ``conversation#`` and ``mcp_host#`` anchors that ``verify_anchor_support``
 confirms for the caller's instance, Relation and participant. Rumination
 fragments, tensions, insights and MCP experiences are derived: every hop is
@@ -24,6 +27,7 @@ import sqlite3
 from typing import Any, Iterable, Optional
 
 from core.db.cognitive_provenance import SOURCE_REF_RE
+from core.db.dream_gate import dream_reading_enabled, dream_source_refs, owned_dream_row
 from engines.insight_sources import COLUMN as INSIGHT_SOURCES_COLUMN, loose_refs, parse_record
 
 logger = logging.getLogger(__name__)
@@ -89,14 +93,16 @@ MAX_TRACE_NODES = 500
 class TraceResult:
     """Verdict of a transitive trace. ``private`` means: act as if it were absent."""
 
-    __slots__ = ("proven", "dream", "private", "reason")
+    __slots__ = ("proven", "dream", "private", "reason", "dream_lineage")
 
     def __init__(self, proven: bool, dream: bool = False, reason: str | None = None,
-                 private: bool = False):
+                 private: bool = False, dream_lineage: bool = False):
         self.proven = proven
         self.dream = dream
         self.private = bool(private or dream)
         self.reason = reason
+        # I2: a verified dream of the caller's own Relation is in the lineage.
+        self.dream_lineage = bool(dream_lineage and proven)
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid
         return (f"TraceResult(proven={self.proven}, dream={self.dream}, "
@@ -118,8 +124,11 @@ class _Trace:
         self.memo: dict[str, bool] = {}
         self.expanded = 0
         self.dream = False
+        self.dream_lineage = False
         self.private = False
         self.reason: str | None = None
+        # Fail closed: the switch is read from the instance row, never trusted from a caller.
+        self.dreams = self.scoped and dream_reading_enabled(db, agent_instance)
         self._columns: dict[str, set[str]] = {}
 
     # -- bookkeeping -----------------------------------------------------
@@ -175,7 +184,7 @@ class _Trace:
 
     def _expand(self, ref: str, depth: int) -> Optional[bool]:
         kind, _, raw_id = ref.partition("#")
-        if kind == "dream":
+        if kind == "dream" and not self.dreams:
             self.dream = True
             return self.fail(REASON_DREAM)
         if not (raw_id.isascii() and raw_id.isdigit() and len(raw_id) <= _MAX_ID_DIGITS):
@@ -183,6 +192,8 @@ class _Trace:
         number = int(raw_id)
         if not 1 <= number <= _MAX_RECORD_ID:  # sqlite3 raises OverflowError beyond int64
             return self.fail(REASON_INVALID)
+        if kind == "dream":
+            return self.dream_node(number, depth)
         if kind in _DIRECT_TYPES:
             return self.root(kind, number)
         if kind == "rumination_fragment":
@@ -228,6 +239,26 @@ class _Trace:
                 return self.fail(REASON_SCOPE)
         return True
 
+    def dream_node(self, number: int, depth: int) -> Optional[bool]:
+        """I2: a dream of the caller's own Relation, proven through its own sources.
+
+        Anything not strictly owned (other Relation or instance, NULL scope,
+        legacy class, erased shell) stays a dream ancestor: opaque as before.
+        Its recorded sources must themselves reach verified roots, so a dream
+        built on a corrected or retracted experience is held like any derivative.
+        """
+        row = owned_dream_row(
+            self.db, number, agent_instance=self.agent_instance,
+            relation_id=self.relation_id, participant_user_id=self.participant)
+        refs = dream_source_refs(row) if row is not None else None
+        if refs is None:
+            self.dream = True
+            return self.fail(REASON_DREAM)
+        result = self.combine([self.node(ref, depth + 1) for ref in refs])
+        if result is True:
+            self.dream_lineage = True
+        return result
+
     def fragment(self, fragment_id: int, depth: int = 0) -> Optional[bool]:
         columns = self.columns("rumination_fragments")
         needed = {"agent_instance", "relation_id", "source_kind", "source_conversation_id"}
@@ -243,11 +274,19 @@ class _Trace:
         if row is None:
             return self.fail(REASON_UNKNOWN)
         kind = str(row["source_kind"] or "")
-        if kind == "dream":
+        if kind == "dream" and not self.dreams:
             self.dream = True
             return self.fail(REASON_DREAM)
         if not self.in_scope(row, "agent_instance", "relation_id"):
             return False
+        if kind == "dream":
+            # I2: the residue of a dream is only as good as the dream row itself.
+            dream_id = row["source_id"]
+            if row["source_table"] != "agent_dreams" or isinstance(dream_id, bool) \
+                    or not str(dream_id or "").isdigit():
+                self.dream = True
+                return self.fail(REASON_DREAM)
+            return self.node(f"dream#{int(dream_id)}", depth + 1)
         if kind == "experience":
             # A2.5: the fragment came from an admitted MCP experience. The
             # label alone proves nothing: the real ``experience#id`` must
@@ -448,7 +487,8 @@ def trace_phase_sources(
         reason = None
         if not proven:
             reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
-        return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private)
+        return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private,
+                           trace.dream_lineage)
     except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         logger.warning("phase source lineage unverifiable: %s", exc)
         return TraceResult(False, False, REASON_UNREADABLE)
@@ -478,7 +518,8 @@ def trace_rumination_tension(
         reason = None
         if not proven:
             reason = trace.reason or (REASON_ROOTLESS if trace.scoped else REASON_UNPROVEN)
-        return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private)
+        return TraceResult(proven and not trace.dream, trace.dream, reason, trace.private,
+                           trace.dream_lineage)
     except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         logger.warning("tension lineage unverifiable: %s", exc)
         return TraceResult(False, False, REASON_UNREADABLE)

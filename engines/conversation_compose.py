@@ -5,6 +5,8 @@ import time
 import json
 from typing import Any, Dict, List, Optional
 
+from core.db.dream_gate import dream_reading_enabled
+
 
 class ComposeStageError(RuntimeError):
     """Failure tagged with a safe, fixed composition stage name."""
@@ -71,13 +73,16 @@ def compose(
         warnings.append("antithesis_failed")
     timings["antithesis_ms"] = int((time.monotonic() - step) * 1000)
 
+    # I2: the legacy admin dream delivery is part of the opt-in. With the switch
+    # off no dream text reaches the identity block and none is looked up.
+    dreams_on = dream_reading_enabled(db, instance)
     identity = _at_stage("identity", lambda: engine._build_agent_identity_text(
         participant, user_input, development_policy={"state": {}, "prompt_block": ""},
         relation_id=relation, agent_instance=instance,
-        mark_dream_delivered=False,
+        mark_dream_delivered=False, allow_dreams=dreams_on,
     ))
     dream = None
-    if str(participant) == str(engine._get_admin_user_id()):
+    if dreams_on and str(participant) == str(engine._get_admin_user_id()):
         dream = _at_stage("dream", lambda: db.get_latest_dream_insight(
             participant, relation_id=relation, agent_instance=instance
         ))

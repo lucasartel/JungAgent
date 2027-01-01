@@ -8,7 +8,7 @@ from typing import Any, Dict, List
 
 from core.db.derived_corrections import blocked_records_for_instance
 from core.db.cognitive_provenance import normalize_source_refs
-from core.db.phase_source_lineage import phase_sources_may_include_private_dream
+from core.db.phase_source_lineage import trace_phase_sources
 from core.db.knowledge_question_anchors import verify_anchor_support
 
 logger = logging.getLogger(__name__)
@@ -44,9 +44,10 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             continue
         # Normalization discards malformed entries; never authorize a result
         # on the strength of a silently reduced or empty set of sources.
-        if phase_sources_may_include_private_dream(
-                db, refs, agent_instance=instance, relation_id=relation,
-                participant_user_id=participant):
+        trace = trace_phase_sources(
+            db, refs, agent_instance=instance, relation_id=relation,
+            participant_user_id=participant)
+        if not trace.proven:
             continue
         if set(normalize_source_refs(refs)) != set(refs):
             continue
@@ -65,7 +66,9 @@ def phase_context_items(db: Any, *, instance: str, relation: str,
             stats["omitted_by_focus_or_window"] += 1
             continue
         anchor = f"cycle_phase#{instance}:{data['phase']}:{data['id']}"
-        items.append({"item_kind": "cycle_phase", "item_id": data["id"],
+        flags = ({"contains_dream_lineage": True, "epistemic_status": "symbolic_dream"}
+                 if trace.dream_lineage else {})
+        items.append({**flags, "item_kind": "cycle_phase", "item_id": data["id"],
                       "phase": data["phase"], "content": summary,
                       "source_refs": refs, "anchor": anchor,
                       "anchor_support": support, "anchor_valid": True,

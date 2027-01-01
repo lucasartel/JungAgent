@@ -20,6 +20,7 @@ from core.db.interiority_store import (
     MAX_IDEMPOTENCY_KEY_CHARS,
     MAX_SOURCE_REFS,
 )
+from core.db.dream_gate import dream_reading_enabled
 from core.db.schema_ready import storage_prepared
 from core.db.db_lock import db_lock, db_write
 from core.db.source_kinds import KNOWLEDGE_GAP_SOURCE_KINDS
@@ -31,6 +32,8 @@ from engines.will_state_read import DEFAULT_CYCLES as WILL_STATE_DEFAULT
 from engines.will_state_read import MAX_CYCLES as WILL_STATE_MAX
 from engines.identity_read import DEFAULT_LIMIT as IDENTITY_DEFAULT
 from engines.identity_read import MAX_LIMIT as IDENTITY_MAX
+from engines.dream_read import DEFAULT_LIMIT as DREAM_DEFAULT
+from engines.dream_read import MAX_LIMIT as DREAM_MAX
 from engines.rumination_read import DEFAULT_LIMIT as RUMINATION_DEFAULT
 from engines.rumination_read import KINDS as RUMINATION_KINDS
 from engines.rumination_read import MAX_LIMIT as RUMINATION_MAX
@@ -46,9 +49,10 @@ COMPOSE_TIMEOUT_SECONDS = 28.0
 # Authorized calls to these tools never write; refusals stay audited by the
 # transport (not by the adapter's own event table).
 READ_ONLY_TOOLS = frozenset({"cycle.status", "cycle.retrieve", "will.state",
-                             "identity.read", "rumination.query"})
+                             "identity.read", "rumination.query", "dream.query"})
 # Reads that walk a long history and take the database lock page by page themselves.
-PAGED_READ_TOOLS = frozenset({"cycle.retrieve", "identity.read", "rumination.query"})
+PAGED_READ_TOOLS = frozenset({"cycle.retrieve", "identity.read", "rumination.query",
+                              "dream.query"})
 logger = logging.getLogger(__name__)
 
 
@@ -191,6 +195,7 @@ class InteriorityMCPAdapter:
             "will.state": self._will_state,
             "identity.read": self._identity_read,
             "rumination.query": self._rumination_query,
+            "dream.query": self._dream_query,
             "observability.query": self._observability_query,
             "will.outbox.poll": self._will_outbox_poll,
             "will.outbox.ack": self._will_outbox_ack,
@@ -207,6 +212,8 @@ class InteriorityMCPAdapter:
             "will_state_read_only": True,
             "identity_read_read_only": True,
             "rumination_query_read_only": True,
+            "dream_query_read_only": True,
+            "dream_reading_opt_in_per_instance": True,
             "reflective_context_in_retrieval": True,
             "explicit_turn_capture": True,
             "automatic_turn_capture": False,
@@ -232,6 +239,8 @@ class InteriorityMCPAdapter:
                 "identity_read_max_limit": IDENTITY_MAX,
                 "rumination_query_default_limit": RUMINATION_DEFAULT,
                 "rumination_query_max_limit": RUMINATION_MAX,
+                "dream_query_default_limit": DREAM_DEFAULT,
+                "dream_query_max_limit": DREAM_MAX,
                 "reflective_context_max_signals": REFLECTIVE_MAX_SIGNALS,
             },
         }
@@ -353,6 +362,12 @@ class InteriorityMCPAdapter:
                           "description": f"Items per kind and page; default {RUMINATION_DEFAULT}."},
                 "cursor": {"type": "string", "minLength": 1, "maxLength": 200,
                            "description": "Opaque next_cursor of the previous page with the same kinds."},
+            },
+            "dream.query": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": DREAM_MAX,
+                          "description": f"Dreams per page; default {DREAM_DEFAULT}."},
+                "cursor": {"type": "string", "minLength": 1, "maxLength": 200,
+                           "description": "Opaque next_cursor of the previous page."},
             },
             "capabilities": {},
             "observability.query": {"limit": {"type": "integer"}},
@@ -579,6 +594,16 @@ class InteriorityMCPAdapter:
                                 participant_user_id=participant_user_id,
                                 kinds=kinds, limit=limit, cursor=cursor,
                                 confirm=confirm)
+
+    def _dream_query(self, *, agent_instance: str, relation_id: str,
+                     participant_user_id: str, limit: Optional[int] = None,
+                     cursor: Optional[str] = None,
+                     confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+        from engines.dream_read import dream_query
+        return dream_query(self.db, agent_instance=agent_instance,
+                           relation_id=relation_id,
+                           participant_user_id=participant_user_id,
+                           limit=limit, cursor=cursor, confirm=confirm)
 
     @staticmethod
     def _refusal_code(result: Any) -> Optional[str]:
@@ -903,7 +928,8 @@ class InteriorityMCPAdapter:
             is_admin = str(participant_user_id) == str(ADMIN_USER_ID)
         except Exception:
             is_admin = False
-        if is_admin and dream_id is not None:
+        if (is_admin and dream_id is not None
+                and dream_reading_enabled(self.db, agent_instance)):
             delivered = self.db.mark_dream_delivered(int(dream_id))
             if delivered:
                 package["dream_delivered"] = True

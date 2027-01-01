@@ -23,11 +23,13 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from core.db.derived_corrections import blocked_records
+from core.db.dream_gate import dream_reading_enabled
 from core.db.relations import require_eligible_relation
 
 LEGACY_KEY = "_retention"  # older stored packages carried a fingerprint; never served
 DERIVED_BLOCKS = ("identity_block", "memory_dossier", "thesis")
 WARNING = "retention_withheld"
+DREAM_OFF_WARNING = "dream_reading_disabled"
 
 
 def require_serveable(db: Any, relation: str) -> None:
@@ -54,7 +56,12 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
     """Return the package to serve now; raises when the Relation is not eligible."""
     require_serveable(db, relation)
     package = {k: v for k, v in package.items() if k != LEGACY_KEY}
-    if not relation_holds(db, instance=instance, relation=relation):
+    holds = bool(relation_holds(db, instance=instance, relation=relation))
+    # I2: a package that carried a dream (legacy admin delivery) is not replayed
+    # once the instance switched dream reading off: its blocks are withheld.
+    dream_off = bool(package.get("dream_id") is not None or package.get("dream_delivered")) \
+        and not dream_reading_enabled(db, instance)
+    if not holds and not dream_off:
         return package
     served = dict(package)
     for name in DERIVED_BLOCKS:
@@ -66,4 +73,6 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
                        "memory_dossier_chars": 0, "thesis_chars": 0, "antithesis_chars": 0}
     served["warnings"] = list(package.get("warnings") or []) + [WARNING]
     served["retention_withheld"] = True
+    if dream_off:
+        served["warnings"] = served["warnings"] + [DREAM_OFF_WARNING]
     return served

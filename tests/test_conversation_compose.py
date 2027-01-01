@@ -228,6 +228,74 @@ def test_admin_openbot_composition_runs_real_identity_assembly(tmp_path):
     assert package["identity_block"]
 
 
+def _switch_dream_reading(db, on, instance="jung_openbot"):
+    """The per-instance I2 opt-in (default off) that gates the legacy dream delivery."""
+    db.conn.execute(
+        "INSERT OR IGNORE INTO agent_instances (instance_id, display_name, status, created_at, "
+        "updated_at) VALUES (?, ?, 'active', datetime('now'), datetime('now'))",
+        (instance, instance))
+    db.conn.execute("UPDATE agent_instances SET dream_reading_enabled=? WHERE instance_id=?",
+                    (1 if on else 0, instance))
+    db.conn.commit()
+
+
+def _legacy_dream_world(tmp_path):
+    from core.engine import JungianEngine
+    from instance_config import ADMIN_USER_ID
+
+    db = _db(tmp_path)
+    db.agent_instance = "jung_openbot"
+    relation = _register(db, ADMIN_USER_ID, instance="jung_openbot")
+    issued = _issued(db, ADMIN_USER_ID, relation, instance="jung_openbot")
+    circuit = InteriorityCircuit(db, _generator, agent_instance="jung_openbot")
+    adapter = InteriorityMCPAdapter(db, circuit, issued["secret"])
+    dream_id = db.conn.execute(
+        """INSERT INTO agent_dreams
+           (user_id, agent_instance, ownership_class, origin_class,
+            origin_relation_id, source_refs_json, provenance_json,
+            dream_content, symbolic_theme, extracted_insight, status)
+           VALUES (?, ?, 'relation_owned', 'synthetic', ?, '[]', '{}',
+                   'synthetic dream', 'synthetic', 'pending synthetic insight', 'pending')""",
+        (str(ADMIN_USER_ID), "jung_openbot", relation)).lastrowid
+    db.conn.commit()
+    engine = JungianEngine.__new__(JungianEngine)
+    engine.db = db
+    engine._get_admin_user_id = lambda: ADMIN_USER_ID
+    engine._conversation_continuity_text = lambda history, text: ""
+    engine._infer_active_speech_act = lambda text: "information_request"
+    engine._generate_thesis = lambda text, history: {"text": "thesis"}
+    engine.build_active_memory_dossier = lambda *args, **kwargs: {"text": "dossier"}
+    engine._generate_antithesis = lambda *args, **kwargs: {"parsed": {"response_direction": "test"}}
+    engine.identity_context_builder = SimpleNamespace(
+        build_context_summary_for_llm_v2=lambda **kwargs: "identity context " * 12
+    )
+    adapter.conversation_engine = engine
+    return db, adapter, dream_id
+
+
+def test_legacy_admin_dream_is_neither_delivered_nor_consumed_with_the_switch_off(tmp_path):
+    """I2: dream_reading_enabled=0 (default) keeps the dream out of the package entirely."""
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    for n in range(2):
+        out = adapter.call("conversation.compose", {
+            "user_input": f"turn {n}", "idempotency_key": f"off-{n}"})
+        assert out["dream_id"] is None and out["dream_delivered"] is False
+        assert "pending synthetic insight" not in json.dumps(out, ensure_ascii=False)
+    assert db.conn.execute("SELECT status FROM agent_dreams WHERE id=?", (dream_id,)
+                           ).fetchone()["status"] == "pending"
+
+
+def test_switching_off_stops_the_replay_of_a_package_that_carried_a_dream(tmp_path):
+    db, adapter, dream_id = _legacy_dream_world(tmp_path)
+    _switch_dream_reading(db, True)
+    first = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "r-1"})
+    assert first["dream_id"] == dream_id and first["dream_delivered"] is True
+    _switch_dream_reading(db, False)
+    replay = adapter.call("conversation.compose", {"user_input": "t", "idempotency_key": "r-1"})
+    assert replay["dream_id"] is None and replay["dream_delivered"] is False
+    assert replay["identity_block"] == "" and "dream_reading_disabled" in replay["warnings"]
+
+
 def test_admin_pending_dream_repeats_across_new_compose_keys_before_fix(tmp_path):
     """Regression reproducer: each distinct host turn sees the pending dream."""
     from core.engine import JungianEngine
@@ -262,6 +330,7 @@ def test_admin_pending_dream_repeats_across_new_compose_keys_before_fix(tmp_path
         build_context_summary_for_llm_v2=lambda **kwargs: "identity context " * 12
     )
     adapter.conversation_engine = engine
+    _switch_dream_reading(db, True)
 
     original_thesis = engine._generate_thesis
     engine._generate_thesis = lambda *_: (_ for _ in ()).throw(RuntimeError("synthetic failure"))

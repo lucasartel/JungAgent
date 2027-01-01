@@ -93,30 +93,37 @@ def _bridge_tension(db: Any, row: Any, ref: str, scope: Scope) -> Optional[int]:
     return number
 
 
-def _verdict(db: Any, section: str, row: Any, scope: Scope) -> Tuple[str, List[str]]:
-    """``(serve|retained|hide, refs shown)`` for one own-scope identity row."""
+def _verdict(db: Any, section: str, row: Any,
+             scope: Scope) -> Tuple[str, List[str], bool]:
+    """``(serve|retained|hide, refs shown, dream_lineage)`` for one own-scope row.
+
+    ``dream_lineage`` (I2, instance switch on) says a verified dream of this
+    Relation is among the row's sources: symbolic material, flagged when served.
+    """
     refs = _stored_refs(row)
     if refs is None or is_blank(row, _TEXT[section]):
-        return "hide", []
+        return "hide", [], False
     shown: List[str] = []
     results = []
     for ref in refs:
         if section == "contradictions" and ref.startswith("rumination_fragment#"):
             tension = _bridge_tension(db, row, ref, scope)
             if tension is None:
-                return "hide", []
+                return "hide", [], False
             shown.append(f"rumination_tension#{tension}")
             results.append(trace_rumination_tension(db, tension, **scope))
         else:
             shown.append(ref)
             results.append(trace_phase_sources(db, [ref], **scope))
     if any(item.private for item in results):
-        return "hide", []
+        return "hide", [], False
     if section == "core" and _contradicted(db, row, refs):
-        return "hide", []
+        return "hide", [], False
     if any(item.reason == REASON_CORRECTED for item in results):
-        return "retained", []
-    return ("serve", shown) if all(item.proven for item in results) else ("hide", [])
+        return "retained", [], False
+    if all(item.proven for item in results):
+        return "serve", shown, any(item.dream_lineage for item in results)
+    return "hide", [], False
 
 
 def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
@@ -138,11 +145,15 @@ def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
     return False
 
 
-def _item(section: str, row: Any, refs: List[str]) -> Dict[str, Any]:
+def _item(section: str, row: Any, refs: List[str],
+          dream_lineage: bool = False) -> Dict[str, Any]:
     prefix = _SECTIONS[section][3]
     number = int(row["id"])
     base = {"id": number, "ref": f"{prefix}#{number}", "source_refs": refs,
             "epistemic_status": EPISTEMIC_STATUS, "label": "leitura_reflexiva"}
+    if dream_lineage:
+        base.update(contains_dream_lineage=True, epistemic_status="symbolic_dream",
+                    label="leitura_reflexiva_com_material_onirico")
     if section == "core":
         base.update(attribute_type=clip(row["attribute_type"], 40), content=clip(row["content"]),
                     certainty=rounded(row["certainty"]),
@@ -188,7 +199,7 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
             break
         for row in batch:
             scanned += 1
-            verdict, refs = _verdict(db, section, row, scope)
+            verdict, refs, lineage = _verdict(db, section, row, scope)
             if verdict == "retained":
                 retained += 1
                 retained_ids.append(int(row["id"]))
@@ -197,7 +208,7 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
                     truncated = True
                     witness = int(row["id"])
                     break
-                items.append(_item(section, row, refs))
+                items.append(_item(section, row, refs, lineage))
     state = "available" if items else ("retained" if retained else "empty")
     # ``_witness`` / ``_retained`` are the evidence behind ``truncated`` and
     # ``correction_withheld``; the final guarded section re-proves them and
@@ -354,8 +365,8 @@ def _current(db: Any, scope: Scope, result: Dict[str, Any], erased: bool,
                  scope["participant_user_id"])).fetchone()
             if row is None:
                 return False
-            verdict, refs = _verdict(db, name, row, scope)
-            if verdict != "serve" or _item(name, row, refs) != item:
+            verdict, refs, lineage = _verdict(db, name, row, scope)
+            if verdict != "serve" or _item(name, row, refs, lineage) != item:
                 return False
         if not _metadata_holds(db, name, table, result[name], scope):
             return False

@@ -6,7 +6,8 @@ Numbers and enumerated labels are exposed; generated prose and the stored
 source summary never are. A state is disclosed only when the producer recorded
 complete lineage (no untracked input), every source verifies for the caller and
 descends from conversations alone, and no correction is pending. Anything else,
-including legacy rows and any dream influence, is withheld without a reason. Reading never depends
+including legacy rows and any dream influence (unless the instance opted in to
+I2 and the dream is a proven dream of this Relation), is withheld without a reason. Reading never depends
 on proactivity and never authorizes an action, delivery or dream.
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ from typing import Any, Dict, List, Optional
 from core.db.cognitive_provenance import normalize_source_refs
 from core.db.db_lock import db_lock
 from core.db.knowledge_question_anchors import verify_anchor_support
-from core.db.phase_source_lineage import phase_sources_may_include_private_dream
+from core.db.phase_source_lineage import trace_phase_sources
 from engines.will_lineage import LINEAGE_VERSION, MAX_LINEAGE_REFS
 from engines.transformation_outcome import (
     OUTCOMES, WILLS, classify_wills, valid_will_scores, will_deltas,
@@ -135,12 +136,20 @@ def _read_row(db: Any, data: dict, *, agent_instance: str, relation_id: str,
     if not isinstance(summary, dict) or "has_dream" not in summary:
         return withheld
     flag = summary["has_dream"]
-    if isinstance(flag, bool) or flag != 0:
+    if isinstance(flag, bool) or flag not in (0, 1):
         return withheld
     refs = _lineage_refs(summary)
-    if refs is None or phase_sources_may_include_private_dream(
-            db, refs, agent_instance=agent_instance, relation_id=relation_id,
-            participant_user_id=participant_user_id):
+    if refs is None:
+        return withheld
+    # I2: a dream influence is disclosed only when the producer recorded the
+    # dream itself as a lineage ref (``dream#id``) and the trace proves it is a
+    # dream of this Relation with the instance switch on; else it stays withheld.
+    if flag == 1 and not any(ref.startswith("dream#") for ref in refs):
+        return withheld
+    trace = trace_phase_sources(
+        db, refs, agent_instance=agent_instance, relation_id=relation_id,
+        participant_user_id=participant_user_id)
+    if not trace.proven or (flag == 1 and not trace.dream_lineage):
         return withheld
     try:
         support = verify_anchor_support(
@@ -161,7 +170,10 @@ def _read_row(db: Any, data: dict, *, agent_instance: str, relation_id: str,
     stance = data.get("agent_stance")
     epistemic = state.get("epistemic_status")
     status = data.get("status")
+    dream_flags = ({"contains_dream_lineage": True, "symbolic_origin": "symbolic_dream"}
+                   if trace.dream_lineage else {})
     return {
+        **dream_flags,
         "state": "available", "cycle_id": str(data["cycle_id"]),
         "created_at": data["created_at"],
         "status": status if status in _STATUSES else None,

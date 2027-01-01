@@ -995,6 +995,7 @@ class JungianEngine:
         relation_id: Optional[str] = None,
         agent_instance: Optional[str] = None,
         mark_dream_delivered: bool = True,
+        allow_dreams: bool = True,
     ) -> str:
         from core.cognitive_context import (
             CognitiveContextAssembler,
@@ -1113,10 +1114,12 @@ class JungianEngine:
             except Exception as exc:
                 logger.warning("[WORLD] Falha ao obter contexto mundial: %s", exc)
 
+            # I2: the MCP composition passes allow_dreams=False unless the
+            # instance opted in (dream_reading_enabled); the legacy paths keep True.
             pending_dream = self.db.get_latest_dream_insight(
                 user_id, relation_id=scope.relation_id,
                 agent_instance=scope.agent_instance,
-            )
+            ) if allow_dreams else None
             if pending_dream and identity_state_injected and mark_dream_delivered:
                 self.db.mark_dream_delivered(pending_dream["id"])
             elif pending_dream:

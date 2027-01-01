@@ -51,7 +51,12 @@ PHASE_ROW_SQL = (
 
 def cycle_status(db: Any, *, agent_instance: str, relation_id: str,
                  participant_user_id: str) -> dict:
-    """Read only proven, explicitly owned events; dreams are never listed."""
+    """Read only proven, explicitly owned events; dreams are never listed.
+
+    A phase built on a dream is opaque (``not_run``) unless the instance opted in
+    to I2 (``dream_reading_enabled``) and the dream belongs to this Relation; it
+    is then ``available`` and flagged ``contains_dream_lineage``.
+    """
     phases = {phase: {"state": "not_run"} for phase in _PHASES}
     with db_lock(db):
         columns = {row[1] for row in db.conn.execute(
@@ -155,7 +160,14 @@ def _classify(db: Any, data: dict, refs: Any, *, agent_instance: str,
     if trace is None or not trace.proven:
         # Lineage not proven to a verified root: held back, never explained.
         return _withheld()
-    return {"state": "failed"} if failed else {"state": "available", "source_refs": refs}
+    if failed:
+        return {"state": "failed"}
+    result = {"state": "available", "source_refs": refs}
+    if trace.dream_lineage:
+        # I2 (switch on): a verified dream of this Relation is in the lineage.
+        result["contains_dream_lineage"] = True
+        result["epistemic_status"] = "symbolic_dream"
+    return result
 
 
 # Public handles for sibling read-only tools: one gate, never a second copy.

@@ -225,7 +225,10 @@ def _read_event(db: Any, data: dict, *, agent_instance: str, relation_id: str,
     if verdict["state"] != "available":
         return verdict
     summary = str(data.get("output_summary") or "")
+    dream_flags = ({"contains_dream_lineage": True, "epistemic_status": verdict["epistemic_status"]}
+                   if verdict.get("contains_dream_lineage") else {})
     return {
+        **dream_flags,
         "state": "available", "result_id": data["id"], "status": data["status"],
         "content_digest": hashlib.sha256(summary.strip().encode("utf-8")).hexdigest()[:16],
         "summary": summary[:MAX_CONTEXT_CONTENT_CHARS],

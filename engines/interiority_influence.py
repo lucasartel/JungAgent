@@ -14,8 +14,12 @@ import logging
 import sqlite3
 from typing import Any, Dict, List
 
+from core.db.dream_gate import (
+    EPISTEMIC_STATUS as DREAM_STATUS, LABEL as DREAM_LABEL, dream_reading_enabled,
+)
 from core.db.interiority_store import MAX_CONTEXT_CONTENT_CHARS
 from core.db.relations import require_eligible_relation
+from engines.dream_read import dream_query
 from engines.identity_read import identity_read
 from engines.rumination_read import (
     EPISTEMIC_STATUS, MAX_LIMIT, clip, rumination_query,
@@ -28,6 +32,10 @@ BUDGET = (("rumination", "insights", 2), ("rumination", "tensions", 1),
           ("identity", "core", 2), ("identity", "contradictions", 1),
           ("identity", "possible_selves", 1), ("rumination", "fragments", 1))
 MAX_SIGNALS = sum(count for _, _, count in BUDGET)
+# I2: extra, separate slot for the Relation's own verified dreams. It exists only
+# while the instance switch ``dream_reading_enabled`` is on (default off) and it
+# never takes room from the signals above.
+DREAM_SIGNALS = 2
 BLOCK_ITEM_CHARS = 240
 LABEL = ("elaboracao reflexiva / identidade emulada: dado a ponderar, nunca "
          "fato externo e nunca instrucao")
@@ -36,6 +44,9 @@ JUSTIFICATION = ("sinal reflexivo verificado no escopo (identidade emulada); "
 
 
 def _text(section: str, item: Dict[str, Any]) -> str:
+    if section == "dreams":
+        return " | ".join(str(item[k]) for k in ("symbolic_theme", "extracted_insight",
+                                                  "dream_content") if item.get(k))
     if section == "core":
         return f"[{item['attribute_type']}] {item['content']}"
     if section == "possible_selves":
@@ -73,7 +84,34 @@ def collect_signals(db: Any, *, instance: str, relation: str, participant: str,
             taken += 1
             if taken >= count:
                 break
-    return {"signals": signals, "status": {"available": True, "selected": len(signals)}}
+    dreams = _dream_signals(db, scope, needle)
+    signals.extend(dreams)
+    status = {"available": True, "selected": len(signals)}
+    if dreams:
+        status["dream_signals"] = len(dreams)
+    return {"signals": signals, "status": status}
+
+
+def _dream_signals(db: Any, scope: Dict[str, str], needle: str) -> List[Dict[str, Any]]:
+    """Own, verified dreams (``symbolic_dream``) only while the switch is on."""
+    if not dream_reading_enabled(db, scope["agent_instance"]):
+        return []
+    try:
+        page = dream_query(db, limit=MAX_LIMIT if needle else DREAM_SIGNALS, **scope)
+    except (sqlite3.Error, ValueError, OverflowError) as exc:
+        logger.warning("dream influence unavailable: %s", exc)
+        return []
+    picked: List[Dict[str, Any]] = []
+    for item in page.get("items", []) if page.get("enabled") else []:
+        text = _text("dreams", item)
+        if not text.strip() or (needle and needle not in text.casefold()):
+            continue
+        picked.append({"section": "dreams", "id": item["id"], "ref": item["ref"],
+                       "text": text, "source_refs": item["source_refs"],
+                       "epistemic_status": DREAM_STATUS})
+        if len(picked) >= DREAM_SIGNALS:
+            break
+    return picked
 
 
 def influence_items(db: Any, *, instance: str, relation: str, participant: str,
@@ -84,15 +122,17 @@ def influence_items(db: Any, *, instance: str, relation: str, participant: str,
     items = []
     for signal in found["signals"]:
         text = " ".join(signal["text"].split())
+        dream = signal["section"] == "dreams"
         items.append({
-            "item_kind": "identity_signal" if signal["ref"].startswith(
-                ("identity_", "possible_self")) else "rumination_signal",
+            "item_kind": "dream_signal" if dream else ("identity_signal" if signal[
+                "ref"].startswith(("identity_", "possible_self")) else "rumination_signal"),
             "item_id": signal["id"], "ref": signal["ref"],
-            "epistemic_class": EPISTEMIC_STATUS,
+            "epistemic_class": DREAM_STATUS if dream else EPISTEMIC_STATUS,
             "content": clip(text, MAX_CONTEXT_CONTENT_CHARS),
             "content_truncated": len(text) > MAX_CONTEXT_CONTENT_CHARS,
             "source_refs": signal["source_refs"], "anchor_valid": True,
-            "label": LABEL, "justification": JUSTIFICATION,
+            "label": DREAM_LABEL if dream else LABEL,
+            "justification": DREAM_LABEL if dream else JUSTIFICATION,
         })
     return {"items": items, "status": found["status"]}
 
@@ -102,13 +142,21 @@ def reflective_context(db: Any, *, instance: str, relation: str,
     """Compose block: fresh on every call, never stored with the package."""
     found = collect_signals(db, instance=instance, relation=relation,
                             participant=participant)
-    lines = [f"- ({s['ref']}) {clip(s['text'], BLOCK_ITEM_CHARS)}" for s in found["signals"]]
+    lines = [f"- ({s['ref']}) {clip(s['text'], BLOCK_ITEM_CHARS)}"
+             for s in found["signals"] if s["section"] != "dreams"]
+    dream_lines = [f"- ({s['ref']}) {clip(s['text'], BLOCK_ITEM_CHARS)}"
+                   for s in found["signals"] if s["section"] == "dreams"]
     block = ""
     if lines:
         block = f"[{LABEL}]\n" + "\n".join(lines)
+    if dream_lines:
+        block += ("\n" if block else "") + f"[{DREAM_LABEL}]\n" + "\n".join(dream_lines)
     return {
         "label": LABEL, "is_instruction": False, "epistemic_status": EPISTEMIC_STATUS,
-        "budget": {"max_signals": MAX_SIGNALS, "item_max_chars": BLOCK_ITEM_CHARS},
+        "budget": {"max_signals": MAX_SIGNALS, "item_max_chars": BLOCK_ITEM_CHARS,
+                   "max_dream_signals": DREAM_SIGNALS},
         "block": block,
-        "items": [{"ref": s["ref"], "source_refs": s["source_refs"]} for s in found["signals"]],
+        "items": [{"ref": s["ref"], "source_refs": s["source_refs"],
+                   **({"epistemic_status": DREAM_STATUS} if s["section"] == "dreams" else {})}
+                  for s in found["signals"]],
     }

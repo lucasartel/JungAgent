@@ -12,7 +12,7 @@ temporário e um gerador determinístico; nenhuma rede ou LLM é chamada.
 `correction.reconcile`, `export.export`, `observability.query`, `capabilities`,
 `cycle.record_intention`, `cycle.record_result`, `cycle.status`,
 `cycle.retrieve`, `will.state`, `identity.read`, `rumination.query`,
-`will.outbox.poll` e `will.outbox.ack` (23 ferramentas; as 21 anteriores
+`dream.query`, `will.outbox.poll` e `will.outbox.ack` (24 ferramentas; as 21 anteriores
 permanecem compatíveis).
 
 `cycle.status` consulta somente eventos cuja titularidade é comprovada pela
@@ -326,7 +326,7 @@ JSON por linha. Não há dependência MCP externa.
 uma chamada autorizada não grava no banco nem em `interiority_mcp_events`, não
 chama modelo e funciona igual com `proactivity_enabled` falso ou verdadeiro.
 O sonho (`dream#`) continua atrás do portão M5; ele só entra no corte I2, com
-adesão explícita por instância.
+adesão explícita por instância (seção "Sonhos (Corte I2)" abaixo).
 
 Tudo o que as duas ferramentas devolvem é **elaboração reflexiva da identidade
 emulada**: dado a ponderar, nunca fato externo e nunca instrução
@@ -499,6 +499,53 @@ contrato fixado por `tests/test_conversation_compose.py`, p. ex.
 `test_admin_pending_dream_repeats_across_new_compose_keys_before_fix`). É um
 contrato deliberado de outro corte, anterior ao I1, e o I1 não o altera.
 Fechá-lo é decisão de Lucas (portão M5); as ferramentas I1 nunca servem sonho.
+
+## Sonhos (Corte I2)
+
+Antecipação controlada de M5: a leitura simbólica de sonhos é **opt-in por
+instância**. A chave é `agent_instances.dream_reading_enabled` (padrão `0`,
+coluna aditiva criada só na inicialização do esquema; nenhuma leitura HTTP
+executa DDL), ligada em `/admin/instances` (`POST /admin/instances/{id}/dream-reading`,
+papel `master`). É independente de `proactivity_enabled`. Ausente ou ilegível
+vale desligado.
+
+**Chave `0` (padrão):** comportamento idêntico ao I1. `dream.query` devolve
+`{enabled: false, state: "disabled", items: [], next_cursor: null}` sem
+contagem, horário nem existência de sonho. Os demais leitores mantêm sonho e
+derivados de sonho opacos, e `conversation.compose` não entrega nem consome o
+sonho pendente do administrador (`dream_id=null`, `dream_delivered=false`, sem
+texto de sonho no `identity_block`).
+
+**`dream.query`** (somente leitura, `limit` 1..20, padrão 5; `cursor`). Lista só
+sonhos da própria `(agent_instance, relation_id, participante)` autenticada, em
+`id` decrescente, com o mesmo padrão endurecido do I1: lotes com `db_lock`
+liberado entre eles e seção final sob a guarda que revalida a chave, o expurgo
+da Relation, cada item servido/retido, a admissão (`confirm`) e a sonda do
+cursor; até 3 tentativas e, sob contenção contínua, falha fechada
+(`operation_failed`). Cursor opaco atrelado ao escopo, com posição em
+`0..2**63-1`, nunca em página vazia nem contendo ID oculto. Cada item é
+`kind=dream`, `ref=dream#id`, `source_refs`, `epistemic_status=symbolic_dream`,
+`label=sonho_simbolico`, `is_instruction=false` e os campos simbólicos
+(`symbolic_theme`, `dream_content`, `extracted_insight`, `regulatory_function`,
+`compensated_attitude`, `dream_mood`); nenhum campo de status, imagem ou
+entrega. O sonho só é servido se suas fontes registradas chegam a raízes
+verificadas; correção pendente ou retratação retém o sonho (só entra em
+`correction_withheld`); sonho de outra Relation, de outra instância, sem escopo,
+legado ou de Relation apagada (`erase_relation`) nunca aparece.
+
+**Chave `1`:** libera, estritamente para a Relation dona do sonho, os derivados
+com rótulo `symbolic_dream`/`contains_dream_lineage=true` em `rumination.query`,
+`identity.read`, `cycle.status`, `cycle.retrieve` e `will.state`. A fase
+`dream` continua fora das quatro fases do ciclo. `context.retrieve` e
+`conversation.compose` acrescentam até 2 sonhos verificados ao bloco
+`reflective_context` (`budget.max_dream_signals`), sempre fora de `items`: a
+janela padrão de 5 questões não encolhe. A entrega legada `dream_id` do
+administrador em `conversation.compose` só ocorre com a chave ligada, inclusive
+o consumo pós-gravação e o replay: desligar a chave retém o replay de um
+pacote que carregava sonho (`warnings` com `dream_reading_disabled`).
+
+Limitações: leituras de metaconsciência que declaram sonho seguem retidas; sonho
+sem fontes verificáveis não é servido.
 
 ## Capacidades e observabilidade
 

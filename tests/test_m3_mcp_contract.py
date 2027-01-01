@@ -17,7 +17,7 @@ from core.db.interiority_store import (
     MAX_SOURCE_REFS,
 )
 from engines import (
-    cycle_retrieve, identity_read, interiority_influence, rumination_read, will_state_read,
+    cycle_retrieve, dream_read, identity_read, interiority_influence, rumination_read, will_state_read,
 )
 from engines.adapters.openbot_will_adapter import MAX_POLL_LIMIT, MIN_POLL_LIMIT
 from engines.interiority_circuit import InteriorityCircuit
@@ -287,6 +287,8 @@ def test_capabilities_limits_match_code_constants(tmp_path):
         "identity_read_max_limit": identity_read.MAX_LIMIT,
         "rumination_query_default_limit": rumination_read.DEFAULT_LIMIT,
         "rumination_query_max_limit": rumination_read.MAX_LIMIT,
+        "dream_query_default_limit": dream_read.DEFAULT_LIMIT,
+        "dream_query_max_limit": dream_read.MAX_LIMIT,
         "reflective_context_max_signals": interiority_influence.MAX_SIGNALS,
     }
     # Sanity-check idempotency key rules match check_idempotency_key directly.

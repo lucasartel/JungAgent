@@ -907,6 +907,7 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
     assert agent_instances_routes.update_agent_instance_status.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_proactivity.__defaults__[-1] is middleware.require_master
     assert agent_instances_routes.update_agent_instance_consciousness_loop.__defaults__[-1] is middleware.require_master
+    assert agent_instances_routes.update_agent_instance_dream_reading.__defaults__[-1] is middleware.require_master
     with pytest.raises(RouteTestHTTPException) as denied:
         middleware.require_master({"role": "org_admin", "email": "org@example.test"})
     assert denied.value.status_code == 403
@@ -957,6 +958,20 @@ def test_agent_instances_admin_routes_require_master_and_support_create_status(t
         assert db.get_agent_instance(instance_id)["consciousness_loop_enabled"] == 0
     assert db.get_agent_instance("jung_v1")["consciousness_loop_enabled"] == 0
     assert db.get_agent_instance("jung_openbot")["consciousness_loop_enabled"] == 0
+    # I2: the dream-reading switch is off by default and toggled by the same pattern.
+    assert db.get_agent_instance("jung_openbot")["dream_reading_enabled"] == 0
+    on = asyncio.run(agent_instances_routes.update_agent_instance_dream_reading(
+        instance_id="jung_openbot", enabled="on", admin={"role": "master"}))
+    assert on.status_code == 303
+    assert db.get_agent_instance("jung_openbot")["dream_reading_enabled"] == 1
+    assert db.get_agent_instance("jung_v1")["dream_reading_enabled"] == 0
+    asyncio.run(agent_instances_routes.update_agent_instance_dream_reading(
+        instance_id="jung_openbot", enabled="0", admin={"role": "master"}))
+    assert db.get_agent_instance("jung_openbot")["dream_reading_enabled"] == 0
+    with pytest.raises(RouteTestHTTPException) as bad_switch:
+        asyncio.run(agent_instances_routes.update_agent_instance_dream_reading(
+            instance_id="jung_openbot", enabled="maybe", admin={"role": "master"}))
+    assert bad_switch.value.status_code == 400
     with pytest.raises(RouteTestHTTPException) as missing_instance:
         asyncio.run(agent_instances_routes.update_agent_instance_consciousness_loop(
             instance_id="missing", enabled="true", admin={"role": "master"},

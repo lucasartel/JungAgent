@@ -305,7 +305,7 @@ def test_identity_and_rumination_do_not_depend_on_proactivity(world, monkeypatch
 def test_both_tools_are_advertised_over_json_rpc_with_closed_schemas(world):
     listed = world.adapter.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {t["name"]: t for t in listed["result"]["tools"]}
-    assert len(tools) == 23
+    assert len(tools) == 24
     for name in ("identity.read", "rumination.query"):
         assert tools[name]["inputSchema"]["additionalProperties"] is False
         assert tools[name]["description"]

@@ -276,8 +276,9 @@ def test_contract_and_inventory_are_compatible(tmp_path):
         "cycle.record_intention", "cycle.record_result", "cycle.status",
         "observability.query", "will.outbox.poll", "will.outbox.ack", "capabilities",
     }
-    assert set(adapter.tools) == previous | {"cycle.retrieve", "will.state", "identity.read", "rumination.query"}
-    assert len(adapter.tools) == 23
+    assert set(adapter.tools) == previous | {
+        "cycle.retrieve", "will.state", "identity.read", "rumination.query", "dream.query"}
+    assert len(adapter.tools) == 24
     caps = adapter.capabilities()
     assert caps["cycle_retrieve_read_only"] is True and caps["will_state_read_only"] is True
     assert caps["cycle_status_read_only"] is True
