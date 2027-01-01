@@ -25,6 +25,27 @@ def prepare_interiority_storage(db: Any) -> bool:
     derived_corrections.ensure_schema(db)
     interiority_store.ensure_schema(db)
     ensure_mcp_schema(db)
+    _ensure_rumination_scope_indexes(db)
     set_storage_prepared(db, True)
     logger.info("interiority storage prepared at startup")
     return True
+
+
+_SCOPE_INDEXES = (("rumination_fragments", "idx_rumination_fragments_scope"),
+                  ("rumination_tensions", "idx_rumination_tensions_scope"),
+                  ("rumination_insights", "idx_rumination_insights_scope"))
+
+
+def _ensure_rumination_scope_indexes(db: Any) -> None:
+    """Additive indexes that keep the scoped, id-ordered rumination page query cheap."""
+    import sqlite3
+
+    for table, name in _SCOPE_INDEXES:
+        try:
+            columns = {row[1] for row in db.conn.execute(f"PRAGMA table_info({table})")}
+            if {"agent_instance", "relation_id", "id"} <= columns:
+                db.conn.execute(f"CREATE INDEX IF NOT EXISTS {name} "
+                                f"ON {table}(agent_instance, relation_id, id)")
+        except sqlite3.Error as exc:
+            logger.warning("rumination scope index %s not created: %s", name, exc)
+    db.conn.commit()

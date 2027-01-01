@@ -357,8 +357,16 @@ assimilação e as fontes do estado de vontade até conversas ou experiências
 admitidas da Relation, com limite de profundidade e de nós. Ancestral de sonho
 (`dream#`, `has_dream`, `untracked_inputs` com sonho), dependência não provada,
 linha de outra Relation/instância/participante ou dado ilegível dão
-`{"state":"absent"}`. Só com linhagem limpa o texto sai, e ainda exige a fase
-`identity` do mesmo ciclo `available` em `cycle.status`. `withheld`
+`{"state":"absent"}`. A fase `identity` limpa do ciclo **não** substitui a prova própria: a
+leitura precisa registrar ao menos um ancestral seu (livro de assimilação,
+derivadas lidas, `source_lineage.source_refs`, `source_refs` ou dependências) e
+todos precisam ser provados; `source_lineage` com `untracked_inputs` não vazio,
+`source_refs_complete` falso ou ilegível, ou leitura sem nenhum ancestral
+registrado, é `absent`. Só com linhagem limpa o texto sai, e ainda exige a fase
+`identity` do mesmo ciclo `available` em `cycle.status`. Se a leitura mais
+recente é oculta, inválida, de sonho ou sem prova, ela não esconde uma anterior
+válida: até 10 leituras, da mais nova para a mais antiga, são tentadas e serve a
+primeira que passa na linhagem e na retenção, sem qualquer sinal da oculta. `withheld`
 (`correction_withheld`) só aparece quando a linhagem é comprovável e existe
 correção `pending`/`retracted` real da própria Relation; correção de outra
 Relation nunca retém esta leitura. Sonho só entra no I2.
@@ -373,7 +381,14 @@ foi percorrido. O cursor é atrelado ao escopo autenticado
 é recusado. Posição fora de `0..2**63-1`, negativa, não inteira ou profunda
 demais também vira `invalid_arguments` (nunca `OverflowError`). Cada página
 varre o banco em lotes até encher a página e achar a próxima linha visível;
-fragmentos de sonho são excluídos já na consulta SQL. Linhas ocultas (sonho,
+a consulta SQL já descarta o que estruturalmente nunca seria servido
+(`engines/rumination_scan_filter.py`): linha em branco, fragmento de sonho, sem
+origem, de tipo de origem não suportado, de conversa inexistente ou de outro
+participante, de experiência inexistente na instância e Relation; tensão sem
+nenhum fragmento; insight sem tensão de origem. Essas linhas não consomem o
+teto de varredura, então dezenas de milhares delas à frente não escondem um
+fragmento válido (índices aditivos `idx_rumination_*_scope`, criados na
+inicialização). Linhas ocultas (sonho,
 escopo alheio) nunca contam para a página nem geram cursor, e o teto defensivo
 de varredura (20000 linhas por tipo) encerra a página **sem** `next_cursor`:
 nenhum cursor, `has_more` ou `truncated` nasce de item oculto, então o
@@ -408,7 +423,11 @@ replay seguem a mesma regra; `engines/interiority_compose_retention.py`).
 1. Elegibilidade antes de qualquer efeito: consentimento revogado ou Relation
    expurgada recusa com `relation_not_eligible` antes de chamar o provedor e de
    gravar qualquer linha de composição (só as trilhas de auditoria do MCP
-   registram a recusa).
+   registram a recusa). A elegibilidade é validada de novo **dentro da
+   gravação** do pacote: se o consentimento foi revogado (ou a Relation
+   expurgada) durante a geração, o pacote nunca é gravado como `completed`, a
+   chave reservada é liberada como `failed`, nenhum sonho é consumido e a
+   chamada recusa com `relation_not_eligible`.
 2. Os bloqueios são estritamente da Relation do chamador
    (`blocked_records` com `origin_relation_id`): correção de outra Relation da
    mesma instância ou do mesmo participante nunca afeta esta.

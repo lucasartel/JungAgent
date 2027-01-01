@@ -198,51 +198,63 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
             "truncated": truncated}
 
 
+META_CANDIDATES = 10  # newest readings looked at per call (bounded, never a full scan)
+
+
 def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
-    """Latest meta reading: text only when its lineage is proven end to end.
+    """Newest meta reading of the Relation whose own lineage is proven.
 
-    Anything unproven is ``absent``; only an own-Relation correction hold is
-    reported (``withheld``/``correction_withheld``), like every other section.
+    A newer reading that is hidden, invalid, dream-built or unproven never masks
+    an older valid one: up to ``META_CANDIDATES`` readings are tried, newest
+    first, and the first that passes lineage and retention is served. Only when
+    none passes is anything said, and then only a real own-Relation correction
+    hold is reported (``withheld``/``correction_withheld``); everything else is
+    ``absent``, so a hidden reading's existence is never an oracle.
     """
-    from engines.cycle_status import PHASE_ROW_SQL, classify_phase_event
-
     columns = {row[1] for row in db.conn.execute("PRAGMA table_info(agent_meta_consciousness)")}
     if not {"agent_instance", "relation_id", "user_id", "cycle_id"} <= columns:
         return {"state": "absent"}
-    row = db.conn.execute(
+    rows = db.conn.execute(
         "SELECT * FROM agent_meta_consciousness WHERE agent_instance=? AND relation_id=? "
-        "AND user_id=? ORDER BY id DESC LIMIT 1",
-        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"]),
-    ).fetchone()
-    if row is None:
-        return {"state": "absent"}
+        "AND user_id=? ORDER BY id DESC LIMIT ?",
+        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
+         META_CANDIDATES),
+    ).fetchall()
+    held = False
+    for row in rows:
+        verdict = _meta_candidate(db, scope, row)
+        if isinstance(verdict, dict):
+            return verdict
+        held = held or verdict == HELD
+    return {"state": "withheld", "reason_code": "correction_withheld"} if held \
+        else {"state": "absent"}
+
+
+def _meta_candidate(db: Any, scope: Scope, row: Any):
+    """The served section, ``HELD`` (real correction hold) or ``None`` (not servable)."""
+    from engines.cycle_status import PHASE_ROW_SQL, classify_phase_event
+
     number = safe_record_id(row["id"])
     if number is None:
-        return {"state": "absent"}
+        return None
     # The reading's OWN ancestry comes first: a dream or an unproven dependency
-    # makes it absent whatever its cycle phase says, and "withheld" is only ever
+    # makes it absent whatever its cycle phase says, and "held" is only ever
     # said for a real pending/retracted correction of this Relation.
     lineage = meta_lineage(db, scope, number)
-    if lineage == HELD:
-        return {"state": "withheld", "reason_code": "correction_withheld"}
     if lineage != CLEAN:
-        return {"state": "absent"}
-    # Opaque on purpose: a reading whose lineage cannot be proven for this
-    # caller (private phase, other Relation, missing ledger) is simply absent,
-    # never "withheld", so its existence is not an oracle.
-    unverifiable = {"state": "absent"}
+        return HELD if lineage == HELD else None
     if not row["cycle_id"]:
-        return unverifiable
+        return None
     phase = _identity_phase(db, scope, str(row["cycle_id"]), PHASE_ROW_SQL)
     if phase is None:
-        return unverifiable
+        return None
     refs, data = phase
     verdict = classify_phase_event(
         db, data, refs, agent_instance=scope["agent_instance"],
         relation_id=scope["relation_id"],
         participant_user_id=scope["participant_user_id"])
     if verdict.get("state") != "available":
-        return unverifiable
+        return None
     status = field(row, "status")
     return {"state": "available", "item": {
         "id": number, "ref": f"meta#{number}", "source_refs": list(verdict["source_refs"]),

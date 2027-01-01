@@ -12,7 +12,8 @@ from core.db.erase import erase_relation, verify_relation_erase
 from engines import rumination_read
 from engines.rumination_read import MAX_ROW_ID
 from tests.i1_support import I1World, blob, items
-from tests.m2_transport_identity_support import _INSTANCE_A, _INSTANCE_B, _db, _issued, _register
+from tests.m2_transport_identity_support import (
+    _INSTANCE_A, _INSTANCE_B, _conversation, _db, _issued, _register)
 from tests.test_a25_extro_experience_lineage import ECHO
 from tests.test_conversation_compose import ComposeEngine
 from tests.test_i1_retention_influence import TAG, _derived
@@ -114,10 +115,22 @@ def test_dream_only_relation_is_empty_with_no_cursor(world):
     assert out["kinds"]["fragments"]["state"] == "empty"
 
 
+def _elsewhere(world):
+    """A conversation of the participant that lives in another Relation.
+
+    It exists and is the caller's, so the structural SQL filter lets rows built on
+    it through; only the trace hides them. That is what exercises the scan ceiling.
+    """
+    if not hasattr(world, "_elsewhere_conv"):
+        world._elsewhere_conv = _conversation(
+            world.db, world.rel_carol, instance=_INSTANCE_A, user="alice")
+    return world._elsewhere_conv
+
+
 def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypatch):
     alone = blob(world.read("rumination.query", {"kinds": ["fragments"]}))
     for n in range(12):
-        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+        world.fragment(f"FOREIGN{n}", conversation=_elsewhere(world))
     calls = 0
     real_classify = rumination_read._classify
 
@@ -142,7 +155,7 @@ def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypa
 
 def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
     for n in range(10):
-        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+        world.fragment(f"FOREIGN{n}", conversation=_elsewhere(world))
     visible = [world.fragment(f"VISIBLE{n}") for n in range(2)]
     calls = 0
     real_classify = rumination_read._classify
@@ -166,7 +179,7 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
 def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
     older = world.fragment("OLDER_VISIBLE")
     for n in range(5):
-        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+        world.fragment(f"FOREIGN{n}", conversation=_elsewhere(world))
     calls = 0
     real_classify = rumination_read._classify
 

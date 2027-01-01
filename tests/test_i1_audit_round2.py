@@ -26,7 +26,8 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def _meta(world, summary=None, *, cycle="cyc-1", phase=True, relation=None, user="alice"):
+def _meta(world, summary=None, *, cycle="cyc-1", phase=True, relation=None, user="alice",
+          form="META_FORM"):
     """A meta reading plus (by default) an available identity phase of its own cycle."""
     relation = relation or world.relation
     conn = world.db.conn
@@ -35,8 +36,8 @@ def _meta(world, summary=None, *, cycle="cyc-1", phase=True, relation=None, user
     number = conn.execute(
         "INSERT INTO agent_meta_consciousness (user_id, agent_instance, relation_id, cycle_id,"
         " status, dominant_form, integration_note, source_summary_json) "
-        "VALUES (?,?,?,?,'generated','META_FORM','META_NOTE',?)",
-        (user, _INSTANCE_A, relation, cycle, raw)).lastrowid
+        "VALUES (?,?,?,?,'generated',?,'META_NOTE',?)",
+        (user, _INSTANCE_A, relation, cycle, form, raw)).lastrowid
     if phase:
         conn.execute(
             "INSERT INTO consciousness_loop_phase_results (agent_instance, phase, status,"
@@ -46,6 +47,11 @@ def _meta(world, summary=None, *, cycle="cyc-1", phase=True, relation=None, user
              cycle))
     conn.commit()
     return number
+
+
+def _clear_metas(world):
+    world.db.conn.execute("DELETE FROM agent_meta_consciousness")
+    world.db.conn.commit()
 
 
 def _will(world, lineage, *, relation=None):
@@ -118,10 +124,12 @@ def test_dependency_on_a_will_state_is_served_only_when_its_lineage_is_clean(wor
                           "untracked_inputs": ["meta_consciousness"]})
     _meta(world, {"derived_dependency_refs": [f"will_state#{clean}"]})
     assert _meta_state(world)["state"] == "available"
+    _clear_metas(world)  # a newer hidden reading would otherwise fall back to this one
     other = _will(world, {"source_refs": [f"conversation#{world.conv_carol}"]},
                   relation=world.rel_carol)  # a state of another Relation is not ours
     _meta(world, {"derived_dependency_refs": [f"will_state#{other}"]}, cycle="cyc-2")
     assert _meta_state(world) == ABSENT
+    _clear_metas(world)
     bare = _will(world, {})  # no recorded sources: nothing proves it
     _meta(world, {"derived_dependency_refs": [f"will_state#{bare}"]}, cycle="cyc-3")
     assert _meta_state(world) == ABSENT

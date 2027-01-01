@@ -28,6 +28,7 @@ from core.db.phase_source_lineage import (
 )
 from engines.insight_sources import COLUMN as INSIGHT_SOURCES_COLUMN, parse_record
 from engines.rumination_experience_retention import safe_record_id, withheld
+from engines.rumination_scan_filter import structural_clause
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +42,7 @@ BATCH_ROWS = 50
 # budget ends the page WITHOUT a cursor: hidden material never yields a signal.
 MAX_SCAN_ROWS = 20000
 # Rows that can never be served are skipped by the query itself (no trace, no
-# budget): dream fragments are private by construction.
-_SQL_HIDDEN = {"fragments": " AND COALESCE(source_kind, '') != 'dream'"}
+# budget): see ``engines/rumination_scan_filter.py``.
 MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER: larger values would raise OverflowError
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
@@ -263,6 +263,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
     empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
     if not _REQUIRED[kind] <= _columns(conn, _TABLE[kind]) or position == 0:
         return empty
+    structural, structural_params = structural_clause(conn, kind, scope)
     items: List[Dict[str, Any]] = []
     retained = scanned = 0
     last = position
@@ -275,9 +276,9 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
         batch_limit = min(BATCH_ROWS, remaining)
         rows = conn.execute(
             f"SELECT * FROM {_TABLE[kind]} WHERE agent_instance=? AND relation_id=? "
-            f"AND id < ?{_SQL_HIDDEN.get(kind, '')} ORDER BY id DESC LIMIT ?",
+            f"AND id < ?{structural} ORDER BY id DESC LIMIT ?",
             (scope["agent_instance"], scope["relation_id"],
-             last if last is not None else MAX_ROW_ID, batch_limit),
+             last if last is not None else MAX_ROW_ID, *structural_params, batch_limit),
         ).fetchall()
         for row in rows:
             scanned += 1

@@ -865,13 +865,32 @@ class InteriorityMCPAdapter:
                     (datetime.now(timezone.utc).isoformat(), *scope, request_hash),
                 )
             raise ValueError("conversation_compose_failed") from exc
+        # Consent can be revoked, or the Relation erased, WHILE the provider
+        # generates: eligibility is validated again inside the write itself, so a
+        # package composed for a Relation that is no longer eligible is never
+        # stored as ``completed`` (the reserved key is released as ``failed``).
+        from engines.interiority_compose_retention import require_serveable
+        refused = False
         with db_write(self.db):
-            self.db.conn.execute(
-                "UPDATE interiority_mcp_compositions SET status='completed',package_json=?,updated_at=? "
-                "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
-                "AND idempotency_key=? AND request_hash=? AND status='pending'",
-                (package_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
-            )
+            try:
+                require_serveable(self.db, relation_id)
+            except ValueError:
+                refused = True
+                self.db.conn.execute(
+                    "UPDATE interiority_mcp_compositions SET status='failed',updated_at=? "
+                    "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                    "AND idempotency_key=? AND request_hash=? AND status='pending'",
+                    (datetime.now(timezone.utc).isoformat(), *scope, request_hash),
+                )
+            else:
+                self.db.conn.execute(
+                    "UPDATE interiority_mcp_compositions SET status='completed',package_json=?,updated_at=? "
+                    "WHERE agent_instance=? AND relation_id=? AND participant_user_id=? "
+                    "AND idempotency_key=? AND request_hash=? AND status='pending'",
+                    (package_json, datetime.now(timezone.utc).isoformat(), *scope, request_hash),
+                )
+        if refused:
+            raise ValueError("relation_not_eligible")
         # A pending dream is consumed only after this idempotent composition
         # has become durable. Replays return above and cannot mark it twice.
         dream_id = package.get("dream_id")

@@ -13,8 +13,12 @@ authenticated Relation only and without writing:
   unreadable dependency, broken ledger, too deep). Callers treat it as absent,
   so the reading's existence is never an oracle.
 
-Unprovable beats held: a reading that is both is simply absent. A reading with
-no recorded dependencies is judged by the cycle's identity phase alone.
+Unprovable beats held: a reading that is both is simply absent. A clean cycle
+phase never stands in for the reading's own proof: the reading must itself
+record at least one ancestor (assimilation ledger, read derivatives,
+``source_lineage.source_refs``, ``source_refs`` or dependencies) and every one
+must be proven. A reading that records none, or that declares untracked inputs
+or an incomplete lineage, is ``UNPROVEN``.
 """
 from __future__ import annotations
 
@@ -73,48 +77,48 @@ def _traced(db: Any, refs: List[Any], scope: _Scope) -> str:
     return _combine([_judge(trace_phase_sources(db, [ref], **scope)) for ref in refs])
 
 
-def _read_derivatives(db: Any, summary: Dict[str, Any], scope: _Scope) -> str:
-    """Rumination insights/tensions the reading recorded as read (ids only)."""
+def _read_derivatives(db: Any, summary: Dict[str, Any], scope: _Scope) -> List[str]:
+    """Verdicts of the rumination insights/tensions the reading recorded as read."""
     if SUMMARY_REFS_KEY not in summary:
-        return CLEAN
+        return []
     refs = summary[SUMMARY_REFS_KEY]
     if not isinstance(refs, list):  # a present key that holds no list is unreadable
-        return UNPROVEN
+        return [UNPROVEN]
     verdicts = []
     for ref in refs:
         part = _ref_parts(ref, {"rumination_insight", "rumination_tension"})
         if part is None:
-            return UNPROVEN
+            return [UNPROVEN]
         kind, number = part
         if kind == "rumination_tension":
             verdicts.append(_judge(trace_rumination_tension(db, number, **scope)))
         else:
             verdicts.append(_judge(trace_phase_sources(db, [f"{kind}#{number}"], **scope)))
-    return _combine(verdicts)
+    return verdicts
 
 
-def _ledger_links(db: Any, instance: str, kind: str, number: int, scope: _Scope) -> str:
-    """Experiences the assimilation ledger says this row consumed."""
+def _ledger_links(db: Any, instance: str, kind: str, number: int, scope: _Scope) -> List[str]:
+    """Verdicts of the experiences the assimilation ledger says this row consumed."""
     try:
         found = {row[0] for row in db.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name="
             "'interiority_assimilation_events'")}
         if not found:
-            return CLEAN
+            return []
         rows = db.conn.execute(
             "SELECT experience_id FROM interiority_assimilation_events "
             "WHERE agent_instance=? AND derived_ref=?", (instance, f"{kind}#{number}")
         ).fetchall()
     except sqlite3.Error as exc:
         logger.warning("meta lineage ledger unreadable: %s", exc)
-        return UNPROVEN
+        return [UNPROVEN]
     verdicts = []
     for row in rows:
         experience = safe_record_id(row[0])
         if experience is None:
-            return UNPROVEN
+            return [UNPROVEN]
         verdicts.append(_judge(trace_phase_sources(db, [f"experience#{experience}"], **scope)))
-    return _combine(verdicts)
+    return verdicts
 
 
 def _load(db: Any, kind: str, number: int, scope: _Scope) -> Optional[Tuple[Dict[str, Any], str]]:
@@ -157,15 +161,24 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
     summary, raw = loaded
     if _dream_in(summary, raw):
         return UNPROVEN
-    verdicts = [_ledger_links(db, scope["agent_instance"], kind, number, scope),
-                _read_derivatives(db, summary, scope)]
+    verdicts = _ledger_links(db, scope["agent_instance"], kind, number, scope)
+    verdicts += _read_derivatives(db, summary, scope)
     lineage = summary.get("source_lineage")
+    recorded = lineage.get("source_refs") if isinstance(lineage, dict) else None
+    if "source_lineage" in summary and not isinstance(lineage, dict):
+        return UNPROVEN
     if kind == DERIVED_WILL:
-        recorded = lineage.get("source_refs") if isinstance(lineage, dict) else None
         if not isinstance(recorded, list) or not recorded:
             return UNPROVEN
+    elif isinstance(lineage, dict) and (
+            lineage.get("untracked_inputs") or lineage.get("source_refs_complete") in (0, False)):
+        # A reading that declares inputs nobody tracked cannot vouch for itself.
+        return UNPROVEN
+    if isinstance(recorded, list) and recorded:
         verdicts.append(_traced(db, recorded, scope))
-    elif isinstance(summary.get("source_refs"), list) and summary["source_refs"]:
+    elif recorded is not None and not isinstance(recorded, list):
+        return UNPROVEN
+    if isinstance(summary.get("source_refs"), list) and summary["source_refs"]:
         verdicts.append(_traced(db, summary["source_refs"], scope))
     if DEPENDENCY_KEY in summary:
         deps = summary[DEPENDENCY_KEY]
@@ -180,6 +193,8 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
                 verdicts.append(_node(db, part[0], part[1], scope, stack, budget))
         finally:
             stack.discard(key)
+    if not verdicts:  # nothing of its own to prove it: the cycle phase cannot stand in
+        return UNPROVEN
     return _combine(verdicts)
 
 
