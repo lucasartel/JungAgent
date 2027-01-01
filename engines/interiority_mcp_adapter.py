@@ -729,15 +729,18 @@ class InteriorityMCPAdapter:
         The stored package is the one produced at first call; the verified
         identity/rumination signals are recomputed on every call (first and
         replay), so a later correction, retraction or erasure applies at once.
-        Retention is re-checked over the whole stored package on every call
-        (``engines/interiority_compose_retention.py``).
+        Eligibility is checked before any effect and retention over the whole
+        package on every call (``engines/interiority_compose_retention.py``).
         """
+        from engines.interiority_compose_retention import apply_retention, require_serveable
+        from engines.interiority_influence import reflective_context
+        with db_lock(self.db):
+            # Eligibility BEFORE any effect: no provider call, no row written.
+            require_serveable(self.db, relation_id)
         package = self._compose_stored(
             user_input=user_input, idempotency_key=idempotency_key, chat_history=chat_history,
             agent_instance=agent_instance, participant_user_id=participant_user_id,
             relation_id=relation_id)
-        from engines.interiority_compose_retention import apply_retention
-        from engines.interiority_influence import reflective_context
         with db_lock(self.db):
             package = apply_retention(self.db, package, instance=agent_instance,
                                       relation=relation_id)
@@ -803,10 +806,6 @@ class InteriorityMCPAdapter:
                         "VALUES (?,?,?,?,?,'pending',?,?)", (*scope, request_hash, now, now),
                     )
 
-        from engines.interiority_compose_retention import FINGERPRINT_KEY, hold_fingerprint
-        with db_lock(self.db):
-            holds_at_start = hold_fingerprint(
-                self.db, instance=agent_instance, relation=relation_id)
         import threading
         result = {}
 
@@ -851,7 +850,6 @@ class InteriorityMCPAdapter:
             raise ValueError("conversation_compose_failed") from error
         package = result["package"]
         package["idempotency_key"] = key
-        package[FINGERPRINT_KEY] = holds_at_start  # internal; stripped before serving
         try:
             package_json = json.dumps(package, sort_keys=True, ensure_ascii=False)
         except Exception as exc:

@@ -327,6 +327,17 @@ _ERASE_FIELDS: Dict[str, list] = {
         "provenance_json",
         "origin_participant_user_id",
     ],
+    # agent_relational_identity alimenta a composicao legada (identity_block);
+    # salience (REAL NOT NULL CHECK) e relation_type ficam preservados.
+    "agent_relational_identity": [
+        "target",
+        "identity_content",
+        "discrepancy",
+        "supporting_conversation_ids",
+        "source_refs_json",
+        "provenance_json",
+        "origin_participant_user_id",
+    ],
     "agent_possible_selves": [
         "description",
         "likelihood",

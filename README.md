@@ -167,7 +167,7 @@ Host harnesses connect to Inwart through JSON-RPC 2.0 over HTTP (`POST /mcp`, ma
 | Identity & rumination (read-only) | `identity.read`, `rumination.query` |
 | Will outbox | `will.outbox.poll`, `will.outbox.ack` |
 
-Over HTTP, the read-only tools never write: schema, indexes and backfills are prepared once at startup. `identity.read` and `rumination.query` never serve dream material (dreams enter at I2), `context.retrieve` carries identity/rumination signals in a separate `reflective_context` block (they never shrink the question window), and `conversation.compose` revalidates retention on replay. Details in `docs/M3_ADAPTADOR_MCP_OPENBOT.md`.
+Over HTTP, the read-only tools never write: schema, indexes and backfills are prepared once at startup. `identity.read` and `rumination.query` never serve dream material (dreams enter at I2), `context.retrieve` carries identity/rumination signals in a separate `reflective_context` block (they never shrink the question window), and `conversation.compose` checks eligibility before any effect and applies Relation-scoped correction holds on new compositions and replays. Details in `docs/M3_ADAPTADOR_MCP_OPENBOT.md`.
 
 Guides in this repository (currently in Portuguese):
 - [`docs/INTEGRACAO_PRIMEIRA_CONEXAO.md`](docs/INTEGRACAO_PRIMEIRA_CONEXAO.md) — minimal first-connection flow (`capabilities` -> `provenance.register_host_anchor` -> `experience.intake` -> `context.retrieve`), synthetic examples, schemas, and limits.

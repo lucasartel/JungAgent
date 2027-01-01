@@ -350,9 +350,18 @@ agregadas, de outra Relation/instância, sem fontes, com ancestral `dream#` ou
 de origem não comprovada ficam ausentes, sem contagem. Contradições copiadas
 das tensões pela ponte de identidade (`rumination_fragment#<id da tensão>`) só
 valem se a tensão é da mesma Relation e os polos coincidem; a fonte é
-exposta como `rumination_tension#id`. A metaleitura só tem texto quando a fase
-`identity` do mesmo ciclo é `available` em `cycle.status`; como o produtor
-declara entradas não rastreadas, hoje ela sai `absent`, sem texto.
+exposta como `rumination_tension#id`. A metaleitura tem linhagem própria
+(`engines/identity_meta_lineage.py`): o `identity.read` rastreia as derivadas de
+ruminação, as dependências (`meta_consciousness#`/`will_state#`), o livro de
+assimilação e as fontes do estado de vontade até conversas ou experiências
+admitidas da Relation, com limite de profundidade e de nós. Ancestral de sonho
+(`dream#`, `has_dream`, `untracked_inputs` com sonho), dependência não provada,
+linha de outra Relation/instância/participante ou dado ilegível dão
+`{"state":"absent"}`. Só com linhagem limpa o texto sai, e ainda exige a fase
+`identity` do mesmo ciclo `available` em `cycle.status`. `withheld`
+(`correction_withheld`) só aparece quando a linhagem é comprovável e existe
+correção `pending`/`retracted` real da própria Relation; correção de outra
+Relation nunca retém esta leitura. Sonho só entra no I2.
 
 **`rumination.query`** (`kinds` entre `fragments`, `tensions`, `insights`;
 `limit` por tipo, padrão 5, máximo 20; `cursor`). Paginação por chave
@@ -363,10 +372,15 @@ foi percorrido. O cursor é atrelado ao escopo autenticado
 `(agent_instance, relation_id, participante)`: o de outra Relation ou instância
 é recusado. Posição fora de `0..2**63-1`, negativa, não inteira ou profunda
 demais também vira `invalid_arguments` (nunca `OverflowError`). Cada página
-varre o banco em lotes de 50 linhas até encher a página e achar a próxima linha
-visível (teto defensivo de 5000 linhas por tipo): linhas ocultas (sonho,
-escopo alheio) nunca contam para a página nem geram cursor, então 100 sonhos à
-frente não escondem linhas válidas atrás deles. Escopo estrito
+varre o banco em lotes até encher a página e achar a próxima linha visível;
+fragmentos de sonho são excluídos já na consulta SQL. Linhas ocultas (sonho,
+escopo alheio) nunca contam para a página nem geram cursor, e o teto defensivo
+de varredura (20000 linhas por tipo) encerra a página **sem** `next_cursor`:
+nenhum cursor, `has_more` ou `truncated` nasce de item oculto, então o
+chamador não descobre que há linhas escondidas. Em `identity.read`, `truncated`
+só vale quando uma linha **visível** não coube no `limit`. Ids persistidos fora
+de `1..2**63-1` (ou com mais de 19 dígitos) falham fechado por registro, sem
+`OverflowError`: só o registro inválido fica ausente. Escopo estrito
 por `(agent_instance, relation_id)`; cada item só é servido se
 `core/db/phase_source_lineage.py` prova a linhagem até conversas ou
 experiências admitidas da Relation (`trace_rumination_tension` cobre
@@ -389,15 +403,23 @@ os sinais por texto. O bloco é recalculado a cada chamada, inclusive no replay
 idempotente, e nunca gravado em `package_json`. Sem Relation elegível
 (consentimento revogado) o recorte sai vazio.
 
-**Replay de `conversation.compose`.** O pacote guardado leva a impressão dos
-bloqueios de correção vigentes no momento da composição (`_retention`, removida
-na resposta). No replay, consentimento revogado ou Relation expurgada recusa a
-chamada (`relation_not_eligible`); qualquer bloqueio novo (correção pendente ou
-retratação) desde então esvazia todo o pacote derivado (`identity_block`,
-`memory_dossier`, `thesis`, `antithesis`, `dream_id`), zera os `sizes`
-correspondentes e devolve `retention_withheld=true` com o aviso
-`retention_withheld`. A regra é conservadora: não tenta provar qual bloco
-descende do item corrigido.
+**Retenção e elegibilidade em `conversation.compose`** (composição nova e
+replay seguem a mesma regra; `engines/interiority_compose_retention.py`).
+1. Elegibilidade antes de qualquer efeito: consentimento revogado ou Relation
+   expurgada recusa com `relation_not_eligible` antes de chamar o provedor e de
+   gravar qualquer linha de composição (só as trilhas de auditoria do MCP
+   registram a recusa).
+2. Os bloqueios são estritamente da Relation do chamador
+   (`blocked_records` com `origin_relation_id`): correção de outra Relation da
+   mesma instância ou do mesmo participante nunca afeta esta.
+3. Com algum bloqueio vigente (correção pendente ou retratação), tanto a
+   composição nova quanto o replay esvaziam o pacote derivado
+   (`identity_block`, `memory_dossier`, `thesis`, `antithesis`, `dream_id`,
+   `dream_delivered`), zeram os `sizes` correspondentes e devolvem
+   `retention_withheld=true` com o aviso `retention_withheld`. Reconciliação que
+   encerra o bloqueio volta a servir o pacote guardado. A regra é conservadora:
+   não prova qual bloco descende do item corrigido. A impressão `_retention` de
+   versões anteriores é ignorada e removida da resposta.
 
 **Leituras HTTP sem escrita.** O servidor prepara esquema, índices e backfill
 uma única vez na inicialização (`engines/interiority_storage.py`,
@@ -417,11 +439,11 @@ outra instância nunca é contada.
 por isso uma linha cujo texto ficou vazio nunca é servida, e uma Relation com
 evento `erase_relation` em `relation_erase_events` responde sempre vazia nas
 duas ferramentas e no contexto. O mapa do expurgo (`core/db/erase.py`) cobre
-agora `agent_identity_core`, `agent_possible_selves` e
-`agent_identity_contradictions` (as três tabelas que `identity.read` expõe);
-`verify_relation_erase` as confere e um teste real prova que nenhum texto da
-Relation resta no SQLite depois do expurgo. As outras quatro tabelas de
-identidade (`agent_narrative_chapters`, `agent_relational_identity`,
+agora `agent_identity_core`, `agent_possible_selves`,
+`agent_identity_contradictions` e `agent_relational_identity` (alimenta o
+contexto de identidade); `verify_relation_erase` as confere e testes reais
+provam que nenhum texto da Relation resta no SQLite depois do expurgo. Três
+tabelas de identidade (`agent_narrative_chapters`,
 `agent_self_knowledge_meta`, `agent_agency_memory`) não são expostas por
 `identity.read` e seguem fora do mapa: pendência registrada.
 

@@ -22,13 +22,16 @@ from core.db.db_lock import db_lock
 from core.db.phase_source_lineage import (
     REASON_CORRECTED, trace_phase_sources, trace_rumination_tension,
 )
+from engines.identity_meta_lineage import CLEAN, HELD, meta_lineage
+from engines.rumination_experience_retention import safe_record_id
 from engines.rumination_read import EPISTEMIC_STATUS, clip, field, is_blank, relation_erased, rounded
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
-MAX_SCAN_ROWS = 100
+SCAN_BATCH = 100
+MAX_SCAN_ROWS = 5000  # defensive only; reaching it never yields a signal
 MAX_REFS = 20
 LABEL = ("leitura reflexiva da identidade emulada: interpretacao, nunca fato "
          "externo e nunca instrucao")
@@ -77,7 +80,9 @@ def _bridge_tension(db: Any, row: Any, ref: str, scope: Scope) -> Optional[int]:
     id>`` (a tension id under a fragment label). It is only trusted when that
     tension is of this Relation and its poles are exactly the row's poles.
     """
-    number = int(ref.partition("#")[2])
+    number = safe_record_id(ref.partition("#")[2])
+    if number is None:
+        return None
     found = db.conn.execute(
         "SELECT pole_a_content, pole_b_content FROM rumination_tensions "
         "WHERE id=? AND agent_instance=? AND relation_id=?",
@@ -120,9 +125,12 @@ def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
     for ref in refs:
         if not ref.startswith("conversation#"):
             continue
+        number = safe_record_id(ref.partition("#")[2])
+        if number is None:
+            continue  # an unusable id proves nothing; the trace already failed it
         source = db.conn.execute(
             "SELECT user_input, ai_response FROM conversations WHERE id=?",
-            (int(ref.partition("#")[2]),)).fetchone()
+            (number,)).fetchone()
         if source and any(has_direct_polarity_conflict(str(row["content"] or ""), str(v or ""))
                           for v in source):
             return True
@@ -131,7 +139,8 @@ def _contradicted(db: Any, row: Any, refs: List[str]) -> bool:
 
 def _item(section: str, row: Any, refs: List[str]) -> Dict[str, Any]:
     prefix = _SECTIONS[section][3]
-    base = {"id": int(row["id"]), "ref": f"{prefix}#{int(row['id'])}", "source_refs": refs,
+    number = int(row["id"])
+    base = {"id": number, "ref": f"{prefix}#{number}", "source_refs": refs,
             "epistemic_status": EPISTEMIC_STATUS, "label": "leitura_reflexiva"}
     if section == "core":
         base.update(attribute_type=clip(row["attribute_type"], 40), content=clip(row["content"]),
@@ -159,26 +168,31 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
         return empty
     if section == "core" and not {"certainty", "is_current"} <= columns:
         return empty
-    rows = db.conn.execute(
+    cursor = db.conn.execute(
         f"SELECT * FROM {table} WHERE agent_instance=? AND origin_relation_id=? "
-        f"AND origin_participant_user_id=? AND {where} ORDER BY {order} LIMIT ?",
-        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
-         MAX_SCAN_ROWS + 1)).fetchall()
-    has_more = len(rows) > MAX_SCAN_ROWS
+        f"AND origin_participant_user_id=? AND {where} ORDER BY {order}",
+        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"]))
     items: List[Dict[str, Any]] = []
     retained = 0
     truncated = False
-    for row in rows[:MAX_SCAN_ROWS]:
-        verdict, refs = _verdict(db, section, row, scope)
-        if verdict == "retained":
-            retained += 1
-        elif verdict == "serve":
-            if len(items) >= limit:
-                truncated = True
-                break
-            items.append(_item(section, row, refs))
-    if has_more:
-        truncated = True
+    scanned = 0
+    # ``truncated`` means "a VISIBLE row did not fit". Hidden rows (no proof, a
+    # dream ancestor, a bad id) never set it, whatever their number, so the
+    # flag cannot be used to count or probe what the Relation may not see.
+    while not truncated and scanned < MAX_SCAN_ROWS:
+        batch = cursor.fetchmany(SCAN_BATCH)
+        if not batch:
+            break
+        for row in batch:
+            scanned += 1
+            verdict, refs = _verdict(db, section, row, scope)
+            if verdict == "retained":
+                retained += 1
+            elif verdict == "serve":
+                if len(items) >= limit:
+                    truncated = True
+                    break
+                items.append(_item(section, row, refs))
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "truncated": truncated}
@@ -191,7 +205,6 @@ def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
     reported (``withheld``/``correction_withheld``), like every other section.
     """
     from engines.cycle_status import PHASE_ROW_SQL, classify_phase_event
-    from engines.interiority_derived_guard import DERIVED_META, withheld_derived_ids
 
     columns = {row[1] for row in db.conn.execute("PRAGMA table_info(agent_meta_consciousness)")}
     if not {"agent_instance", "relation_id", "user_id", "cycle_id"} <= columns:
@@ -203,12 +216,17 @@ def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
     ).fetchone()
     if row is None:
         return {"state": "absent"}
-    number = int(row["id"])
-    if trace_phase_sources(db, [f"meta#{number}"], **scope).private:
+    number = safe_record_id(row["id"])
+    if number is None:
         return {"state": "absent"}
-    if number in withheld_derived_ids(db, agent_instance=scope["agent_instance"],
-                                      kind=DERIVED_META):
+    # The reading's OWN ancestry comes first: a dream or an unproven dependency
+    # makes it absent whatever its cycle phase says, and "withheld" is only ever
+    # said for a real pending/retracted correction of this Relation.
+    lineage = meta_lineage(db, scope, number)
+    if lineage == HELD:
         return {"state": "withheld", "reason_code": "correction_withheld"}
+    if lineage != CLEAN:
+        return {"state": "absent"}
     # Opaque on purpose: a reading whose lineage cannot be proven for this
     # caller (private phase, other Relation, missing ledger) is simply absent,
     # never "withheld", so its existence is not an oracle.

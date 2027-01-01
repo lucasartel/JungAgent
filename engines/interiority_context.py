@@ -31,6 +31,7 @@ from typing import Any, Dict, List
 
 from core.db.db_lock import db_lock
 from core.db.derived_corrections import blocked_records
+from engines.rumination_experience_retention import safe_record_id
 from core.db.interiority_anchor_eval import (
     has_direct_polarity_conflict as _has_direct_polarity_conflict,
 )
@@ -101,7 +102,10 @@ def _current_anchor_support(
         if verdict != "verified" or not ref.startswith("conversation#"):
             continue
         try:
-            row_id = int(ref.rpartition("#")[2])
+            row_id = safe_record_id(ref.rpartition("#")[2])
+            if row_id is None:  # outside SQLite's int64 (or not a number): unusable ref
+                refs[ref] = "unverifiable"
+                continue
             if conv_sources_cache is not None and row_id in conv_sources_cache:
                 sources = conv_sources_cache[row_id]
             else:
@@ -118,7 +122,7 @@ def _current_anchor_support(
             if any(_has_direct_polarity_conflict(str(content or ""), source)
                    for source in sources):
                 refs[ref] = "contradicted"
-        except (TypeError, ValueError, KeyError):
+        except (TypeError, ValueError, KeyError, OverflowError):
             refs[ref] = "unverifiable"
     blocking = any(value in {"missing", "unauthorized", "contradicted"}
                    for value in refs.values())

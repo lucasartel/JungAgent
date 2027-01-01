@@ -21,7 +21,8 @@ _ADDITIVE = (("ownership_class", "TEXT NOT NULL DEFAULT 'legacy_unscoped'"),
              ("origin_relation_id", "TEXT"), ("origin_participant_user_id", "TEXT"),
              ("source_refs_json", "TEXT NOT NULL DEFAULT '[]'"),
              ("provenance_json", "TEXT NOT NULL DEFAULT '{}'"))
-IDENTITY_TABLES = ("agent_identity_core", "agent_identity_contradictions", "agent_possible_selves")
+IDENTITY_TABLES = ("agent_identity_core", "agent_identity_contradictions", "agent_possible_selves",
+                   "agent_relational_identity")
 TOOLS_READ = ("identity.read", "rumination.query")
 
 

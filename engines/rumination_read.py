@@ -35,10 +35,14 @@ KINDS = ("fragments", "tensions", "insights")
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
 BATCH_ROWS = 50
-# Defensive ceiling of rows looked at per kind in one call. Hidden rows (dream
+# Time budget of rows looked at per kind in one call. Hidden rows (dream
 # ancestry, unproven lineage) never count against the caller's page: the scan
-# goes on until the page is full and the next visible row is known.
-MAX_SCAN_ROWS = 5000
+# goes on until the page is full and the next visible row is known. Reaching the
+# budget ends the page WITHOUT a cursor: hidden material never yields a signal.
+MAX_SCAN_ROWS = 20000
+# Rows that can never be served are skipped by the query itself (no trace, no
+# budget): dream fragments are private by construction.
+_SQL_HIDDEN = {"fragments": " AND COALESCE(source_kind, '') != 'dream'"}
 MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER: larger values would raise OverflowError
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
@@ -249,7 +253,8 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
     The scan runs in bounded batches until the page holds ``size`` rows and the
     next visible row (served or retained) has been found, so the cursor only
     exists when something visible is really left. Rows hidden by lineage (dream
-    ancestry, unproven or foreign scope) are skipped without a trace.
+    ancestry, unproven or foreign scope) never produce a cursor, even when the
+    scan budget runs out on them.
     """
     conn = db.conn
     empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
@@ -263,7 +268,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
     while not done:
         rows = conn.execute(
             f"SELECT * FROM {_TABLE[kind]} WHERE agent_instance=? AND relation_id=? "
-            f"AND id < ? ORDER BY id DESC LIMIT ?",
+            f"AND id < ?{_SQL_HIDDEN.get(kind, '')} ORDER BY id DESC LIMIT ?",
             (scope["agent_instance"], scope["relation_id"],
              last if last is not None else MAX_ROW_ID, BATCH_ROWS),
         ).fetchall()
@@ -286,8 +291,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
         if len(rows) < BATCH_ROWS:
             break  # exhausted
         if scanned >= MAX_SCAN_ROWS:
-            resume = last  # defensive ceiling: everything up to here was looked at
-            break
+            break  # budget spent on rows that may all be hidden: no cursor, no signal
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "_position": resume}

@@ -55,7 +55,7 @@ def collect_signals(db: Any, *, instance: str, relation: str, participant: str,
         require_eligible_relation(db, relation)  # a revoked consent ends the influence at once
         identity = identity_read(db, limit=MAX_LIMIT if needle else 2, **scope)
         rumination = rumination_query(db, limit=MAX_LIMIT if needle else 2, **scope)
-    except (sqlite3.Error, ValueError) as exc:
+    except (sqlite3.Error, ValueError, OverflowError) as exc:
         logger.warning("interiority influence unavailable: %s", exc)
         return {"signals": [], "status": {"available": False}}
     pools = {"identity": identity,
