@@ -132,24 +132,38 @@ def test_twenty_thousand_rows_without_proof_never_hide_a_valid_fragment(world):
 
 def test_rows_that_pass_the_structural_filter_still_face_the_trace_and_the_ceiling(world, monkeypatch):
     foreign = _conversation(world.db, world.rel_carol, instance=_INSTANCE_A, user="alice")
-    world.fragment("VALID_FRAGMENT")
+    valid = world.fragment("VALID_FRAGMENT")
     _flood(world, 150, conversation=foreign)  # exists, is alice's, but lives in another Relation
     monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 120)
-    out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert "NOPROOF" not in blob(out)
-    assert out["kinds"]["fragments"]["state"] == "empty"
-    # The ceiling bounds one call; the continuation cursor (only while candidate rows
-    # remain) reaches the older valid row without ever naming a hidden one.
-    cursor, served, pages = out["next_cursor"], [], 0
-    while cursor and pages < 5:
-        out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5, "cursor": cursor})
-        assert "NOPROOF" not in blob(out)
-        served += [f["content"] for f in items(out, "fragments")]
-        cursor, pages = out["next_cursor"], pages + 1
-    assert served == ["VALID_FRAGMENT"] and cursor is None
-    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 20000)
-    out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert [f["content"] for f in items(out, "fragments")] == ["VALID_FRAGMENT"]
+    with_hidden = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert "NOPROOF" not in blob(with_hidden)
+    assert [f["content"] for f in items(with_hidden, "fragments")] == ["VALID_FRAGMENT"]
+    assert with_hidden["kinds"]["fragments"]["state"] == "available"
+    assert with_hidden["next_cursor"] is None
+
+    # Removing the visible row leaves only hidden rows past MAX_SCAN_ROWS:
+    # must return an empty page with NO cursor (never reveal hidden rows or ids).
+    world.db.conn.execute("DELETE FROM rumination_fragments WHERE id=?", (valid,))
+    world.db.conn.commit()
+    hidden_only = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert "NOPROOF" not in blob(hidden_only)
+    assert hidden_only["kinds"]["fragments"] == {
+        "state": "empty", "items": [], "correction_withheld": 0}
+    assert hidden_only["next_cursor"] is None
+
+    # Compare byte-for-byte against a world with no hidden rows.
+    world.db.conn.execute("DELETE FROM rumination_fragments")
+    world.db.conn.commit()
+    assert blob(hidden_only) == blob(
+        world.read("rumination.query", {"kinds": ["fragments"], "limit": 5}))
+    world.db.conn.execute(
+        "INSERT INTO rumination_fragments (id,user_id,agent_instance,relation_id,fragment_type,"
+        "content,source_kind,source_conversation_id,emotional_weight) "
+        "VALUES (?,'alice',?,?,'thought','VALID_FRAGMENT','conversation',?,0.7)",
+        (valid, _INSTANCE_A, world.relation, world.conversation))
+    world.db.conn.commit()
+    assert blob(with_hidden) == blob(
+        world.read("rumination.query", {"kinds": ["fragments"], "limit": 5}))
 
 
 def test_tensions_and_insights_without_any_structure_never_hide_valid_ones(world, monkeypatch):

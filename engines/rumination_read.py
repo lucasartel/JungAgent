@@ -36,16 +36,15 @@ KINDS = ("fragments", "tensions", "insights")
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
 BATCH_ROWS = 50
-# Time budget of candidate rows looked at per kind in one call. Rows that can
-# never be served (dream fragments, blank shells, conversation fragments without
-# a verified own-scope conversation) are filtered out in SQL before consuming
-# the budget or producing a cursor. If MAX_SCAN_ROWS candidate rows are examined
-# without finishing, a blind continuation cursor is emitted ONLY when another
-# candidate row actually exists below ``last`` so older visible content remains
-# reachable while keeping processing bounded per call.
+# Time budget of visible/retained rows looked at per kind in one call. Rows
+# that can never be served are skipped in SQL (see
+# ``engines/rumination_scan_filter.py``). Hidden rows that still need lineage
+# tracing are skipped without consuming MAX_SCAN_ROWS, filling a page, or
+# emitting a cursor, and ``db_lock`` is released between keyset batches (same
+# pattern as ``engines/cycle_retrieve.py``). Reaching MAX_SCAN_ROWS without
+# confirming another visible row ends the page WITHOUT a cursor so hidden
+# material never leaks presence or IDs.
 MAX_SCAN_ROWS = 20000
-# Rows that can never be served are skipped by the query itself (no trace, no
-# budget): see ``engines/rumination_scan_filter.py``.
 MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER: larger values would raise OverflowError
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
@@ -250,71 +249,69 @@ def _columns(conn: sqlite3.Connection, table: str) -> set:
 
 
 def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Optional[int],
-          held: set) -> Dict[str, Any]:
+          held: Optional[set] = None) -> Dict[str, Any]:
     """One page of visible rows; hidden rows never fill, shorten or mark a page.
 
-    The scan runs in bounded batches until the page holds ``size`` rows and the
-    next visible row (served or retained) has been found, so the cursor only
-    exists when something visible is really left. Obviously unservable rows
-    (dream fragments, blank shells, conversation fragments without an own-scope
-    conversation) are excluded in SQL before consuming ``MAX_SCAN_ROWS`` or
-    influencing the cursor. If ``MAX_SCAN_ROWS`` candidate rows are still
-    consumed without finishing, the scan stops and returns a continuation cursor
-    only when another candidate row exists below ``last``, keeping per-call work
-    bounded while older visible content remains reachable across calls.
+    The scan runs in bounded keyset batches (releasing ``db_lock`` between
+    batches, matching ``engines/cycle_retrieve.py``) until the page holds
+    ``size`` rows and the next visible row (served or retained) has been found,
+    so the cursor only ever holds the id of a visible item on this page when
+    something visible is really left. Hidden rows never consume
+    ``MAX_SCAN_ROWS`` and never yield a cursor, so responses (including empty
+    pages and older visible items) are identical with or without hidden rows.
+    If ``MAX_SCAN_ROWS`` visible/retained rows are counted without confirming a
+    visible row past ``size``, the scan stops without emitting a cursor.
     """
     conn = db.conn
     empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
-    table_cols = _columns(conn, _TABLE[kind])
-    if not _REQUIRED[kind] <= table_cols or position == 0:
+    if position == 0:
         return empty
-    structural, structural_params = structural_clause(conn, kind, scope)
-    where_sql = f"agent_instance=? AND relation_id=? AND id < ?{structural}"
     items: List[Dict[str, Any]] = []
-    retained = scanned = 0
+    retained = counted = 0
     last = position
-    resume = 0  # 0 = nothing left
+    resume = 0  # 0 = nothing visible left
     done = False
+    initialized = False
+    where_sql = ""
+    structural_params: List[Any] = []
+    active_held: set = set() if held is None else held
     while not done:
-        remaining = MAX_SCAN_ROWS - scanned
-        if remaining <= 0:
-            break
-        batch_limit = min(BATCH_ROWS, remaining)
-        rows = conn.execute(
-            f"SELECT * FROM {_TABLE[kind]} WHERE {where_sql} ORDER BY id DESC LIMIT ?",
-            (scope["agent_instance"], scope["relation_id"],
-             last if last is not None else MAX_ROW_ID, *structural_params, batch_limit),
-        ).fetchall()
-        for row in rows:
-            scanned += 1
-            last = int(row["id"])
-            verdict = _classify(db, kind, row, held, scope)
-            if verdict == "hide":
-                continue
-            if len(items) >= size:
-                resume = int(items[-1]["id"])  # a visible row remains after this page
-                done = True
-                break
-            if verdict == "serve":
-                items.append(_item(kind, row))
-            else:
-                retained += 1
-        if done:
-            break
-        if len(rows) < batch_limit:
-            break  # exhausted
-        if scanned >= MAX_SCAN_ROWS:
-            has_more = conn.execute(
-                f"SELECT 1 FROM {_TABLE[kind]} WHERE {where_sql} LIMIT 1",
-                (scope["agent_instance"], scope["relation_id"], last, *structural_params),
-            ).fetchone() is not None
-            if has_more:
-                # Resume strictly below the last scanned candidate so older
-                # visible rows past MAX_SCAN_ROWS remain reachable without
-                # re-scanning the same hidden block (everything between
-                # items[-1] and ``last`` was already classified as hidden).
-                resume = last
-            break
+        with db_lock(db):
+            if relation_erased(db, scope["relation_id"]):
+                return empty
+            if not initialized:
+                table_cols = _columns(conn, _TABLE[kind])
+                if not _REQUIRED[kind] <= table_cols:
+                    return empty
+                structural, structural_params = structural_clause(conn, kind, scope)
+                where_sql = f"agent_instance=? AND relation_id=? AND id < ?{structural}"
+                if held is None:
+                    active_held = withheld(db, scope["agent_instance"], kind)
+                initialized = True
+            rows = conn.execute(
+                f"SELECT * FROM {_TABLE[kind]} WHERE {where_sql} ORDER BY id DESC LIMIT ?",
+                (scope["agent_instance"], scope["relation_id"],
+                 last if last is not None else MAX_ROW_ID, *structural_params, BATCH_ROWS),
+            ).fetchall()
+            for row in rows:
+                last = int(row["id"])
+                verdict = _classify(db, kind, row, active_held, scope)
+                if verdict == "hide":
+                    continue
+                if len(items) >= size:
+                    resume = int(items[-1]["id"])  # a visible row remains after this page
+                    done = True
+                    break
+                if verdict == "serve":
+                    items.append(_item(kind, row))
+                else:
+                    retained += 1
+                counted += 1
+                if counted >= MAX_SCAN_ROWS:
+                    done = True
+                    break
+        if done or len(rows) < BATCH_ROWS:
+            break  # exhausted, next visible row confirmed, or visible ceiling reached
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "_position": resume}
@@ -332,15 +329,14 @@ def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
     next_positions: Dict[str, int] = {}
     with db_lock(db):
         erased = relation_erased(db, relation_id)
-        for kind in chosen:
-            if erased:
-                result[kind] = {"state": "empty", "items": [], "correction_withheld": 0}
-                next_positions[kind] = 0
-                continue
-            held = withheld(db, agent_instance, kind)
-            page = _page(db, kind, scope, size, positions.get(kind), held)
-            next_positions[kind] = page.pop("_position")
-            result[kind] = page
+    for kind in chosen:
+        if erased:
+            result[kind] = {"state": "empty", "items": [], "correction_withheld": 0}
+            next_positions[kind] = 0
+            continue
+        page = _page(db, kind, scope, size, positions.get(kind))
+        next_positions[kind] = page.pop("_position")
+        result[kind] = page
     more = any(value != 0 for value in next_positions.values())
     return {
         "read_only": True, "authorizes_action": False, "is_instruction": False,
