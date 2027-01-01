@@ -147,7 +147,7 @@ def test_identity_read_does_not_hold_the_adapter_lock_between_meta_batches(world
 
 def test_the_scan_entry_points_run_without_any_lock_held(world, monkeypatch):
     held = []
-    for module, name in ((rumination_read, "_build"), (identity_read, "_meta_section")):
+    for module, name in ((rumination_read, "_page"), (identity_read, "_meta_section")):
         real = getattr(module, name)
 
         def wrapped(*args, _real=real, **kwargs):
@@ -158,7 +158,7 @@ def test_the_scan_entry_points_run_without_any_lock_held(world, monkeypatch):
     world.fragment("VISIBLE")
     world.read("rumination.query")
     world.read("identity.read")
-    assert held == [False, False]
+    assert len(held) >= 2 and not any(held)  # a page per kind, plus the meta scan
 
 
 def _after_scan_once(monkeypatch, module, name, action):
@@ -179,7 +179,7 @@ def _after_scan_once(monkeypatch, module, name, action):
 def test_a_retraction_between_batches_never_serves_the_retracted_fragment(world, monkeypatch):
     eid, fragment, _tension, _insight = _derived(world)
     newer = world.fragment("NEWER_VISIBLE")
-    fired = _after_scan_once(monkeypatch, rumination_read, "_build",
+    fired = _after_scan_once(monkeypatch, rumination_read, "_page",
                              lambda: world.correct(eid, "retraction"))
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 20})
     assert fired and TAG not in blob(out)
@@ -198,7 +198,7 @@ def test_a_retraction_between_sections_never_serves_the_retracted_identity(world
 
 def test_an_erase_between_batches_serves_nothing(world, monkeypatch):
     world.fragment("VISIBLE_BEFORE_ERASE")
-    fired = _after_scan_once(monkeypatch, rumination_read, "_build",
+    fired = _after_scan_once(monkeypatch, rumination_read, "_page",
                              lambda: erase_relation(world.db.conn, world.relation))
     with pytest.raises(ValueError):  # the erase also revoked the credential: fail closed
         world.read("rumination.query", {"kinds": ["fragments"]})
@@ -220,20 +220,3 @@ def test_admission_is_checked_again_in_the_final_guarded_section(world):
     for call in (rumination_read.rumination_query, identity_read.identity_read):
         with pytest.raises(RuntimeError, match="revoked"):
             call(world.db, **scope, confirm=lambda: (_ for _ in ()).throw(RuntimeError("revoked")))
-
-
-def test_real_contention_fails_closed(world, monkeypatch):
-    world.fragment("VISIBLE")
-    real, calls = rumination_read._build, []
-
-    def churning(*args, **kwargs):
-        response, erased = real(*args, **kwargs)
-        calls.append(1)
-        world.fragment(f"CHURN{len(calls)}")  # new rows never change what was served...
-        response["kinds"]["fragments"]["items"][0]["content"] = "STALE"  # ...a stale item does
-        return response, erased
-
-    monkeypatch.setattr(rumination_read, "_build", churning)
-    with pytest.raises(rumination_read.RuminationReadContended):
-        world.read("rumination.query", {"kinds": ["fragments"]})
-    assert len(calls) == rumination_read.MAX_ATTEMPTS

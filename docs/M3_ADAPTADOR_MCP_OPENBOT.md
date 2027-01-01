@@ -403,7 +403,13 @@ teto de varredura, então dezenas de milhares delas à frente não escondem um
 fragmento válido (índices aditivos `idx_rumination_*_scope`, criados na
 inicialização). Linhas ocultas pela linhagem nunca contam para a página. O teto
 defensivo de varredura (20000 linhas visíveis ou retidas por tipo; linhas ocultas
-não o consomem e o banco é liberado entre lotes) encerra a página **sem** `next_cursor`. O cursor só existe quando a página
+não o consomem e o banco é liberado entre lotes) encerra a página **sem** `next_cursor`.
+Pelo caminho MCP, `rumination.query` libera `db_lock` de fato entre lotes e, numa seção
+final sob a guarda antes de responder, revalida admissão (`confirm`: credencial,
+consentimento e instância), expurgo da Relation, itens devolvidos, contagens retidas e
+a sonda de continuação do cursor; se algo mudou, reinicia até 3 vezes e, sob contenção
+contínua, falha fechada com `RuminationReadContended` (`operation_failed` no transporte),
+como `cycle.retrieve`. O cursor só existe quando a página
 tem itens servidos e ainda há ao menos outra linha visível; ele aponta apenas para o
 último item **visível** devolvido, nunca para linha oculta, e nunca aparece em
 página vazia (`state=empty` ⇒ `next_cursor=null`). Não há contagem, `has_more` nem

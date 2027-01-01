@@ -27,7 +27,7 @@ from core.db.phase_source_lineage import (
     trace_rumination_tension,
 )
 from engines.insight_sources import COLUMN as INSIGHT_SOURCES_COLUMN, parse_record
-from engines.rumination_experience_retention import safe_record_id, withheld
+from engines.rumination_experience_retention import derived_ids, safe_record_id, withheld
 from engines.rumination_scan_filter import structural_clause
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,12 @@ BATCH_ROWS = 50
 # confirming another visible row ends the page WITHOUT a cursor so hidden
 # material never leaks presence or IDs.
 MAX_SCAN_ROWS = 20000
+MAX_ATTEMPTS = 3
 MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER: larger values would raise OverflowError
+
+
+class RuminationReadContended(RuntimeError):
+    """The rumination changed during the read; nothing was served (retry later)."""
 CURSOR_VERSION = 1
 MAX_CURSOR_CHARS = 200
 EPISTEMIC_STATUS = "reflective_elaboration"
@@ -263,10 +268,13 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
     visible row past ``size``, the scan stops without emitting a cursor.
     """
     conn = db.conn
-    empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
+    empty = {"state": "empty", "items": [], "correction_withheld": 0,
+             "_position": 0, "_retained_ids": [], "_probe_id": None}
     if position == 0:
         return empty
     items: List[Dict[str, Any]] = []
+    retained_ids: List[int] = []
+    probe_id: Optional[int] = None
     retained = counted = 0
     last = position
     resume = 0  # 0 = nothing visible left
@@ -299,6 +307,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
                 if verdict == "hide":
                     continue
                 if len(items) >= size:
+                    probe_id = int(row["id"])
                     resume = int(items[-1]["id"])  # a visible row remains after this page
                     done = True
                     break
@@ -306,6 +315,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
                     items.append(_item(kind, row))
                 else:
                     retained += 1
+                    retained_ids.append(int(row["id"]))
                 counted += 1
                 if counted >= MAX_SCAN_ROWS:
                     done = True
@@ -314,57 +324,63 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
             break  # exhausted, next visible row confirmed, or visible ceiling reached
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
-            "_position": resume}
+            "_position": resume, "_retained_ids": retained_ids, "_probe_id": probe_id}
 
 
-MAX_ATTEMPTS = 3
-
-
-class RuminationReadContended(RuntimeError):
-    """The history kept changing during the read; nothing was served (retry later)."""
-
-
-def _build(db: Any, scope: Dict[str, str], chosen: Tuple[str, ...], size: int,
-           positions: Dict[str, int], tag: str) -> Tuple[Dict[str, Any], bool]:
-    """One lock-per-batch pass over the chosen kinds: ``(response, erased)``."""
-    result: Dict[str, Any] = {}
-    next_positions: Dict[str, int] = {}
-    with db_lock(db):
-        erased = relation_erased(db, scope["relation_id"])
-    for kind in chosen:
-        if erased:
-            result[kind] = {"state": "empty", "items": [], "correction_withheld": 0}
-            next_positions[kind] = 0
-            continue
-        page = _page(db, kind, scope, size, positions.get(kind))
-        next_positions[kind] = page.pop("_position")
-        result[kind] = page
-    more = any(value != 0 for value in next_positions.values())
+def _empty_response(chosen: Tuple[str, ...], size: int) -> Dict[str, Any]:
     return {
         "read_only": True, "authorizes_action": False, "is_instruction": False,
         "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
-        "limit_per_kind": size, "kinds": result,
-        "next_cursor": _encode_cursor(next_positions, tag) if more else None,
-    }, erased
+        "limit_per_kind": size,
+        "kinds": {kind: {"state": "empty", "items": [], "correction_withheld": 0}
+                  for kind in chosen},
+        "next_cursor": None,
+    }
 
 
-def _still_current(db: Any, scope: Dict[str, str], response: Dict[str, Any], erased: bool,
-                   confirm: Optional[Callable[[], Any]]) -> bool:
-    """True when every served item is still served exactly as read (lock held)."""
-    if confirm is not None:
-        confirm()
-    if relation_erased(db, scope["relation_id"]) != erased:
-        return False
-    for kind, page in response["kinds"].items():
-        if not page["items"]:
+def _is_current(db: Any, scans: Dict[str, Dict[str, Any]],
+                scope: Dict[str, str]) -> bool:
+    """True when every served item, retained row and continuation probe is unchanged."""
+    conn = db.conn
+    owner = (scope["agent_instance"], scope["relation_id"])
+    needs_held = any(
+        scan["items"] or scan["retained_ids"] or scan["probe_id"] is not None
+        for scan in scans.values()
+    )
+    fresh_blocked = (
+        derived_ids(db, scope["agent_instance"], blocked_only=True)
+        if needs_held else {}
+    )
+    for kind, scan in scans.items():
+        if not (scan["items"] or scan["retained_ids"] or scan["probe_id"] is not None):
             continue
-        held = withheld(db, scope["agent_instance"], kind)
-        for item in page["items"]:
-            row = db.conn.execute(
-                f"SELECT * FROM {_TABLE[kind]} WHERE id=? AND agent_instance=? AND relation_id=?",
-                (item["id"], scope["agent_instance"], scope["relation_id"])).fetchone()
-            if (row is None or _classify(db, kind, row, held, scope) != "serve"
-                    or _item(kind, row) != item):
+        if not _REQUIRED[kind] <= _columns(conn, _TABLE[kind]):
+            return False
+        held = fresh_blocked.get(kind, set())
+        table = _TABLE[kind]
+        for served in scan["items"]:
+            row = conn.execute(
+                f"SELECT * FROM {table} WHERE id=? AND agent_instance=? AND relation_id=?",
+                (served["id"], *owner),
+            ).fetchone()
+            if (row is None
+                    or _classify(db, kind, row, held, scope) != "serve"
+                    or _item(kind, row) != served):
+                return False
+        for rid in scan["retained_ids"]:
+            row = conn.execute(
+                f"SELECT * FROM {table} WHERE id=? AND agent_instance=? AND relation_id=?",
+                (rid, *owner),
+            ).fetchone()
+            if row is None or _classify(db, kind, row, held, scope) != "retained":
+                return False
+        probe_id = scan["probe_id"]
+        if probe_id is not None:
+            row = conn.execute(
+                f"SELECT * FROM {table} WHERE id=? AND agent_instance=? AND relation_id=?",
+                (probe_id, *owner),
+            ).fetchone()
+            if row is None or _classify(db, kind, row, held, scope) == "hide":
                 return False
     return True
 
@@ -372,24 +388,56 @@ def _still_current(db: Any, scope: Dict[str, str], response: Dict[str, Any], era
 def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
                      participant_user_id: str, kinds: Optional[List[str]] = None,
                      limit: Optional[int] = None, cursor: Optional[str] = None,
-                     confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
-    """Scan in short lock sections, then prove the answer is still current.
+                     confirm: Optional[Callable[[], Any]] = None,
+                     ) -> Dict[str, Any]:
+    """Scan in short lock sections, then prove the answer and admission are current.
 
-    The lock is taken one batch at a time (never across the whole walk). A
-    correction, retraction or erase landing between batches would otherwise let
-    an already-withdrawn item slip into the response, so one final locked
-    section runs ``confirm`` (the caller's admission check) and judges every
-    served item again. If anything changed the read restarts, a bounded number
-    of times, then fails closed with ``RuminationReadContended``: never a stale
-    answer and never one long locked sweep.
+    Each keyset batch releases ``db_lock`` so concurrent writers are not blocked
+    across the whole scan. In one final locked section, every served item,
+    retained count and continuation probe is rechecked against fresh lineage and
+    blocking corrections; if anything changed, the read restarts (up to
+    ``MAX_ATTEMPTS`` times, then fails closed with ``RuminationReadContended``).
+    ``confirm`` (the caller's admission check) runs in that same final section,
+    so nothing is served after a concurrent revocation, erasure or correction.
     """
     tag = scope_tag(agent_instance, relation_id, participant_user_id)
     chosen, size, positions = validate_arguments(kinds, limit, cursor, tag)
     scope = {"agent_instance": agent_instance, "relation_id": relation_id,
              "participant_user_id": participant_user_id}
     for _ in range(MAX_ATTEMPTS):
-        response, erased = _build(db, scope, chosen, size, positions, tag)
         with db_lock(db):
-            if _still_current(db, scope, response, erased, confirm):
+            if relation_erased(db, relation_id):
+                if confirm is not None:
+                    confirm()
+                return _empty_response(chosen, size)
+        scans: Dict[str, Dict[str, Any]] = {}
+        result: Dict[str, Any] = {}
+        next_positions: Dict[str, int] = {}
+        for kind in chosen:
+            page = _page(db, kind, scope, size, positions.get(kind))
+            next_positions[kind] = page.pop("_position")
+            retained_ids = page.pop("_retained_ids")
+            probe_id = page.pop("_probe_id")
+            scans[kind] = {
+                "items": page["items"],
+                "retained_ids": retained_ids,
+                "probe_id": probe_id,
+            }
+            result[kind] = page
+        more = any(value != 0 for value in next_positions.values())
+        response = {
+            "read_only": True, "authorizes_action": False, "is_instruction": False,
+            "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
+            "limit_per_kind": size, "kinds": result,
+            "next_cursor": _encode_cursor(next_positions, tag) if more else None,
+        }
+        with db_lock(db):
+            if relation_erased(db, relation_id):
+                if confirm is not None:
+                    confirm()
+                return _empty_response(chosen, size)
+            if _is_current(db, scans, scope):
+                if confirm is not None:
+                    confirm()
                 return response
-    raise RuminationReadContended("rumination_read_contended")
+    raise RuminationReadContended("rumination_query_contended")
