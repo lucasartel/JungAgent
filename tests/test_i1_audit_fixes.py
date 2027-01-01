@@ -207,7 +207,7 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
         out = world.read("rumination.query", {"kinds": ["fragments"], "limit": limit})
         assert [f["id"] for f in items(out, "fragments")] == sorted(visible, reverse=True)
         assert out["next_cursor"] is None
-        assert calls == 2
+        assert calls == 4  # 2 visible scanned + 2 revalidated before return; 0 foreign traced
 
 
 def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
