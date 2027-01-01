@@ -379,7 +379,12 @@ sob trava antes de sair. Sonho declarado é recusado **antes** de qualquer
 alegação de completude: `dream_count`/`dreams_count` positivo, `has_dream`
 verdadeiro, bloco `dream`/`dreams` não vazio ou fase de sonho em `loop_results`
 tornam a leitura `absent` mesmo com `source_lineage` completa citando só uma
-conversa. `withheld`
+conversa. Os metadados finais também são reprovados na seção final sob trava: `truncated`
+só sai se a linha visível que não coube (a testemunha) continua servível, e
+`correction_withheld`/`meta_reading=withheld` só saem se as linhas e leituras que
+os sustentam ainda existem e continuam retidas; caso contrário a leitura recomeça
+(`MAX_ATTEMPTS`=3, depois `IdentityReadContended`), podendo virar `empty`/`absent`.
+As evidências internas nunca são servidas. `withheld`
 (`correction_withheld`) só aparece quando a linhagem é comprovável e existe
 correção `pending`/`retracted` real da própria Relation; correção de outra
 Relation nunca retém esta leitura. Sonho só entra no I2.

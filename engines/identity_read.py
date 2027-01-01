@@ -175,6 +175,8 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
         (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"]))
     items: List[Dict[str, Any]] = []
     retained = 0
+    retained_ids: List[int] = []
+    witness: Optional[int] = None  # the visible row that did not fit (proof of ``truncated``)
     truncated = False
     scanned = 0
     # ``truncated`` means "a VISIBLE row did not fit". Hidden rows (no proof, a
@@ -189,14 +191,19 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
             verdict, refs = _verdict(db, section, row, scope)
             if verdict == "retained":
                 retained += 1
+                retained_ids.append(int(row["id"]))
             elif verdict == "serve":
                 if len(items) >= limit:
                     truncated = True
+                    witness = int(row["id"])
                     break
                 items.append(_item(section, row, refs))
     state = "available" if items else ("retained" if retained else "empty")
+    # ``_witness`` / ``_retained`` are the evidence behind ``truncated`` and
+    # ``correction_withheld``; the final guarded section re-proves them and
+    # ``identity_read`` strips them before anything is served.
     return {"state": state, "items": items, "correction_withheld": retained,
-            "truncated": truncated}
+            "truncated": truncated, "_witness": witness, "_retained": retained_ids}
 
 
 META_BATCH = 20  # readings fetched (and judged) per locked batch
@@ -224,7 +231,7 @@ def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
             "PRAGMA table_info(agent_meta_consciousness)")}
     if not {"agent_instance", "relation_id", "user_id", "cycle_id"} <= columns:
         return {"state": "absent"}
-    held = False
+    held_ids: List[int] = []
     last = MAX_ROW_ID
     while True:
         with db_lock(db):
@@ -238,11 +245,13 @@ def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
                 verdict = _meta_candidate(db, scope, row)
                 if isinstance(verdict, dict):
                     return verdict
-                held = held or verdict == HELD
+                if verdict == HELD:
+                    held_ids.append(last)
         if len(rows) < META_BATCH:
             break
-    return {"state": "withheld", "reason_code": "correction_withheld"} if held \
-        else {"state": "absent"}
+    if held_ids:  # ``_held``: the readings whose hold is the evidence (stripped before serving)
+        return {"state": "withheld", "reason_code": "correction_withheld", "_held": held_ids}
+    return {"state": "absent"}
 
 
 def _meta_candidate(db: Any, scope: Scope, row: Any):
@@ -307,6 +316,28 @@ def _empty_sections() -> Dict[str, Any]:
     return result
 
 
+def _metadata_holds(db: Any, name: str, table: str, section: Dict[str, Any],
+                    scope: Scope) -> bool:
+    """The evidence behind ``truncated`` and ``correction_withheld`` still stands (lock held)."""
+    wanted = [(section.get("_witness"), "serve")] if section["truncated"] else []
+    wanted += [(number, "retained") for number in section.get("_retained", [])]
+    for number, expected in wanted:
+        row = db.conn.execute(
+            f"SELECT * FROM {table} WHERE id=? AND agent_instance=? "
+            "AND origin_relation_id=? AND origin_participant_user_id=?",
+            (number, scope["agent_instance"], scope["relation_id"],
+             scope["participant_user_id"])).fetchone()
+        if row is None or _verdict(db, name, row, scope)[0] != expected:
+            return False
+    return True
+
+
+def _public(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The result without its private evidence keys."""
+    return {name: {k: v for k, v in part.items() if not k.startswith("_")}
+            for name, part in result.items()}
+
+
 def _current(db: Any, scope: Scope, result: Dict[str, Any], erased: bool,
              confirm: Optional[Callable[[], Any]]) -> bool:
     """True when every served item is still served exactly as it was read (lock held)."""
@@ -326,7 +357,21 @@ def _current(db: Any, scope: Scope, result: Dict[str, Any], erased: bool,
             verdict, refs = _verdict(db, name, row, scope)
             if verdict != "serve" or _item(name, row, refs) != item:
                 return False
+        if not _metadata_holds(db, name, table, result[name], scope):
+            return False
     meta = result["meta_reading"]
+    if meta.get("state") == "withheld":
+        # A hold is only said while the readings that carry it still exist and
+        # are still held: one removed, corrected back or rewritten means restart
+        # (and possibly ``absent``), never a stale ``withheld``.
+        for number in meta.get("_held", []):
+            row = db.conn.execute(
+                "SELECT * FROM agent_meta_consciousness WHERE id=? AND agent_instance=? "
+                "AND relation_id=? AND user_id=?",
+                (number, scope["agent_instance"], scope["relation_id"],
+                 scope["participant_user_id"])).fetchone()
+            if row is None or _meta_candidate(db, scope, row) != HELD:
+                return False
     if meta.get("state") == "available":
         row = db.conn.execute(
             "SELECT * FROM agent_meta_consciousness WHERE id=? AND agent_instance=? "
@@ -367,5 +412,5 @@ def identity_read(db: Any, *, agent_instance: str, relation_id: str,
             if _current(db, scope, result, erased, confirm):
                 return {"read_only": True, "authorizes_action": False, "is_instruction": False,
                         "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
-                        "limit_per_section": size, **result}
+                        "limit_per_section": size, **_public(result)}
     raise IdentityReadContended("identity_read_contended")
