@@ -40,9 +40,8 @@ BATCH_ROWS = 50
 # never be served (dream fragments, blank shells, conversation fragments without
 # a verified own-scope conversation) are filtered out in SQL before consuming
 # the budget or producing a cursor. If MAX_SCAN_ROWS candidate rows are examined
-# without finishing, a blind continuation cursor is emitted ONLY when another
-# candidate row actually exists below ``last`` so older visible content remains
-# reachable while keeping processing bounded per call.
+# without another visible row being found, the page ends WITHOUT a cursor: a
+# cursor must never point at (or past) a hidden row nor appear on an empty page.
 MAX_SCAN_ROWS = 20000
 # Rows that can never be served are skipped by the query itself (no trace, no
 # budget): see ``engines/rumination_scan_filter.py``.
@@ -253,15 +252,13 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
           held: set) -> Dict[str, Any]:
     """One page of visible rows; hidden rows never fill, shorten or mark a page.
 
-    The scan runs in bounded batches until the page holds ``size`` rows and the
-    next visible row (served or retained) has been found, so the cursor only
-    exists when something visible is really left. Obviously unservable rows
+    The scan runs in bounded batches until the page holds ``size`` rows and one
+    more visible row (served or retained) has been found. Only then a cursor
+    exists, and it points at the last VISIBLE item of the page: never at a hidden
+    row, and never when nothing visible was served. Obviously unservable rows
     (dream fragments, blank shells, conversation fragments without an own-scope
-    conversation) are excluded in SQL before consuming ``MAX_SCAN_ROWS`` or
-    influencing the cursor. If ``MAX_SCAN_ROWS`` candidate rows are still
-    consumed without finishing, the scan stops and returns a continuation cursor
-    only when another candidate row exists below ``last``, keeping per-call work
-    bounded while older visible content remains reachable across calls.
+    conversation) are excluded in SQL before consuming ``MAX_SCAN_ROWS``. Reaching
+    the ceiling ends the page without a cursor, so hidden rows leave no signal.
     """
     conn = db.conn
     empty = {"state": "empty", "items": [], "correction_withheld": 0, "_position": 0}
@@ -304,17 +301,7 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
         if len(rows) < batch_limit:
             break  # exhausted
         if scanned >= MAX_SCAN_ROWS:
-            has_more = conn.execute(
-                f"SELECT 1 FROM {_TABLE[kind]} WHERE {where_sql} LIMIT 1",
-                (scope["agent_instance"], scope["relation_id"], last, *structural_params),
-            ).fetchone() is not None
-            if has_more:
-                # Resume strictly below the last scanned candidate so older
-                # visible rows past MAX_SCAN_ROWS remain reachable without
-                # re-scanning the same hidden block (everything between
-                # items[-1] and ``last`` was already classified as hidden).
-                resume = last
-            break
+            break  # ceiling: no cursor may ever point at, or past, a hidden row
     state = "available" if items else ("retained" if retained else "empty")
     return {"state": state, "items": items, "correction_withheld": retained,
             "_position": resume}

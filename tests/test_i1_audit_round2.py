@@ -122,7 +122,7 @@ def test_meta_with_missing_assimilation_ledger_is_absent(world):
 
 def test_meta_with_clean_ledger_link_is_served_and_incomplete_link_is_absent(world):
     eid, _, _, _ = _derived(world)
-    meta_id = _meta(world, {"conversation_count": 1})
+    meta_id = _meta(world, {"r3b_diagnostics": {}})
     world.db.conn.execute(
         "INSERT INTO interiority_assimilation_events "
         "(experience_id, agent_instance, consumer, state, derived_ref, updated_at) "
@@ -131,7 +131,7 @@ def test_meta_with_clean_ledger_link_is_served_and_incomplete_link_is_absent(wor
     world.db.conn.commit()
     assert _meta_state(world)["state"] == "available"
     _clear_metas(world)  # a newer hidden reading would otherwise fall back to this one
-    bad_id = _meta(world, {"conversation_count": 1}, cycle="cyc-2")
+    bad_id = _meta(world, {"r3b_diagnostics": {}}, cycle="cyc-2")
     world.db.conn.execute(
         "INSERT INTO interiority_assimilation_events "
         "(experience_id, agent_instance, consumer, state, derived_ref, updated_at) "

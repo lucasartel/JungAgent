@@ -24,7 +24,8 @@ from core.db.phase_source_lineage import (
 )
 from engines.identity_meta_lineage import CLEAN, HELD, meta_lineage
 from engines.rumination_experience_retention import safe_record_id
-from engines.rumination_read import EPISTEMIC_STATUS, clip, field, is_blank, relation_erased, rounded
+from engines.rumination_read import (
+    EPISTEMIC_STATUS, MAX_ROW_ID, clip, field, is_blank, relation_erased, rounded)
 
 logger = logging.getLogger(__name__)
 
@@ -198,34 +199,43 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
             "truncated": truncated}
 
 
-META_CANDIDATES = 10  # newest readings looked at per call (bounded, never a full scan)
+META_BATCH = 20          # readings fetched per query
+META_CANDIDATES = 400    # readings looked at per call: a broad but bounded ceiling
 
 
 def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
     """Newest meta reading of the Relation whose own lineage is proven.
 
     A newer reading that is hidden, invalid, dream-built or unproven never masks
-    an older valid one: up to ``META_CANDIDATES`` readings are tried, newest
-    first, and the first that passes lineage and retention is served. Only when
-    none passes is anything said, and then only a real own-Relation correction
-    hold is reported (``withheld``/``correction_withheld``); everything else is
-    ``absent``, so a hidden reading's existence is never an oracle.
+    an older valid one: readings are walked newest first, in batches, up to
+    ``META_CANDIDATES``, and the first that passes lineage and retention is
+    served. Only when none passes is anything said, and then only a real
+    own-Relation correction hold is reported (``withheld``); everything else is
+    ``absent`` and never ``truncated``, so a hidden reading's existence is never
+    an oracle.
     """
     columns = {row[1] for row in db.conn.execute("PRAGMA table_info(agent_meta_consciousness)")}
     if not {"agent_instance", "relation_id", "user_id", "cycle_id"} <= columns:
         return {"state": "absent"}
-    rows = db.conn.execute(
-        "SELECT * FROM agent_meta_consciousness WHERE agent_instance=? AND relation_id=? "
-        "AND user_id=? ORDER BY id DESC LIMIT ?",
-        (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
-         META_CANDIDATES),
-    ).fetchall()
     held = False
-    for row in rows:
-        verdict = _meta_candidate(db, scope, row)
-        if isinstance(verdict, dict):
-            return verdict
-        held = held or verdict == HELD
+    last, scanned = None, 0
+    while scanned < META_CANDIDATES:
+        rows = db.conn.execute(
+            "SELECT * FROM agent_meta_consciousness WHERE agent_instance=? AND relation_id=? "
+            "AND user_id=? AND id < ? ORDER BY id DESC LIMIT ?",
+            (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
+             last if last is not None else MAX_ROW_ID,
+             min(META_BATCH, META_CANDIDATES - scanned)),
+        ).fetchall()
+        for row in rows:
+            scanned += 1
+            last = int(row["id"])
+            verdict = _meta_candidate(db, scope, row)
+            if isinstance(verdict, dict):
+                return verdict
+            held = held or verdict == HELD
+        if len(rows) < META_BATCH:
+            break
     return {"state": "withheld", "reason_code": "correction_withheld"} if held \
         else {"state": "absent"}
 

@@ -15,6 +15,10 @@ authenticated Relation only and without writing:
   untracked will inputs, unreadable dependency, too deep). Callers treat it as
   absent, so the reading's existence is never an oracle.
 
+Every input the reading declares (a positive ``*_count``, a ``has_*`` flag
+other than dream/will, an input block) must be covered by a complete
+``source_lineage``; partial proof never vouches for the rest.
+
 Unprovable beats held: a reading that is both is simply absent. A clean cycle
 phase never stands in for the reading's own proof: the reading must itself
 record at least one ancestor (assimilation ledger, read derivatives,
@@ -71,6 +75,47 @@ def _dream_in(summary: Dict[str, Any], raw: str) -> bool:
     untracked = lineage.get("untracked_inputs") if isinstance(lineage, dict) else None
     return bool(_DREAM.search(raw) or summary.get("has_dream") not in (None, 0, False)
                 or (isinstance(untracked, list) and "dream" in untracked))
+
+
+_INPUT_BLOCKS = {"will_state", "world", "dream", "dreams", "loop_results", "artworks",
+                 "conversations", "rumination"}
+_HANDLED_ELSEWHERE = {"has_dream", "has_will"}  # dream: refused above; will: its dependency
+
+
+def _declared_inputs(summary: Dict[str, Any]) -> List[str]:
+    """Input counters/blocks the reading says it consumed (positive or non-empty).
+
+    The producer records only counts for conversations, insights, loop results
+    (read for the whole instance, dream phases included) and artworks, never
+    their ids: none of them can be proven from the counts alone. Insights are the
+    exception when every one read is recorded in the derivative refs.
+    """
+    found = []
+    derivatives = summary.get(SUMMARY_REFS_KEY)
+    for key, value in summary.items():
+        if key in _HANDLED_ELSEWHERE or not isinstance(key, str):
+            continue
+        if (key == "rumination_count" and isinstance(value, int) and not isinstance(value, bool)
+                and isinstance(derivatives, list) and len(derivatives) >= value):
+            continue  # every insight read is a traced experience-derived ref
+        if not (key.endswith("_count") or key.startswith("has_") or key in _INPUT_BLOCKS):
+            continue
+        if isinstance(value, bool):
+            declared = value
+        elif isinstance(value, (int, float)):
+            declared = value != 0
+        else:
+            declared = bool(value)  # a non-empty block, or an unreadable value
+        if declared:
+            found.append(key)
+    return found
+
+
+def _lineage_covers_all(lineage: Any, recorded: Any) -> bool:
+    """The reading declares its source refs complete, with none left untracked."""
+    return (isinstance(lineage, dict) and isinstance(recorded, list) and bool(recorded)
+            and lineage.get("source_refs_complete") in (1, True)
+            and not lineage.get("untracked_inputs"))
 
 
 def _traced(db: Any, refs: List[Any], scope: _Scope) -> str:
@@ -204,6 +249,11 @@ def _node(db: Any, kind: str, number: int, scope: _Scope, stack: Set[Tuple[str, 
             return UNPROVEN
         if recorded is not None and not isinstance(recorded, list):
             return UNPROVEN
+    if kind == DERIVED_META and _declared_inputs(summary) \
+            and not _lineage_covers_all(lineage, recorded):
+        # Every input the reading says it consumed needs complete, provable
+        # provenance: a partial proof (one insight, a will state) is not enough.
+        return UNPROVEN
     if isinstance(recorded, list) and recorded:
         verdicts.append(_traced(db, recorded, scope))
         has_evidence = True

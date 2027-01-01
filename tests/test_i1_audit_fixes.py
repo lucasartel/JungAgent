@@ -181,7 +181,7 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
         assert calls == 2
 
 
-def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
+def test_visible_content_at_and_after_hidden_scan_limit_emits_no_cursor(world, monkeypatch):
     older = world.fragment("OLDER_VISIBLE")
     for n in range(5):
         world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
@@ -208,23 +208,14 @@ def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
         return real_classify(*args, **kwargs)
 
     monkeypatch.setattr(rumination_read, "_classify", counting_classify)
-    seen = []
-    cursor = None
-    pages = 0
-    while True:
-        calls = 0
-        args = {"kinds": ["fragments"], "limit": 1, **({"cursor": cursor} if cursor else {})}
-        out = world.read("rumination.query", args)
-        assert calls <= 5
-        assert "HIDDEN_EXP" not in blob(out) and "FOREIGN" not in blob(out)
-        seen.extend(f["id"] for f in items(out, "fragments"))
-        pages += 1
-        cursor = out["next_cursor"]
-        if cursor is None or pages > 6:
-            break
-    assert cursor is None
-    assert seen == [newer, older]
-    assert pages == 3
+    # Hidden rows past the ceiling end the page WITHOUT a cursor: a cursor may never
+    # point at, or be grown by, a hidden row (older visible content stays out of
+    # reach of this one call rather than leaking that hidden rows exist).
+    out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
+    assert calls <= 5
+    assert "HIDDEN_EXP" not in blob(out) and "FOREIGN" not in blob(out)
+    assert [f["id"] for f in items(out, "fragments")] == [newer]
+    assert out["next_cursor"] is None
 
     # When the hidden block ends exactly at MAX_SCAN_ROWS with nothing below, no cursor.
     world.db.conn.execute("DELETE FROM rumination_fragments WHERE id IN (?, ?)", (older, newer))

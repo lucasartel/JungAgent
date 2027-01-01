@@ -81,8 +81,10 @@ def test_a_hidden_newer_meta_never_masks_an_older_valid_one(world):
     assert "HIDDEN_FORM" not in blob(world.read("identity.read"))
 
 
-def test_the_search_for_an_older_meta_is_bounded(world):
+def test_the_search_for_an_older_meta_is_bounded(world, monkeypatch):
     from engines import identity_read
+    monkeypatch.setattr(identity_read, "META_CANDIDATES", 25)
+    monkeypatch.setattr(identity_read, "META_BATCH", 10)
     _meta(world, _clean_lineage(world), cycle="cyc-old", form="TOO_OLD")
     for n in range(identity_read.META_CANDIDATES):
         _meta(world, {}, cycle=f"cyc-h{n}", form=f"HIDDEN{n}")
@@ -138,15 +140,7 @@ def test_rows_that_pass_the_structural_filter_still_face_the_trace_and_the_ceili
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
     assert "NOPROOF" not in blob(out)
     assert out["kinds"]["fragments"]["state"] == "empty"
-    # The ceiling bounds one call; the continuation cursor (only while candidate rows
-    # remain) reaches the older valid row without ever naming a hidden one.
-    cursor, served, pages = out["next_cursor"], [], 0
-    while cursor and pages < 5:
-        out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5, "cursor": cursor})
-        assert "NOPROOF" not in blob(out)
-        served += [f["content"] for f in items(out, "fragments")]
-        cursor, pages = out["next_cursor"], pages + 1
-    assert served == ["VALID_FRAGMENT"] and cursor is None
+    assert out["next_cursor"] is None  # an empty page never carries a cursor
     monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 20000)
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
     assert [f["content"] for f in items(out, "fragments")] == ["VALID_FRAGMENT"]

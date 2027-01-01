@@ -362,11 +362,17 @@ leitura precisa registrar ao menos um ancestral seu (livro de assimilação,
 derivadas lidas, `source_lineage.source_refs`, `source_refs` ou dependências) e
 todos precisam ser provados; `source_lineage` com `untracked_inputs` não vazio,
 `source_refs_complete` falso ou ilegível, ou leitura sem nenhum ancestral
-registrado, é `absent`. Só com linhagem limpa o texto sai, e ainda exige a fase
+registrado, é `absent`. Toda entrada que a leitura declara consumir (contador `*_count`
+positivo, flag `has_*` além de sonho/vontade, bloco de entrada como resultados de
+loop, artes ou conversas) exige `source_lineage` completa (`source_refs_complete`
+verdadeiro, sem `untracked_inputs`, refs provadas); prova parcial (um insight, um
+estado de vontade) não garante o resto. `rumination_count` só se cobre quando as
+derivadas lidas registram todos os insights; `has_will` exige a dependência do
+estado de vontade. Só com linhagem limpa o texto sai, e ainda exige a fase
 `identity` do mesmo ciclo `available` em `cycle.status`. Se a leitura mais
 recente é oculta, inválida, de sonho ou sem prova, ela não esconde uma anterior
-válida: até 10 leituras, da mais nova para a mais antiga, são tentadas e serve a
-primeira que passa na linhagem e na retenção, sem qualquer sinal da oculta. `withheld`
+válida: as leituras são percorridas da mais nova para a mais antiga, em lotes,
+até um teto amplo (`META_CANDIDATES`=400), e serve a primeira que passa na linhagem e na retenção, sem qualquer sinal da oculta. `withheld`
 (`correction_withheld`) só aparece quando a linhagem é comprovável e existe
 correção `pending`/`retracted` real da própria Relation; correção de outra
 Relation nunca retém esta leitura. Sonho só entra no I2.
@@ -390,10 +396,11 @@ teto de varredura, então dezenas de milhares delas à frente não escondem um
 fragmento válido (índices aditivos `idx_rumination_*_scope`, criados na
 inicialização). Linhas ocultas pela linhagem nunca contam para a página. O teto
 defensivo de varredura (20000 linhas candidatas por tipo, já sem as descartadas
-em SQL) só gera `next_cursor` de continuação quando ainda existe outra linha
-candidata abaixo da última examinada; o cursor é opaco, não traz contagem nem
-`has_more`/`truncated` de item oculto e permite alcançar conteúdo visível mais
-antigo em chamadas seguintes, sem revelar texto oculto. Em `identity.read`, `truncated`
+em SQL) encerra a página **sem** `next_cursor`. O cursor só existe quando a página
+tem itens servidos e ainda há ao menos outra linha visível; ele aponta apenas para o
+último item **visível** devolvido, nunca para linha oculta, e nunca aparece em
+página vazia (`state=empty` ⇒ `next_cursor=null`). Não há contagem, `has_more` nem
+`truncated` de item oculto. Em `identity.read`, `truncated`
 só vale quando uma linha **visível** não coube no `limit`. Ids persistidos fora
 de `1..2**63-1` (ou com mais de 19 dígitos) falham fechado por registro, sem
 `OverflowError`: só o registro inválido fica ausente. Escopo estrito
