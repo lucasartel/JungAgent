@@ -20,7 +20,9 @@ _REAL_BLOCK = "SEU ESTADO MENTAL E IDENTIDADE ATUAL"  # proof the real builder r
 
 def _builder(db):
     """The real builder. Only readers of tables that are not part of the test schema
-    and have nothing to do with dreams are emptied; every dream path stays real."""
+    and have nothing to do with dreams are emptied; every dream path stays real,
+    including the will-state and meta-reading readers (their dream-lineage filter is
+    covered in ``test_i2_real_identity_derived.py`` and end to end below)."""
     from agent_identity_context_builder import AgentIdentityContextBuilder
 
     builder = AgentIdentityContextBuilder(db, agent_instance="jung_openbot")
@@ -29,8 +31,6 @@ def _builder(db):
         "nuclear_beliefs": [], "active_contradictions": [], "possible_selves": [],
         "relational_identity": [], "knowledge_gaps": [], "meta_knowledge": []}
     builder._get_recent_agency_events = lambda *a, **k: []
-    builder._get_latest_will_signal = lambda *a, **k: None
-    builder._get_latest_meta_consciousness = lambda *a, **k: None
     builder._get_latest_world_knowledge_signal = lambda *a, **k: None
     return builder
 
@@ -124,15 +124,19 @@ def test_switch_on_without_a_provable_dream_adds_no_residue(tmp_path):
     assert _no_residue(out["identity_block"])
 
 
-def _store_legacy_package(db, adapter, key, *, residue):
-    """Rewrite a stored package as an older build would have: no guard proof."""
+def _store_legacy_package(db, adapter, key, *, residue, keep_dream=True):
+    """Rewrite ONE stored package as an older build would have: no guard proof (and,
+    with ``keep_dream=False``, no ``dream_id``: the residue sat inside the text)."""
     _compose(adapter, key)
     package = json.loads(db.conn.execute(
-        "SELECT package_json FROM interiority_mcp_compositions").fetchone()[0])
+        "SELECT package_json FROM interiority_mcp_compositions WHERE idempotency_key=?",
+        (key,)).fetchone()[0])
     package.pop("_dream_guard", None)
     package["identity_block"] = "identity " + ("context " * 20) + (residue or "")
-    db.conn.execute("UPDATE interiority_mcp_compositions SET package_json=?",
-                    (json.dumps(package, sort_keys=True),))
+    if not keep_dream:
+        package["dream_id"], package["dream_delivered"] = None, False
+    db.conn.execute("UPDATE interiority_mcp_compositions SET package_json=? "
+                    "WHERE idempotency_key=?", (json.dumps(package, sort_keys=True), key))
     db.conn.commit()
 
 
@@ -151,10 +155,90 @@ def test_legacy_package_without_guard_proof_is_withheld_when_a_dream_could_be_in
         assert replay["thesis"] == "thesis"  # only the unproven text is withheld
 
 
-def test_legacy_package_is_served_when_the_switch_is_on_and_the_participant_has_no_dream(tmp_path):
+def test_legacy_package_is_withheld_even_when_the_switch_is_on_and_there_is_no_dream(tmp_path):
+    db, adapter, _ = _real_world(tmp_path, with_dream=False)
+    for on in (False, True):
+        _switch_dream_reading(db, on)
+        db.conn.execute("DELETE FROM interiority_mcp_compositions")
+        db.conn.commit()
+        _store_legacy_package(db, adapter, f"rb-legacy-clean-{on}", residue="")
+        replay = _compose(adapter, f"rb-legacy-clean-{on}")
+        assert replay["identity_block"] == "" and "dream_withheld" in replay["warnings"]
+        assert replay["thesis"] == "thesis"
+
+
+def test_legacy_package_stays_withheld_after_the_dream_row_is_deleted(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    _switch_dream_reading(db, True)
+    _store_legacy_package(db, adapter, "rb-legacy-purge", keep_dream=False,
+                          residue="### Dream Residue OLD_RESIDUE")
+    first = _compose(adapter, "rb-legacy-purge")
+    assert first["identity_block"] == "" and "dream_withheld" in first["warnings"]
+    db.conn.execute("DELETE FROM agent_dreams WHERE id=?", (dream_id,))
+    db.conn.commit()
+    replay = _compose(adapter, "rb-legacy-purge")
+    live = "reflective_context"  # recomputed at serve time from current rows, not stored text
+    assert {k: v for k, v in replay.items() if k != live} == {
+        k: v for k, v in first.items() if k != live}
+    assert replay["identity_block"] == "" and "dream_withheld" in replay["warnings"]
+    assert "OLD_RESIDUE" not in json.dumps(replay, ensure_ascii=False)
+
+
+def _foreign_instance_dream(db):
+    from instance_config import ADMIN_USER_ID
+    from tests.test_conversation_compose import _insert_dream
+    return _insert_dream(db, user=ADMIN_USER_ID, instance="jung_second_instance",
+                         relation=None, refs=[])
+
+
+def test_a_dream_written_in_a_second_instance_does_not_change_the_first_replay(tmp_path):
     db, adapter, _ = _real_world(tmp_path, with_dream=False)
     _switch_dream_reading(db, True)
-    _store_legacy_package(db, adapter, "rb-legacy-clean", residue="")
-    replay = _compose(adapter, "rb-legacy-clean")
-    assert replay["identity_block"].startswith("identity context")
-    assert "dream_withheld" not in replay["warnings"]
+    guarded = _compose(adapter, "rb-iso-guarded")  # built now: carries the guard proof
+    assert guarded["identity_block"] and "dream_withheld" not in guarded["warnings"]
+    _store_legacy_package(db, adapter, "rb-iso-legacy", residue="")
+    before = _compose(adapter, "rb-iso-legacy")
+    assert before["identity_block"] == "" and "dream_withheld" in before["warnings"]
+    _foreign_instance_dream(db)
+    assert _compose(adapter, "rb-iso-guarded") == guarded      # unaffected, still served
+    assert _compose(adapter, "rb-iso-legacy") == before        # same deterministic answer
+    db.conn.execute("DELETE FROM agent_dreams")
+    db.conn.commit()
+    assert _compose(adapter, "rb-iso-guarded") == guarded
+    assert _compose(adapter, "rb-iso-legacy") == before
+
+
+def _dream_will_state(db):
+    """A relation will state whose recorded lineage names a verified dream, plus an older
+    clean one, in the admin Relation of the legacy world."""
+    from instance_config import ADMIN_USER_ID
+    from tests.test_will_state import _lineage, _will
+
+    admin = str(ADMIN_USER_ID)
+    relation = db.resolve_relation_id(agent_instance="jung_openbot", participant_user_id=admin)
+    conversation = db.conn.execute(
+        "SELECT id FROM conversations WHERE relation_id=?", (relation,)).fetchone()[0]
+    dream = db.conn.execute("SELECT id FROM agent_dreams").fetchone()[0]
+    _will(db, "c-clean", relation, "saber", "expressar", text="CLEAN_WILL_TEXT",
+          participant=admin, instance="jung_openbot")
+    lineage = _lineage([f"conversation#{conversation}", f"dream#{dream}"])
+    _will(db, "c-dream", relation, "expressar", "saber", text="DREAM_WILL_TEXT",
+          participant=admin, instance="jung_openbot",
+          summary={"has_dream": 1, "source_lineage": lineage})
+    db.conn.commit()
+
+
+def test_a_dream_built_will_state_never_reaches_the_identity_block(tmp_path):
+    db, adapter, dream_id = _real_world(tmp_path)
+    _dream_will_state(db)
+    from instance_config import ADMIN_USER_ID
+
+    legacy = _builder(db).build_context_summary_for_llm_v2(user_id=str(ADMIN_USER_ID))
+    assert "DREAM_WILL_TEXT" in legacy  # native chat path: unchanged
+    for on, key in ((False, "rb-will-off"), (True, "rb-will-on")):
+        _switch_dream_reading(db, on)
+        first = _compose(adapter, key)
+        assert _REAL_BLOCK in first["identity_block"]
+        assert "DREAM_WILL_TEXT" not in json.dumps(first, ensure_ascii=False)
+        assert "CLEAN_WILL_TEXT" in first["identity_block"]  # the older clean state instead
+        assert _compose(adapter, key) == first

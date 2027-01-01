@@ -20,7 +20,6 @@ conservative inside the Relation. Nothing here writes or calls a model.
 """
 from __future__ import annotations
 
-import sqlite3
 from typing import Any, Dict, List, Optional
 
 from core.db.derived_corrections import blocked_records
@@ -80,19 +79,6 @@ def redact_dream_package(package: Dict[str, Any], *, reason: str) -> Dict[str, A
     return served
 
 
-def _scope_has_dreams(db: Any, participant: Optional[str]) -> bool:
-    """True when the participant has any dream row at all (conservative)."""
-    if not participant:
-        return True
-    try:
-        row = db.conn.execute(
-            "SELECT 1 FROM agent_dreams WHERE user_id = ? LIMIT 1", (str(participant),)
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return False  # no dream table: nothing could have been composed from it
-    return row is not None
-
-
 def _withhold_unguarded_identity(package: Dict[str, Any]) -> Dict[str, Any]:
     """Blank only the identity text of a package that carries no dream-guard proof."""
     served = dict(package)
@@ -127,8 +113,10 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
     A package that names a ``dream_id`` without a fingerprint matching the
     current dream text is never served with the dream (fail closed). A package
     without the dream-guard proof (stored by an older build, whose identity
-    builder could add an unvalidated residue) keeps its ``identity_block`` only
-    when the switch is on and the participant has no dream at all.
+    builder could add an unvalidated residue) ALWAYS loses its ``identity_block``
+    (``dream_withheld``): the rule reads no ``agent_dreams`` row and no switch, so
+    it is the same before and after a dream is written, edited or purged, and in
+    every instance.
     """
     require_serveable(db, relation)
     expected_digest = package.get(DREAM_DIGEST_KEY)
@@ -156,10 +144,10 @@ def apply_retention(db: Any, package: Dict[str, Any], *, instance: str,
     if not holds and not dream_off and not dream_invalid:
         if not guarded and package.get("identity_block"):
             # Stored before the dream guard: the text may hold a residue that no
-            # validation covered. Serve it only if no dream could be in it.
-            owner = _resolve_participant(db, relation, participant)
-            if not dream_reading_enabled(db, instance) or _scope_has_dreams(db, owner):
-                return _withhold_unguarded_identity(package)
+            # validation covered. Always withheld, whatever the switch or the
+            # dreams that exist today (deterministic, never a function of other
+            # rows or instances, and a later purge cannot bring it back).
+            return _withhold_unguarded_identity(package)
         return package
     reason = DREAM_OFF_WARNING if dream_off else (DREAM_WITHHELD_WARNING if dream_invalid else "")
     return redact_dream_package(package, reason=reason)

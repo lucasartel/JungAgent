@@ -530,7 +530,8 @@ da Relation, cada item servido/retido, a admissão (`confirm`) e a sonda do
 cursor; até 3 tentativas e, sob contenção contínua, falha fechada
 (`operation_failed`). Cursor opaco atrelado ao escopo, com posição em
 `0..2**63-1`, nunca em página vazia nem contendo ID oculto. Cada item é
-`kind=dream`, `ref=dream#id`, `source_refs`, `epistemic_status=symbolic_dream`,
+`kind=dream`, `ref=dream#id` (o identificador do sonho), `source_refs` (as fontes
+do sonho, não o `dream#id`), `epistemic_status=symbolic_dream`,
 `label=sonho_simbolico`, `is_instruction=false` e os campos simbólicos
 (`symbolic_theme`, `dream_content`, `extracted_insight`, `regulatory_function`,
 `compensated_attitude`, `dream_mood`); nenhum campo de status, imagem ou
@@ -559,8 +560,11 @@ de sonho preserva `epistemic_status=symbolic_dream` e
 prometem um `dream#id` direto em cada registro: levam as referências
 intermediárias registradas (fragmento, tensão etc.), e a linhagem onírica é
 validada transitivamente até as raízes verificadas
-(`core/db/phase_source_lineage.py`). O `dream#id` explícito em `source_refs` é
-garantido em `dream.query` e na metaconsciência de `identity.read` acima.
+(`core/db/phase_source_lineage.py`). Onde o `dream#id` aparece: em `dream.query`
+ele é o próprio identificador do item, no campo `ref` (`ref=dream#id`), e
+`source_refs` carrega as fontes do sonho (as conversas de origem), não o sonho;
+na leitura de metaconsciência de `identity.read` com ancestral onírico, o
+`dream#id` verificado vem em `source_refs` (com `contains_dream_lineage=true`).
 
 **Contrato real de `save_dream`.** O produtor grava `ownership_class=instance_global`
 junto com `origin_class=relation_private`, `origin_relation_id`,
@@ -598,12 +602,18 @@ quando a entrega não é permitida **ou** quando um sonho verificado chega como
 `pending_dream_override`: a única origem de sonho no `identity_block` é a entrega
 validada (`dream_id` + digest + `dream#id`). O pacote novo grava uma prova interna
 (`_dream_guard`, removida antes de sair ao cliente). Um pacote gravado por uma
-versão anterior, sem essa prova, só é reproduzido com o `identity_block` se a chave
-está ligada e o participante não tem nenhum sonho; caso contrário o texto é retido
-(`dream_withheld`, demais blocos preservados). O caminho nativo legado
+versão anterior, sem essa prova, tem o `identity_block` **sempre** retido
+(`dream_withheld`, demais blocos preservados): a regra não lê nenhuma linha de
+`agent_dreams` nem a chave, então é a mesma antes e depois de um sonho ser gravado,
+editado ou expurgado e em qualquer instância (um sonho de outra instância não muda o
+replay; um pacote com a prova segue servido). Com `allow_dreams=False` os leitores
+de vontade, metaconsciência e insight de ruminação (evidência arquitetural) do
+montador só servem linhas com linhagem provada sem sonho, como `will.state` e
+`identity.read` (`engines/identity_dream_free.py`): a linha com linhagem onírica ou
+não provada é pulada e a próxima mais antiga e limpa é usada. O caminho nativo legado
 (`core/engine.py` fora do MCP) mantém o comportamento anterior.
 Cobertura com o montador real (sem fixture que o substitua) e `save_dream`:
-`tests/test_i2_real_identity_builder.py`.
+`tests/test_i2_real_identity_builder.py` e `tests/test_i2_real_identity_derived.py`.
 
 **Paginação de `dream.query`.** `next_cursor` só existe se houver outro item
 **legível** depois da página e sempre aponta a posição do último item visível já

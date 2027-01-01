@@ -245,7 +245,29 @@ class AgentIdentityContextBuilder:
                             summary=f"Sonho recente com tema {row[1] or 'sem tema'}: {summary}",
                         )
 
-            if user_id and self._identity_table_exists(cursor, "agent_will_states"):
+            if (
+                not allow_dreams
+                and user_id
+                and self._identity_table_exists(cursor, "agent_will_states")
+            ):
+                # I2: only a will state proven free of any dream is evidence.
+                signal = self._get_latest_will_signal(cursor, user_id, allow_dreams=False)
+                if signal and signal.get("id"):
+                    parts = [f"vontade dominante {signal.get('dominant_will') or 'indefinida'}"]
+                    if signal.get("secondary_will"):
+                        parts.append(f"apoio {signal['secondary_will']}")
+                    if signal.get("constrained_will"):
+                        parts.append(f"vontade constrita {signal['constrained_will']}")
+                    detail = signal.get("will_conflict") or signal.get("attention_bias_note")
+                    if detail:
+                        parts.append(str(detail))
+                    self._append_architectural_evidence(
+                        context["evidence"],
+                        source_ref=f"will#{signal['id']}",
+                        kind="will",
+                        summary="; ".join(parts),
+                    )
+            elif user_id and self._identity_table_exists(cursor, "agent_will_states"):
                 # T2-04 (C6): esta leitura alimenta o prompt de autoconsciência —
                 # mesmo escopo da irmã _get_latest_will_signal (instância +
                 # Relation), com agent_instance NULL visível apenas para a
@@ -325,6 +347,9 @@ class AgentIdentityContextBuilder:
                 held_sql, held_params = retention.reader_exclusion(
                     self.db, self.agent_instance, "insights",
                     scope=retention.SCOPE_ALL)
+                scan = 1
+                if not allow_dreams:
+                    from engines.identity_dream_free import MAX_SCAN as scan
                 cursor.execute(
                     f"""
                     SELECT id, insight_type, symbol_content, question_content,
@@ -333,11 +358,25 @@ class AgentIdentityContextBuilder:
                     WHERE user_id = ?
                       AND {rum_scope}{held_sql}
                     ORDER BY crystallized_at DESC, id DESC
-                    LIMIT 1
+                    LIMIT {int(scan)}
                     """,
                     (user_id, *rum_params, *held_params),
                 )
-                row = cursor.fetchone()
+                if allow_dreams:
+                    row = cursor.fetchone()
+                else:
+                    # I2: an insight that stands on a dream (or cannot be proven
+                    # otherwise) is not evidence in the host path.
+                    from engines.identity_dream_free import insight_is_dream_free
+
+                    relation = self._resolve_identity_relation(user_id)
+                    scope = {"agent_instance": self.agent_instance,
+                             "relation_id": relation, "participant_user_id": str(user_id)}
+                    row = next(
+                        (candidate for candidate in cursor.fetchall()
+                         if relation and insight_is_dream_free(self.db, scope, candidate[0])),
+                        None,
+                    )
                 if row:
                     summary = row[2] or row[3] or row[4]
                     self._append_architectural_evidence(
@@ -586,9 +625,20 @@ class AgentIdentityContextBuilder:
             "key_scenes": json.loads(row[7]) if row[7] else [],
         }
 
-    def _get_latest_meta_consciousness(self, cursor, user_id: Optional[str]) -> Optional[Dict]:
+    def _get_latest_meta_consciousness(
+        self, cursor, user_id: Optional[str], allow_dreams: bool = True
+    ) -> Optional[Dict]:
+        """``allow_dreams=False`` serves only the newest reading of THIS Relation whose
+        own lineage is proven free of any dream (same rule as ``identity.read``)."""
         if not user_id:
             return None
+        scope_sql, scope_params, scan = "", (), 1
+        if not allow_dreams:
+            relation_id = self._resolve_identity_relation(user_id)
+            if not relation_id:
+                return None
+            scope_sql, scope_params = " AND relation_id = ?", (relation_id,)
+            from engines.identity_dream_free import MAX_SCAN as scan
 
         # Derived text of a pending/retracted experience is withheld.
         held_sql, held_params = exclusion_clause(
@@ -606,16 +656,28 @@ class AgentIdentityContextBuilder:
                 cycle_id,
                 status,
                 created_at,
-                source_summary_json
+                source_summary_json,
+                id
             FROM agent_meta_consciousness
-            WHERE agent_instance = ? AND user_id = ?{held_sql}
+            WHERE agent_instance = ? AND user_id = ?{held_sql}{scope_sql}
             ORDER BY created_at DESC, id DESC
-            LIMIT 1
+            LIMIT {int(scan)}
             """,
-            (self.agent_instance, user_id, *held_params),
+            (self.agent_instance, user_id, *held_params, *scope_params),
         )
 
-        row = cursor.fetchone()
+        row = None
+        if allow_dreams:
+            row = cursor.fetchone()
+        else:
+            from engines.identity_dream_free import meta_is_dream_free
+
+            scope = {"agent_instance": self.agent_instance, "relation_id": relation_id,
+                     "participant_user_id": str(user_id)}
+            for candidate in cursor.fetchall():
+                if meta_is_dream_free(self.db, scope, candidate[10]):
+                    row = candidate
+                    break
         if not row:
             return None
 
@@ -1805,7 +1867,12 @@ class AgentIdentityContextBuilder:
             return {}
         return parsed if isinstance(parsed, dict) else {}
 
-    def _get_latest_will_signal(self, cursor, user_id: Optional[str]) -> Optional[Dict]:
+    def _get_latest_will_signal(
+        self, cursor, user_id: Optional[str], allow_dreams: bool = True
+    ) -> Optional[Dict]:
+        """``allow_dreams=False`` serves only the newest relation-scoped state proven
+        free of any dream (``has_dream == 0`` and complete, proven lineage), as
+        ``will.state`` does; a dream-built or unproven state is skipped."""
         if not user_id:
             return None
 
@@ -1834,33 +1901,60 @@ class AgentIdentityContextBuilder:
         if held_sql:
             clauses.append(held_sql[len(" AND "):])
             params.extend(held_params)
+        scan = 1
+        provable = True
+        if not allow_dreams:
+            # Only a relation-owned state can be proven: global or unowned rows
+            # are not ownership proof and stay out (fail-closed).
+            provable = bool(relation_id) and {"scope_kind", "relation_id"}.issubset(columns)
+            if provable:
+                clauses.append("scope_kind = 'relation' AND relation_id = ?")
+                params.append(relation_id)
+            from engines.identity_dream_free import MAX_SCAN as scan
 
-        cursor.execute(
-            f"""
-            SELECT
-                id,
-                cycle_id,
-                phase,
-                status,
-                saber_score,
-                relacionar_score,
-                expressar_score,
-                dominant_will,
-                secondary_will,
-                constrained_will,
-                will_conflict,
-                attention_bias_note,
-                daily_text,
-                source_summary_json,
-                created_at
-            FROM agent_will_states
-            WHERE {' AND '.join(clauses)}
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            tuple(params),
-        )
-        row = cursor.fetchone()
+        if provable:
+            cursor.execute(
+                f"""
+                SELECT
+                    id,
+                    cycle_id,
+                    phase,
+                    status,
+                    saber_score,
+                    relacionar_score,
+                    expressar_score,
+                    dominant_will,
+                    secondary_will,
+                    constrained_will,
+                    will_conflict,
+                    attention_bias_note,
+                    daily_text,
+                    source_summary_json,
+                    created_at
+                FROM agent_will_states
+                WHERE {' AND '.join(clauses)}
+                ORDER BY created_at DESC, id DESC
+                LIMIT {int(scan)}
+                """,
+                tuple(params),
+            )
+        if allow_dreams:
+            row = cursor.fetchone()
+        else:
+            from engines.identity_dream_free import will_is_dream_free
+
+            row = None
+            for candidate in (cursor.fetchall() if provable else ()):
+                try:
+                    summary = json.loads(candidate[13]) if candidate[13] else {}
+                except (TypeError, ValueError):
+                    continue
+                if will_is_dream_free(
+                    self.db, summary, agent_instance=self.agent_instance,
+                    relation_id=relation_id, participant_user_id=str(user_id),
+                ):
+                    row = candidate
+                    break
         if not row:
             base_state = None
         else:
@@ -2095,8 +2189,12 @@ class AgentIdentityContextBuilder:
         cursor = self.db.conn.cursor()
         agency_events = self._get_recent_agency_events(cursor, 3, context.get("relation_id"))
         dream_signal = self._get_latest_dream_residue(cursor, user_id) if allow_dreams else None
-        will_signal = self._get_latest_will_signal(cursor, user_id)
-        meta_consciousness = self._get_latest_meta_consciousness(cursor, user_id)
+        # allow_dreams=False also filters the derived states: a will state or
+        # meta reading with dream lineage is never put into the prompt.
+        derived_kwargs = {} if allow_dreams else {"allow_dreams": False}
+        will_signal = self._get_latest_will_signal(cursor, user_id, **derived_kwargs)
+        meta_consciousness = self._get_latest_meta_consciousness(
+            cursor, user_id, **derived_kwargs)
         world_knowledge_signal = self._get_latest_world_knowledge_signal()
         work_signal = (
             self._get_latest_work_identity_signal(cursor, user_id)
