@@ -388,11 +388,12 @@ participante, de experiência inexistente na instância e Relation; tensão sem
 nenhum fragmento; insight sem tensão de origem. Essas linhas não consomem o
 teto de varredura, então dezenas de milhares delas à frente não escondem um
 fragmento válido (índices aditivos `idx_rumination_*_scope`, criados na
-inicialização). Linhas ocultas (sonho,
-escopo alheio) nunca contam para a página nem geram cursor, e o teto defensivo
-de varredura (20000 linhas por tipo) encerra a página **sem** `next_cursor`:
-nenhum cursor, `has_more` ou `truncated` nasce de item oculto, então o
-chamador não descobre que há linhas escondidas. Em `identity.read`, `truncated`
+inicialização). Linhas ocultas pela linhagem nunca contam para a página. O teto
+defensivo de varredura (20000 linhas candidatas por tipo, já sem as descartadas
+em SQL) só gera `next_cursor` de continuação quando ainda existe outra linha
+candidata abaixo da última examinada; o cursor é opaco, não traz contagem nem
+`has_more`/`truncated` de item oculto e permite alcançar conteúdo visível mais
+antigo em chamadas seguintes, sem revelar texto oculto. Em `identity.read`, `truncated`
 só vale quando uma linha **visível** não coube no `limit`. Ids persistidos fora
 de `1..2**63-1` (ou com mais de 19 dígitos) falham fechado por registro, sem
 `OverflowError`: só o registro inválido fica ausente. Escopo estrito

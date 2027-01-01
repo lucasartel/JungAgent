@@ -9,6 +9,7 @@ import json
 import pytest
 
 from engines import rumination_read
+from engines.circadian_interiority_bridge import ensure_schema
 from tests.i1_support import I1World, blob, items
 from tests.m2_transport_identity_support import _INSTANCE_A, _conversation
 from tests.test_conversation_compose import ComposeEngine
@@ -21,6 +22,7 @@ from tests.test_i1_retention_influence import _derived
 def world(tmp_path, monkeypatch):
     w = I1World(tmp_path, monkeypatch)
     w.adapter.conversation_engine = ComposeEngine()
+    ensure_schema(w.db)  # the assimilation ledger exists in every real database
     return w
 
 
@@ -134,7 +136,17 @@ def test_rows_that_pass_the_structural_filter_still_face_the_trace_and_the_ceili
     _flood(world, 150, conversation=foreign)  # exists, is alice's, but lives in another Relation
     monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 120)
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert out["next_cursor"] is None and "NOPROOF" not in blob(out)
+    assert "NOPROOF" not in blob(out)
+    assert out["kinds"]["fragments"]["state"] == "empty"
+    # The ceiling bounds one call; the continuation cursor (only while candidate rows
+    # remain) reaches the older valid row without ever naming a hidden one.
+    cursor, served, pages = out["next_cursor"], [], 0
+    while cursor and pages < 5:
+        out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5, "cursor": cursor})
+        assert "NOPROOF" not in blob(out)
+        served += [f["content"] for f in items(out, "fragments")]
+        cursor, pages = out["next_cursor"], pages + 1
+    assert served == ["VALID_FRAGMENT"] and cursor is None
     monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 20000)
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
     assert [f["content"] for f in items(out, "fragments")] == ["VALID_FRAGMENT"]

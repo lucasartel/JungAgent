@@ -127,10 +127,15 @@ def _elsewhere(world):
     return world._elsewhere_conv
 
 
+def _unproven_experience_fragment(world, text):
+    """Row that passes the SQL filter but is hidden by lineage tracing."""
+    return world.fragment(text, conversation=_elsewhere(world))
+
+
 def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypatch):
     alone = blob(world.read("rumination.query", {"kinds": ["fragments"]}))
     for n in range(12):
-        world.fragment(f"FOREIGN{n}", conversation=_elsewhere(world))
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     calls = 0
     real_classify = rumination_read._classify
 
@@ -140,7 +145,7 @@ def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypa
         return real_classify(*args, **kwargs)
 
     monkeypatch.setattr(rumination_read, "_classify", counting_classify)
-    # Test both MAX_SCAN_ROWS < BATCH_ROWS (reproduces the reported case) and multi-batch.
+    # Foreign-conversation fragments are excluded in SQL: zero trace cost, no cursor.
     for batch_rows, cap in ((50, 5), (4, 8)):
         monkeypatch.setattr(rumination_read, "BATCH_ROWS", batch_rows)
         monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", cap)
@@ -150,12 +155,12 @@ def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypa
         assert out["next_cursor"] is None
         assert out["kinds"]["fragments"] == {
             "state": "empty", "items": [], "correction_withheld": 0}
-        assert calls == cap
+        assert calls == 0
 
 
 def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
     for n in range(10):
-        world.fragment(f"FOREIGN{n}", conversation=_elsewhere(world))
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     visible = [world.fragment(f"VISIBLE{n}") for n in range(2)]
     calls = 0
     real_classify = rumination_read._classify
@@ -168,18 +173,32 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
     monkeypatch.setattr(rumination_read, "_classify", counting_classify)
     monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
     monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 6)
-    for limit in (2, 5):  # both full page and partial page stop without leaking hidden rows
+    for limit in (2, 5):
         calls = 0
         out = world.read("rumination.query", {"kinds": ["fragments"], "limit": limit})
         assert [f["id"] for f in items(out, "fragments")] == sorted(visible, reverse=True)
         assert out["next_cursor"] is None
-        assert calls == 6
+        assert calls == 2
 
 
 def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
     older = world.fragment("OLDER_VISIBLE")
     for n in range(5):
-        world.fragment(f"FOREIGN{n}", conversation=_elsewhere(world))
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+    monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
+
+    # Foreign-conversation rows never block older visible content or yield a cursor.
+    direct = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert [f["id"] for f in items(direct, "fragments")] == [older]
+    assert direct["next_cursor"] is None
+
+    # Candidate rows that pass SQL but are hidden by _classify still stay bounded
+    # per call, never reveal hidden text, and allow reaching older visible rows
+    # even across an empty intermediate continuation page (10 hidden, cap=5).
+    for n in range(10):
+        _unproven_experience_fragment(world, f"HIDDEN_EXP{n}")
+    newer = world.fragment("NEWER_VISIBLE")
     calls = 0
     real_classify = rumination_read._classify
 
@@ -189,46 +208,32 @@ def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
         return real_classify(*args, **kwargs)
 
     monkeypatch.setattr(rumination_read, "_classify", counting_classify)
-    monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
+    seen = []
+    cursor = None
+    pages = 0
+    while True:
+        calls = 0
+        args = {"kinds": ["fragments"], "limit": 1, **({"cursor": cursor} if cursor else {})}
+        out = world.read("rumination.query", args)
+        assert calls <= 5
+        assert "HIDDEN_EXP" not in blob(out) and "FOREIGN" not in blob(out)
+        seen.extend(f["id"] for f in items(out, "fragments"))
+        pages += 1
+        cursor = out["next_cursor"]
+        if cursor is None or pages > 6:
+            break
+    assert cursor is None
+    assert seen == [newer, older]
+    assert pages == 3
 
-    # At limit (5 hidden + 1 visible = 6): visible row is reached within budget, no cursor.
-    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 6)
-    at_limit = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert [f["id"] for f in items(at_limit, "fragments")] == [older]
-    assert at_limit["next_cursor"] is None
-    assert calls == 6
-
-    # Past limit (5 hidden >= cap 5): scan stops at cap without leaking a cursor.
-    calls = 0
-    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
-    past_limit = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert items(past_limit, "fragments") == []
-    assert past_limit["kinds"]["fragments"]["state"] == "empty"
-    assert past_limit["next_cursor"] is None
-    assert calls == 5
-
-    # Full page (limit=1) with visible content after hidden rows past the limit stops cleanly.
-    newer = world.fragment("NEWER_VISIBLE")
-    calls = 0
-    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
-    paged = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
-    assert [f["id"] for f in items(paged, "fragments")] == [newer]
-    assert paged["next_cursor"] is None
-    assert calls == 5
-
-    # Same layout with cap big enough to see the next visible row (1 + 5 + 1 = 7) paginates.
-    calls = 0
-    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 7)
-    first = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
-    assert [f["id"] for f in items(first, "fragments")] == [newer]
-    assert first["next_cursor"] is not None
-    assert calls == 7
-    calls = 0
-    second = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1,
-                                              "cursor": first["next_cursor"]})
-    assert [f["id"] for f in items(second, "fragments")] == [older]
-    assert second["next_cursor"] is None
-    assert calls == 6
+    # When the hidden block ends exactly at MAX_SCAN_ROWS with nothing below, no cursor.
+    world.db.conn.execute("DELETE FROM rumination_fragments WHERE id IN (?, ?)", (older, newer))
+    world.db.conn.commit()
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 10)
+    exact = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert items(exact, "fragments") == []
+    assert exact["kinds"]["fragments"]["state"] == "empty"
+    assert exact["next_cursor"] is None
 
 
 def test_signals_stay_outside_items_and_never_shrink_the_default_window(world):
