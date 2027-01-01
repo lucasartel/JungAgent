@@ -9,6 +9,7 @@ import pytest
 
 from core.db.erase import erase_relation, verify_relation_erase
 from core.db.phase_source_lineage import trace_phase_sources
+from engines import rumination_epistemics as epistemics
 from engines import rumination_experience_retention as retention
 from engines import rumination_tension_consolidation as consolidation
 from tests.m2_transport_identity_support import _INSTANCE_A, _conversation, _register
@@ -107,6 +108,58 @@ def test_the_same_tension_matures_in_one_row(world):
     processed = world.db.conn.execute(
         "SELECT processed FROM rumination_fragments WHERE id=?", (new_a[0],)).fetchone()[0]
     assert processed == 1
+
+
+def test_inverted_poles_preserve_orientation_and_epistemic_support(world):
+    first_a = [world.fragment("fala silencio", "conversation")]
+    first_b = [world.fragment("leitura amigos", "work_reading")]
+    (created,) = world.detect(first_a, first_b)
+
+    new_for_a = [world.fragment("nova fala silencio", "conversation")]
+    new_for_b = [world.fragment("nova leitura amigos", "work_reading")]
+    candidate = consolidation.Candidate(
+        "desejo_medo", "teme perder amigos", "quer silencio e recolhimento",
+        new_for_b, new_for_a)
+    decision = consolidation.plan(
+        world.engine, "alice", world.relation, candidate, new_for_b + new_for_a)
+    assert decision.action == "merge" and decision.swapped is True
+
+    (matured,) = world.detect(
+        new_for_b, new_for_a, "teme perder amigos", "quer silencio e recolhimento")
+
+    (row,) = world.tensions()
+    assert matured == created == row["id"]
+    assert row["pole_a_content"] == SOLITUDE and row["pole_b_content"] == BOND
+    assert json.loads(row["pole_a_fragment_ids"]) == first_a + new_for_a
+    assert json.loads(row["pole_b_fragment_ids"]) == first_b + new_for_b
+    basis = epistemics.synthesis_basis(world.db, row).splitlines()
+    assert basis[0] == "POLO A: apoiado em fala ou relato (fato ancorado apenas no que foi dito)."
+    assert basis[1] == "POLO B: apoiado em leitura externa: ideia do material, nao fato sobre a pessoa."
+
+
+def test_inverted_poles_match_on_shared_evidence_without_swapping_ids(world):
+    first_a = [world.fragment("fala silencio", "conversation")]
+    first_b = [world.fragment("leitura amigos", "work_reading")]
+    (created,) = world.detect(first_a, first_b)
+
+    extra_a = world.fragment("nova fala silencio", "conversation")
+    extra_b = world.fragment("nova leitura amigos", "work_reading")
+    inverted_a = "teme perder os amigos verdadeiros antigos queridos"
+    inverted_b = "quer silencio absoluto profundo interior"
+    score, negated = consolidation.compare_poles(inverted_a, inverted_b, SOLITUDE, BOND)
+    assert consolidation.SAME_POLES_SHARED_EVIDENCE <= score < consolidation.SAME_POLES
+    assert negated is False
+
+    (matured,) = world.detect(
+        [first_b[0], extra_b], [first_a[0], extra_a], inverted_a, inverted_b)
+
+    (row,) = world.tensions()
+    assert matured == created == row["id"]
+    assert json.loads(row["pole_a_fragment_ids"]) == first_a + [extra_a]
+    assert json.loads(row["pole_b_fragment_ids"]) == first_b + [extra_b]
+    basis = epistemics.synthesis_basis(world.db, row).splitlines()
+    assert basis[0].startswith("POLO A: apoiado em fala ou relato")
+    assert basis[1].startswith("POLO B: apoiado em leitura externa")
 
 
 def test_a_repetition_without_new_evidence_changes_nothing(world):

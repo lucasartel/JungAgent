@@ -70,14 +70,23 @@ def _jaccard(left: frozenset, right: frozenset) -> float:
     return len(left & right) / len(union) if union else 0.0
 
 
-def compare_poles(new_a: Any, new_b: Any, old_a: Any, old_b: Any) -> tuple:
-    """``(similarity, negated)`` of two pole pairs, in their best orientation."""
+def _compare_poles_with_orientation(new_a: Any, new_b: Any, old_a: Any, old_b: Any) -> tuple:
+    """``(similarity, negated, swapped)`` of two pole pairs in their best orientation."""
     first, second = _tokens(new_a), _tokens(new_b)
     options = []
-    for one, two in ((_tokens(old_a), _tokens(old_b)), (_tokens(old_b), _tokens(old_a))):
+    for swapped, (one, two) in (
+        (False, (_tokens(old_a), _tokens(old_b))),
+        (True, (_tokens(old_b), _tokens(old_a))),
+    ):
         score = min(_jaccard(first[0], one[0]), _jaccard(second[0], two[0]))
-        options.append((score, first[1] != one[1] or second[1] != two[1]))
-    return max(options, key=lambda item: (item[0], not item[1]))
+        options.append((score, first[1] != one[1] or second[1] != two[1], swapped))
+    return max(options, key=lambda item: (item[0], not item[1], not item[2]))
+
+
+def compare_poles(new_a: Any, new_b: Any, old_a: Any, old_b: Any) -> tuple:
+    """``(similarity, negated)`` of two pole pairs, in their best orientation."""
+    score, negated, _swapped = _compare_poles_with_orientation(new_a, new_b, old_a, old_b)
+    return score, negated
 
 
 @dataclass
@@ -98,6 +107,7 @@ class Decision:
     added: List[int] = field(default_factory=list)
     objections: List[int] = field(default_factory=list)
     reopen_kind: Optional[str] = None
+    swapped: bool = False
 
     @property
     def target_id(self) -> Optional[int]:
@@ -199,7 +209,7 @@ def plan(engine: Any, user_id: str, relation_id: Optional[str], candidate: Candi
     cited = set(_ids(candidate.ids_a)) | set(_ids(candidate.ids_b))
     matches = []
     for row in rows:
-        score, negated = compare_poles(
+        score, negated, swapped = _compare_poles_with_orientation(
             candidate.pole_a, candidate.pole_b, row.get("pole_a_content"), row.get("pole_b_content"))
         same_type = row.get("tension_type") == candidate.tension_type
         if "epistemic_reading" in (row.get("tension_type"), candidate.tension_type) and not same_type:
@@ -208,28 +218,30 @@ def plan(engine: Any, user_id: str, relation_id: Optional[str], candidate: Candi
         if ancestry is None:
             continue
         if score < SAME_POLES:
+            ids_a, ids_b = ((candidate.ids_b, candidate.ids_a) if swapped
+                            else (candidate.ids_a, candidate.ids_b))
             shares_both = all(
                 set(_ids(side)) & (parse_fragment_ids(row.get(name)) or set())
-                for side, name in ((candidate.ids_a, "pole_a_fragment_ids"),
-                                   (candidate.ids_b, "pole_b_fragment_ids")))
+                for side, name in ((ids_a, "pole_a_fragment_ids"),
+                                   (ids_b, "pole_b_fragment_ids")))
             if not (same_type and shares_both and score >= SAME_POLES_SHARED_EVIDENCE):
                 continue
-        matches.append((row, ancestry, negated))
+        matches.append((row, ancestry, negated, swapped))
     if not matches:
         return Decision("insert")
 
     known = _fragments(engine, user_id, relation_id,
-                       cited.union(*(ancestry for _row, ancestry, _neg in matches)))
+                       cited.union(*(ancestry for _row, ancestry, _neg, _swapped in matches)))
     dreaming = any(known.get(i, ("",))[0] == _DREAM for i in cited)
     batch = set(_ids(batch_ids))
     immutable = _behind_insights(engine, rows)
 
     eligible = []
-    for row, ancestry, negated in matches:
+    for row, ancestry, negated, swapped in matches:
         classes = {known[i][0] for i in ancestry if i in known}
         if _DREAM in classes and not dreaming:
             continue  # waking evidence is not buried inside a dream lineage
-        eligible.append((row, ancestry, negated, classes))
+        eligible.append((row, ancestry, negated, classes, swapped))
     if not eligible:
         return Decision("insert")
 
@@ -237,26 +249,26 @@ def plan(engine: Any, user_id: str, relation_id: Optional[str], candidate: Candi
     frozen = lambda row: int(row["id"]) in immutable or row.get("status") == "synthesized"
     if same:
         # Mutable and active first, then mutable archived, then synthesized; newest wins.
-        row, ancestry, _negated, classes = min(
+        row, ancestry, _negated, classes, swapped = min(
             same, key=lambda item: (frozen(item[0]), item[0].get("status") == "archived",
                                     -int(item[0]["id"])))
     else:
-        row, ancestry, _negated, classes = eligible[0]
+        row, ancestry, _negated, classes, swapped = eligible[0]
 
     fresh = sorted(i for i in (cited & batch) - ancestry if i in known)
     if same:
         fresh = [i for i in fresh
                  if known[i][0] == _EVIDENCE or known[i][0] in classes or _DREAM in classes]
     if not fresh:
-        return Decision("duplicate", row)
+        return Decision("duplicate", row, swapped=swapped)
     objections = [i for i in fresh if known[i][1] in OBJECTION_FRAGMENT_TYPES]
     reopen_kind = COUNTER_EVIDENCE if objections else NEW_EVIDENCE
     if not same:
-        return Decision("insert", row, fresh, objections or fresh, COUNTER_EVIDENCE)
+        return Decision("insert", row, fresh, objections or fresh, COUNTER_EVIDENCE, swapped=swapped)
     if frozen(row):
-        return Decision("insert", row, fresh, objections, reopen_kind)
+        return Decision("insert", row, fresh, objections, reopen_kind, swapped=swapped)
     return Decision("merge", row, fresh, objections,
-                    reopen_kind if row.get("status") == "archived" else None)
+                    reopen_kind if row.get("status") == "archived" else None, swapped=swapped)
 
 
 def _union(raw: Any, extra: Iterable[int]) -> str:
@@ -266,9 +278,11 @@ def _union(raw: Any, extra: Iterable[int]) -> str:
 def merge(cursor: Any, decision: Decision, candidate: Candidate) -> None:
     """Add the new evidence to the tension; its wording and history stay."""
     row, added = decision.target, set(decision.added)
+    ids_a, ids_b = ((candidate.ids_b, candidate.ids_a) if decision.swapped
+                    else (candidate.ids_a, candidate.ids_b))
     sets: Dict[str, Any] = {}
-    for name, cited in (("pole_a_fragment_ids", candidate.ids_a),
-                        ("pole_b_fragment_ids", candidate.ids_b)):
+    for name, cited in (("pole_a_fragment_ids", ids_a),
+                        ("pole_b_fragment_ids", ids_b)):
         sets[name] = _union(row.get(name), added & set(_ids(cited)))
     sets["evidence_count"] = int(row.get("evidence_count") or 0) + len(added)
     sets["last_evidence_at"] = datetime.now().isoformat()
