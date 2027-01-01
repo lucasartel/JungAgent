@@ -98,7 +98,8 @@ def _decode_cursor(cursor: Any, kinds: Tuple[str, ...], scope_tag: str) -> Dict[
             or data.get("v") != CURSOR_VERSION):
         raise ValueError("invalid_arguments")
     tag = data.get("s")
-    if not isinstance(tag, str) or not hmac.compare_digest(tag, scope_tag):
+    if (not isinstance(tag, str) or not tag.isascii()
+            or not hmac.compare_digest(tag, scope_tag)):
         raise ValueError("invalid_arguments")
     positions = data.get("p")
     if not isinstance(positions, dict) or set(positions) != set(kinds):

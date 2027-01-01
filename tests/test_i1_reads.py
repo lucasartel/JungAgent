@@ -183,6 +183,9 @@ def test_foreign_or_mismatched_cursors_are_refused(world):
     for payload in ({"v": 2, "s": own_scope, "p": {"fragments": 1}},
                     {"v": 1, "p": {"fragments": 1}},
                     {"v": 1, "s": "0" * len(own_scope), "p": {"fragments": 1}},
+                    {"v": 1, "s": "é" * len(own_scope), "p": {"fragments": 1}},
+                    {"v": 1, "s": "café", "p": {"fragments": 1}},
+                    {"v": 1, "s": own_scope[:-1] + "🚀", "p": {"fragments": 1}},
                     {"v": 1, "s": own_scope, "p": {"fragments": -1}},
                     {"v": 1, "s": own_scope, "p": {"fragments": MAX_ROW_ID + 1}},
                     {"v": 1, "s": own_scope, "p": {"fragments": 10 ** 30}},
@@ -192,6 +195,16 @@ def test_foreign_or_mismatched_cursors_are_refused(world):
                     {"v": 1, "s": own_scope, "p": {"fragments": 1}, "extra": 1}, [1]):
         with pytest.raises(ValueError, match="invalid_arguments"):
             world.read("rumination.query", {"kinds": ["fragments"], "cursor": forge(payload)})
+    # Non-ASCII scope tags must surface as invalid_arguments over tools/call, never TypeError.
+    for bad_tag in ("é" * len(own_scope), "café", own_scope[:-1] + "🚀"):
+        non_ascii_cursor = forge({"v": 1, "s": bad_tag, "p": {"fragments": 1}})
+        reply = world.adapter.handle({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "rumination.query",
+                       "arguments": {**world.claims, "kinds": ["fragments"],
+                                     "cursor": non_ascii_cursor}}})
+        assert reply["result"]["isError"] is True
+        assert reply["result"]["error"]["code"] == "invalid_arguments"
     # Upper SQLite signed 64-bit bound is accepted cleanly without OverflowError.
     edge = forge({"v": 1, "s": own_scope, "p": {"fragments": MAX_ROW_ID}})
     assert len(items(world.read("rumination.query", {"kinds": ["fragments"], "limit": 1, "cursor": edge}),
