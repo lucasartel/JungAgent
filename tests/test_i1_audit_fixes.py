@@ -127,15 +127,43 @@ def _elsewhere(world):
     return world._elsewhere_conv
 
 
-def _unproven_experience_fragment(world, text):
-    """Row that passes the SQL filter but is hidden by lineage tracing."""
-    return world.fragment(text, conversation=_elsewhere(world))
+def _unproven_experience_fragment(world, text, *, experience_id=999999):
+    """Experience fragment: nonexistent id is SQL-filtered; dream-backed id passes SQL."""
+    cur = world.db.conn.execute(
+        "INSERT INTO rumination_fragments (user_id,agent_instance,relation_id,fragment_type,"
+        "content,source_kind,source_table,source_id,source_conversation_id,emotional_weight) "
+        "VALUES ('alice',?,?,'thought',?,'experience','interiority_experiences',?,NULL,0.7)",
+        (_INSTANCE_A, world.relation, text, experience_id))
+    world.db.conn.commit()
+    return cur.lastrowid
+
+
+def _hidden_dream_backed_experience(world):
+    """Own-scope experience row whose source_refs point to a dream (hidden by _classify)."""
+    cur = world.db.conn.execute(
+        "INSERT INTO interiority_experiences (agent_instance,user_id,origin_relation_id,"
+        "origin_class,idempotency_key,content,source_refs_json,anchor_support_json,"
+        "lifecycle_state,pending_review,version,created_at,updated_at) "
+        "VALUES (?,'alice',?,'relation_private','dream-exp','DREAM_EXP','[\"dream#1\"]','{}',"
+        "'admitted',0,1,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z')",
+        (_INSTANCE_A, world.relation))
+    world.db.conn.commit()
+    return cur.lastrowid
+
+
+def _decode_cursor_positions(cursor):
+    raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+    return json.loads(raw.decode("utf-8"))["p"]
 
 
 def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypatch):
     alone = blob(world.read("rumination.query", {"kinds": ["fragments"]}))
     for n in range(12):
         world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+    for n in range(12):
+        world.fragment(f"ELSEWHERE{n}", conversation=_elsewhere(world))
+    for n in range(12):
+        _unproven_experience_fragment(world, f"MISSING_EXP{n}")
     calls = 0
     real_classify = rumination_read._classify
 
@@ -145,7 +173,8 @@ def test_hidden_rows_at_scan_limit_emit_no_cursor_and_bound_scan(world, monkeypa
         return real_classify(*args, **kwargs)
 
     monkeypatch.setattr(rumination_read, "_classify", counting_classify)
-    # Foreign-conversation fragments are excluded in SQL: zero trace cost, no cursor.
+    # Foreign-conversation, sibling-Relation, and missing-experience fragments are
+    # excluded in SQL: zero trace cost, no cursor, identical to an empty Relation.
     for batch_rows, cap in ((50, 5), (4, 8)):
         monkeypatch.setattr(rumination_read, "BATCH_ROWS", batch_rows)
         monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", cap)
@@ -181,50 +210,126 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
         assert calls == 2
 
 
-def test_visible_content_at_and_after_hidden_scan_limit_emits_no_cursor(world, monkeypatch):
-    older = world.fragment("OLDER_VISIBLE")
-    for n in range(5):
-        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
+def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
+    # Baseline with no hidden rows at all.
+    empty_baseline = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert empty_baseline["next_cursor"] is None
+    assert empty_baseline["kinds"]["fragments"]["state"] == "empty"
+
     monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
     monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
 
-    # Foreign-conversation rows never block older visible content or yield a cursor.
-    direct = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert [f["id"] for f in items(direct, "fragments")] == [older]
-    assert direct["next_cursor"] is None
-
-    # Candidate rows that pass SQL but are hidden by _classify still stay bounded
-    # per call, never reveal hidden text, and allow reaching older visible rows
-    # even across an empty intermediate continuation page (10 hidden, cap=5).
-    for n in range(10):
-        _unproven_experience_fragment(world, f"HIDDEN_EXP{n}")
+    # Natural keyset order: older < hidden block (> MAX_SCAN_ROWS) < newer.
+    older = world.fragment("OLDER_VISIBLE")
+    dream_exp = _hidden_dream_backed_experience(world)
+    hidden_ids = [_unproven_experience_fragment(world, f"HIDDEN_EXP{n}", experience_id=dream_exp)
+                  for n in range(12)]
+    for n in range(5):
+        world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     newer = world.fragment("NEWER_VISIBLE")
-    calls = 0
-    real_classify = rumination_read._classify
+    assert older < min(hidden_ids) < max(hidden_ids) < newer
 
-    def counting_classify(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return real_classify(*args, **kwargs)
+    locks = 0
+    real_lock = rumination_read.db_lock
 
-    monkeypatch.setattr(rumination_read, "_classify", counting_classify)
-    # Hidden rows past the ceiling end the page WITHOUT a cursor: a cursor may never
-    # point at, or be grown by, a hidden row (older visible content stays out of
-    # reach of this one call rather than leaking that hidden rows exist).
-    out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
-    assert calls <= 5
-    assert "HIDDEN_EXP" not in blob(out) and "FOREIGN" not in blob(out)
-    assert [f["id"] for f in items(out, "fragments")] == [newer]
-    assert out["next_cursor"] is None
+    def counting_lock(db):
+        nonlocal locks
+        locks += 1
+        return real_lock(db)
 
-    # When the hidden block ends exactly at MAX_SCAN_ROWS with nothing below, no cursor.
-    world.db.conn.execute("DELETE FROM rumination_fragments WHERE id IN (?, ?)", (older, newer))
+    monkeypatch.setattr(rumination_read, "db_lock", counting_lock)
+
+    # Newer visible + hidden block (> MAX_SCAN_ROWS) + older visible.
+    p1_hidden = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
+    assert [f["id"] for f in items(p1_hidden, "fragments")] == [newer]
+    assert p1_hidden["next_cursor"] is not None
+    cursor_pos = _decode_cursor_positions(p1_hidden["next_cursor"])["fragments"]
+    assert cursor_pos == newer and cursor_pos not in hidden_ids
+    assert locks >= 5  # db_lock acquired per bounded batch (released between batches)
+    p2_hidden = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1,
+                                                "cursor": p1_hidden["next_cursor"]})
+    assert [f["id"] for f in items(p2_hidden, "fragments")] == [older]
+    assert p2_hidden["next_cursor"] is None
+    full_hidden = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert "HIDDEN_EXP" not in blob(full_hidden) and "FOREIGN" not in blob(full_hidden)
+
+    # Only the older visible row behind the hidden block: still reachable, no cursor.
+    world.db.conn.execute("DELETE FROM rumination_fragments WHERE id=?", (newer,))
     world.db.conn.commit()
-    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 10)
-    exact = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
-    assert items(exact, "fragments") == []
-    assert exact["kinds"]["fragments"]["state"] == "empty"
-    assert exact["next_cursor"] is None
+    older_with_hidden = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert [f["id"] for f in items(older_with_hidden, "fragments")] == [older]
+    assert older_with_hidden["next_cursor"] is None
+
+    # Only SQL-passing hidden rows (> MAX_SCAN_ROWS): empty page, NO cursor,
+    # identical to the empty baseline.
+    world.db.conn.execute("DELETE FROM rumination_fragments WHERE id=?", (older,))
+    world.db.conn.commit()
+    hidden_only = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert blob(hidden_only) == blob(empty_baseline)
+    assert hidden_only["next_cursor"] is None
+    assert "HIDDEN_EXP" not in blob(hidden_only) and "FOREIGN" not in blob(hidden_only)
+
+    # Recreate only the visible rows with the same ids (no hidden rows) and compare.
+    world.db.conn.execute("DELETE FROM rumination_fragments")
+    world.db.conn.execute(
+        "INSERT INTO rumination_fragments (id,user_id,agent_instance,relation_id,fragment_type,"
+        "content,source_kind,source_conversation_id,emotional_weight) "
+        "VALUES (?,'alice',?,?,'thought','OLDER_VISIBLE','conversation',?,0.7)",
+        (older, _INSTANCE_A, world.relation, world.conversation))
+    world.db.conn.commit()
+    assert blob(older_with_hidden) == blob(
+        world.read("rumination.query", {"kinds": ["fragments"], "limit": 5}))
+    world.db.conn.execute(
+        "INSERT INTO rumination_fragments (id,user_id,agent_instance,relation_id,fragment_type,"
+        "content,source_kind,source_conversation_id,emotional_weight) "
+        "VALUES (?,'alice',?,?,'thought','NEWER_VISIBLE','conversation',?,0.7)",
+        (newer, _INSTANCE_A, world.relation, world.conversation))
+    world.db.conn.commit()
+    p1_clean = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
+    p2_clean = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1,
+                                               "cursor": p1_clean["next_cursor"]})
+    full_clean = world.read("rumination.query", {"kinds": ["fragments"], "limit": 5})
+    assert blob(p1_hidden) == blob(p1_clean)
+    assert blob(p2_hidden) == blob(p2_clean)
+    assert blob(full_hidden) == blob(full_clean)
+
+
+def test_hidden_tensions_and_insights_past_scan_limit_match_clean_pages(world, monkeypatch):
+    monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
+    monkeypatch.setattr(rumination_read, "MAX_SCAN_ROWS", 5)
+
+    clean_empty = world.read("rumination.query", {"kinds": ["tensions", "insights"], "limit": 5})
+    assert clean_empty["next_cursor"] is None
+
+    # Visible older chain created first so it sits strictly behind the hidden block.
+    vf = world.fragment("VIS_F")
+    vt = world.tension([vf], "VIS_T")
+    vi = world.insight(vt, "VIS_I")
+    clean_older = world.read("rumination.query", {"kinds": ["tensions", "insights"], "limit": 5})
+    assert [t["id"] for t in items(clean_older, "tensions")] == [vt]
+    assert [i["id"] for i in items(clean_older, "insights")] == [vi]
+    assert clean_older["next_cursor"] is None
+
+    dream = world.fragment("DREAM_ROOT", kind="dream", conversation=0)
+    hidden_tensions = [world.tension([dream], f"HT{n}") for n in range(10)]
+    hidden_insights = [world.insight(t, f"HI{n}") for n, t in enumerate(hidden_tensions)]
+    assert vt < min(hidden_tensions) and vi < min(hidden_insights)
+
+    with_hidden_older = world.read(
+        "rumination.query", {"kinds": ["tensions", "insights"], "limit": 5})
+    assert blob(with_hidden_older) == blob(clean_older)
+    assert with_hidden_older["next_cursor"] is None
+    assert "HT" not in blob(with_hidden_older) and "HI" not in blob(with_hidden_older)
+
+    # Remove the visible rows so only hidden rows (> MAX_SCAN_ROWS) remain.
+    world.db.conn.execute("DELETE FROM rumination_insights WHERE id=?", (vi,))
+    world.db.conn.execute("DELETE FROM rumination_tensions WHERE id=?", (vt,))
+    world.db.conn.commit()
+    with_hidden_empty = world.read(
+        "rumination.query", {"kinds": ["tensions", "insights"], "limit": 5})
+    assert blob(with_hidden_empty) == blob(clean_empty)
+    assert with_hidden_empty["next_cursor"] is None
+    assert hidden_insights and hidden_tensions
 
 
 def test_signals_stay_outside_items_and_never_shrink_the_default_window(world):

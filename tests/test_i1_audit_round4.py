@@ -75,7 +75,6 @@ def test_a_cursor_names_only_the_last_visible_item_never_a_hidden_row(world, mon
 
 
 def test_a_page_of_hidden_rows_only_never_carries_a_cursor(world, monkeypatch):
-    world.fragment("OLDEST_VISIBLE")
     elsewhere = _elsewhere(world)
     for n in range(12):
         world.fragment(f"HIDDEN{n}", conversation=elsewhere)
@@ -83,6 +82,11 @@ def test_a_page_of_hidden_rows_only_never_carries_a_cursor(world, monkeypatch):
     monkeypatch.setattr(rumination_read, "BATCH_ROWS", 3)
     out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 2})
     assert out["kinds"]["fragments"]["state"] == "empty" and out["next_cursor"] is None
+    assert "HIDDEN" not in blob(out)
+    world.fragment("VISIBLE_NOW")  # the same Relation, once something visible exists
+    out = world.read("rumination.query", {"kinds": ["fragments"], "limit": 2})
+    assert [f["content"] for f in items(out, "fragments")] == ["VISIBLE_NOW"]
+    assert out["next_cursor"] is None
 
 
 # -- block 2: complete inputs and unbounded-enough search --------------------------------

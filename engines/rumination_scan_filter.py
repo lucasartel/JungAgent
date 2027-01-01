@@ -44,21 +44,44 @@ def _fragment_origin(conn: sqlite3.Connection, columns: Set[str],
     """Origin must exist for this caller: a conversation of the participant, or an experience."""
     branches: List[str] = []
     params: List[Any] = []
-    if _columns(conn, "conversations") >= {"id", "user_id"}:
+    conversations = _columns(conn, "conversations")
+    if conversations >= {"id", "user_id"}:
+        conv_extra = ""
+        conv_params: List[Any] = [str(scope["participant_user_id"])]
+        if {"agent_instance", "relation_id"} <= conversations:
+            conv_extra += " AND c.agent_instance = ? AND c.relation_id = ?"
+            conv_params.extend([scope["agent_instance"], scope["relation_id"]])
+        if "origin_quarantined" in conversations:
+            conv_extra += " AND COALESCE(c.origin_quarantined, 0) = 0"
         branches.append(
             "(source_kind = 'conversation' AND source_conversation_id IS NOT NULL AND EXISTS ("
             "SELECT 1 FROM conversations c WHERE c.id = rumination_fragments.source_conversation_id "
-            "AND (c.user_id IS NULL OR CAST(c.user_id AS TEXT) = ?)))")
-        params.append(str(scope["participant_user_id"]))
+            f"AND (c.user_id IS NULL OR CAST(c.user_id AS TEXT) = ?){conv_extra}))")
+        params.extend(conv_params)
     experiences = _columns(conn, "interiority_experiences")
     if {"source_table", "source_id"} <= columns \
             and {"id", "agent_instance", "origin_relation_id"} <= experiences:
+        exp_checks = [
+            "EXISTS (SELECT 1 FROM interiority_experiences e "
+            "WHERE e.id = CAST(rumination_fragments.source_id AS INTEGER) "
+            "AND e.agent_instance = ? AND e.origin_relation_id = ?)"
+        ]
+        exp_params: List[Any] = [scope["agent_instance"], scope["relation_id"]]
+        impacts = _columns(conn, "derived_correction_impacts")
+        if {"agent_instance", "record_kind", "record_id", "state"} <= impacts:
+            # Keep rows whose source_id has a blocking correction so
+            # own-Relation correction_withheld counts never change.
+            exp_checks.append(
+                "EXISTS (SELECT 1 FROM derived_correction_impacts d "
+                "WHERE d.agent_instance = ? AND d.record_kind = 'experience' "
+                "AND d.record_id = rumination_fragments.source_id "
+                "AND d.state IN ('pending', 'retracted'))"
+            )
+            exp_params.append(scope["agent_instance"])
         branches.append(
             "(source_kind = 'experience' AND source_table = 'interiority_experiences' "
-            "AND source_id IS NOT NULL AND EXISTS (SELECT 1 FROM interiority_experiences e "
-            "WHERE e.id = CAST(rumination_fragments.source_id AS INTEGER) "
-            "AND e.agent_instance = ? AND e.origin_relation_id = ?))")
-        params.extend([scope["agent_instance"], scope["relation_id"]])
+            f"AND source_id IS NOT NULL AND ({' OR '.join(exp_checks)}))")
+        params.extend(exp_params)
     if not branches:
         return " AND 0", []  # no way to prove any origin: nothing can be served
     return " AND (" + " OR ".join(branches) + ")", params
@@ -85,4 +108,13 @@ def structural_clause(conn: sqlite3.Connection, kind: str,
         sql += f" AND NOT ({empty})"
     elif "source_tension_id" in columns:
         sql += " AND source_tension_id IS NOT NULL"
+        tensions = _columns(conn, "rumination_tensions")
+        if {"id", "agent_instance", "relation_id"} <= tensions:
+            sql += (
+                " AND NOT EXISTS (SELECT 1 FROM rumination_tensions t "
+                "WHERE t.id = rumination_insights.source_tension_id "
+                "AND (t.agent_instance IS NULL OR t.relation_id IS NULL "
+                "OR t.agent_instance != ? OR t.relation_id != ?))"
+            )
+            params.extend([scope["agent_instance"], scope["relation_id"]])
     return sql, params
