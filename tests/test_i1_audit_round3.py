@@ -81,16 +81,6 @@ def test_a_hidden_newer_meta_never_masks_an_older_valid_one(world):
     assert "HIDDEN_FORM" not in blob(world.read("identity.read"))
 
 
-def test_the_search_for_an_older_meta_is_bounded(world, monkeypatch):
-    from engines import identity_read
-    monkeypatch.setattr(identity_read, "META_CANDIDATES", 25)
-    monkeypatch.setattr(identity_read, "META_BATCH", 10)
-    _meta(world, _clean_lineage(world), cycle="cyc-old", form="TOO_OLD")
-    for n in range(identity_read.META_CANDIDATES):
-        _meta(world, {}, cycle=f"cyc-h{n}", form=f"HIDDEN{n}")
-    assert _meta_state(world) == ABSENT  # never an unbounded walk back in time
-
-
 def test_a_held_newest_meta_falls_back_to_an_older_clean_one_else_is_withheld(world):
     eid, _, _, insight = _derived(world)
     held = {"rumination_derivative_refs": [f"rumination_insight#{insight}"]}

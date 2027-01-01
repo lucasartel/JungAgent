@@ -317,18 +317,20 @@ def _page(db: Any, kind: str, scope: Dict[str, str], size: int, position: Option
             "_position": resume}
 
 
-def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
-                     participant_user_id: str, kinds: Optional[List[str]] = None,
-                     limit: Optional[int] = None, cursor: Optional[str] = None,
-                     ) -> Dict[str, Any]:
-    tag = scope_tag(agent_instance, relation_id, participant_user_id)
-    chosen, size, positions = validate_arguments(kinds, limit, cursor, tag)
-    scope = {"agent_instance": agent_instance, "relation_id": relation_id,
-             "participant_user_id": participant_user_id}
+MAX_ATTEMPTS = 3
+
+
+class RuminationReadContended(RuntimeError):
+    """The history kept changing during the read; nothing was served (retry later)."""
+
+
+def _build(db: Any, scope: Dict[str, str], chosen: Tuple[str, ...], size: int,
+           positions: Dict[str, int], tag: str) -> Tuple[Dict[str, Any], bool]:
+    """One lock-per-batch pass over the chosen kinds: ``(response, erased)``."""
     result: Dict[str, Any] = {}
     next_positions: Dict[str, int] = {}
     with db_lock(db):
-        erased = relation_erased(db, relation_id)
+        erased = relation_erased(db, scope["relation_id"])
     for kind in chosen:
         if erased:
             result[kind] = {"state": "empty", "items": [], "correction_withheld": 0}
@@ -343,4 +345,51 @@ def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
         "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
         "limit_per_kind": size, "kinds": result,
         "next_cursor": _encode_cursor(next_positions, tag) if more else None,
-    }
+    }, erased
+
+
+def _still_current(db: Any, scope: Dict[str, str], response: Dict[str, Any], erased: bool,
+                   confirm: Optional[Callable[[], Any]]) -> bool:
+    """True when every served item is still served exactly as read (lock held)."""
+    if confirm is not None:
+        confirm()
+    if relation_erased(db, scope["relation_id"]) != erased:
+        return False
+    for kind, page in response["kinds"].items():
+        if not page["items"]:
+            continue
+        held = withheld(db, scope["agent_instance"], kind)
+        for item in page["items"]:
+            row = db.conn.execute(
+                f"SELECT * FROM {_TABLE[kind]} WHERE id=? AND agent_instance=? AND relation_id=?",
+                (item["id"], scope["agent_instance"], scope["relation_id"])).fetchone()
+            if (row is None or _classify(db, kind, row, held, scope) != "serve"
+                    or _item(kind, row) != item):
+                return False
+    return True
+
+
+def rumination_query(db: Any, *, agent_instance: str, relation_id: str,
+                     participant_user_id: str, kinds: Optional[List[str]] = None,
+                     limit: Optional[int] = None, cursor: Optional[str] = None,
+                     confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """Scan in short lock sections, then prove the answer is still current.
+
+    The lock is taken one batch at a time (never across the whole walk). A
+    correction, retraction or erase landing between batches would otherwise let
+    an already-withdrawn item slip into the response, so one final locked
+    section runs ``confirm`` (the caller's admission check) and judges every
+    served item again. If anything changed the read restarts, a bounded number
+    of times, then fails closed with ``RuminationReadContended``: never a stale
+    answer and never one long locked sweep.
+    """
+    tag = scope_tag(agent_instance, relation_id, participant_user_id)
+    chosen, size, positions = validate_arguments(kinds, limit, cursor, tag)
+    scope = {"agent_instance": agent_instance, "relation_id": relation_id,
+             "participant_user_id": participant_user_id}
+    for _ in range(MAX_ATTEMPTS):
+        response, erased = _build(db, scope, chosen, size, positions, tag)
+        with db_lock(db):
+            if _still_current(db, scope, response, erased, confirm):
+                return response
+    raise RuminationReadContended("rumination_read_contended")

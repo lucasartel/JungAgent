@@ -70,10 +70,42 @@ def _ref_parts(ref: Any, prefixes: Set[str]) -> Optional[Tuple[str, int]]:
     return (prefix, number) if prefix in prefixes and number is not None else None
 
 
+def _declared(value: Any) -> bool:
+    """True for a positive number, a true flag or a non-empty value (unreadable counts)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return value is not None and bool(value)
+
+
+def _dream_declared(value: Any, in_loop: bool = False, depth: int = 0) -> bool:
+    """A dream the reading declares as an input, however it is spelled.
+
+    Any key naming a dream (``dream_count``, ``has_dream``, ``dream``,
+    ``dreams``) with a positive/true/non-empty value counts, and so does any
+    dream phase inside ``loop_results``. It is judged first and whatever the
+    reading claims about the completeness of its lineage.
+    """
+    if depth > 6:
+        return True  # nested deeper than any producer writes: cannot be vouched for
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = str(key).lower()
+            if "dream" in name and (in_loop or _declared(item)):
+                return True
+            if _dream_declared(item, in_loop or name.startswith("loop_result"), depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_dream_declared(item, in_loop, depth + 1) for item in value)
+    return bool(in_loop and isinstance(value, str) and "dream" in value.lower())
+
+
 def _dream_in(summary: Dict[str, Any], raw: str) -> bool:
     lineage = summary.get("source_lineage")
     untracked = lineage.get("untracked_inputs") if isinstance(lineage, dict) else None
-    return bool(_DREAM.search(raw) or summary.get("has_dream") not in (None, 0, False)
+    return bool(_DREAM.search(raw) or _dream_declared(summary)
                 or (isinstance(untracked, list) and "dream" in untracked))
 
 

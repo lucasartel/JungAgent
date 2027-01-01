@@ -207,7 +207,9 @@ def test_visible_rows_before_hidden_limit_emit_no_cursor(world, monkeypatch):
         out = world.read("rumination.query", {"kinds": ["fragments"], "limit": limit})
         assert [f["id"] for f in items(out, "fragments")] == sorted(visible, reverse=True)
         assert out["next_cursor"] is None
-        assert calls == 2
+        # Two rows judged by the scan (hidden rows are skipped in SQL), then each
+        # served row once more in the final guarded section.
+        assert calls == 2 + len(visible)
 
 
 def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
@@ -228,6 +230,13 @@ def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
         world.fragment(f"FOREIGN{n}", conversation=world.conv_carol)
     newer = world.fragment("NEWER_VISIBLE")
     assert older < min(hidden_ids) < max(hidden_ids) < newer
+    # Fixed timestamps: the rows recreated below must compare equal to these, so
+    # nothing here may depend on the clock (a second boundary used to flake it).
+    for number, stamp in ((older, "2026-12-30 10:00:00"), (newer, "2026-12-31 10:00:00")):
+        world.db.conn.execute("UPDATE rumination_fragments SET created_at=? WHERE id=?",
+                              (stamp, number))
+    world.db.conn.commit()
+    stamps = {older: "2026-12-30 10:00:00", newer: "2026-12-31 10:00:00"}
 
     locks = 0
     real_lock = rumination_read.db_lock
@@ -273,17 +282,17 @@ def test_visible_content_at_and_after_hidden_scan_limit(world, monkeypatch):
     world.db.conn.execute("DELETE FROM rumination_fragments")
     world.db.conn.execute(
         "INSERT INTO rumination_fragments (id,user_id,agent_instance,relation_id,fragment_type,"
-        "content,source_kind,source_conversation_id,emotional_weight) "
-        "VALUES (?,'alice',?,?,'thought','OLDER_VISIBLE','conversation',?,0.7)",
-        (older, _INSTANCE_A, world.relation, world.conversation))
+        "content,source_kind,source_conversation_id,emotional_weight,created_at) "
+        "VALUES (?,'alice',?,?,'thought','OLDER_VISIBLE','conversation',?,0.7,?)",
+        (older, _INSTANCE_A, world.relation, world.conversation, stamps[older]))
     world.db.conn.commit()
     assert blob(older_with_hidden) == blob(
         world.read("rumination.query", {"kinds": ["fragments"], "limit": 5}))
     world.db.conn.execute(
         "INSERT INTO rumination_fragments (id,user_id,agent_instance,relation_id,fragment_type,"
-        "content,source_kind,source_conversation_id,emotional_weight) "
-        "VALUES (?,'alice',?,?,'thought','NEWER_VISIBLE','conversation',?,0.7)",
-        (newer, _INSTANCE_A, world.relation, world.conversation))
+        "content,source_kind,source_conversation_id,emotional_weight,created_at) "
+        "VALUES (?,'alice',?,?,'thought','NEWER_VISIBLE','conversation',?,0.7,?)",
+        (newer, _INSTANCE_A, world.relation, world.conversation, stamps[newer]))
     world.db.conn.commit()
     p1_clean = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1})
     p2_clean = world.read("rumination.query", {"kinds": ["fragments"], "limit": 1,

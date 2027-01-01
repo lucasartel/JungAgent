@@ -48,7 +48,7 @@ COMPOSE_TIMEOUT_SECONDS = 28.0
 READ_ONLY_TOOLS = frozenset({"cycle.status", "cycle.retrieve", "will.state",
                              "identity.read", "rumination.query"})
 # Reads that walk a long history and take the database lock page by page themselves.
-PAGED_READ_TOOLS = frozenset({"cycle.retrieve"})
+PAGED_READ_TOOLS = frozenset({"cycle.retrieve", "identity.read", "rumination.query"})
 logger = logging.getLogger(__name__)
 
 
@@ -560,21 +560,25 @@ class InteriorityMCPAdapter:
                           participant_user_id=participant_user_id, limit=limit)
 
     def _identity_read(self, *, agent_instance: str, relation_id: str,
-                       participant_user_id: str, limit: Optional[int] = None) -> Dict[str, Any]:
+                       participant_user_id: str, limit: Optional[int] = None,
+                       confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
         from engines.identity_read import identity_read
         return identity_read(self.db, agent_instance=agent_instance,
                              relation_id=relation_id,
-                             participant_user_id=participant_user_id, limit=limit)
+                             participant_user_id=participant_user_id, limit=limit,
+                             confirm=confirm)
 
     def _rumination_query(self, *, agent_instance: str, relation_id: str,
                           participant_user_id: str, kinds: Optional[list] = None,
                           limit: Optional[int] = None,
-                          cursor: Optional[str] = None) -> Dict[str, Any]:
+                          cursor: Optional[str] = None,
+                          confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
         from engines.rumination_read import rumination_query
         return rumination_query(self.db, agent_instance=agent_instance,
                                 relation_id=relation_id,
                                 participant_user_id=participant_user_id,
-                                kinds=kinds, limit=limit, cursor=cursor)
+                                kinds=kinds, limit=limit, cursor=cursor,
+                                confirm=confirm)
 
     @staticmethod
     def _refusal_code(result: Any) -> Optional[str]:

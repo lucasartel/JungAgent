@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.db.cognitive_provenance import SOURCE_REF_RE, normalize_source_refs
 from core.db.db_lock import db_lock
@@ -199,41 +199,46 @@ def _section(db: Any, section: str, scope: Scope, limit: int) -> Dict[str, Any]:
             "truncated": truncated}
 
 
-META_BATCH = 20          # readings fetched per query
-META_CANDIDATES = 400    # readings looked at per call: a broad but bounded ceiling
+META_BATCH = 20  # readings fetched (and judged) per locked batch
+MAX_ATTEMPTS = 3
+
+
+class IdentityReadContended(RuntimeError):
+    """The history kept changing during the read; nothing was served (retry later)."""
 
 
 def _meta_section(db: Any, scope: Scope) -> Dict[str, Any]:
     """Newest meta reading of the Relation whose own lineage is proven.
 
     A newer reading that is hidden, invalid, dream-built or unproven never masks
-    an older valid one: readings are walked newest first, in batches, up to
-    ``META_CANDIDATES``, and the first that passes lineage and retention is
-    served. Only when none passes is anything said, and then only a real
-    own-Relation correction hold is reported (``withheld``); everything else is
-    ``absent`` and never ``truncated``, so a hidden reading's existence is never
-    an oracle.
+    an older valid one, however many of them there are: readings are walked
+    newest first by keyset, in short batches with ``db_lock`` released between
+    them (no ceiling on hidden readings), and the first that passes lineage and
+    retention is served. Only when none passes is anything said, and then only a
+    real own-Relation correction hold is reported (``withheld``); everything else
+    is ``absent`` and never ``truncated``, so a hidden reading's existence is
+    never an oracle. The caller re-validates the chosen reading under the lock.
     """
-    columns = {row[1] for row in db.conn.execute("PRAGMA table_info(agent_meta_consciousness)")}
+    with db_lock(db):
+        columns = {row[1] for row in db.conn.execute(
+            "PRAGMA table_info(agent_meta_consciousness)")}
     if not {"agent_instance", "relation_id", "user_id", "cycle_id"} <= columns:
         return {"state": "absent"}
     held = False
-    last, scanned = None, 0
-    while scanned < META_CANDIDATES:
-        rows = db.conn.execute(
-            "SELECT * FROM agent_meta_consciousness WHERE agent_instance=? AND relation_id=? "
-            "AND user_id=? AND id < ? ORDER BY id DESC LIMIT ?",
-            (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
-             last if last is not None else MAX_ROW_ID,
-             min(META_BATCH, META_CANDIDATES - scanned)),
-        ).fetchall()
-        for row in rows:
-            scanned += 1
-            last = int(row["id"])
-            verdict = _meta_candidate(db, scope, row)
-            if isinstance(verdict, dict):
-                return verdict
-            held = held or verdict == HELD
+    last = MAX_ROW_ID
+    while True:
+        with db_lock(db):
+            rows = db.conn.execute(
+                "SELECT * FROM agent_meta_consciousness WHERE agent_instance=? AND relation_id=? "
+                "AND user_id=? AND id < ? ORDER BY id DESC LIMIT ?",
+                (scope["agent_instance"], scope["relation_id"], scope["participant_user_id"],
+                 last, META_BATCH)).fetchall()
+            for row in rows:
+                last = int(row["id"])
+                verdict = _meta_candidate(db, scope, row)
+                if isinstance(verdict, dict):
+                    return verdict
+                held = held or verdict == HELD
         if len(rows) < META_BATCH:
             break
     return {"state": "withheld", "reason_code": "correction_withheld"} if held \
@@ -295,19 +300,72 @@ def _identity_phase(db: Any, scope: Scope, cycle_id: str, row_sql: str):
     return refs, data
 
 
+def _empty_sections() -> Dict[str, Any]:
+    result = {name: {"state": "empty", "items": [], "correction_withheld": 0,
+                     "truncated": False} for name in _SECTIONS}
+    result["meta_reading"] = {"state": "absent"}
+    return result
+
+
+def _current(db: Any, scope: Scope, result: Dict[str, Any], erased: bool,
+             confirm: Optional[Callable[[], Any]]) -> bool:
+    """True when every served item is still served exactly as it was read (lock held)."""
+    if confirm is not None:
+        confirm()
+    if relation_erased(db, scope["relation_id"]) != erased:
+        return False
+    for name, (table, _where, _order, _prefix) in _SECTIONS.items():
+        for item in result[name].get("items", []):
+            row = db.conn.execute(
+                f"SELECT * FROM {table} WHERE id=? AND agent_instance=? "
+                "AND origin_relation_id=? AND origin_participant_user_id=?",
+                (item["id"], scope["agent_instance"], scope["relation_id"],
+                 scope["participant_user_id"])).fetchone()
+            if row is None:
+                return False
+            verdict, refs = _verdict(db, name, row, scope)
+            if verdict != "serve" or _item(name, row, refs) != item:
+                return False
+    meta = result["meta_reading"]
+    if meta.get("state") == "available":
+        row = db.conn.execute(
+            "SELECT * FROM agent_meta_consciousness WHERE id=? AND agent_instance=? "
+            "AND relation_id=? AND user_id=?",
+            (meta["item"]["id"], scope["agent_instance"], scope["relation_id"],
+             scope["participant_user_id"])).fetchone()
+        if row is None or _meta_candidate(db, scope, row) != meta:
+            return False
+    return True
+
+
 def identity_read(db: Any, *, agent_instance: str, relation_id: str,
-                  participant_user_id: str, limit: Optional[int] = None) -> Dict[str, Any]:
+                  participant_user_id: str, limit: Optional[int] = None,
+                  confirm: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """Read in short locked sections, then prove the answer is still current.
+
+    Each section and each batch of meta readings takes ``db_lock`` on its own.
+    In one final locked section ``confirm`` (the caller's admission check) runs
+    and every served item is judged again; if anything changed meanwhile (a
+    retraction, a correction, an erase) the read restarts, a bounded number of
+    times, then fails closed with ``IdentityReadContended``.
+    """
     size = validate_limit(limit)
     scope = {"agent_instance": agent_instance, "relation_id": relation_id,
              "participant_user_id": participant_user_id}
-    with db_lock(db):
-        if relation_erased(db, relation_id):
-            result = {name: {"state": "empty", "items": [], "correction_withheld": 0,
-                             "truncated": False} for name in _SECTIONS}
-            result["meta_reading"] = {"state": "absent"}
+    for _ in range(MAX_ATTEMPTS):
+        with db_lock(db):
+            erased = relation_erased(db, relation_id)
+        if erased:
+            result = _empty_sections()
         else:
-            result = {name: _section(db, name, scope, size) for name in _SECTIONS}
+            result = {}
+            for name in _SECTIONS:
+                with db_lock(db):
+                    result[name] = _section(db, name, scope, size)
             result["meta_reading"] = _meta_section(db, scope)
-    return {"read_only": True, "authorizes_action": False, "is_instruction": False,
-            "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
-            "limit_per_section": size, **result}
+        with db_lock(db):
+            if _current(db, scope, result, erased, confirm):
+                return {"read_only": True, "authorizes_action": False, "is_instruction": False,
+                        "label": LABEL, "epistemic_status": EPISTEMIC_STATUS,
+                        "limit_per_section": size, **result}
+    raise IdentityReadContended("identity_read_contended")

@@ -371,8 +371,15 @@ derivadas lidas registram todos os insights; `has_will` exige a dependência do
 estado de vontade. Só com linhagem limpa o texto sai, e ainda exige a fase
 `identity` do mesmo ciclo `available` em `cycle.status`. Se a leitura mais
 recente é oculta, inválida, de sonho ou sem prova, ela não esconde uma anterior
-válida: as leituras são percorridas da mais nova para a mais antiga, em lotes,
-até um teto amplo (`META_CANDIDATES`=400), e serve a primeira que passa na linhagem e na retenção, sem qualquer sinal da oculta. `withheld`
+válida: as leituras são percorridas da mais nova para a mais antiga, por chave
+(`id`), em lotes curtos com o banco liberado entre eles e **sem teto** de leituras
+ocultas (centenas à frente não escondem a válida); serve a primeira que passa na
+linhagem e na retenção, sem qualquer sinal da oculta, e a escolhida é revalidada
+sob trava antes de sair. Sonho declarado é recusado **antes** de qualquer
+alegação de completude: `dream_count`/`dreams_count` positivo, `has_dream`
+verdadeiro, bloco `dream`/`dreams` não vazio ou fase de sonho em `loop_results`
+tornam a leitura `absent` mesmo com `source_lineage` completa citando só uma
+conversa. `withheld`
 (`correction_withheld`) só aparece quando a linhagem é comprovável e existe
 correção `pending`/`retracted` real da própria Relation; correção de outra
 Relation nunca retém esta leitura. Sonho só entra no I2.

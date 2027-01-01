@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from engines import identity_read, rumination_read
+from engines import rumination_read
 from engines.circadian_interiority_bridge import ensure_schema
 from tests.i1_support import I1World, blob, items
 from tests.m2_transport_identity_support import _INSTANCE_A, _conversation
@@ -135,15 +135,3 @@ def test_more_than_ten_hidden_newer_readings_never_hide_the_valid_older_one(worl
     meta = out["meta_reading"]
     assert meta["state"] == "available" and meta["item"]["ref"] == f"meta#{older}"
     assert "HIDDEN" not in blob(out) and "truncated" not in meta
-
-
-def test_the_meta_search_has_a_broad_but_finite_ceiling(world, monkeypatch):
-    _meta(world, {"source_lineage": {
-        "version": 1, "source_refs": [f"conversation#{world.conversation}"],
-        "source_refs_complete": 1, "untracked_inputs": []}}, cycle="cyc-ok")
-    for n in range(12):
-        _meta(world, {"has_dream": 1}, cycle=f"cyc-h{n}")
-    assert identity_read.META_CANDIDATES >= 200
-    monkeypatch.setattr(identity_read, "META_CANDIDATES", 12)
-    monkeypatch.setattr(identity_read, "META_BATCH", 5)
-    assert _meta_state(world) == ABSENT  # ceiling reached: silent, never truncated/withheld
