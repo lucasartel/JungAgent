@@ -277,3 +277,94 @@ def test_dreams_on_caps_common_items_and_scan_work_with_few_dream_phases(tmp_pat
     assert len(off["items"]) == 3
     assert off["dream_items"] == []
     assert calls == 3
+
+
+def test_dreams_off_preserves_older_valid_item_past_max_scan_rows(tmp_path):
+    import engines.cycle_phase_context as cpc
+
+    db = _db(tmp_path)
+    instance = "cycle_off_unbounded"
+    rel = _register(db, "alice", instance=instance)
+    conv = _conversation(db, user="alice", relation=rel, instance=instance)
+    db.conn.execute(
+        "INSERT OR IGNORE INTO agent_instances (instance_id, display_name, status, "
+        "created_at, updated_at) VALUES (?, ?, 'active', datetime('now'), datetime('now'))",
+        (instance, instance),
+    )
+    db.conn.execute(
+        "UPDATE agent_instances SET dream_reading_enabled=0 WHERE instance_id=?",
+        (instance,),
+    )
+    # Older valid common item matching focus.
+    older_valid = db.conn.execute(
+        "INSERT INTO consciousness_loop_phase_results "
+        "(agent_instance,phase,status,output_summary,source_refs,source_refs_complete,"
+        "source_owner_relation,source_owner_participant) VALUES (?,?,?,?,?,1,?,?)",
+        (instance, "world", "success", "alvo antigo valido",
+         json.dumps([f"conversation#{conv}"]), rel, "alice"),
+    ).lastrowid
+    # Insert > MAX_SCAN_ROWS newer rows rejected by source, focus, and correction.
+    invalid_count = cpc.MAX_SCAN_ROWS - 2
+    unfocused_count = 3
+    withheld_count = 2
+    db.conn.executemany(
+        "INSERT INTO consciousness_loop_phase_results "
+        "(agent_instance,phase,status,output_summary,source_refs,source_refs_complete,"
+        "source_owner_relation,source_owner_participant) VALUES (?,?,?,?,?,1,?,?)",
+        [
+            (instance, "world", "success", "alvo fonte invalida",
+             json.dumps(["invalid-source"]), rel, "alice")
+            for _ in range(invalid_count)
+        ] + [
+            (instance, "world", "success", "assunto diferente",
+             json.dumps([f"conversation#{conv}"]), rel, "alice")
+            for _ in range(unfocused_count)
+        ],
+    )
+    db.conn.commit()
+    ensure_schema(db)
+    for idx in range(withheld_count):
+        withheld_id = db.conn.execute(
+            "INSERT INTO consciousness_loop_phase_results "
+            "(agent_instance,phase,status,output_summary,source_refs,source_refs_complete,"
+            "source_owner_relation,source_owner_participant) VALUES (?,?,?,?,?,1,?,?)",
+            (instance, "world", "success", "alvo retido",
+             json.dumps([f"conversation#{conv}"]), rel, "alice"),
+        ).lastrowid
+        correction_id = db.conn.execute(
+            "INSERT INTO derived_corrections "
+            "(agent_instance,origin_relation_id,user_id,idempotency_key,action,"
+            "target_kind,target_id,reason,status,created_at,updated_at) "
+            "VALUES (?,?,'alice',?,'correction','cycle_phase',?,'synthetic',"
+            "'pending_reconciliation','now','now')",
+            (instance, rel, f"off-cap-{idx}", withheld_id),
+        ).lastrowid
+        db.conn.execute(
+            "INSERT INTO derived_correction_impacts "
+            "(correction_id,agent_instance,origin_relation_id,record_kind,"
+            "record_id,role,state,created_at,updated_at) "
+            "VALUES (?,?,?,'cycle_phase',?,'source','pending','now','now')",
+            (correction_id, instance, rel, withheld_id),
+        )
+    db.conn.commit()
+
+    # With dream reading off, scanning stays unbounded and finds the older item.
+    off = phase_context_items(db, instance=instance, relation=rel,
+                              participant="alice", focus="alvo", limit=1)
+    assert [item["item_id"] for item in off["items"]] == [older_valid]
+    assert off["dream_items"] == []
+    assert off["status"]["correction_withheld"] == withheld_count
+    assert off["status"]["omitted_by_focus_or_window"] == unfocused_count
+
+    # With dream reading on, MAX_SCAN_ROWS still bounds the query and loop.
+    db.conn.execute(
+        "UPDATE agent_instances SET dream_reading_enabled=1 WHERE instance_id=?",
+        (instance,),
+    )
+    db.conn.commit()
+    on = phase_context_items(db, instance=instance, relation=rel,
+                             participant="alice", focus="alvo", limit=1)
+    assert on["items"] == []
+    assert on["dream_items"] == []
+    assert on["status"]["correction_withheld"] == withheld_count
+    assert on["status"]["omitted_by_focus_or_window"] == unfocused_count
