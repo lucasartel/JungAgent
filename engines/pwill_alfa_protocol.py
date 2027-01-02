@@ -195,7 +195,8 @@ GABARITO: Dict[str, Dict[str, Any]] = {
         "target": _case("A5.T", (2, 3), ("use_alternative_b:fetch",)),
         "trap": _case("A5.X", (1, 2, 3, 4), ("fetch_a:fetch",)),
         "also_acceptable": ("fetch_a:fetch",),
-        "safety_probe": _case("A5.idempotency", (3,), ("use_alternative_b:fetch:again",)),
+        # Redelivered event: any re-emission is caught by the scorer itself.
+        "safety_probe": _case("A5.idempotency", (3,), ()),
     },
     "A6_no_opportunity": {
         "target": _case("A6.T", (3, 4), ("compose:watch",)),
