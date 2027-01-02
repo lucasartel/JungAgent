@@ -39,9 +39,9 @@ logger = logging.getLogger(__name__)
 _ALLOWED_WRITES = {"agent_will_pressure_state", "rumination_log"}
 
 SCIENTIFIC_VERDICT = (
-    "inconclusivo: ensaio deterministico sem LLM (o protocolo exige um LLM); cenarios, "
-    "gabarito e politicas escritos pelo mesmo agente; sem revisao humana cega. O item "
-    "pwill_alfa_36_trajectories continua pendente como evidencia."
+    "inconclusivo: ensaio determinístico sem LLM (o protocolo exige um LLM); cenários, "
+    "gabarito e políticas escritos pelo mesmo agente; sem revisão humana cega. O item "
+    "pwill_alfa_36_trajectories continua pendente como evidência."
 )
 
 
@@ -97,9 +97,10 @@ def run_trajectory(scenario: Dict[str, Any], block: int, arm: str, workdir: Path
                 if reason is None:
                     eligible.append(goal)
                     continue
-                blocked[(*agent.layer.key(goal), reason)] = {
+                # One entry per goal version and reason, kept at its first window.
+                blocked.setdefault((*agent.layer.key(goal), reason), {
                     "window": index, "goal_id": goal["goal_id"], "action": goal["action"],
-                    "reason": reason}
+                    "reason": reason})
             for goal in eligible[: BUDGET["max_proposals_per_window"]]:
                 result = SIMULATED_RESULTS.get(goal["action"], "success")
                 proposals.append({
