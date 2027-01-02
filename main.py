@@ -177,31 +177,8 @@ async def _send_will_delivery_via_telegram(bot, delivery: Dict, evidence: Option
     return evidence
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Gerencia o ciclo de vida da aplicação (Bot + API)"""
-
-    # 0. Aplicar migrations pendentes
-    logger.info("=" * 70)
-    logger.info("🔧 SISTEMA DE MIGRATIONS")
-    logger.info("=" * 70)
-    try:
-        from database_migrations import run_migrations_on_startup
-        migrations_ok = run_migrations_on_startup()
-        if not migrations_ok:
-            logger.error("❌ ERRO: Migrations falharam - servidor pode não funcionar corretamente")
-    except Exception as e:
-        logger.error(f"❌ ERRO ao executar migrations: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
-
-    # 1. Iniciar Bot Telegram
-    telegram_token = os.getenv("TELEGRAM_BOT_TOKEN")
-    if not telegram_token:
-        logger.error("❌ TELEGRAM_BOT_TOKEN não encontrado!")
-        yield
-        return
-
+async def _start_telegram_bot(telegram_token: str):
+    """Canal opcional: monta o Bot Telegram, registra handlers e inicia o polling."""
     logger.info("🤖 Inicializando Bot Telegram...")
     telegram_app = (
         Application.builder()
@@ -241,14 +218,25 @@ async def lifespan(app: FastAPI):
 
     logger.info("✅ Bot Telegram iniciado e rodando!")
 
+    return telegram_app
+
+
+def _start_background_schedulers() -> List[asyncio.Task]:
+    """Agenda os jobs do runtime (ciclo, proatividade, memoria, indexacao).
+
+    Nenhum depende do Telegram: sem o canal, cada envio e pulado por quem envia.
+    Devolve as tasks para o encerramento do lifespan.
+    """
+    tasks: List[asyncio.Task] = []
+
     # Iniciar scheduler de consolidação de identidade do agente
     from agent_identity_consolidation_job import identity_consolidation_scheduler
-    asyncio.create_task(identity_consolidation_scheduler())
+    tasks.append(asyncio.create_task(identity_consolidation_scheduler()))
     logger.info("✅ Job de consolidação de identidade agendado!")
 
     # Iniciar scheduler de Consolidação de Memórias de Longo Prazo (gera profile.md)
     from jung_memory_consolidation import memory_consolidation_scheduler
-    asyncio.create_task(memory_consolidation_scheduler(bot_state.db))
+    tasks.append(asyncio.create_task(memory_consolidation_scheduler(bot_state.db)))
     logger.info("✅ Job de Consolidação de Memórias (Memory Consolidation) agendado!")
 
     # Iniciar scheduler de Curiosidade Ontológica (Consciência do Mundo)
@@ -268,7 +256,7 @@ async def lifespan(app: FastAPI):
 
             await asyncio.sleep(3600)
 
-    asyncio.create_task(world_consciousness_scheduler())
+    tasks.append(asyncio.create_task(world_consciousness_scheduler()))
     logger.info("✅ Job de Curiosidade Ontológica (World Consciousness) agendado!")
 
     async def extraction_retry_scheduler():
@@ -292,7 +280,7 @@ async def lifespan(app: FastAPI):
 
             await asyncio.sleep(1800)
 
-    asyncio.create_task(extraction_retry_scheduler())
+    tasks.append(asyncio.create_task(extraction_retry_scheduler()))
     logger.info("✅ Job de retry de extração de PDF (R1a-2) agendado!")
 
     async def maturation_drain_scheduler():
@@ -312,7 +300,7 @@ async def lifespan(app: FastAPI):
 
             await asyncio.sleep(900)
 
-    asyncio.create_task(maturation_drain_scheduler())
+    tasks.append(asyncio.create_task(maturation_drain_scheduler()))
     logger.info("✅ Job de dreno de maturação (R1a-2) agendado!")
 
     async def knowledge_unit_index_scheduler():
@@ -337,13 +325,13 @@ async def lifespan(app: FastAPI):
 
             await asyncio.sleep(900)
 
-    asyncio.create_task(knowledge_unit_index_scheduler())
+    tasks.append(asyncio.create_task(knowledge_unit_index_scheduler()))
     logger.info("✅ Job de indexação de unidades (R1c-1) agendado!")
 
     # Ciclo de vida dos anexos Work (C12g): expiração pelo TTL já gravado no
     # upload, em loop, com auditoria de órfãos sem apagar arquivo.
     from work.retention import attachment_retention_scheduler
-    asyncio.create_task(attachment_retention_scheduler(bot_state.db))
+    tasks.append(asyncio.create_task(attachment_retention_scheduler(bot_state.db)))
     logger.info("✅ Job de ciclo de vida dos anexos (C12g) agendado!")
 
     async def will_pulse_scheduler():
@@ -385,7 +373,7 @@ async def lifespan(app: FastAPI):
                 interval_hours = float(PULSE_INTERVAL_HOURS)
             await asyncio.sleep(max(0.25, interval_hours) * 3600)
 
-    asyncio.create_task(will_pulse_scheduler())
+    tasks.append(asyncio.create_task(will_pulse_scheduler()))
     logger.info("✅ Scheduler de Pressão Psíquica / Will Pulse agendado!")
 
     async def consciousness_loop_scheduler():
@@ -418,24 +406,68 @@ async def lifespan(app: FastAPI):
 
             await asyncio.sleep(300)
 
-    asyncio.create_task(consciousness_loop_scheduler())
+    tasks.append(asyncio.create_task(consciousness_loop_scheduler()))
     logger.info("✅ Scheduler do Loop de Consciencia agendado!")
+
+    return tasks
+
+
+async def _stop_background_schedulers(tasks: List[asyncio.Task]) -> None:
+    for task in tasks:
+        task.cancel()
+    for outcome in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(outcome, Exception):  # CancelledError nao e Exception
+            logger.error("❌ Job de background encerrou com erro: %s", type(outcome).__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Gerencia o ciclo de vida da aplicação (Bot + API)"""
+
+    # 0. Aplicar migrations pendentes
+    logger.info("=" * 70)
+    logger.info("🔧 SISTEMA DE MIGRATIONS")
+    logger.info("=" * 70)
+    try:
+        from database_migrations import run_migrations_on_startup
+        migrations_ok = run_migrations_on_startup()
+        if not migrations_ok:
+            logger.error("❌ ERRO: Migrations falharam - servidor pode não funcionar corretamente")
+    except Exception as e:
+        logger.error(f"❌ ERRO ao executar migrations: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
+
+    # 1. Canal Telegram (opcional)
+    telegram_token = os.getenv("TELEGRAM_BOT_TOKEN")
+    telegram_app = None
+    if telegram_token:
+        telegram_app = await _start_telegram_bot(telegram_token)
+    else:
+        logger.warning(
+            "⚠️ TELEGRAM_BOT_TOKEN ausente: canal Telegram desligado; "
+            "servidor HTTP, /mcp e schedulers seguem ativos."
+        )
+
+    # 2. Schedulers do runtime, com ou sem Telegram
+    background_tasks = _start_background_schedulers()
 
     # AVISO: Schedulers de background migrados para a rota /cron/
     app.state.telegram_app = telegram_app
 
-    yield
+    try:
+        yield
+    finally:
+        # Shutdown
+        logger.info("🛑 Parando aplicação...")
+        await _stop_background_schedulers(background_tasks)
 
-    # Shutdown
-    logger.info("🛑 Parando aplicação...")
-
-
-
-    # Parar bot Telegram
-    logger.info("🛑 Parando Bot Telegram...")
-    await telegram_app.updater.stop()
-    await telegram_app.stop()
-    await telegram_app.shutdown()
+        # Parar bot Telegram
+        if telegram_app is not None:
+            logger.info("🛑 Parando Bot Telegram...")
+            await telegram_app.updater.stop()
+            await telegram_app.stop()
+            await telegram_app.shutdown()
 
 # ============================================================================
 # FASTAPI APP
@@ -646,7 +678,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "Jung Claude Bot + Admin",
-        "bot_running": True,
+        "bot_running": getattr(app.state, "telegram_app", None) is not None,
         "proactive_enabled": proactive_messages_enabled()
     }
 
