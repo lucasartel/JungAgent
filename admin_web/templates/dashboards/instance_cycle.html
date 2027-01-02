@@ -12,6 +12,12 @@
     "partial_success": "Parcial", "failed": "Falhou", "skipped": "Ignorada",
     "satisfied_by_will": "Atendida pela vontade", "placeholder": "Execução provisória"
 } %}
+{% set window_labels = {"current": "Fase ativa", "late": "Atrasada", "upcoming": "Aguardando a janela"} %}
+{% set outcome_labels = {
+    "done": "Concluída", "partial": "Parcial", "failed": "Falhou", "skipped": "Ignorada",
+    "placeholder": "Execução provisória", "other": "Resultado desconhecido",
+    "no_result": "Sem resultado neste ciclo"
+} %}
 {% set summary = cycle.summary or {} %}
 <section class="page-shell-v2" lang="pt-BR">
     <header class="page-header-v2"><div>
@@ -60,6 +66,7 @@
             <dl>
                 <dt>Estado do ciclo</dt><dd>{{ status_labels.get(cycle.loop_status, "Estado desconhecido") }}</dd>
                 <dt>Ciclo</dt><dd>{{ cycle.cycle_id or "—" }}</dd>
+                <dt>Neste ciclo</dt><dd>{{ cycle.completed_in_cycle }} de {{ cycle.phases|length }} fases concluídas ou parciais · {{ cycle.failed_in_cycle }} com falha</dd>
                 <dt>Fase registrada</dt><dd>{{ phase_labels.get(cycle.current_phase, "—") }}</dd>
                 <dt>Próxima fase prevista</dt><dd>{{ phase_labels.get(cycle.next_phase, "—") }}{% if cycle.phase_deadline_at %} · {{ cycle.phase_deadline_at }}{% endif %}</dd>
                 <dt>Última atualização</dt><dd>{{ cycle.updated_at or "—" }}</dd>
@@ -73,10 +80,12 @@
         <div class="panel-header-v2"><h2 class="panel-title-v2">Último resultado e última falha de cada fase</h2></div>
         <div class="table-shell-v2">
             <table class="data-table-v2">
-                <thead><tr><th scope="col">Fase</th><th scope="col">Resultado</th><th scope="col">Ciclo</th><th scope="col">Horário</th><th scope="col">Última falha</th></tr></thead>
+                <thead><tr><th scope="col">Fase</th><th scope="col">No ciclo ativo</th><th scope="col">Último resultado</th><th scope="col">Ciclo do resultado</th><th scope="col">Horário</th><th scope="col">Última falha</th></tr></thead>
                 <tbody>
                 {% for phase in cycle.phases %}
+                    {% set now_in = phase.situation %}
                     <tr><th scope="row">{{ phase_labels[phase.phase] }}</th>
+                    <td>{% if not now_in %}—{% elif now_in.window == "closed" %}{{ outcome_labels[now_in.outcome] }}{% else %}{{ window_labels[now_in.window] }}{% if now_in.outcome %} · {{ outcome_labels[now_in.outcome]|lower }}{% endif %}{% endif %}</td>
                     <td>{{ status_labels.get(phase.status, "Resultado desconhecido" if phase.status else "Sem registro") }}</td>
                     <td>{{ phase.cycle_id or "—" }}</td><td>{{ phase.recorded_at or "—" }}</td>
                     <td>{% if phase.last_failed_at %}{{ phase.last_failed_at }}{% if phase.last_failed_cycle_id %} · {{ phase.last_failed_cycle_id }}{% endif %}{% if phase.last_failure_category %} · {{ phase.last_failure_category }}{% endif %}{% else %}—{% endif %}</td></tr>

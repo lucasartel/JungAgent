@@ -271,9 +271,9 @@ class RelationalStateEngine:
         baseline_convs = [c for ts, c in parsed if ts >= baseline_cutoff]
         recent_convs = [c for ts, c in parsed if ts >= recent_cutoff]
         if not baseline_convs:
-            baseline_convs = parsed  # fall back to whatever we have
+            baseline_convs = [c for _, c in parsed]  # fall back to whatever we have
         if not recent_convs:
-            recent_convs = parsed[-5:]  # last 5 if recent window is empty
+            recent_convs = [c for _, c in parsed[-5:]]  # last 5 if recent window is empty
 
         # Cadence baseline: average hours between consecutive messages.
         timestamps = [ts for ts, _ in parsed if ts >= baseline_cutoff]

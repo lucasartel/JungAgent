@@ -1324,8 +1324,9 @@ class ConsciousnessLoopManager:
                     essay_res.get("essay_id"),
                     essay_res.get("title"),
                 )
-                self.record_artifact(
+                self._record_virtual_artifact(
                     result,
+                    artifact_type="philosophical_essay",
                     artifact_id=essay_res.get("essay_id"),
                     artifact_table="agent_philosophical_essays",
                     summary=essay_res.get("title") or "ensaio filosofico autoral",

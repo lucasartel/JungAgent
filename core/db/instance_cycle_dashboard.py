@@ -13,6 +13,13 @@ ALLOWED_FAILURE_CATEGORIES = frozenset({
     "unknown",
 })
 
+# Latest-result status -> how the phase ended inside the active cycle.
+_CYCLE_OUTCOMES = {
+    "success": "done", "completed": "done", "satisfied_by_will": "done",
+    "partial_success": "partial", "failed": "failed", "skipped": "skipped",
+    "placeholder": "placeholder",
+}
+
 
 def list_cycle_instances(db, *, org_id):
     """List the instances explicitly assigned to an organization."""
@@ -71,6 +78,22 @@ def read_instance_cycle(db, instance_id, *, org_id, is_master, now=None):
     summary = _read_cycle_summary(db, selected_id, include_legacy=_is_default_instance(selected_id))
     current_time = now or datetime.now(LOOP_TIMEZONE)
     next_phase_at = _parse_time(first["phase_deadline_at"])
+    overdue = (
+        first["instance_status"] == "active"
+        and next_phase_at is not None
+        and current_time >= next_phase_at + timedelta(minutes=5)
+    )
+    phases = [
+        {
+            **_phase_result(phase.key, results.get(phase.key), failures.get(phase.key)),
+            "situation": _situation(
+                phase.key, results.get(phase.key), cycle_id=first["cycle_id"],
+                current_phase=first["current_phase"], overdue=overdue,
+            ),
+        }
+        for phase in PHASES
+    ]
+    outcomes = [(phase["situation"] or {}).get("outcome") for phase in phases]
 
     return {
         "instance_id": selected_id,
@@ -83,15 +106,10 @@ def read_instance_cycle(db, instance_id, *, org_id, is_master, now=None):
         "phase_deadline_at": _format_time(next_phase_at),
         "updated_at": _format_time(_parse_time(first["updated_at"])),
         "last_cycle_completed_at": _format_time(_parse_time(first["last_cycle_completed_at"])),
-        "overdue": (
-            first["instance_status"] == "active"
-            and next_phase_at is not None
-            and current_time >= next_phase_at + timedelta(minutes=5)
-        ),
-        "phases": [
-            _phase_result(phase.key, results.get(phase.key), failures.get(phase.key))
-            for phase in PHASES
-        ],
+        "overdue": overdue,
+        "phases": phases,
+        "completed_in_cycle": sum(outcome in ("done", "partial") for outcome in outcomes),
+        "failed_in_cycle": outcomes.count("failed"),
         "summary": summary,
     }
 
@@ -317,6 +335,25 @@ def _parse_time(value, *, naive_timezone=LOOP_TIMEZONE):
 
 def _format_time(value):
     return value.strftime("%d/%m/%Y %H:%M UTC%z") if value else None
+
+
+def _situation(key, row, *, cycle_id, current_phase, overdue):
+    """Where one phase stands in the active cycle, apart from its latest result.
+
+    ``window``: ``current``, ``late`` (window expired, no transition recorded),
+    ``upcoming`` or ``closed``. ``outcome`` only counts a result of this cycle.
+    """
+    if not cycle_id:
+        return None
+    outcome = None
+    if row and row["result_cycle_id"] == cycle_id:
+        outcome = _CYCLE_OUTCOMES.get(row["result_status"], "other")
+    if key == current_phase:
+        return {"window": "late" if overdue else "current", "outcome": outcome or "no_result"}
+    order = [phase.key for phase in PHASES]
+    if outcome is None and current_phase in order and order.index(key) > order.index(current_phase):
+        return {"window": "upcoming", "outcome": None}
+    return {"window": "closed", "outcome": outcome or "no_result"}
 
 
 def _phase_result(key, row, failure_row=None):

@@ -193,8 +193,9 @@ load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 
+# O canal e opcional: o runtime (DB, /mcp, admin, schedulers) sobe sem ele.
 if not TELEGRAM_BOT_TOKEN:
-    raise ValueError("❌ TELEGRAM_BOT_TOKEN não encontrado no .env")
+    logger.warning("⚠️ TELEGRAM_BOT_TOKEN ausente: canal Telegram desligado neste processo")
 
 # IDs de administradores (opcional)
 ADMIN_IDS = Config.TELEGRAM_ADMIN_IDS
