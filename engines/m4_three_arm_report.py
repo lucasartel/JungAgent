@@ -20,7 +20,7 @@ _REPRODUCE = """## 7. Como reproduzir
 A partir da raiz do repositório (Python 3.11 ou 3.12, sem rede e sem chave de API):
 
 ```bash
-ADMIN_USER_ID=alice AGENT_INSTANCE=m4_a5_instance \\
+ADMIN_USER_ID=test_admin_ci AGENT_INSTANCE=test_jung_ci \\
   python -m engines.m4_three_arm_runner \\
   --json-out /tmp/m4_a5_three_arm.json \\
   --markdown-out docs/research/M4_COMPARACAO_TRES_BRACOS_A5.md
@@ -28,8 +28,8 @@ ADMIN_USER_ID=alice AGENT_INSTANCE=m4_a5_instance \\
 python -m pytest tests/test_a5_m4_three_arm.py -q
 ```
 
-`ADMIN_USER_ID=alice` é obrigatório: a alimentação A2.5 (`rumination_extro`) processa
-somente a Relation do participante administrador. Contagens, custo simulado e
+A alimentação A2.5 (`rumination_extro`) processa somente a Relation do administrador; o
+arreio define `alice` como administrador sintético do motor. Contagens, custo simulado e
 respostas são determinísticos; a latência varia entre máquinas e execuções.
 A bateria preliminar (`engines/m4_offline_comparison.py`) continua intacta e separada.
 """

@@ -328,6 +328,8 @@ class InwartArm(Arm):
         self._cycle += 1
         with _stubbed_rumination_llm(self):
             ruminator = RuminationEngine(self.db, agent_instance=INSTANCE_ID)
+            # The synthetic admin is set here, not taken from the host environment.
+            ruminator.admin_user_id = ADMIN_PARTICIPANT
             ruminator._retention_scope = "blocked"
             feed_rumination_extro(
                 self.db, ruminator, agent_instance=INSTANCE_ID, user_id=ADMIN_PARTICIPANT,

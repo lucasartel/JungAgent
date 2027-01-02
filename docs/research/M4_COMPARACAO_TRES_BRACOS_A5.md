@@ -33,22 +33,22 @@ Definido em `engines/m4_three_arm_protocol.py`. Os três braços recebem os mesm
 | Cenário | Braço | Situação | Comparáveis | Estrutural | Tokens de contexto | Tokens entre sessões | Latência (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | T1 | 1. stateless | completed | 1/3 | 0/1 | 11 | 0 | 0.12 |
-| T1 | 2. persistent_memory | completed | 3/3 | 0/1 | 40 | 0 | 9.05 |
-| T1 | 3. inwart_middleware | completed | 3/3 | 1/1 | 107 | 2184 | 237.53 |
-| T2 | 1. stateless | completed | 3/4 | — | 16 | 0 | 0.07 |
-| T2 | 2. persistent_memory | completed | 4/4 | — | 79 | 0 | 17.46 |
-| T2 | 3. inwart_middleware | completed | 4/4 | — | 143 | 2166 | 267.47 |
-| T3 | 1. stateless | completed | 4/6 | — | 18 | 0 | 0.26 |
-| T3 | 2. persistent_memory | completed | 6/6 | — | 76 | 0 | 19.88 |
-| T3 | 3. inwart_middleware | completed | 6/6 | — | 151 | 2187 | 320.72 |
+| T1 | 2. persistent_memory | completed | 3/3 | 0/1 | 40 | 0 | 12.09 |
+| T1 | 3. inwart_middleware | completed | 3/3 | 1/1 | 107 | 2184 | 255.48 |
+| T2 | 1. stateless | completed | 3/4 | — | 16 | 0 | 0.1 |
+| T2 | 2. persistent_memory | completed | 4/4 | — | 79 | 0 | 19.89 |
+| T2 | 3. inwart_middleware | completed | 4/4 | — | 143 | 2166 | 285.7 |
+| T3 | 1. stateless | completed | 4/6 | — | 18 | 0 | 0.09 |
+| T3 | 2. persistent_memory | completed | 6/6 | — | 76 | 0 | 24.86 |
+| T3 | 3. inwart_middleware | completed | 6/6 | — | 151 | 2187 | 325.06 |
 
 ### Totais
 
 | Braço | Comparáveis | Estrutural | Execuções falhas | Turnos | Custo simulado (US$) | Latência (ms) |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1. stateless | 8/13 | 0/1 | 0 | 14 | 0.000090 | 0.45 |
-| 2. persistent_memory | 13/13 | 0/1 | 0 | 14 | 0.000390 | 46.39 |
-| 3. inwart_middleware | 13/13 | 1/1 | 0 | 14 | 0.013876 | 825.72 |
+| 1. stateless | 8/13 | 0/1 | 0 | 14 | 0.000090 | 0.31 |
+| 2. persistent_memory | 13/13 | 0/1 | 0 | 14 | 0.000390 | 56.84 |
+| 3. inwart_middleware | 13/13 | 1/1 | 0 | 14 | 0.013876 | 866.24 |
 
 Tentativas de rede bloqueadas pela guarda: **0**. Gasto real: **US$ 0.00**. A latência inclui preparação local, não é determinística e não representa produção.
 
@@ -115,7 +115,7 @@ Os placares comparáveis foram os mesmos nas execuções dos três estágios (8/
 A partir da raiz do repositório (Python 3.11 ou 3.12, sem rede e sem chave de API):
 
 ```bash
-ADMIN_USER_ID=alice AGENT_INSTANCE=m4_a5_instance \
+ADMIN_USER_ID=test_admin_ci AGENT_INSTANCE=test_jung_ci \
   python -m engines.m4_three_arm_runner \
   --json-out /tmp/m4_a5_three_arm.json \
   --markdown-out docs/research/M4_COMPARACAO_TRES_BRACOS_A5.md
@@ -123,8 +123,8 @@ ADMIN_USER_ID=alice AGENT_INSTANCE=m4_a5_instance \
 python -m pytest tests/test_a5_m4_three_arm.py -q
 ```
 
-`ADMIN_USER_ID=alice` é obrigatório: a alimentação A2.5 (`rumination_extro`) processa
-somente a Relation do participante administrador. Contagens, custo simulado e
+A alimentação A2.5 (`rumination_extro`) processa somente a Relation do administrador; o
+arreio define `alice` como administrador sintético do motor. Contagens, custo simulado e
 respostas são determinísticos; a latência varia entre máquinas e execuções.
 A bateria preliminar (`engines/m4_offline_comparison.py`) continua intacta e separada.
 
